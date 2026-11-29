@@ -852,3 +852,4 @@
 - 13:08~13:28 — Iron 변환 사전 측정(22판): 무효 레이블 33%, 10/22시점이 20% 필터, 원인은 한 프레임 여러 명령의 레이블 밀림(53%가 1분 넘게) ([iron_conversion](report/investigation/2026_11_29_15_07_iron_conversion.md) 1절)
 - 13:38~14:53 — Iron 변환 설계 측정(98시점 시뮬 + 22판 앞 15분 실측): 중복 제거·묶기로는 16%, 같은 프레임 관측 공유면 밀림 0·무효 1.2% ([iron_conversion](report/investigation/2026_11_29_15_07_iron_conversion.md) 2~4절)
 - 시각 없음 — 결정: Iron 판을 교사 데이터에 더함, Iron만 같은 프레임 명령이 관측 하나를 같이 씀(모델·행동 공간 그대로), 명령 빼거나 묶지 않음 (사용자) ([iron_conversion](report/investigation/2026_11_29_15_07_iron_conversion.md) 6절)
+- 15:10 — spec 초안: 047(Iron 본보기 데이터) Draft, 040-R26 Iron 같은 프레임 관측 공유·020·021·041·050 개정 초안, AMB-047-1~7 Open ([047](spec/2026_11_29_15_10_047-iron-teacher-data.md), [AMB-047-1~7](spec/README.md))
