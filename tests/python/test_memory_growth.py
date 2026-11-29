@@ -40,21 +40,27 @@ def gtrxl_ckpt(tmp_path):
     return net, save_checkpoint(tmp_path / "ck", net)
 
 
-def test_init_grows_rel_table_by_copy_032_r30_ac20(tiny_config, gtrxl_ckpt, capsys):
-    net, d = gtrxl_ckpt
+@pytest.mark.parametrize("old,new", [(OLD, NEW), (64, 512)])
+def test_init_grows_rel_table_by_copy_032_r30_ac20(tiny_config, tmp_path, capsys, old, new):
+    torch.manual_seed(7)
+    cfg = make_net(kind="Gtrxl").cfg
+    cfg.core.gtrxl_memory = old
+    net = net_of(cfg)
+    d = save_checkpoint(tmp_path / "ck", net)
     cfg_json = json.dumps(bc_cfg(tiny_config))
-    sizes = with_memory(net_sizes_of(net.cfg), NEW)
+    sizes = with_memory(net_sizes_of(net.cfg), new)
     t = BcTrainer.make(cfg_json, "init", str(d), 0, "gtrxl", CPU, "f32", None, sizes)
-    assert f"core.gtrxl_memory {OLD} -> {NEW}" in capsys.readouterr().out
+    assert f"core.gtrxl_memory {old} -> {new}" in capsys.readouterr().out
     src = load_file(str(d / ckpt.WEIGHTS_FILE))
+    assert src[REL].shape[0] == old + 1
     got = params_of(t.net)
     assert got.keys() == src.keys()
     table = got[REL]
-    assert table.shape == (NEW + 1, src[REL].shape[1])
-    assert torch.equal(table[:OLD + 1], src[REL])
-    assert torch.equal(table[OLD + 1:], src[REL][OLD].expand(NEW - OLD, -1))
+    assert table.shape == (new + 1, src[REL].shape[1])
+    assert torch.equal(table[:old + 1], src[REL])
+    assert torch.equal(table[old + 1:], src[REL][old].expand(new - old, -1))
     assert all(torch.equal(got[k], src[k]) for k in src if k != REL)
-    assert t.net.cfg.core.gtrxl_memory == t.net.core.memory == NEW
+    assert t.net.cfg.core.gtrxl_memory == t.net.core.memory == new
 
 
 def test_new_rows_use_no_random_numbers_032_r30(gtrxl_ckpt):
@@ -66,11 +72,13 @@ def test_new_rows_use_no_random_numbers_032_r30(gtrxl_ckpt):
     assert torch.equal(tables[0], tables[1])
 
 
+@pytest.mark.parametrize("old,new", [(OLD, NEW), (64, 512)])
 @pytest.mark.parametrize("variant", ["plain", "all"])
 @pytest.mark.parametrize("new_rows", ["copy", "random"])
-def test_first_steps_match_checkpoint_032_ac20(tmp_path, variant, new_rows):
+def test_first_steps_match_checkpoint_032_ac20(tmp_path, variant, new_rows, old, new):
+    OLD, NEW = old, new
     cfg, b, t, obs, _, _ = tiny(None if variant == "plain" else VARIANTS["all"])
-    assert cfg.core.gtrxl_memory == OLD
+    cfg.core.gtrxl_memory = OLD
     base = net_of(cfg)
     d = save_checkpoint(tmp_path / "ck", base)
     grown, _ = ckpt.load_model(d, memory=NEW)
