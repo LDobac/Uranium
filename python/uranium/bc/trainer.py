@@ -14,7 +14,7 @@ from uranium.clip import clip_global_norm
 from uranium.device import adam_impl, autocast, compile_graphs, compiled, mark_dynamic
 from uranium.model import UraniumNet, to_obs
 from uranium.model.auxiliary import aux_loss, jepa_std
-from uranium.model.config import AUX_JEPA_SLOTS, CORES, VariantConfig, aux_adam_eps, check_aux, new_net_config, size_mismatch
+from uranium.model.config import AUX_JEPA_SLOTS, CORES, MEMORY_KEY, UraniumNetConfig, VariantConfig, aux_adam_eps, check_aux, memory_growth, new_net_config, size_mismatch
 from uranium.model.monitor import SPEC_COLUMNS, ReluMonitor, channel_counts_of, packed, relu_stats, spatial_alarm, spatial_due, spatial_every
 from uranium.model.net import stage, to_device, trim_entity_pad
 
@@ -97,7 +97,8 @@ class BcTrainer:
                 torch.manual_seed(int(seed))
             net = UraniumNet(want)
         else:
-            net, meta = ckpt.load_model(Path(dir), graft=variant if start == "init" else None)
+            grow = memory_growth(UraniumNetConfig.from_dict(ckpt.read_meta(Path(dir))["config"]), want, sizes) if start == "init" else None
+            net, meta = ckpt.load_model(Path(dir), graft=variant if start == "init" else None, memory=grow[1] if grow else None)
             if net.cfg.core.kind != CORES[core]:
                 raise ValueError(f"checkpoint core {net.cfg.core.kind} != requested {CORES[core]}")
             if net.cfg.variant != variant:
@@ -105,6 +106,8 @@ class BcTrainer:
             diff = size_mismatch(net.cfg, want, sizes)
             if diff:
                 raise ValueError(f"checkpoint sizes differ from the requested [net] (032-R28 ③): {'; '.join(diff)}")
+            if grow:
+                print(f"[bc] --init: {MEMORY_KEY} {grow[0]} -> {grow[1]}, rel_table rows {grow[0] + 1} -> {grow[1] + 1}, new rows copy distance {grow[0]} (032-R30)", flush=True)
             was = meta["config"].get("variant") or {}
             added = [f"{k} = {getattr(net.cfg.variant, k)}" for k in GRAFT_KEYS if getattr(net.cfg.variant, k) and not was.get(k)]
             if added:

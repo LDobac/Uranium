@@ -381,6 +381,20 @@ def size_mismatch(have: UraniumNetConfig, want: UraniumNetConfig, sizes: dict | 
     return [f"{sec}.{k}: checkpoint {a[sec][k]!r} != requested {b[sec][k]!r}" for sec in NET_TABLES for k in a[sec] if a[sec][k] != b[sec][k] and f"{sec}.{k}" not in skip]
 
 
+MEMORY_KEY = "core.gtrxl_memory"
+
+
+def memory_growth(have: UraniumNetConfig, want: UraniumNetConfig, sizes: dict | None = None) -> tuple[int, int] | None:
+    if have.core.kind != "Gtrxl" or want.core.kind != "Gtrxl":
+        return None
+    old, new = have.core.gtrxl_memory, want.core.gtrxl_memory
+    if old >= new:
+        return None
+    if any(not d.startswith(f"{MEMORY_KEY}:") for d in size_mismatch(have, want, sizes)):
+        return None
+    return old, new
+
+
 def new_net_config(core: str, win_open: bool, variant: VariantConfig | None = None, sizes: dict | None = None) -> UraniumNetConfig:
     cfg = UraniumNetConfig()
     cfg.input = input_dims()

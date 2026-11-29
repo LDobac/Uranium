@@ -14,6 +14,7 @@ BURN_WEIGHTS_FILE = "model.bpk"
 OPTIM_MAIN = "main"
 AGENTS_DIR = "agents"
 SPATIAL_NORM_PREFIX = "variant.spatial_norm."
+REL_TABLE = "core.rel_table"
 
 
 def schema_versions() -> tuple[int, int]:
@@ -75,7 +76,11 @@ def no_dropout(cfg: UraniumNetConfig) -> UraniumNetConfig:
     return cfg
 
 
-def load_model(dir: Path, device="cpu", adjust=None, graft=None) -> tuple[UraniumNet, dict]:
+def grow_rel_table(table: torch.Tensor, memory: int) -> torch.Tensor:
+    return torch.cat([table, table[-1:].expand(memory + 1 - table.shape[0], -1)], 0).contiguous()
+
+
+def load_model(dir: Path, device="cpu", adjust=None, graft=None, memory: int | None = None) -> tuple[UraniumNet, dict]:
     meta = read_meta(dir)
     cfg = UraniumNetConfig.from_dict(meta["config"])
     if adjust is not None:
@@ -84,8 +89,13 @@ def load_model(dir: Path, device="cpu", adjust=None, graft=None) -> tuple[Uraniu
     if graft is not None and graft.grafts_onto(cfg.variant):
         fresh_norm = cfg.variant.spatial_norm == 0
         cfg.variant = graft
-    net = UraniumNet(cfg)
     sd = load_file(str(Path(dir) / WEIGHTS_FILE))
+    if memory is not None:
+        if cfg.core.kind != "Gtrxl" or memory <= cfg.core.gtrxl_memory:
+            raise ValueError(f"{dir}: memory growth needs a GTrXL core and a longer memory ({cfg.core.kind}, {cfg.core.gtrxl_memory} -> {memory}) (032-R30)")
+        cfg.core.gtrxl_memory = memory
+        sd[REL_TABLE] = grow_rel_table(sd[REL_TABLE], memory)
+    net = UraniumNet(cfg)
     missing, unexpected = net.load_state_dict(sd, strict=False)
     if fresh_norm:
         missing = [k for k in missing if not k.startswith(SPATIAL_NORM_PREFIX)]
