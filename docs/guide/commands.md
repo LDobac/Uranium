@@ -44,7 +44,7 @@ cargo build --release -p uranium-train
 - Burn: 마지막 커밋 태그 `burn-final`. Burn 체크포인트(`model.bpk`)는 보관만, 읽지 않음([061-R10](../spec/2026_10_15_22_24_061-shared-storage.md)).
 
 ### OpenBW·브리지·T1 봇 ([spec 011](../spec/2026_10_15_22_24_011-bridge-openbw.md), [spec 021](../spec/2026_10_15_22_24_021-opponent-pool.md))
-- OpenBW/BWAPI: `tools/openbw/build.sh` → `third_party/bwapi/build/bin/BWAPILauncher`. 패치 `third_party/patches/`(0001~0015) 순서대로. OpenBW·BWAPI·T1 봇의 URL·커밋·sha256·패치 이름은 `tools/pins.txt`(`<키> <값>` 줄, 두 셸이 같이 읽음).
+- OpenBW/BWAPI: `tools/openbw/build.sh` → `third_party/bwapi/build/bin/BWAPILauncher`. 패치 `third_party/patches/`(0001~0017) 순서대로. `URANIUM_OPENBW_TREE=<폴더>`면 `third_party` 대신 `<폴더>/openbw`·`<폴더>/bwapi`에 받아(없으면 clone) 패치·빌드(`<폴더>/bwapi/build`), 쓰고 있는 빌드는 그대로. OpenBW·BWAPI·T1 봇의 URL·커밋·sha256·패치 이름은 `tools/pins.txt`(`<키> <값>` 줄, 두 셸이 같이 읽음).
 - 브리지: `tools/openbw/build_bridge.sh` → `bridge/openbw/build/liburanium_bridge.so`. shim 500줄 이하. shim·Rust 쪽은 C ABI라 늘 함께 빌드. 브리지 .so·에이전트·hostd는 모든 PC에서 같은 커밋으로 함께 빌드([010-R12](../spec/2026_10_15_22_24_010-game-protocol.md) 프로토콜 버전 2), 옛 shim과 새 라이브러리 섞지 않음.
 - Windows: `tools\openbw\build.ps1` → `tools\openbw\build_bridge.ps1` → `tools\oss\build_<bot>.ps1`([13 Windows](#13-windows)).
 - T1 봇: `tools/oss/build_<bot>.sh`(`ualbertabot`, `steamhammer`, `zzzkbot`, `stardust`, `mcrave`, `iron`) → `<URANIUM_OSS_BOTS_DIR>/<bot>/{module.so, VERSION}`. 상대 ID `<bot>@<버전>`([021-R3](../spec/2026_10_15_22_24_021-opponent-pool.md)).
@@ -221,6 +221,10 @@ URANIUM_BC_FEED_THREADS=2                # 공급 스레드 (이 호스트는 3�
 - 유효 = `Finished` + 리플레이. `Stopped`·hostd 끊김·끝난 run의 기록 없는 판은 시도가 아니고 다시 둠. `Rejected`(hostd가 받기 거부)와 그 밖의 기록된 판은 무효.
 - seed: `splitmix64(12,000,000 + n) >> 32`, 칸·맵마다 80개(n 1..1,760), 다른 plan·예약 블록과 겹치면 생성기 멈춤.
 - 절차: run마다 새 출력 폴더(`uranium-env run --plan <plan> --out <새 폴더>`) → 본 plan 끝 → `status` → 2면 멈춤, 아니면 `topup` → 보충 plan 실행 → `status`부터 반복.
+- 60분 상한([047-R6](../spec/2026_11_29_15_10_047-iron-teacher-data.md) ③): 패치 0017(BWAPI)이 든 런처가 필요. 런처는 `URANIUM_MAX_FRAMES` 프레임에서 AI의 그 프레임 `onFrame` 뒤 `leaveGame`(변수 없음·0·리플레이 재생·이미 끝난 판은 아무것도 안 함).
+  - hostd는 플레이어가 모두 공개 봇인 판의 두 런처와 브리지 런처에만 `URANIUM_MAX_FRAMES`(plan `max_frames`)를 줌. 브리지 판의 공개 봇 런처에서는 지워 shim 판 동작이 그대로([047-AC8](../spec/2026_11_29_15_10_047-iron-teacher-data.md)).
+  - 측정용 빌드와 섞지 않기: `URANIUM_OPENBW_TREE=<repo>/local/work/<작업>/tp tools/openbw/build.sh`(Windows `$env:URANIUM_OPENBW_TREE=...; tools\openbw\build.ps1`) → Iron 판 전용 hostd를 다른 `URANIUM_HOSTD_LISTEN`·`URANIUM_HOSTD_PORT_BASE`·`URANIUM_HOSTD_WORK_DIR`과 `URANIUM_BWAPI_DIR=<그 폴더>/bwapi/build`로 띄움(`URANIUM_ENV_FILE`). run도 그 hostd만 적은 `URANIUM_HOSTS_FILE`과 다른 `URANIUM_AGENT_LISTEN`으로.
+  - build는 `--time-limit 86400`(작은 값으로 확인할 때는 plan `max_frames`와 같은 값) → 상한에서 끝난 판 `result` 0·`result_source` `none`.
 
 ### DAgger ([041-R22](../spec/2026_10_15_22_24_041-imitation-learning.md), 출처 `dagger`)
 - 판 생성 plan: `python tools/eval/rush_check_plan.py --dagger --round R [--half] [--checkpoint <ckpt>]` → `config/plans/dagger_r<R>.toml`(기본 모델 `checkpoints/bc-mix-e10/ckpt-1053` stochastic, 10분 상한, 리플레이 저장).

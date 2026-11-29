@@ -57,6 +57,16 @@ pub fn player_name(spec: &GameSpec, slot: usize) -> String {
 
 pub const BRIDGE_EXT_VAR: &str = "URANIUM_BRIDGE_EXT";
 
+pub const MAX_FRAMES_VAR: &str = "URANIUM_MAX_FRAMES";
+
+fn is_bridge(spec: &GameSpec, slot: usize) -> bool {
+    matches!(spec.players[slot].kind, PlayerKind::Bridge { .. })
+}
+
+fn launcher_max_frames(spec: &GameSpec, slot: usize) -> bool {
+    is_bridge(spec, slot) || !(0..spec.players.len()).any(|s| is_bridge(spec, s))
+}
+
 pub fn launcher_env(cfg: &Config, spec: &GameSpec, slot: usize, module: &Path, replay_dir: &Path) -> Vec<(String, String)> {
     let p = &spec.players[slot];
     let map = cfg.maps_dir.join(spec.map.file_name());
@@ -78,9 +88,11 @@ pub fn launcher_env(cfg: &Config, spec: &GameSpec, slot: usize, module: &Path, r
         ("URANIUM_GAME_ID", spec.game_id.to_string()),
         ("URANIUM_LAN_SLOT", slot.to_string()),
         ("BWAPI_CONFIG_AUTO_MENU__CHARACTER_NAME", player_name(spec, slot)),
-        ("URANIUM_MAX_FRAMES", spec.max_frames.to_string()),
         ("URANIUM_PRIVILEGED", if spec.privileged { "1" } else { "0" }.to_string()),
     ];
+    if launcher_max_frames(spec, slot) {
+        env.push((MAX_FRAMES_VAR, spec.max_frames.to_string()));
+    }
     if let PlayerKind::Bridge { agent_addr } = &p.kind {
         env.push(("URANIUM_AGENT_ADDR", agent_addr.clone()));
         env.push((BRIDGE_EXT_VAR, "1".to_string()));
@@ -94,8 +106,11 @@ pub fn launcher_env(cfg: &Config, spec: &GameSpec, slot: usize, module: &Path, r
 
 fn set_launcher_env(cmd: &mut Command, cfg: &Config, spec: &GameSpec, slot: usize, module: &Path, replay_dir: &Path) {
     cmd.envs(launcher_env(cfg, spec, slot, module, replay_dir));
-    if !matches!(spec.players[slot].kind, PlayerKind::Bridge { .. }) {
+    if !is_bridge(spec, slot) {
         cmd.env_remove(BRIDGE_EXT_VAR);
+    }
+    if !launcher_max_frames(spec, slot) {
+        cmd.env_remove(MAX_FRAMES_VAR);
     }
 }
 
@@ -370,6 +385,29 @@ mod tests {
         };
         assert_eq!(ext(0), vec![Some("1".to_string())], "bridge launcher (slot 0)");
         assert_eq!(ext(1), vec![None], "OSS bot launcher: removed, not inherited");
+    }
+
+    #[test]
+    fn max_frames_only_where_the_bwapi_limit_cannot_race_the_shim_047_r6() {
+        let frames = |s: &GameSpec, slot: usize| {
+            let mut cmd = Command::new("launcher");
+            set_launcher_env(&mut cmd, &cfg(), s, slot, Path::new("/m.so"), Path::new("/w/g3"));
+            cmd.get_envs()
+                .filter(|(k, _)| *k == MAX_FRAMES_VAR)
+                .map(|(_, v)| v.map(|v| v.to_string_lossy().into_owned()))
+                .collect::<Vec<_>>()
+        };
+        let mut s = spec(None);
+        assert_eq!(frames(&s, 0), vec![Some("1000".to_string())], "bridge launcher keeps its limit");
+        assert_eq!(frames(&s, 1), vec![None], "OSS launcher against the bridge: removed, not inherited");
+        s.players[0].kind = PlayerKind::OssBot { name: "iron".into() };
+        assert_eq!(frames(&s, 0), vec![Some("1000".to_string())], "OSS vs OSS: slot 0");
+        assert_eq!(frames(&s, 1), vec![Some("1000".to_string())], "OSS vs OSS: slot 1");
+        s.players[1].kind = PlayerKind::Bridge { agent_addr: "127.0.0.1:7601".into() };
+        assert_eq!(frames(&s, 0), vec![None], "OSS in slot 0 against a bridge");
+        assert_eq!(frames(&s, 1), vec![Some("1000".to_string())]);
+        let both = GameSpec { players: [spec(None).players[0].clone(), s.players[1].clone()], ..spec(None) };
+        assert!(launcher_max_frames(&both, 0) && launcher_max_frames(&both, 1), "bridge vs bridge");
     }
 
     #[test]

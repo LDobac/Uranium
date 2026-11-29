@@ -1,0 +1,30 @@
+diff --git a/bwapi/BWAPI/Source/GameUpdate.cpp b/bwapi/BWAPI/Source/GameUpdate.cpp
+index ca6bf5f2..361466dd 100755
+--- a/bwapi/BWAPI/Source/GameUpdate.cpp
++++ b/bwapi/BWAPI/Source/GameUpdate.cpp
+@@ -2,6 +2,8 @@
+ 
+ #include <Util/StringUtil.h>
+ 
++#include <cstdlib>
++
+ #include "PlayerImpl.h"
+ 
+ #include "Config.h"
+@@ -163,6 +165,16 @@ void GameImpl::update()
+   //if the AI is a DLL, this will translate the events into AIModule callbacks.
+   server.update();
+ 
++  if ( !this->isReplay() && !bwgame.gameOver() )
++  {
++    static const unsigned long long uraniumMaxFrames = [] {
++      const char* v = std::getenv("URANIUM_MAX_FRAMES");
++      return v && *v ? std::strtoull(v, nullptr, 10) : 0ULL;
++    }();
++    if ( uraniumMaxFrames > 0 && (unsigned long long)this->frameCount >= uraniumMaxFrames )
++      this->leaveGame();
++  }
++
+   shapes.resize(server.data->shapeCount);
+   for (size_t i = 0; i != shapes.size(); ++i) {
+     shapes[i] = server.data->shapes[i];
