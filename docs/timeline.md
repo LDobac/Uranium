@@ -857,3 +857,12 @@
 - 15:18 — 결정·spec 승인: Iron 판 칸당 40판·합 440판(승패 모두), 나머지 기본안 채택, 학습 설계는 046 결과 뒤로 미룸; 047 Approved ([047](spec/2026_11_29_15_10_047-iron-teacher-data.md), [AMB-047-1~7](spec/README.md))
 - 15:40 — 결정: 공개 봇끼리 판 60분 상한은 BWAPI 포크 패치(C++ 범위 예외 승인)·벽시계 7,200초, Iron 판 길이 필터 없음, 보충 칸·맵당 최대 40번·무효 25% 넘으면 멈춤 (사용자) ([047](spec/2026_11_29_15_10_047-iron-teacher-data.md), [AMB-047-8~10](spec/README.md))
 - 23:46 — 결정: Iron 60분 상한 spec 문구 네 가지 확인 — hostd 런처별 `URANIUM_MAX_FRAMES` 분배([020-R17](spec/2026_10_15_22_24_020-env-orchestration.md)), 047-AC8 ② 좁힘, `max_frames`보다 긴 Iron 리플레이 무효, Linux 확인 미룸(`IRN-L`) (사용자) ([047](spec/2026_11_29_15_10_047-iron-teacher-data.md))
+- 14:14~14:40 — 문맥 길이 사전 확인: 레인 그룹 2는 최악 모양에서 GPU 공유 메모리로 넘쳐(시작 때 다른 프로세스 GPU 1.64 GiB) 문맥 run은 레인 그룹 1, 다른 실패 조건 없음 ([ctx_t2](report/experiment/2026_11_30_05_06_ctx_t2.md) 3절)
+- 14:45~17:31 — 문맥 run `m2b-ctx-t2` 학습 끝(기억 512·묶음 128·레인 16, 3,376 update, non-finite 0) ([ctx_t2](report/experiment/2026_11_30_05_06_ctx_t2.md) 4절)
+- 17:36~21:51 — 측정 `t2b-ctx` 공개 봇 300판: 67/299승(22.4%), Checkpoint 4 54/297(18.2%)와 p 0.222 ([ctx_t2](report/experiment/2026_11_30_05_06_ctx_t2.md) 5절)
+- 21:52 — 시작: 대조 run `m2b-ctx64-t2` 학습(Checkpoint 4 설정, 3,246 update), 측정이 GPU 메모리를 쥐고 있어 측정 끝까지 기다림 ([ctx_t2](report/experiment/2026_11_30_05_06_ctx_t2.md) 6절)
+
+## 2026-11-30
+- 00:35 — 끝: 대조 run `m2b-ctx64-t2` 학습(non-finite 0) ([ctx_t2](report/experiment/2026_11_30_05_06_ctx_t2.md) 4절)
+- 00:39~04:52 — 측정 `t2b-ctx64` 공개 봇 300판: 64/298승(21.5%). Checkpoint 4 대 대조 p 0.355, 대조 대 문맥 p 0.843 → 이 300판·seed 1개로는 문맥 길이 효과가 보이지 않음 ([ctx_t2](report/experiment/2026_11_30_05_06_ctx_t2.md) 5절)
+- 05:06 — 새 리포트: 문맥 길이 t2 재학습 실험 ([ctx_t2](report/experiment/2026_11_30_05_06_ctx_t2.md))
