@@ -12,7 +12,7 @@ pub const SCHEMA_VERSION: u32 = 7;
 pub const MIN_SCHEMA_VERSION: u32 = 5;
 pub const SCHEMA5_LABELER_VERSION: u32 = 1;
 pub const FEATURE_VERSION: u32 = 0;
-const ZSTD_LEVEL: i32 = 3;
+pub const ZSTD_LEVEL: i32 = 3;
 
 pub const STAGING_DIR_ENV: &str = "URANIUM_SHARD_STAGING_DIR";
 pub const COPY_RETRIES: u32 = 3;

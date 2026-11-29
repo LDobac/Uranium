@@ -79,14 +79,6 @@ pub(crate) enum Built {
     Spilled(SpilledGame),
 }
 
-impl Built {
-    fn remove(&self) {
-        if let Built::Spilled(g) = self {
-            g.remove();
-        }
-    }
-}
-
 enum Writer {
     Whole(ShardWriter),
     Spilled(SpillShardWriter),
@@ -105,10 +97,7 @@ impl Writer {
         match (self, game) {
             (Writer::Whole(w), Built::Whole(g)) => w.add(g),
             (Writer::Spilled(w), Built::Spilled(g)) => w.add(g),
-            (_, g) => {
-                g.remove();
-                anyhow::bail!("a spilled game goes to the spill writer only (047-R7)")
-            }
+            _ => anyhow::bail!("a spilled game goes to the spill writer only (047-R7)"),
         }
     }
 
@@ -138,7 +127,6 @@ struct Pending {
 
 fn add_game(p: &mut Pending, failure: &Mutex<Option<anyhow::Error>>, game: Built, r: Record, sink: &(dyn Fn(&Record) + Sync)) -> bool {
     if failure.lock().unwrap().is_some() {
-        game.remove();
         return false;
     }
     let before = p.writer.written();
@@ -289,9 +277,6 @@ fn process(index: usize, file: &Path, opt: &BuildOptions, cfg: &PlayConfig, fami
                 let pre = match write_map_precompute(&map_hash, &game_info, &rep.map) {
                     Ok(p) => p,
                     Err(e) => {
-                        if let Some(s) = &spilled {
-                            std::fs::remove_file(&s.path).ok();
-                        }
                         out.push(rec(&sha, &rep.header.map_name, &family, Some(view), Outcome::Error { reason: format!("map precompute: {e:#}") }));
                         continue;
                     }
@@ -312,11 +297,10 @@ fn process(index: usize, file: &Path, opt: &BuildOptions, cfg: &PlayConfig, fami
                 };
                 if let Some(s) = spilled {
                     if s.validity.rejected() {
-                        std::fs::remove_file(&s.path).ok();
                         out.push(rec(&sha, &rep.header.map_name, &family, Some(view), Outcome::Filtered { reason: s.validity.filter_reason() }));
                         continue;
                     }
-                    let game = SpilledGame { meta, game_info, steps: s.steps, step_bytes: s.step_bytes, path: s.path };
+                    let game = SpilledGame { meta, game_info, steps: s.steps, step_bytes: s.step_bytes, file: s.file };
                     *written.lock().unwrap() += game.serialized_size() as u64;
                     let (r, _) = rec(&sha, &rep.header.map_name, &family, Some(view), Outcome::Written { steps: n, coverage, result, result_source: result_source.to_string(), repeats_dropped, memory });
                     out.push((r, Some(Built::Spilled(game))));

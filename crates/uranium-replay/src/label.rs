@@ -222,7 +222,7 @@ impl LabelStream<'_> {
     pub fn feed<U: Units>(&mut self, c: &Cmd, u: &U) {
         let LabelStream { labeler, cov, unknown_ops, unknown_orders, selection, groups, raws } = self;
         let labeler: &Labeler = labeler;
-    let d = &c.data;
+        let d = &c.data;
         selection.retain(|t| u.own(*t).is_some_and(|o| !o.loaded));
         let mut push = |action: Option<u16>, queued: bool, sel: bool, target_unit: Option<u32>, target_tile: Option<(u16, u16)>, cov: &mut Coverage| {
             cov.commands += 1;
@@ -332,7 +332,7 @@ impl LabelStream<'_> {
             0x05 | 0x0d | 0x0e | 0x0f | 0x10 | 0x11 | 0x37..=0x45 | 0x48 | 0x54..=0x58 | 0x5c => {}
             _ => push(None, false, false, None, None, &mut *cov),
         }
-        }
+    }
 
     pub fn finish(self, end_frame: u32, steps: Steps) -> (Vec<Label>, Coverage) {
         let sorted = |m: HashMap<u8, u32>| {

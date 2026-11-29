@@ -37,6 +37,7 @@ pub fn check_games_arg(src: &str, relabel: Option<uranium_scripted::T0Build>, ga
 }
 
 pub fn check_isolated_build(src: &str, records: &Path, time_limit: Option<u32>) -> Result<()> {
+    anyhow::ensure!(src != IRON_SRC || time_limit.is_some(), "--src {IRON_SRC} needs --time-limit <the plan's max_frames> (040-R26 9 10: games that reach the 047-R6 frame cap are draws, not losses)");
     if !isolated(src) {
         return Ok(());
     }
@@ -148,5 +149,10 @@ mod tests {
         assert!(check_build_args(IRON_SRC, true, None, None, None).is_err(), "--relabel only with dagger");
         assert!(check_build_args(IRON_SRC, false, None, None, None).is_ok());
         assert_eq!(filter_rules(IRON_SRC, false), (true, true), "stage B, short games kept (047-R1 5 6)");
+        let rec = std::env::temp_dir().join("iron_build.jsonl");
+        assert!(check_isolated_build(IRON_SRC, &rec, Some(86_400)).is_ok());
+        assert!(check_isolated_build(IRON_SRC, &rec, Some(2_000)).is_ok(), "the value is not fixed");
+        assert!(check_isolated_build(IRON_SRC, &rec, None).unwrap_err().to_string().contains("--time-limit"));
+        assert!(check_isolated_build("botgen", &rec, None).is_ok(), "other sources unchanged");
     }
 }

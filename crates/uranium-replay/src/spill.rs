@@ -6,12 +6,26 @@ use uranium_proto::GameInfo;
 
 use crate::shard::{CopyFn, COPY_RETRIES, GameMeta, ShardGame, ShardHeader, Step, publish, temp_path};
 
-pub const SHARD_ZSTD_LEVEL: i32 = 3;
 const SPILL_ZSTD_LEVEL: i32 = 1;
+
+#[derive(Debug)]
+pub struct SpillFile(PathBuf);
+
+impl SpillFile {
+    pub fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for SpillFile {
+    fn drop(&mut self) {
+        std::fs::remove_file(&self.0).ok();
+    }
+}
 
 pub struct StepSpill {
     enc: zstd::stream::Encoder<'static, BufWriter<std::fs::File>>,
-    path: PathBuf,
+    file: SpillFile,
     steps: usize,
     bytes: u64,
 }
@@ -19,7 +33,8 @@ pub struct StepSpill {
 impl StepSpill {
     pub fn create(path: PathBuf) -> Result<Self> {
         let file = std::fs::File::create(&path).with_context(|| format!("creating {} (047-R7 step spill)", path.display()))?;
-        Ok(Self { enc: zstd::stream::Encoder::new(BufWriter::new(file), SPILL_ZSTD_LEVEL)?, path, steps: 0, bytes: 0 })
+        let file_guard = SpillFile(path);
+        Ok(Self { enc: zstd::stream::Encoder::new(BufWriter::new(file), SPILL_ZSTD_LEVEL)?, file: file_guard, steps: 0, bytes: 0 })
     }
 
     pub fn push(&mut self, step: &Step) -> Result<()> {
@@ -30,15 +45,10 @@ impl StepSpill {
         Ok(())
     }
 
-    pub fn finish(self) -> Result<(PathBuf, usize, u64)> {
-        self.enc.finish()?.flush()?;
-        Ok((self.path, self.steps, self.bytes))
-    }
-
-    pub fn discard(self) {
-        let path = self.path.clone();
-        drop(self.enc);
-        std::fs::remove_file(path).ok();
+    pub fn finish(self) -> Result<(SpillFile, usize, u64)> {
+        let StepSpill { enc, file, steps, bytes } = self;
+        enc.finish()?.flush()?;
+        Ok((file, steps, bytes))
     }
 }
 
@@ -48,7 +58,7 @@ pub struct SpilledGame {
     pub game_info: GameInfo,
     pub steps: usize,
     pub step_bytes: u64,
-    pub path: PathBuf,
+    pub file: SpillFile,
 }
 
 fn size<T: serde::Serialize>(v: &T) -> usize {
@@ -61,7 +71,7 @@ impl SpilledGame {
     }
 
     pub fn read(&self) -> Result<ShardGame> {
-        let mut r = zstd::stream::Decoder::new(std::fs::File::open(&self.path)?)?;
+        let mut r = zstd::stream::Decoder::new(std::fs::File::open(self.file.path())?)?;
         let mut bytes = Vec::with_capacity(self.step_bytes as usize);
         std::io::copy(&mut r, &mut bytes)?;
         let mut rest = bytes.as_slice();
@@ -71,19 +81,15 @@ impl SpilledGame {
             steps.push(s);
             rest = r;
         }
-        anyhow::ensure!(rest.is_empty(), "{}: {} bytes after the last step", self.path.display(), rest.len());
+        anyhow::ensure!(rest.is_empty(), "{}: {} bytes after the last step", self.file.path().display(), rest.len());
         Ok(ShardGame { meta: self.meta.clone(), game_info: self.game_info.clone(), steps })
-    }
-
-    pub fn remove(&self) {
-        std::fs::remove_file(&self.path).ok();
     }
 }
 
 pub fn write_spilled(path: &Path, games: &[SpilledGame]) -> Result<u64> {
     let tmp = temp_path(path);
     let file = std::fs::File::create(&tmp).with_context(|| format!("creating {}", tmp.display()))?;
-    let mut enc = zstd::stream::Encoder::new(BufWriter::new(file), SHARD_ZSTD_LEVEL)?;
+    let mut enc = zstd::stream::Encoder::new(BufWriter::new(file), crate::shard::ZSTD_LEVEL)?;
     enc.include_checksum(true)?;
     enc.write_all(&postcard::to_stdvec(&ShardHeader::default())?)?;
     enc.write_all(&postcard::to_stdvec(&games.len())?)?;
@@ -91,9 +97,9 @@ pub fn write_spilled(path: &Path, games: &[SpilledGame]) -> Result<u64> {
         enc.write_all(&postcard::to_stdvec(&g.meta)?)?;
         enc.write_all(&postcard::to_stdvec(&g.game_info)?)?;
         enc.write_all(&postcard::to_stdvec(&g.steps)?)?;
-        let mut r = zstd::stream::Decoder::new(BufReader::new(std::fs::File::open(&g.path).with_context(|| format!("opening {}", g.path.display()))?))?;
+        let mut r = zstd::stream::Decoder::new(BufReader::new(std::fs::File::open(g.file.path()).with_context(|| format!("opening {}", g.file.path().display()))?))?;
         let n = std::io::copy(&mut r, &mut enc)?;
-        anyhow::ensure!(n == g.step_bytes, "{}: {n} step bytes, {} written (047-R7)", g.path.display(), g.step_bytes);
+        anyhow::ensure!(n == g.step_bytes, "{}: {n} step bytes, {} written (047-R7)", g.file.path().display(), g.step_bytes);
     }
     enc.finish()?.into_inner().map_err(|e| e.into_error())?.sync_all()?;
     std::fs::rename(&tmp, path)?;
@@ -150,7 +156,7 @@ impl SpillShardWriter {
         let local = self.staging.join(format!("{}-{stamp}-{name}", std::process::id()));
         let games = std::mem::take(&mut self.pending);
         let res = write_spilled(&local, &games).and_then(|n| publish(&local, &path, self.copy, self.retries).map(|_| n));
-        games.iter().for_each(SpilledGame::remove);
+        drop(games);
         match res {
             Ok(n) => {
                 self.written.push((path, n));
@@ -161,12 +167,6 @@ impl SpillShardWriter {
                 Err(e)
             }
         }
-    }
-}
-
-impl Drop for SpillShardWriter {
-    fn drop(&mut self) {
-        self.pending.iter().for_each(SpilledGame::remove);
     }
 }
 
@@ -181,8 +181,8 @@ mod tests {
         for st in &g.steps {
             s.push(st).unwrap();
         }
-        let (path, steps, step_bytes) = s.finish().unwrap();
-        SpilledGame { meta: g.meta.clone(), game_info: g.game_info.clone(), steps, step_bytes, path }
+        let (file, steps, step_bytes) = s.finish().unwrap();
+        SpilledGame { meta: g.meta.clone(), game_info: g.game_info.clone(), steps, step_bytes, file }
     }
 
     fn files(dir: &Path) -> Vec<(String, Vec<u8>)> {
@@ -229,9 +229,19 @@ mod tests {
         }
         assert!(std::fs::read_dir(dir.join("spill")).unwrap().next().is_none(), "spill files removed after the flush");
         let s = spill(&dir.join("spill"), &games[0], 9);
-        let path = s.path.clone();
+        let path = s.file.path().to_path_buf();
         drop(SpillShardWriter::new(dir.join("x"), dir.join("l3"), 0, usize::MAX).map(|mut w| w.add(s)).unwrap());
         assert!(!path.exists(), "an unflushed spill is removed with its writer");
+        let mut s = StepSpill::create(dir.join("spill").join("x.steps.zst")).unwrap();
+        s.push(&games[0].steps[0]).unwrap();
+        let path = dir.join("spill").join("x.steps.zst");
+        assert!(path.exists());
+        drop(s);
+        assert!(!path.exists(), "a spill dropped on a failure path is removed");
+        let (file, _, _) = { let mut s = StepSpill::create(path.clone()).unwrap(); s.push(&games[0].steps[0]).unwrap(); s.finish().unwrap() };
+        assert!(path.exists());
+        drop(file);
+        assert!(!path.exists());
         std::fs::remove_dir_all(&dir).ok();
     }
 }

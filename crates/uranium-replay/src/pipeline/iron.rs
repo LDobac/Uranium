@@ -1,6 +1,6 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use anyhow::Result;
 use uranium_env::features::label::{LabelValidity, LabelWalker, UNKNOWN_REASON};
 use crate::label::{Label, Labeler, Own, Steps};
@@ -13,7 +13,7 @@ use super::view::{ViewGame, ViewOptions, cut_after, judge, own_cmds, write_map_p
 
 #[derive(Debug)]
 pub struct Spilled {
-    pub path: PathBuf,
+    pub file: crate::spill::SpillFile,
     pub steps: usize,
     pub step_bytes: u64,
     pub validity: LabelValidity,
@@ -62,29 +62,46 @@ impl ValidityWalk {
     }
 }
 
+pub(super) struct CmdFeed<'c, 'l> {
+    stream: crate::label::LabelStream<'l>,
+    cmds: &'c [crate::cmd::Cmd],
+    next: usize,
+    empty: HashMap<u32, Own>,
+}
+
+impl<'c, 'l> CmdFeed<'c, 'l> {
+    pub(super) fn new(labeler: &'l Labeler, cmds: &'c [crate::cmd::Cmd]) -> Self {
+        Self { stream: labeler.stream(), cmds, next: 0, empty: HashMap::new() }
+    }
+
+    pub(super) fn observe(&mut self, frame: u32, own: impl FnOnce() -> HashMap<u32, Own>) {
+        while let Some(c) = self.cmds.get(self.next).filter(|c| c.frame < frame) {
+            self.stream.feed(c, &self.empty);
+            self.next += 1;
+        }
+        if self.cmds.get(self.next).is_some_and(|c| c.frame == frame) {
+            let own = own();
+            while let Some(c) = self.cmds.get(self.next).filter(|c| c.frame == frame) {
+                self.stream.feed(c, &own);
+                self.next += 1;
+            }
+        }
+    }
+
+    pub(super) fn finish(mut self, end_frame: u32) -> (Vec<Label>, crate::label::Coverage) {
+        for c in &self.cmds[self.next..] {
+            self.stream.feed(c, &self.empty);
+        }
+        self.stream.finish(end_frame, Steps::SameFrame)
+    }
+}
+
 pub(super) fn stream_labels(rep: &Replay, view: &View, cfg: &PlayConfig, labeler: &Labeler) -> Result<(crate::play::PlayResult, Vec<Label>, crate::label::Coverage)> {
     let me = slot_of(rep, view.perspective)?;
     let cmds = own_cmds(rep, view.perspective)?;
-    let empty: HashMap<u32, Own> = HashMap::new();
-    let mut stream = labeler.stream();
-    let mut next = 0;
-    let a = play_with(rep, view.perspective, cfg, &[], &mut |f, _| {
-        while let Some(c) = cmds.get(next).filter(|c| c.frame < f.frame) {
-            stream.feed(c, &empty);
-            next += 1;
-        }
-        if cmds.get(next).is_some_and(|c| c.frame == f.frame) {
-            let own: HashMap<u32, Own> = f.units.iter().filter(|u| u.owner == me).map(|u| (u.id, Own::from_state(u))).collect();
-            while let Some(c) = cmds.get(next).filter(|c| c.frame == f.frame) {
-                stream.feed(c, &own);
-                next += 1;
-            }
-        }
-    })?;
-    for c in &cmds[next..] {
-        stream.feed(c, &empty);
-    }
-    let (labels, coverage) = stream.finish(rep.header.frames, Steps::SameFrame);
+    let mut feed = CmdFeed::new(labeler, &cmds);
+    let a = play_with(rep, view.perspective, cfg, &[], &mut |f, _| feed.observe(f.frame, || f.units.iter().filter(|u| u.owner == me).map(|u| (u.id, Own::from_state(u))).collect()))?;
+    let (labels, coverage) = feed.finish(rep.header.frames);
     Ok((a, labels, coverage))
 }
 
@@ -133,42 +150,42 @@ pub(super) fn build_spilled_view(rep: &Replay, view: &View, cfg: &PlayConfig, la
     let res = match res {
         Ok(r) => r,
         Err(e) => {
-            spill.discard();
+            drop(spill);
             return Err(e);
         }
     };
     if let Some(e) = write_failure {
-        spill.discard();
+        drop(spill);
         return Err(e.context("047-R7 step spill"));
     }
     if a.check_digest != res.check_digest {
-        spill.discard();
+        drop(spill);
         return Ok(Err(Outcome::Desync { reasons: vec![format!("replays differ: {} vs {}", a.check_digest, res.check_digest)] }));
     }
     if let Some(reason) = failure.or_else(|| labels.get(next).map(|l| missing(l.frame, next, labels.len()))) {
-        spill.discard();
+        drop(spill);
         return Ok(Err(Outcome::Error { reason }));
     }
     let mut res = res;
     res.drop_time_limit_leave(o.time_limit);
     let (result, result_source) = judge(&res, recorded_winner, me);
     let Some(game_info) = res.game_info else {
-        spill.discard();
+        drop(spill);
         return Ok(Err(Outcome::Error { reason: "bridge sent no GameInfo (AMB-040-6)".into() }));
     };
     let validity = match walk.into_inner() {
         Some(Ok(w)) => w.validity,
         Some(Err(e)) => {
-            spill.discard();
+            drop(spill);
             return Ok(Err(Outcome::Error { reason: format!("040-R19 label check: {e:#}") }));
         }
         None => {
-            spill.discard();
+            drop(spill);
             return Ok(Err(Outcome::Error { reason: "bridge sent no GameInfo (AMB-040-6)".into() }));
         }
     };
-    let (path, steps, step_bytes) = spill.finish()?;
-    Ok(Ok(ViewGame { steps: Vec::new(), coverage, result, result_source, game_info, repeats_dropped: None, memory: None, spilled: Some(Spilled { path, steps, step_bytes, validity }) }))
+    let (file, steps, step_bytes) = spill.finish()?;
+    Ok(Ok(ViewGame { steps: Vec::new(), coverage, result, result_source, game_info, repeats_dropped: None, memory: None, spilled: Some(Spilled { file, steps, step_bytes, validity }) }))
 }
 
 #[cfg(test)]
@@ -222,6 +239,49 @@ mod tests {
     }
 
     #[test]
+    fn first_pass_labels_equal_whole_labels_047_ac5() {
+        use crate::cmd::{Cmd, op};
+        let labeler = Labeler::new().unwrap();
+        let scv = |id| (id, Own::of_type(7));
+        let at = |frames: &[(u32, Vec<(u32, Own)>)]| -> HashMap<u32, HashMap<u32, Own>> { frames.iter().map(|(f, u)| (*f, u.iter().cloned().collect())).collect() };
+        let observed = at(&[(1, vec![scv(10)]), (20, vec![scv(10), scv(11)]), (40, vec![scv(11)]), (60, vec![scv(10), scv(11), scv(12)])]);
+        let sel = |f, tags: &[u8]| {
+            let mut d = vec![tags.len() as u8];
+            tags.iter().for_each(|&t| d.extend([t, 0]));
+            Cmd { frame: f, player: 0, op: op::SELECT, data: d }
+        };
+        let click = |f| Cmd { frame: f, player: 0, op: op::RIGHT_CLICK, data: vec![64, 0, 64, 0, 0, 0, 0xe4, 0, 0] };
+        let cmds = vec![
+            sel(0, &[10]),
+            click(0),
+            sel(20, &[10, 11]),
+            click(20),
+            click(20),
+            sel(30, &[11]),
+            click(30),
+            sel(40, &[10, 11]),
+            click(40),
+            sel(60, &[10, 11, 12]),
+            click(60),
+            sel(70, &[12]),
+            click(70),
+            click(90),
+        ];
+        let empty = HashMap::new();
+        let whole = labeler.label_with(&cmds, 100, |f| observed.get(&f).unwrap_or(&empty), Steps::SameFrame);
+        let mut feed = CmdFeed::new(&labeler, &cmds);
+        let mut frames: Vec<u32> = observed.keys().copied().collect();
+        frames.sort_unstable();
+        for f in frames {
+            feed.observe(f, || observed[&f].clone());
+        }
+        let streamed = feed.finish(100);
+        assert_eq!(streamed, whole);
+        let picks: Vec<Vec<u32>> = whole.0.iter().filter(|l| l.action != 0).map(|l| l.selected.clone()).collect();
+        assert_eq!(picks, vec![vec![], vec![10, 11], vec![10, 11], vec![], vec![11], vec![10, 11, 12], vec![], vec![]], "frames without an observation see no units, the rest the units of their frame");
+    }
+
+    #[test]
     fn streamed_validity_equals_the_040_r19_filter_047_ac5() {
         for invalid in [0, 3, 4, 11] {
             let g = uranium_data::testkit::game_with_invalid(20, invalid);
@@ -258,14 +318,13 @@ mod tests {
         };
         let whole = run(None);
         let spilled = run(Some(&spill));
-        let s = spilled.spilled.as_ref().expect("spilled");
-        assert!(spilled.steps.is_empty() && whole.spilled.is_none());
+        assert!(spilled.spilled.is_some() && spilled.steps.is_empty() && whole.spilled.is_none());
         assert_eq!((spilled.coverage.clone(), spilled.result, spilled.result_source), (whole.coverage.clone(), whole.result, whole.result_source));
         assert_eq!(spilled.game_info, whole.game_info);
         let meta = crate::shard::tests::game(1).meta;
-        let game = crate::spill::SpilledGame { meta: meta.clone(), game_info: spilled.game_info.clone(), steps: s.steps, step_bytes: s.step_bytes, path: s.path.clone() };
+        let s = spilled.spilled.expect("spilled");
+        let game = crate::spill::SpilledGame { meta: meta.clone(), game_info: spilled.game_info.clone(), steps: s.steps, step_bytes: s.step_bytes, file: s.file };
         let back = game.read().unwrap();
-        game.remove();
         assert_eq!(back.steps.len(), whole.steps.len());
         assert!(back.steps == whole.steps, "the same steps");
         let pre = write_map_precompute(&map_hash, &whole.game_info, &rep.map).unwrap();
