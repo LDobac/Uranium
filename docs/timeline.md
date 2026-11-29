@@ -851,7 +851,7 @@
 - 13:16 — 결정: 문맥 길이 줄기 spec 046 승인(대조 학습 포함, 학습률 그대로, ROCm 예산은 환산값으로 채택·직접 실측 뒤로) ([046](spec/2026_11_29_13_07_046-context-length-t2.md))
 - 13:08~13:28 — Iron 변환 사전 측정(22판): 무효 레이블 33%, 10/22시점이 20% 필터, 원인은 한 프레임 여러 명령의 레이블 밀림(53%가 1분 넘게) ([iron_conversion](report/investigation/2026_11_29_15_07_iron_conversion.md) 1절)
 - 13:35 — 결정: Iron 판을 교사 데이터에 더함(교체 아님), 변환은 효과가 같은 것만(원칙) (사용자) ([iron_conversion](report/investigation/2026_11_29_15_07_iron_conversion.md) 6절)
-- 13:38~14:53 — Iron 변환 설계 측정(98시점 시뮬 + 22판 앞 15분 실측): 중복 제거·묶기로는 16%, 같은 프레임 관측 공유면 밀림 0·무효 1.2% ([iron_conversion](report/investigation/2026_11_29_15_07_iron_conversion.md) 2~4절)
+- 13:38~14:53 — Iron 변환 설계 측정(98시점 시뮬 + 22판 앞 15분 실측): 중복 제거·묶기로는 무효 16%, 같은 프레임 관측 공유면 밀림 0·무효 1.2% ([iron_conversion](report/investigation/2026_11_29_15_07_iron_conversion.md) 2~4절)
 - 15:00 — 결정: Iron만 같은 프레임 명령이 관측 하나를 같이 씀(모델·행동 공간 그대로), 명령 빼거나 묶지 않음 (사용자) ([iron_conversion](report/investigation/2026_11_29_15_07_iron_conversion.md) 6절)
 - 15:10 — spec 초안: 047(Iron 본보기 데이터) Draft, 040-R26 Iron 같은 프레임 관측 공유·020·021·041·050 개정 초안, AMB-047-1~7 Open ([047](spec/2026_11_29_15_10_047-iron-teacher-data.md), [AMB-047-1~7](spec/README.md))
 - 15:18 — 결정·spec 승인: Iron 판 칸당 40판·합 440판(승패 모두), 나머지 기본안 채택, 학습 설계는 046 결과 뒤로 미룸; 047 Approved ([047](spec/2026_11_29_15_10_047-iron-teacher-data.md), [AMB-047-1~7](spec/README.md))
