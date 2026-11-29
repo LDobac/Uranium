@@ -842,3 +842,10 @@
 - 03:29 — m2b t2b 측정 중 Windows 업데이트 자동 재시작으로 위치 지표 단계 끊김 → 13:15 그 단계부터 다시 시작 ([m2b_scaleup](report/experiment/2026_11_20_10_33_m2b_scaleup.md) 8절)
 - 17:56 — 끝: m2b t1b·t2b 측정 → m2b 줄기 끝. 행동 NLL만 원래보다 조금 좋음, 교사 모드 누출·T1 승은 원래와 차이 없음(t1b 누출은 더 많음), 운영형 벙커 준비 나쁨. 누출 수정 효과는 같음 ([m2b_scaleup](report/experiment/2026_11_20_10_33_m2b_scaleup.md) 8절)
 - 21:37 — 라벨: Checkpoint 3 = 모델 2 최종 가중치 t2(`m2-teacher-t2/ckpt-3258`), Checkpoint 4 = 확대 B 줄기 끝 t2b(`m2b-teacher-t2/ckpt-3246`) (사용자 요청) ([checkpoint3_4](report/release/2026_11_27_21_37_checkpoint3_4.md))
+
+## 2026-11-29
+- 04:31 — 시작: 확대 B 뒤 방향 확인 측정(교사 대 공개 봇, Checkpoint 3·4 패배 분류, Iron 대 다른 봇) ([direction_after_scaleup](report/investigation/2026_11_29_11_32_direction_after_scaleup.md))
+- 07:54 — 끝: 교사 60/234승, 모델 승률은 대부분 칸에서 교사와 통계 차이 없음 → 교사가 상한일 가능성. Iron 60/98승(Stardust 0/10) ([direction_after_scaleup](report/investigation/2026_11_29_11_32_direction_after_scaleup.md))
+- 08:36~11:22 — 문맥 길이(기억·묶음) 사전 조사: 덮는 시간, 이 PC 비용, Linux ROCm 호스트 예산 환산(어림) ([context_length](report/bench/2026_11_29_11_32_context_length.md))
+- 11:20 — 결정: 공개 봇 판 본보기는 주 목표, 80% 목표 유지, 기억 512·묶음 128·레인 16으로 t2 단계만 다시 학습 (사용자) ([direction_after_scaleup](report/investigation/2026_11_29_11_32_direction_after_scaleup.md) 6절)
+- 13:16 — 결정: 문맥 길이 줄기 spec 046 승인(대조 학습 포함, 학습률 그대로, ROCm 예산은 환산값으로 채택·직접 실측 뒤로) ([046](spec/2026_11_29_13_07_046-context-length-t2.md))
