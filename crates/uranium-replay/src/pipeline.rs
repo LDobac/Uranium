@@ -7,6 +7,7 @@ mod args;
 mod driver;
 mod excludes;
 mod filter;
+mod iron;
 mod view;
 
 pub use excludes::{Duplicates, MapExcludes};

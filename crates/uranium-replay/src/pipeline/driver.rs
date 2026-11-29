@@ -6,6 +6,7 @@ use sha2::{Digest, Sha256};
 use crate::label::Labeler;
 use crate::play::{PlayConfig, slot_of};
 use crate::shard::{GameMeta, ShardGame, ShardWriter};
+use crate::spill::{SpillShardWriter, SpilledGame};
 use crate::header;
 use uranium_env::maps::MapFamilies;
 use super::{DUPLICATE_IN_SOURCE, View, Outcome, Record, hex};
@@ -73,23 +74,81 @@ impl ResumeDone {
     }
 }
 
+pub(crate) enum Built {
+    Whole(ShardGame),
+    Spilled(SpilledGame),
+}
+
+impl Built {
+    fn remove(&self) {
+        if let Built::Spilled(g) = self {
+            g.remove();
+        }
+    }
+}
+
+enum Writer {
+    Whole(ShardWriter),
+    Spilled(SpillShardWriter),
+}
+
+impl Writer {
+    fn new(opt: &BuildOptions) -> Result<Self> {
+        if opt.src == IRON_SRC {
+            std::fs::create_dir_all(spill_dir(&opt.staging_dir))?;
+            return Ok(Writer::Spilled(SpillShardWriter::new(opt.shards_dir.clone(), opt.staging_dir.clone(), opt.first_shard_index, opt.shard_target_bytes)?));
+        }
+        Ok(Writer::Whole(ShardWriter::new(opt.shards_dir.clone(), opt.staging_dir.clone(), opt.first_shard_index, opt.shard_target_bytes)?))
+    }
+
+    fn add(&mut self, game: Built) -> Result<()> {
+        match (self, game) {
+            (Writer::Whole(w), Built::Whole(g)) => w.add(g),
+            (Writer::Spilled(w), Built::Spilled(g)) => w.add(g),
+            (_, g) => {
+                g.remove();
+                anyhow::bail!("a spilled game goes to the spill writer only (047-R7)")
+            }
+        }
+    }
+
+    fn written(&self) -> usize {
+        match self {
+            Writer::Whole(w) => w.written.len(),
+            Writer::Spilled(w) => w.written.len(),
+        }
+    }
+
+    fn flush(&mut self) -> Result<()> {
+        match self {
+            Writer::Whole(w) => w.flush(),
+            Writer::Spilled(w) => w.flush(),
+        }
+    }
+}
+
+pub(crate) fn spill_dir(staging: &Path) -> PathBuf {
+    staging.join("spill")
+}
+
 struct Pending {
-    writer: ShardWriter,
+    writer: Writer,
     records: Vec<Record>,
 }
 
-fn add_game(p: &mut Pending, failure: &Mutex<Option<anyhow::Error>>, game: ShardGame, r: Record, sink: &(dyn Fn(&Record) + Sync)) -> bool {
+fn add_game(p: &mut Pending, failure: &Mutex<Option<anyhow::Error>>, game: Built, r: Record, sink: &(dyn Fn(&Record) + Sync)) -> bool {
     if failure.lock().unwrap().is_some() {
+        game.remove();
         return false;
     }
-    let before = p.writer.written.len();
+    let before = p.writer.written();
     if let Err(e) = p.writer.add(game) {
         p.records.clear();
         *failure.lock().unwrap() = Some(e);
         return false;
     }
     p.records.push(r);
-    if p.writer.written.len() > before {
+    if p.writer.written() > before {
         for r in p.records.drain(..) {
             sink(&r);
         }
@@ -101,7 +160,7 @@ pub fn build(files: &[PathBuf], opt: &BuildOptions, cfg: &PlayConfig, sink: &(dy
     let families = MapFamilies::load()?;
     let excludes = MapExcludes::load(&families)?;
     let labeler = Labeler::new()?;
-    let pending = Mutex::new(Pending { writer: ShardWriter::new(opt.shards_dir.clone(), opt.staging_dir.clone(), opt.first_shard_index, opt.shard_target_bytes)?, records: Vec::new() });
+    let pending = Mutex::new(Pending { writer: Writer::new(opt)?, records: Vec::new() });
     let queue = Mutex::new(files.iter().cloned().enumerate().collect::<VecDeque<_>>());
     let written_bytes = Mutex::new(0u64);
     let failure: Mutex<Option<anyhow::Error>> = Mutex::new(None);
@@ -137,7 +196,7 @@ pub fn build(files: &[PathBuf], opt: &BuildOptions, cfg: &PlayConfig, sink: &(dy
 }
 
 #[allow(clippy::too_many_arguments)]
-fn process(index: usize, file: &Path, opt: &BuildOptions, cfg: &PlayConfig, families: &MapFamilies, excludes: &MapExcludes, labeler: &Labeler, written: &Mutex<u64>) -> Vec<(Record, Option<ShardGame>)> {
+fn process(index: usize, file: &Path, opt: &BuildOptions, cfg: &PlayConfig, families: &MapFamilies, excludes: &MapExcludes, labeler: &Labeler, written: &Mutex<u64>) -> Vec<(Record, Option<Built>)> {
     let map_hash_cell = std::cell::RefCell::new(String::new());
     let recorded_cell: std::cell::RefCell<Option<&'static str>> = std::cell::RefCell::new(None);
     let rec = |sha: &str, map: &str, family: &str, view: Option<View>, outcome: Outcome| {
@@ -222,13 +281,17 @@ fn process(index: usize, file: &Path, opt: &BuildOptions, cfg: &PlayConfig, fami
             out.push(rec(&sha, &rep.header.map_name, &family, Some(view), Outcome::Filtered { reason: "storage budget reached (040-R12)".into() }));
             continue;
         }
-        let vo = ViewOptions { until_frame: opt.until_frame, time_limit: opt.time_limit, relabel: opt.relabel, map_hash: &map_hash, memory: memory.as_deref(), distill: opt.src == DISTILL_SRC, same_frame: opt.src == IRON_SRC };
+        let spill_path = (opt.src == IRON_SRC).then(|| spill_dir(&opt.staging_dir).join(format!("{}-{index}-{}-p{}.steps.zst", std::process::id(), &sha[..16], view.perspective)));
+        let vo = ViewOptions { until_frame: opt.until_frame, time_limit: opt.time_limit, relabel: opt.relabel, map_hash: &map_hash, memory: memory.as_deref(), distill: opt.src == DISTILL_SRC, same_frame: opt.src == IRON_SRC, spill: spill_path.as_deref(), map_family: &family };
         let outcome = match build_view(&rep, &view, cfg, labeler, recorded_winner, vo) {
-            Ok(Ok(ViewGame { steps, coverage, result, result_source, game_info, repeats_dropped, memory })) => {
-                let n = steps.len();
+            Ok(Ok(ViewGame { steps, coverage, result, result_source, game_info, repeats_dropped, memory, spilled })) => {
+                let n = spilled.as_ref().map_or(steps.len(), |s| s.steps);
                 let pre = match write_map_precompute(&map_hash, &game_info, &rep.map) {
                     Ok(p) => p,
                     Err(e) => {
+                        if let Some(s) = &spilled {
+                            std::fs::remove_file(&s.path).ok();
+                        }
                         out.push(rec(&sha, &rep.header.map_name, &family, Some(view), Outcome::Error { reason: format!("map precompute: {e:#}") }));
                         continue;
                     }
@@ -247,6 +310,18 @@ fn process(index: usize, file: &Path, opt: &BuildOptions, cfg: &PlayConfig, fami
                     stage: view.stage.to_string(),
                     replay_sha256: sha.clone(),
                 };
+                if let Some(s) = spilled {
+                    if s.validity.rejected() {
+                        std::fs::remove_file(&s.path).ok();
+                        out.push(rec(&sha, &rep.header.map_name, &family, Some(view), Outcome::Filtered { reason: s.validity.filter_reason() }));
+                        continue;
+                    }
+                    let game = SpilledGame { meta, game_info, steps: s.steps, step_bytes: s.step_bytes, path: s.path };
+                    *written.lock().unwrap() += game.serialized_size() as u64;
+                    let (r, _) = rec(&sha, &rep.header.map_name, &family, Some(view), Outcome::Written { steps: n, coverage, result, result_source: result_source.to_string(), repeats_dropped, memory });
+                    out.push((r, Some(Built::Spilled(game))));
+                    continue;
+                }
                 let game = ShardGame { meta, game_info, steps };
                 match invalid_label_filter(&game, Some(&pre)) {
                     Ok(None) => {}
@@ -261,7 +336,7 @@ fn process(index: usize, file: &Path, opt: &BuildOptions, cfg: &PlayConfig, fami
                 }
                 *written.lock().unwrap() += postcard::experimental::serialized_size(&game).unwrap_or(0) as u64;
                 let (r, _) = rec(&sha, &rep.header.map_name, &family, Some(view), Outcome::Written { steps: n, coverage, result, result_source: result_source.to_string(), repeats_dropped, memory });
-                out.push((r, Some(game)));
+                out.push((r, Some(Built::Whole(game))));
                 continue;
             }
             Ok(Err(o)) => o,
@@ -292,20 +367,22 @@ mod tests {
         let one = postcard::experimental::serialized_size(&game(1)).unwrap();
         let mut writer = ShardWriter::new(dir.join("shared"), dir.join("local"), 0, one + 1).unwrap();
         writer.copy = corrupting_copy;
-        let mut p = Pending { writer, records: Vec::new() };
+        let mut p = Pending { writer: Writer::Whole(writer), records: Vec::new() };
         let failure = Mutex::new(None);
         let sunk = Mutex::new(Vec::<String>::new());
         let sink = |r: &Record| sunk.lock().unwrap().push(r.replay_sha256.clone());
-        assert!(add_game(&mut p, &failure, game(1), written_record(1), &sink));
-        assert!(!add_game(&mut p, &failure, game(2), written_record(2), &sink));
+        assert!(add_game(&mut p, &failure, Built::Whole(game(1)), written_record(1), &sink));
+        assert!(!add_game(&mut p, &failure, Built::Whole(game(2)), written_record(2), &sink));
         assert!(failure.lock().unwrap().is_some() && p.records.is_empty());
         let local = |d: &str| std::fs::read_dir(dir.join(d)).map(|r| r.flatten().map(|e| e.path()).collect::<Vec<_>>()).unwrap_or_default();
         let kept = local("local");
         assert_eq!(kept.len(), 1);
         let bytes = std::fs::read(&kept[0]).unwrap();
-        p.writer.copy = |from, to| std::fs::copy(from, to);
-        assert!(!add_game(&mut p, &failure, game(3), written_record(3), &sink));
-        assert!(!add_game(&mut p, &failure, game(4), written_record(4), &sink));
+        if let Writer::Whole(w) = &mut p.writer {
+            w.copy = |from, to| std::fs::copy(from, to);
+        }
+        assert!(!add_game(&mut p, &failure, Built::Whole(game(3)), written_record(3), &sink));
+        assert!(!add_game(&mut p, &failure, Built::Whole(game(4)), written_record(4), &sink));
         assert!(sunk.lock().unwrap().is_empty());
         assert_eq!(local("local"), kept);
         assert_eq!(std::fs::read(&kept[0]).unwrap(), bytes);
@@ -324,10 +401,10 @@ mod tests {
         let lines = Mutex::new(Vec::<String>::new());
         let sink = |r: &Record| lines.lock().unwrap().push(serde_json::to_string(r).unwrap());
         let writer = ShardWriter::new(dir.join("shared"), dir.join("local"), 0, 1 << 30).unwrap();
-        let mut p = Pending { writer, records: Vec::new() };
+        let mut p = Pending { writer: Writer::Whole(writer), records: Vec::new() };
         let failure = Mutex::new(None);
         sink(&record(0, Outcome::Filtered { reason: "invalid_labels>=20% (54.6%, 20444/37441) (040-R19)".into() }));
-        assert!(add_game(&mut p, &failure, game(1), record(1, written_record(7).outcome), &sink));
+        assert!(add_game(&mut p, &failure, Built::Whole(game(1)), record(1, written_record(7).outcome), &sink));
         drop(p);
         let mut done = ResumeDone::default();
         lines.lock().unwrap().iter().for_each(|l| done.add_line(l));

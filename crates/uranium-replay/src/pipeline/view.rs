@@ -11,16 +11,20 @@ use super::{View, Outcome};
 use super::filter::distill_filter_reason;
 
 pub(crate) fn own_labels(rep: &Replay, perspective: u8, labeler: &Labeler, units_at: &HashMap<u32, HashMap<u32, crate::label::Own>>, steps: crate::label::Steps) -> Result<(Vec<crate::label::Label>, Coverage)> {
-    let cmds: Vec<cmd::Cmd> = rep
+    let cmds = own_cmds(rep, perspective)?;
+    let empty = HashMap::new();
+    Ok(labeler.label_with(&cmds, rep.header.frames, |f| units_at.get(&f).unwrap_or(&empty), steps))
+}
+
+pub(super) fn own_cmds(rep: &Replay, perspective: u8) -> Result<Vec<cmd::Cmd>> {
+    Ok(rep
         .cmds()
         .filter(|c| c.player == perspective)
         .map(|c| cmd::to_legacy(c, rep.unit_limit))
         .collect::<Result<Vec<_>>>()?
         .into_iter()
         .filter(|c| cmd::openbw(c.op) == cmd::OpenBw::Supported)
-        .collect();
-    let empty = HashMap::new();
-    Ok(labeler.label_with(&cmds, rep.header.frames, |f| units_at.get(&f).unwrap_or(&empty), steps))
+        .collect())
 }
 
 pub fn judge(play: &PlayResult, recorded_winner: Option<u8>, me: u8) -> (i8, &'static str) {
@@ -49,6 +53,7 @@ pub struct ViewGame {
     pub game_info: uranium_proto::GameInfo,
     pub repeats_dropped: Option<u32>,
     pub memory: Option<crate::relabel::MemoryCheck>,
+    pub spilled: Option<super::iron::Spilled>,
 }
 
 #[derive(Clone, Copy)]
@@ -60,9 +65,14 @@ pub(super) struct ViewOptions<'a> {
     pub(super) memory: Option<&'a [crate::relabel::DecisionLogRead]>,
     pub(super) distill: bool,
     pub(super) same_frame: bool,
+    pub(super) spill: Option<&'a Path>,
+    pub(super) map_family: &'a str,
 }
 
 pub(super) fn build_view(rep: &Replay, view: &View, cfg: &PlayConfig, labeler: &Labeler, recorded_winner: Option<u8>, o: ViewOptions) -> Result<std::result::Result<ViewGame, Outcome>> {
+    if let Some(path) = o.spill.filter(|_| o.same_frame) {
+        return super::iron::build_spilled_view(rep, view, cfg, labeler, recorded_winner, o, path);
+    }
     let (until_frame, time_limit) = (o.until_frame, o.time_limit);
     let me = slot_of(rep, view.perspective)?;
     let last = until_frame.map_or(rep.header.frames, |u| u.saturating_add(32)).min(rep.header.frames);
@@ -181,10 +191,10 @@ pub(super) fn build_view(rep: &Replay, view: &View, cfg: &PlayConfig, labeler: &
     if o.distill && steps.iter().any(|s| s.memory_action.is_none()) {
         return Ok(Err(Outcome::Error { reason: "distill step without memory_action (044-R2)".into() }));
     }
-    Ok(Ok(ViewGame { steps, coverage, result, result_source, game_info, repeats_dropped, memory }))
+    Ok(Ok(ViewGame { steps, coverage, result, result_source, game_info, repeats_dropped, memory, spilled: None }))
 }
 
-type Observed = (uranium_proto::RawFrame, Option<uranium_proto::PrivilegedSummary>);
+pub(super) type Observed = (uranium_proto::RawFrame, Option<uranium_proto::PrivilegedSummary>);
 
 pub(crate) fn same_frame_steps(labels: Vec<crate::label::Label>, by_frame: &mut HashMap<u32, Observed>, steps: &mut Vec<Step>) -> std::result::Result<(), String> {
     let total = labels.len();
@@ -321,7 +331,7 @@ pub fn write_map_precompute(map_hash: &str, info: &uranium_proto::GameInfo, chk:
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use sha2::{Digest, Sha256};
     use crate::shard::{GameMeta, ShardGame};
@@ -659,7 +669,7 @@ mod tests {
         let cfg = PlayConfig::from_env(crate::play::work_dir_default().join("relabel-test")).unwrap();
         let labeler = Labeler::new().unwrap();
         let run = |relabel| {
-            let vo = ViewOptions { until_frame: Some(11_520), time_limit: Some(14_400), relabel, map_hash: &map_hash, memory: None, distill: false, same_frame: false };
+            let vo = ViewOptions { until_frame: Some(11_520), time_limit: Some(14_400), relabel, map_hash: &map_hash, memory: None, distill: false, same_frame: false, spill: None, map_family: &family };
             match build_view(&rep, &view, &cfg, &labeler, None, vo).unwrap() {
                 Ok(g) => g,
                 Err(o) => panic!("{o:?}"),
@@ -705,7 +715,7 @@ mod tests {
         let cfg = PlayConfig::from_env(crate::play::work_dir_default().join("relabel-test")).unwrap();
         let labeler = Labeler::new().unwrap();
         let run = |relabel| {
-            let vo = ViewOptions { until_frame: Some(until_frame), time_limit: Some(14_400), relabel, map_hash: &map_hash, memory: None, distill: false, same_frame: false };
+            let vo = ViewOptions { until_frame: Some(until_frame), time_limit: Some(14_400), relabel, map_hash: &map_hash, memory: None, distill: false, same_frame: false, spill: None, map_family: &family };
             match build_view(&rep, &view, &cfg, &labeler, None, vo).unwrap() {
                 Ok(g) => g,
                 Err(o) => panic!("{o:?}"),
