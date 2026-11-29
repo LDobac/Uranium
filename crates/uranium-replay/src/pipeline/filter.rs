@@ -44,6 +44,13 @@ pub fn filter_rules(src: &str, relabelled: bool) -> (bool, bool) {
     (bot, relabelled || src == BRANCH_SRC || src == DISTILL_SRC || src == IRON_SRC)
 }
 
+pub const OVER_TIME_LIMIT: &str = "longer than --time-limit";
+
+pub fn iron_time_limit_filter(frames: u32, time_limit: Option<u32>) -> Option<String> {
+    let limit = time_limit?;
+    (frames > limit).then(|| format!("{OVER_TIME_LIMIT} (047-R6 3): {frames} frames > {limit}, the frame limit did not end the game"))
+}
+
 pub fn distill_filter_reason(m: &MemoryCheck) -> String {
     let mut s = format!("{DISTILL_FILTER_PREFIX} {} (041-R28, 044-R2): {} decisions, {} checked, {} mismatched", m.status, m.decisions, m.checked, m.mismatched);
     if let Some(r) = &m.reason {
@@ -70,6 +77,17 @@ pub fn invalid_label_filter(game: &ShardGame, pre: Option<&uranium_env::features
 mod tests {
     use super::*;
     use crate::cmd;
+
+    #[test]
+    fn iron_replays_longer_than_the_time_limit_are_filtered_047_r6() {
+        for (frames, limit) in [(3_000, 3_000), (2_000, 2_000), (86_400, 86_400), (2_999, 3_000)] {
+            assert_eq!(iron_time_limit_filter(frames, Some(limit)), None, "{frames} at limit {limit}: valid, a draw");
+        }
+        for (frames, limit) in [(3_001, 3_000), (86_401, 86_400), (13_022, 3_000)] {
+            assert!(iron_time_limit_filter(frames, Some(limit)).unwrap().starts_with(OVER_TIME_LIMIT), "{frames} at limit {limit}");
+        }
+        assert_eq!(iron_time_limit_filter(200_000, None), None);
+    }
 
     #[test]
     fn dagger_views_have_no_length_bar_041_r22() {

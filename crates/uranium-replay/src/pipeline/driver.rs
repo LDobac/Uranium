@@ -11,7 +11,7 @@ use crate::header;
 use uranium_env::maps::MapFamilies;
 use super::{DUPLICATE_IN_SOURCE, View, Outcome, Record, hex};
 use super::excludes::{Duplicates, MapExcludes};
-use super::filter::{filter, filter_rules, invalid_label_filter};
+use super::filter::{filter, filter_rules, invalid_label_filter, iron_time_limit_filter};
 use super::view::{recorded_slot, ViewGame, ViewOptions, build_view, write_map_precompute};
 use super::args::{DISTILL_SRC, IRON_SRC};
 
@@ -247,6 +247,11 @@ fn process(index: usize, file: &Path, opt: &BuildOptions, cfg: &PlayConfig, fami
         }
         None => views,
     };
+    if opt.src == IRON_SRC {
+        if let Some(reason) = iron_time_limit_filter(rep.header.frames, opt.time_limit) {
+            return views.into_iter().map(|v| rec(&sha, &rep.header.map_name, &family, Some(v), Outcome::Filtered { reason: reason.clone() })).collect();
+        }
+    }
     let views = opt.done.remaining(&sha, views);
     if views.is_empty() {
         return Vec::new();
@@ -524,6 +529,14 @@ mod tests {
         assert!(got.len() == 1 && got[0].0.is_none() && filtered(&got[0].1).contains("not Iron"), "{got:?}");
         let got = run(&tp_replay(&dir, 9, [(0, T, "p1-steamhammer"), (1, T, "p0-iron")]), "iron", Some(games.clone()));
         assert!(got.len() == 1 && filtered(&got[0].1).contains("no games.jsonl line"), "{got:?}");
+        let over = super::super::filter::OVER_TIME_LIMIT;
+        for (limit, over_limit) in [(8_000, false), (7_999, true)] {
+            let opt = BuildOptions { src: "iron".into(), shards_dir: dir.join("s"), staging_dir: dir.join("l"), recorded_winners: HashMap::new(), jobs: 1, shard_target_bytes: 1, budget_bytes: 1 << 30, first_shard_index: 0, skip_sha256: Default::default(), done: ResumeDone::default(), duplicates: Duplicates::find(&[tvt.clone()], &[0], 1), until_frame: None, time_limit: Some(limit), relabel: None, memory_log: None, games: Some(games.clone()) };
+            let got = process(0, &tvt, &opt, &cfg, &families, &excludes, &labeler, &Mutex::new(0));
+            assert_eq!(got.len(), 1, "{limit}");
+            assert_eq!(got[0].0.view.as_ref().map(|v| v.perspective), Some(1), "{limit}: the Iron view");
+            assert_eq!(filtered(&got[0].0.outcome).starts_with(over), over_limit, "8000-frame replay at --time-limit {limit} (047-R6 3): {:?}", got[0].0.outcome);
+        }
         let got = run(&tvt, "botgen", None);
         assert_eq!(got.len(), 2, "botgen without --games keeps both Terran views");
         assert!(got.iter().all(|g| g.2.get("same_frame_obs").is_none()), "no new record key outside iron");

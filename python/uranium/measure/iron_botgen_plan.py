@@ -2,11 +2,13 @@
 
 import argparse
 import json
+import subprocess
 import sys
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from uranium.measure import eval_common
 from uranium.measure import rush_check_plan as rcp
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -116,6 +118,7 @@ class Slots:
     invalid: dict[Slot, int] = field(default_factory=dict)
     unplayed: dict[Slot, int] = field(default_factory=dict)
     pending: dict[Slot, int] = field(default_factory=dict)
+    over: dict[Slot, int] = field(default_factory=dict)
     running: list[Path] = field(default_factory=list)
 
     def add(self, d: dict[Slot, int], s: Slot) -> None:
@@ -138,6 +141,24 @@ def read_rows(path: Path) -> dict[int, dict]:
             continue
         rows[int(r["game_id"])] = r
     return rows
+
+
+def replay_frames(rep: Path) -> int | None:
+    binary = eval_common.replay_bin()
+    if not binary.exists():
+        raise SystemExit(f"no {binary}: cargo build --release -p uranium-replay (or set URANIUM_REPLAY_BIN); status reads each replay's frames (047-R6 3)")
+    p = subprocess.run([str(binary), "inspect", str(rep)], capture_output=True, text=True, encoding="utf-8", errors="replace")
+    if p.returncode != 0:
+        return None
+    try:
+        return int(json.loads(p.stdout)["frames"])
+    except (ValueError, KeyError, TypeError):
+        return None
+
+
+def within_limit(rep: Path) -> bool:
+    frames = replay_frames(rep)
+    return frames is not None and frames <= MAX_FRAMES
 
 
 def not_played(row: dict) -> bool:
@@ -188,7 +209,11 @@ def collect(runs: list[Path], cut: list[Path] = ()) -> Slots:
             if row is None or not_played(row):
                 st.add(st.unplayed if done else st.pending, slot)
             elif row.get("outcome") == "Finished" and rep.is_file() and rep.stat().st_size > 0:
-                st.add(st.valid, slot)
+                if within_limit(rep):
+                    st.add(st.valid, slot)
+                else:
+                    st.add(st.invalid, slot)
+                    st.add(st.over, slot)
             elif row.get("outcome") == "Finished" and not done:
                 st.add(st.pending, slot)
             else:
@@ -204,6 +229,7 @@ class Status:
     unplayed: int
     pending: int
     running: int
+    over: int
     stop: bool
     need: dict[Slot, int]
     short: dict[Slot, int]
@@ -211,7 +237,7 @@ class Status:
 
 
 def status(st: Slots) -> Status:
-    valid, invalid, unplayed, pending = (sum(d.values()) for d in (st.valid, st.invalid, st.unplayed, st.pending))
+    valid, invalid, unplayed, pending, over = (sum(d.values()) for d in (st.valid, st.invalid, st.unplayed, st.pending, st.over))
     attempts = valid + invalid
     final = not st.running
     stop = final and attempts > 0 and invalid > MAX_INVALID * attempts
@@ -231,13 +257,15 @@ def status(st: Slots) -> Status:
                 topup.append((c, m, free[:min(gap, left)]))
             if final and gap > 0 and left == 0:
                 short[s] = gap
-    return Status(attempts, valid, invalid, unplayed, pending, len(st.running), stop, need, short, topup)
+    return Status(attempts, valid, invalid, unplayed, pending, len(st.running), over, stop, need, short, topup)
 
 
 def report(s: Status) -> str:
     ratio = s.invalid / s.attempts if s.attempts else 0.0
     lines = [f"attempts {s.attempts} (valid {s.valid}, invalid {s.invalid}, invalid share {ratio:.1%}, stop above {MAX_INVALID:.0%}), "
              f"not played {s.unplayed}, still running {s.pending}"]
+    if s.over:
+        lines.append(f"{s.over} invalid games have a replay longer than max_frames {MAX_FRAMES} (or an unreadable replay, 047-R6 3)")
     if s.running:
         lines.append(f"{s.running} runs not ended: progress only, no stop or short verdict (047-R12)")
     if s.stop:
