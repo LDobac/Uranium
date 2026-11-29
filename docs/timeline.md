@@ -856,4 +856,4 @@
 - 15:10 — spec 초안: 047(Iron 본보기 데이터) Draft, 040-R26 Iron 같은 프레임 관측 공유·020·021·041·050 개정 초안, AMB-047-1~7 Open ([047](spec/2026_11_29_15_10_047-iron-teacher-data.md), [AMB-047-1~7](spec/README.md))
 - 15:18 — 결정·spec 승인: Iron 판 칸당 40판·합 440판(승패 모두), 나머지 기본안 채택, 학습 설계는 046 결과 뒤로 미룸; 047 Approved ([047](spec/2026_11_29_15_10_047-iron-teacher-data.md), [AMB-047-1~7](spec/README.md))
 - 15:40 — 결정: 공개 봇끼리 판 60분 상한은 BWAPI 포크 패치(C++ 범위 예외 승인)·벽시계 7,200초, Iron 판 길이 필터 없음, 보충 칸·맵당 최대 40번·무효 25% 넘으면 멈춤 (사용자) ([047](spec/2026_11_29_15_10_047-iron-teacher-data.md), [AMB-047-8~10](spec/README.md))
-- 23:46 — 결정: Iron 60분 상한 spec 문구 네 가지 확인 — hostd 런처별 `URANIUM_MAX_FRAMES` 분배(020-R17), 047-AC8 ② 좁힘, `max_frames`보다 긴 Iron 리플레이 무효, Linux 확인 미룸(`IRN-L`) (사용자) ([047](spec/2026_11_29_15_10_047-iron-teacher-data.md))
+- 23:46 — 결정: Iron 60분 상한 spec 문구 네 가지 확인 — hostd 런처별 `URANIUM_MAX_FRAMES` 분배([020-R17](spec/2026_10_15_22_24_020-env-orchestration.md)), 047-AC8 ② 좁힘, `max_frames`보다 긴 Iron 리플레이 무효, Linux 확인 미룸(`IRN-L`) (사용자) ([047](spec/2026_11_29_15_10_047-iron-teacher-data.md))
