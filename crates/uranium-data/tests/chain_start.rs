@@ -226,3 +226,43 @@ fn feeder_uses_the_config_key_041_r30() {
     let b = f.next_batch(&mut VecSource(vec![chain_game("botgen")].into()), None).unwrap().unwrap();
     assert_eq!(key(&b.parts().0[0]), key(&stream(&chain_game("botgen"), false, Sym::IDENTITY, &botgen())));
 }
+
+#[test]
+fn iron_games_are_never_chain_started_047_r4_ac3() {
+    let g = chain_game("iron");
+    assert!(CHAINED.iter().all(|&i| chained_step(&g.steps, i)), "the frames would chain");
+    let maps = MapStore::synthetic();
+    let all: Vec<String> = uranium_data::data::CHAIN_START_SOURCES.iter().map(|s| s.to_string()).collect();
+    for sym in [Sym::IDENTITY, Sym::all()[5]] {
+        for z in [false, true] {
+            let plain = key(&prepare(&g, z, sym, &maps).unwrap().steps);
+            for sources in [vec![], botgen(), vec!["dagger".to_string()], all.clone()] {
+                assert_eq!(key(&stream(&g, z, sym, &sources)), plain, "{sources:?} {sym:?} z={z}");
+            }
+        }
+    }
+    assert!(check_chain_start_sources(&["iron".into()]).is_err());
+    assert!(check_chain_start_sources(&["botgen".into(), "iron".into()]).is_err());
+    let text = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../config/bc.toml")).unwrap();
+    let load = |extra: &str| -> anyhow::Result<BcConfig> {
+        let path = std::env::temp_dir().join(format!("uranium-047-r4-{}-{}.toml", std::process::id(), extra.len()));
+        let body = text.replacen("[data]\n", &format!("[data]\n{extra}\n"), 1).replacen("[data]\r\n", &format!("[data]\r\n{extra}\r\n"), 1);
+        std::fs::write(&path, body).unwrap();
+        let c = BcConfig::load(&path);
+        std::fs::remove_file(&path).ok();
+        c
+    };
+    assert!(load("chain_start_sources = [\"iron\"]").is_err());
+    let mut cfg = load("chain_start_sources = [\"botgen\", \"dagger\"]").unwrap();
+    cfg.lanes = 1;
+    cfg.seq_len = 64;
+    cfg.data.z_drop = 1.0;
+    cfg.data.augment = false;
+    cfg.data.enemy_race_mask = 0.0;
+    let mut f = Feeder::new(&cfg).with_maps(std::sync::Arc::new(MapStore::synthetic()));
+    let b = f.next_batch(&mut VecSource(vec![chain_game("iron")].into()), None).unwrap().unwrap();
+    assert_eq!(key(&b.parts().0[0]), key(&stream(&chain_game("iron"), false, Sym::IDENTITY, &[])));
+    let mut f = Feeder::new(&cfg).with_maps(std::sync::Arc::new(MapStore::synthetic()));
+    let b = f.next_batch(&mut VecSource(vec![chain_game("botgen")].into()), None).unwrap().unwrap();
+    assert_eq!(key(&b.parts().0[0]), key(&stream(&chain_game("botgen"), false, Sym::IDENTITY, &botgen())), "botgen still chains (041-AC7)");
+}

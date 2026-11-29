@@ -183,7 +183,7 @@ pub fn dump_replay(path: &Path, cfg: &PlayConfig, labeler: &Labeler, w: Window, 
     if end_frame + 32 < w.at {
         scv_at = None;
     }
-    let (labels, _) = crate::pipeline::own_labels(&rep, view.id, labeler, &units_at)?;
+    let (labels, _) = crate::pipeline::own_labels(&rep, view.id, labeler, &units_at, crate::label::Steps::Spread)?;
     let commands: Vec<u32> = labels.iter().filter(|l| l.action != noop && l.frame >= w.lo && l.frame <= w.hi).map(|l| l.frame).collect();
     let (result, _) = crate::pipeline::judge(&res, None, me);
     let info = res.game_info.as_ref();

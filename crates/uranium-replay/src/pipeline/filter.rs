@@ -3,7 +3,7 @@ use crate::relabel::MemoryCheck;
 use crate::shard::ShardGame;
 use crate::{Replay, header};
 use super::{MIN_GAME_MS, S1_MIN_APM, S2_MIN_APM, MAX_MAP_TILES, View, race_letter};
-use super::args::{BRANCH_SRC, DISTILL_SRC};
+use super::args::{BRANCH_SRC, DISTILL_SRC, IRON_SRC};
 
 pub fn filter(rep: &Replay, family: &str, bot: bool, any_length: bool) -> std::result::Result<Vec<View>, String> {
     let active = rep.active_players();
@@ -40,8 +40,8 @@ pub fn filter(rep: &Replay, family: &str, bot: bool, any_length: bool) -> std::r
 }
 
 pub fn filter_rules(src: &str, relabelled: bool) -> (bool, bool) {
-    let bot = matches!(src, "bot" | "botgen" | "dagger" | BRANCH_SRC | DISTILL_SRC);
-    (bot, relabelled || src == BRANCH_SRC || src == DISTILL_SRC)
+    let bot = matches!(src, "bot" | "botgen" | "dagger" | BRANCH_SRC | DISTILL_SRC | IRON_SRC);
+    (bot, relabelled || src == BRANCH_SRC || src == DISTILL_SRC || src == IRON_SRC)
 }
 
 pub fn distill_filter_reason(m: &MemoryCheck) -> String {

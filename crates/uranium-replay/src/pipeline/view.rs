@@ -10,7 +10,7 @@ use uranium_env::maps::maps_dir;
 use super::{View, Outcome};
 use super::filter::distill_filter_reason;
 
-pub(crate) fn own_labels(rep: &Replay, perspective: u8, labeler: &Labeler, units_at: &HashMap<u32, HashMap<u32, crate::label::Own>>) -> Result<(Vec<crate::label::Label>, Coverage)> {
+pub(crate) fn own_labels(rep: &Replay, perspective: u8, labeler: &Labeler, units_at: &HashMap<u32, HashMap<u32, crate::label::Own>>, steps: crate::label::Steps) -> Result<(Vec<crate::label::Label>, Coverage)> {
     let cmds: Vec<cmd::Cmd> = rep
         .cmds()
         .filter(|c| c.player == perspective)
@@ -20,7 +20,7 @@ pub(crate) fn own_labels(rep: &Replay, perspective: u8, labeler: &Labeler, units
         .filter(|c| cmd::openbw(c.op) == cmd::OpenBw::Supported)
         .collect();
     let empty = HashMap::new();
-    Ok(labeler.label(&cmds, rep.header.frames, |f| units_at.get(&f).unwrap_or(&empty)))
+    Ok(labeler.label_with(&cmds, rep.header.frames, |f| units_at.get(&f).unwrap_or(&empty), steps))
 }
 
 pub fn judge(play: &PlayResult, recorded_winner: Option<u8>, me: u8) -> (i8, &'static str) {
@@ -59,6 +59,7 @@ pub(super) struct ViewOptions<'a> {
     pub(super) map_hash: &'a str,
     pub(super) memory: Option<&'a [crate::relabel::DecisionLogRead]>,
     pub(super) distill: bool,
+    pub(super) same_frame: bool,
 }
 
 pub(super) fn build_view(rep: &Replay, view: &View, cfg: &PlayConfig, labeler: &Labeler, recorded_winner: Option<u8>, o: ViewOptions) -> Result<std::result::Result<ViewGame, Outcome>> {
@@ -94,7 +95,8 @@ pub(super) fn build_view(rep: &Replay, view: &View, cfg: &PlayConfig, labeler: &
                 }
                 units_at.insert(f.frame, own);
             })?;
-            let (labels, coverage) = own_labels(rep, view.perspective, labeler, &units_at)?;
+            let rule = if o.same_frame { crate::label::Steps::SameFrame } else { crate::label::Steps::Spread };
+            let (labels, coverage) = own_labels(rep, view.perspective, labeler, &units_at, rule)?;
             (a, labels, coverage, None)
         }
         Some(build) => {
@@ -143,7 +145,8 @@ pub(super) fn build_view(rep: &Replay, view: &View, cfg: &PlayConfig, labeler: &
         Ok(n) => n,
         Err(reason) => return Ok(Err(Outcome::Filtered { reason })),
     };
-    let frames: Vec<u32> = labels.iter().map(|l| l.frame).collect();
+    let mut frames: Vec<u32> = labels.iter().map(|l| l.frame).collect();
+    frames.dedup();
     let mut by_frame: HashMap<u32, (uranium_proto::RawFrame, Option<uranium_proto::PrivilegedSummary>)> = HashMap::new();
     let res = play_with(rep, view.perspective, cfg, &frames, &mut |f, p| {
         if frames.binary_search(&f.frame).is_ok() {
@@ -154,9 +157,15 @@ pub(super) fn build_view(rep: &Replay, view: &View, cfg: &PlayConfig, labeler: &
         return Ok(Err(Outcome::Desync { reasons: vec![format!("replays differ: {} vs {}", a.check_digest, res.check_digest)] }));
     }
     let mut steps = Vec::with_capacity(labels.len());
-    for l in labels {
-        let Some((raw_frame, privileged)) = by_frame.remove(&l.frame) else { break };
-        steps.push(Step { raw_frame, privileged, action_label: l, memory_action: None });
+    if o.same_frame {
+        if let Err(reason) = same_frame_steps(labels, &mut by_frame, &mut steps) {
+            return Ok(Err(Outcome::Error { reason }));
+        }
+    } else {
+        for l in labels {
+            let Some((raw_frame, privileged)) = by_frame.remove(&l.frame) else { break };
+            steps.push(Step { raw_frame, privileged, action_label: l, memory_action: None });
+        }
     }
     if let Some(&f) = frames.first().filter(|_| steps.is_empty()) {
         return Ok(Err(Outcome::Error { reason: format!("no observation at the first step frame {f} (040-R18)") }));
@@ -173,6 +182,28 @@ pub(super) fn build_view(rep: &Replay, view: &View, cfg: &PlayConfig, labeler: &
         return Ok(Err(Outcome::Error { reason: "distill step without memory_action (044-R2)".into() }));
     }
     Ok(Ok(ViewGame { steps, coverage, result, result_source, game_info, repeats_dropped, memory }))
+}
+
+type Observed = (uranium_proto::RawFrame, Option<uranium_proto::PrivilegedSummary>);
+
+pub(crate) fn same_frame_steps(labels: Vec<crate::label::Label>, by_frame: &mut HashMap<u32, Observed>, steps: &mut Vec<Step>) -> std::result::Result<(), String> {
+    let total = labels.len();
+    let mut shared: Option<Observed> = None;
+    let mut labels = labels.into_iter().peekable();
+    while let Some(l) = labels.next() {
+        let (raw_frame, privileged) = match shared.as_ref().filter(|(f, _)| f.frame == l.frame) {
+            Some((f, p)) => (f.clone(), p.clone()),
+            None => {
+                let Some((raw_frame, privileged)) = by_frame.remove(&l.frame) else {
+                    return Err(format!("no observation at step frame {} ({} of {total} steps built): a view is not cut short (040-R26 11)", l.frame, steps.len()));
+                };
+                shared = labels.peek().filter(|n| n.frame == l.frame).map(|_| (uranium_proto::RawFrame { events: Vec::new(), ..raw_frame.clone() }, privileged.clone()));
+                (raw_frame, privileged)
+            }
+        };
+        steps.push(Step { raw_frame, privileged, action_label: l, memory_action: None });
+    }
+    Ok(())
 }
 
 pub const OTHER_PLAYER_VIEW: &str = "not the logged model's view";
@@ -298,6 +329,42 @@ mod tests {
     use crate::pipeline::filter::{filter, DISTILL_FILTER_PREFIX};
     use crate::pipeline::hex;
     use crate::pipeline::args::{DISTILL_SRC, unique_stems};
+
+    pub(crate) fn observed(frame: u32) -> Observed {
+        let mut raw = crate::shard::tests::game(1).steps[0].raw_frame.clone();
+        raw.frame = frame;
+        raw.events = vec![uranium_proto::GameEvent::UnitCreated(frame)];
+        raw.units = vec![uranium_proto::UnitState { id: frame, unit_type: 7, ..Default::default() }];
+        let p = uranium_proto::PrivilegedSummary { frame, enemy: Default::default(), enemy_unit_counts: vec![(1, frame as u16)], enemy_in_production: vec![] };
+        (raw, Some(p))
+    }
+
+    #[test]
+    fn same_frame_steps_share_one_observation_040_ac10() {
+        use crate::label::Label;
+        let label = |frame, action| Label { frame, action, delay: 1, queued: false, selected: vec![3], target_unit: None, target_tile: None };
+        let labels = vec![label(1, 0), label(100, 5), label(100, 6), label(100, 5), label(101, 7), label(150, 5), label(150, 5), label(400, 4)];
+        let mut by_frame: HashMap<u32, Observed> = [1, 100, 101, 150, 400].into_iter().map(|f| (f, observed(f))).collect();
+        let mut steps = Vec::new();
+        same_frame_steps(labels.clone(), &mut by_frame, &mut steps).unwrap();
+        assert!(by_frame.is_empty());
+        assert_eq!(steps.len(), labels.len(), "a step per label, none cut");
+        assert_eq!(steps.iter().map(|s| s.action_label.clone()).collect::<Vec<_>>(), labels);
+        for (i, s) in steps.iter().enumerate() {
+            let (raw, p) = observed(s.action_label.frame);
+            let first = i == 0 || steps[i - 1].action_label.frame != s.action_label.frame;
+            assert_eq!(s.raw_frame.events, if first { raw.events.clone() } else { vec![] }, "step {i}");
+            assert_eq!(uranium_proto::RawFrame { events: vec![], ..s.raw_frame.clone() }, uranium_proto::RawFrame { events: vec![], ..raw }, "step {i}");
+            assert_eq!(s.privileged, p);
+            assert!(s.memory_action.is_none());
+        }
+        let mut by_frame: HashMap<u32, Observed> = [1, 100, 150, 400].into_iter().map(|f| (f, observed(f))).collect();
+        let mut cut = Vec::new();
+        let err = same_frame_steps(labels.clone(), &mut by_frame, &mut cut).unwrap_err();
+        assert!(err.contains("step frame 101") && err.contains("040-R26"), "{err}");
+        let mut by_frame: HashMap<u32, Observed> = [1, 100, 101, 150].into_iter().map(|f| (f, observed(f))).collect();
+        assert!(same_frame_steps(labels, &mut by_frame, &mut Vec::new()).unwrap_err().contains("step frame 400"));
+    }
 
     #[test]
     fn until_frame_cuts_later_steps_040_r21() {
@@ -592,7 +659,7 @@ mod tests {
         let cfg = PlayConfig::from_env(crate::play::work_dir_default().join("relabel-test")).unwrap();
         let labeler = Labeler::new().unwrap();
         let run = |relabel| {
-            let vo = ViewOptions { until_frame: Some(11_520), time_limit: Some(14_400), relabel, map_hash: &map_hash, memory: None, distill: false };
+            let vo = ViewOptions { until_frame: Some(11_520), time_limit: Some(14_400), relabel, map_hash: &map_hash, memory: None, distill: false, same_frame: false };
             match build_view(&rep, &view, &cfg, &labeler, None, vo).unwrap() {
                 Ok(g) => g,
                 Err(o) => panic!("{o:?}"),
@@ -638,7 +705,7 @@ mod tests {
         let cfg = PlayConfig::from_env(crate::play::work_dir_default().join("relabel-test")).unwrap();
         let labeler = Labeler::new().unwrap();
         let run = |relabel| {
-            let vo = ViewOptions { until_frame: Some(until_frame), time_limit: Some(14_400), relabel, map_hash: &map_hash, memory: None, distill: false };
+            let vo = ViewOptions { until_frame: Some(until_frame), time_limit: Some(14_400), relabel, map_hash: &map_hash, memory: None, distill: false, same_frame: false };
             match build_view(&rep, &view, &cfg, &labeler, None, vo).unwrap() {
                 Ok(g) => g,
                 Err(o) => panic!("{o:?}"),

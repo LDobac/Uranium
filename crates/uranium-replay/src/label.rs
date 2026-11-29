@@ -127,6 +127,12 @@ pub struct Coverage {
     pub unknown_orders: Vec<(u8, u32)>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Steps {
+    Spread,
+    SameFrame,
+}
+
 pub struct Labeler {
     table: ActionTable,
     orders: HashMap<u8, (String, String)>,
@@ -175,143 +181,177 @@ impl Labeler {
         self.table.actions.iter().find(|a| a.command == command && pick(a) == Some(value)).map(|a| a.id)
     }
 
-    pub fn label<'a, U: Units>(&self, cmds: &[Cmd], end_frame: u32, mut units: impl FnMut(u32) -> &'a U) -> (Vec<Label>, Coverage)
+    pub fn label<'a, U: Units>(&self, cmds: &[Cmd], end_frame: u32, units: impl FnMut(u32) -> &'a U) -> (Vec<Label>, Coverage)
     where
         U: 'a,
     {
-        let mut cov = Coverage::default();
-        let mut unknown_ops: HashMap<u8, u32> = HashMap::new();
-        let mut unknown_orders: HashMap<u8, u32> = HashMap::new();
-        let mut selection: Vec<u32> = Vec::new();
-        let mut groups: HashMap<u8, Vec<u32>> = HashMap::new();
-        let mut raws: Vec<Raw> = Vec::new();
+        self.label_with(cmds, end_frame, units, Steps::Spread)
+    }
+
+    pub fn label_with<'a, U: Units>(&self, cmds: &[Cmd], end_frame: u32, mut units: impl FnMut(u32) -> &'a U, steps: Steps) -> (Vec<Label>, Coverage)
+    where
+        U: 'a,
+    {
+        let mut s = self.stream();
         for c in cmds {
-            let d = &c.data;
-            let u = units(c.frame);
-            selection.retain(|t| u.own(*t).is_some_and(|o| !o.loaded));
-            let mut push = |action: Option<u16>, queued: bool, sel: bool, target_unit: Option<u32>, target_tile: Option<(u16, u16)>, cov: &mut Coverage| {
-                cov.commands += 1;
-                let Some(action) = action else {
-                    cov.unknown += 1;
-                    *unknown_ops.entry(c.op).or_insert(0) += 1;
-                    raws.push(Raw { frame: c.frame, action: UNKNOWN_ACTION, queued: false, selected: Vec::new(), target_unit: None, target_tile: None });
-                    return;
-                };
-                let a = &self.table.actions[action as usize];
-                let selected = if sel && a.uses_select { selection.clone() } else { Vec::new() };
-                raws.push(Raw { frame: c.frame, action, queued: queued && a.uses_queued, selected, target_unit: target_unit.filter(|_| a.target == TargetKind::Unit), target_tile: target_tile.filter(|_| a.target == TargetKind::Loc) });
-                cov.labeled += 1;
-            };
-            let pos_tile = |x: u16, y: u16| Some((x / 32, y / 32));
-            match c.op {
-                op::SELECT => {
-                    selection.clear();
-                    for t in tags(d) {
-                        admit(&mut selection, t, u.own(t));
-                    }
-                }
-                op::SELECT_ADD if selection.len() + d[0] as usize <= MAX_SELECT => {
-                    for t in tags(d) {
-                        admit(&mut selection, t, u.own(t));
-                    }
-                }
-                op::SELECT_ADD => {}
-                op::SELECT_REMOVE => {
-                    let rm = tags(d);
-                    selection.retain(|t| !rm.contains(t));
-                }
-                op::HOTKEY if d[1] as usize >= GROUPS => {}
-                op::HOTKEY => match d[0] {
-                    0 => {
-                        groups.insert(d[1], selection.clone());
-                    }
-                    2 => hotkey_add(&mut groups, d[1], &selection, u),
-                    _ => {
-                        if let Some(g) = groups.get_mut(&d[1]).filter(|g| !g.is_empty()) {
-                            selection.clear();
-                            let mut i = 0;
-                            while i < g.len() {
-                                let ok = u.own(g[i]).is_some_and(|o| !o.hidden && (g.len() == 1 || o.multi_select));
-                                if ok {
-                                    selection.push(g[i]);
-                                    i += 1;
-                                } else {
-                                    g.swap_remove(i);
-                                }
-                            }
-                        }
-                    }
-                },
-                op::RIGHT_CLICK => {
-                    let (x, y, tag, q) = (u16_at(d, 0), u16_at(d, 2), valid_tag(u16_at(d, 4)), d[8] != 0);
-                    let buildings = !selection.is_empty() && selection.iter().all(|t| u.own(*t).is_some_and(|o| is_building(o.unit_type) && !o.lifted));
-                    let name = match (buildings, tag) {
-                        (true, Some(_)) => "SetRally_Unit",
-                        (true, None) => "SetRally_Pos",
-                        (false, Some(_)) => "Smart_Unit",
-                        (false, None) => "Smart_Pos",
-                    };
-                    push(self.id(name), q, true, tag, pos_tile(x, y), &mut cov);
-                }
-                op::TARGETED_ORDER => {
-                    let (x, y, tag, order, q) = (u16_at(d, 0), u16_at(d, 2), valid_tag(u16_at(d, 4)), d[8], d[9] != 0);
-                    let name = self.orders.get(&order).map(|(unit, pos)| if tag.is_some() && !unit.is_empty() { unit } else { pos }).filter(|n| !n.is_empty());
-                    if name.is_none() {
-                        *unknown_orders.entry(order).or_insert(0) += 1;
-                    }
-                    push(name.and_then(|n| self.id(n)), q, true, tag, pos_tile(x, y), &mut cov);
-                }
-                op::BUILD => {
-                    let (order, x, y, ty) = (d[0], u16_at(d, 1), u16_at(d, 3), u16_at(d, 5));
-                    let tile = Some((x, y));
-                    let action = if order == self.build.place_building {
-                        self.by_arg("Build", |a| a.unit_type, ty)
-                    } else if self.build.place_addon.contains(&order) {
-                        self.by_arg("BuildAddon", |a| a.unit_type, ty)
-                    } else if order == self.build.building_land {
-                        self.id(if ty == command_center() { "Land_CommandCenter_Pos" } else { "Land_Pos" })
-                    } else {
-                        None
-                    };
-                    push(action, false, true, None, tile, &mut cov);
-                }
-                op::TRAIN => push(self.by_arg("Train", |a| a.unit_type, u16_at(d, 0)), false, false, None, None, &mut cov),
-                0x30 => push(self.by_arg("Research", |a| a.tech, d[0] as u16), false, false, None, None, &mut cov),
-                0x32 => push(self.by_arg("Upgrade", |a| a.upgrade, d[0] as u16), false, false, None, None, &mut cov),
-                0x1a => push(self.id("Stop"), d[0] != 0, true, None, None, &mut cov),
-                0x2b => push(self.id("Hold"), d[0] != 0, true, None, None, &mut cov),
-                0x1e => push(self.id("ReturnCargo"), d[0] != 0, true, None, None, &mut cov),
-                0x28 => push(self.id("UnloadAll"), d[0] != 0, true, None, None, &mut cov),
-                op::UNLOAD => push(self.id("Unload_Unit"), false, true, valid_tag(u16_at(d, 0)), None, &mut cov),
-                0x26 => push(self.id("SiegeMode"), false, true, None, None, &mut cov),
-                0x25 => push(self.id("TankMode"), false, true, None, None, &mut cov),
-                0x21 => push(self.id("Cloak"), false, true, None, None, &mut cov),
-                0x22 => push(self.id("Decloak"), false, true, None, None, &mut cov),
-                0x36 => push(self.id("Stim"), false, true, None, None, &mut cov),
-                0x2f => push(self.id("Lift"), false, true, None, None, &mut cov),
-                op::CANCEL_TRAIN => push(self.id("Cancel_Train"), false, true, None, None, &mut cov),
-                0x18 => push(self.id("Cancel_Construction"), false, true, None, None, &mut cov),
-                0x31 => push(self.id("Cancel_Research"), false, true, None, None, &mut cov),
-                0x33 => push(self.id("Cancel_Upgrade"), false, true, None, None, &mut cov),
-                0x34 => push(self.id("Cancel_Addon"), false, true, None, None, &mut cov),
-                0x05 | 0x0d | 0x0e | 0x0f | 0x10 | 0x11 | 0x37..=0x45 | 0x48 | 0x54..=0x58 | 0x5c => {}
-                _ => push(None, false, false, None, None, &mut cov),
-            }
+            s.feed(c, units(c.frame));
         }
-        let sorted = |m: HashMap<u8, u32>| {
-            let mut v: Vec<(u8, u32)> = m.into_iter().collect();
-            v.sort();
-            v
-        };
-        cov.unknown_ops = sorted(unknown_ops);
-        cov.unknown_orders = sorted(unknown_orders);
-        (with_delays(raws, end_frame, self.id("NoOp").unwrap_or(0)), cov)
+        s.finish(end_frame, steps)
+    }
+
+    pub fn stream(&self) -> LabelStream<'_> {
+        LabelStream { labeler: self, cov: Coverage::default(), unknown_ops: HashMap::new(), unknown_orders: HashMap::new(), selection: Vec::new(), groups: HashMap::new(), raws: Vec::new() }
     }
 
     pub fn uses_executor(&self, action: u16) -> bool {
         self.table.actions[action as usize].executor != Executor::None
     }
 }
+
+pub struct LabelStream<'l> {
+    labeler: &'l Labeler,
+    cov: Coverage,
+    unknown_ops: HashMap<u8, u32>,
+    unknown_orders: HashMap<u8, u32>,
+    selection: Vec<u32>,
+    groups: HashMap<u8, Vec<u32>>,
+    raws: Vec<Raw>,
+}
+
+impl LabelStream<'_> {
+    pub fn feed<U: Units>(&mut self, c: &Cmd, u: &U) {
+        let LabelStream { labeler, cov, unknown_ops, unknown_orders, selection, groups, raws } = self;
+        let labeler: &Labeler = labeler;
+    let d = &c.data;
+        selection.retain(|t| u.own(*t).is_some_and(|o| !o.loaded));
+        let mut push = |action: Option<u16>, queued: bool, sel: bool, target_unit: Option<u32>, target_tile: Option<(u16, u16)>, cov: &mut Coverage| {
+            cov.commands += 1;
+            let Some(action) = action else {
+                cov.unknown += 1;
+                *unknown_ops.entry(c.op).or_insert(0) += 1;
+                raws.push(Raw { frame: c.frame, action: UNKNOWN_ACTION, queued: false, selected: Vec::new(), target_unit: None, target_tile: None });
+                return;
+            };
+            let a = &labeler.table.actions[action as usize];
+            let selected = if sel && a.uses_select { selection.clone() } else { Vec::new() };
+            raws.push(Raw { frame: c.frame, action, queued: queued && a.uses_queued, selected, target_unit: target_unit.filter(|_| a.target == TargetKind::Unit), target_tile: target_tile.filter(|_| a.target == TargetKind::Loc) });
+            cov.labeled += 1;
+        };
+        let pos_tile = |x: u16, y: u16| Some((x / 32, y / 32));
+        match c.op {
+            op::SELECT => {
+                selection.clear();
+                for t in tags(d) {
+                    admit(selection, t, u.own(t));
+                }
+            }
+            op::SELECT_ADD if selection.len() + d[0] as usize <= MAX_SELECT => {
+                for t in tags(d) {
+                    admit(selection, t, u.own(t));
+                }
+            }
+            op::SELECT_ADD => {}
+            op::SELECT_REMOVE => {
+                let rm = tags(d);
+                selection.retain(|t| !rm.contains(t));
+            }
+            op::HOTKEY if d[1] as usize >= GROUPS => {}
+            op::HOTKEY => match d[0] {
+                0 => {
+                    groups.insert(d[1], selection.clone());
+                }
+                2 => hotkey_add(groups, d[1], &selection, u),
+                _ => {
+                    if let Some(g) = groups.get_mut(&d[1]).filter(|g| !g.is_empty()) {
+                        selection.clear();
+                        let mut i = 0;
+                        while i < g.len() {
+                            let ok = u.own(g[i]).is_some_and(|o| !o.hidden && (g.len() == 1 || o.multi_select));
+                            if ok {
+                                selection.push(g[i]);
+                                i += 1;
+                            } else {
+                                g.swap_remove(i);
+                            }
+                        }
+                    }
+                }
+            },
+            op::RIGHT_CLICK => {
+                let (x, y, tag, q) = (u16_at(d, 0), u16_at(d, 2), valid_tag(u16_at(d, 4)), d[8] != 0);
+                let buildings = !selection.is_empty() && selection.iter().all(|t| u.own(*t).is_some_and(|o| is_building(o.unit_type) && !o.lifted));
+                let name = match (buildings, tag) {
+                    (true, Some(_)) => "SetRally_Unit",
+                    (true, None) => "SetRally_Pos",
+                    (false, Some(_)) => "Smart_Unit",
+                    (false, None) => "Smart_Pos",
+                };
+                push(labeler.id(name), q, true, tag, pos_tile(x, y), &mut *cov);
+            }
+            op::TARGETED_ORDER => {
+                let (x, y, tag, order, q) = (u16_at(d, 0), u16_at(d, 2), valid_tag(u16_at(d, 4)), d[8], d[9] != 0);
+                let name = labeler.orders.get(&order).map(|(unit, pos)| if tag.is_some() && !unit.is_empty() { unit } else { pos }).filter(|n| !n.is_empty());
+                if name.is_none() {
+                    *unknown_orders.entry(order).or_insert(0) += 1;
+                }
+                push(name.and_then(|n| labeler.id(n)), q, true, tag, pos_tile(x, y), &mut *cov);
+            }
+            op::BUILD => {
+                let (order, x, y, ty) = (d[0], u16_at(d, 1), u16_at(d, 3), u16_at(d, 5));
+                let tile = Some((x, y));
+                let action = if order == labeler.build.place_building {
+                    labeler.by_arg("Build", |a| a.unit_type, ty)
+                } else if labeler.build.place_addon.contains(&order) {
+                    labeler.by_arg("BuildAddon", |a| a.unit_type, ty)
+                } else if order == labeler.build.building_land {
+                    labeler.id(if ty == command_center() { "Land_CommandCenter_Pos" } else { "Land_Pos" })
+                } else {
+                    None
+                };
+                push(action, false, true, None, tile, &mut *cov);
+            }
+            op::TRAIN => push(labeler.by_arg("Train", |a| a.unit_type, u16_at(d, 0)), false, false, None, None, &mut *cov),
+            0x30 => push(labeler.by_arg("Research", |a| a.tech, d[0] as u16), false, false, None, None, &mut *cov),
+            0x32 => push(labeler.by_arg("Upgrade", |a| a.upgrade, d[0] as u16), false, false, None, None, &mut *cov),
+            0x1a => push(labeler.id("Stop"), d[0] != 0, true, None, None, &mut *cov),
+            0x2b => push(labeler.id("Hold"), d[0] != 0, true, None, None, &mut *cov),
+            0x1e => push(labeler.id("ReturnCargo"), d[0] != 0, true, None, None, &mut *cov),
+            0x28 => push(labeler.id("UnloadAll"), d[0] != 0, true, None, None, &mut *cov),
+            op::UNLOAD => push(labeler.id("Unload_Unit"), false, true, valid_tag(u16_at(d, 0)), None, &mut *cov),
+            0x26 => push(labeler.id("SiegeMode"), false, true, None, None, &mut *cov),
+            0x25 => push(labeler.id("TankMode"), false, true, None, None, &mut *cov),
+            0x21 => push(labeler.id("Cloak"), false, true, None, None, &mut *cov),
+            0x22 => push(labeler.id("Decloak"), false, true, None, None, &mut *cov),
+            0x36 => push(labeler.id("Stim"), false, true, None, None, &mut *cov),
+            0x2f => push(labeler.id("Lift"), false, true, None, None, &mut *cov),
+            op::CANCEL_TRAIN => push(labeler.id("Cancel_Train"), false, true, None, None, &mut *cov),
+            0x18 => push(labeler.id("Cancel_Construction"), false, true, None, None, &mut *cov),
+            0x31 => push(labeler.id("Cancel_Research"), false, true, None, None, &mut *cov),
+            0x33 => push(labeler.id("Cancel_Upgrade"), false, true, None, None, &mut *cov),
+            0x34 => push(labeler.id("Cancel_Addon"), false, true, None, None, &mut *cov),
+            0x05 | 0x0d | 0x0e | 0x0f | 0x10 | 0x11 | 0x37..=0x45 | 0x48 | 0x54..=0x58 | 0x5c => {}
+            _ => push(None, false, false, None, None, &mut *cov),
+        }
+        }
+
+    pub fn finish(self, end_frame: u32, steps: Steps) -> (Vec<Label>, Coverage) {
+        let sorted = |m: HashMap<u8, u32>| {
+            let mut v: Vec<(u8, u32)> = m.into_iter().collect();
+            v.sort();
+            v
+        };
+        let LabelStream { labeler, mut cov, unknown_ops, unknown_orders, raws, .. } = self;
+        cov.unknown_ops = sorted(unknown_ops);
+        cov.unknown_orders = sorted(unknown_orders);
+        let noop = labeler.id("NoOp").unwrap_or(0);
+        let labels = match steps {
+            Steps::Spread => with_delays(raws, end_frame, noop),
+            Steps::SameFrame => with_same_frame_delays(raws, end_frame, noop),
+        };
+        (labels, cov)
+    }
+}
+
 
 fn hotkey_add<U: Units>(groups: &mut HashMap<u8, Vec<u32>>, n: u8, selection: &[u32], u: &U) {
     let g = groups.entry(n).or_default();
@@ -379,6 +419,29 @@ fn with_delays(raws: Vec<Raw>, end_frame: u32, noop: u16) -> Vec<Label> {
     out
 }
 
+fn with_same_frame_delays(raws: Vec<Raw>, end_frame: u32, noop: u16) -> Vec<Label> {
+    let mut out = Vec::with_capacity(raws.len() + 1);
+    let at = |r: &Raw| r.frame.max(GAME_START_FRAME);
+    let Some(first) = raws.first() else { return out };
+    let mut frame = GAME_START_FRAME;
+    noops(&mut out, &mut frame, at(first), noop);
+    for (i, r) in raws.iter().enumerate() {
+        frame = frame.max(at(r));
+        let next = raws.get(i + 1).map_or(end_frame, at);
+        let label = |delay| Label { frame, action: r.action, delay, queued: r.queued, selected: r.selected.clone(), target_unit: r.target_unit, target_tile: r.target_tile };
+        if i + 1 < raws.len() && next <= frame {
+            out.push(label(DELAY_BUCKETS[0]));
+            continue;
+        }
+        let next = next.max(frame + 1);
+        let delay = floor_bucket(next - frame);
+        out.push(label(delay));
+        frame += delay;
+        noops(&mut out, &mut frame, next, noop);
+    }
+    out
+}
+
 fn noops(out: &mut Vec<Label>, frame: &mut u32, next: u32, noop: u16) {
     while *frame < next {
         let d = floor_bucket(next - *frame);
@@ -419,6 +482,91 @@ mod tests {
                 (180, 5, 20)
             ]
         );
+    }
+
+    #[test]
+    fn same_frame_labels_sit_on_their_command_frame_040_ac10() {
+        let raws = vec![raw(100), raw(100), raw(100), raw(101), raw(150), raw(400)];
+        let l = with_same_frame_delays(raws.clone(), 500, 0);
+        let got: Vec<(u32, u16, u32)> = l.iter().map(|l| (l.frame, l.action, l.delay)).collect();
+        assert_eq!(
+            got,
+            vec![
+                (1, 0, 32),
+                (33, 0, 32),
+                (65, 0, 32),
+                (97, 0, 3),
+                (100, 5, 1),
+                (100, 5, 1),
+                (100, 5, 1),
+                (101, 5, 32),
+                (133, 0, 16),
+                (149, 0, 1),
+                (150, 5, 32),
+                (182, 0, 32),
+                (214, 0, 32),
+                (246, 0, 32),
+                (278, 0, 32),
+                (310, 0, 32),
+                (342, 0, 32),
+                (374, 0, 24),
+                (398, 0, 2),
+                (400, 5, 32),
+                (432, 0, 32),
+                (464, 0, 32),
+                (496, 0, 4)
+            ]
+        );
+        let cmds: Vec<&Label> = l.iter().filter(|l| l.action == 5).collect();
+        assert_eq!(cmds.iter().map(|l| l.frame).collect::<Vec<_>>(), raws.iter().map(|r| r.frame).collect::<Vec<_>>());
+        assert!(l.iter().all(|l| l.delay >= 1 && DELAY_BUCKETS.contains(&l.delay)));
+        for w in l.windows(2) {
+            if w[1].frame != w[0].frame {
+                assert_eq!(w[1].frame, w[0].frame + w[0].delay, "{w:?}");
+            }
+        }
+        let spread = with_delays(vec![raw(400)], 500, 0);
+        assert_eq!(spread.last().map(|l| l.delay), l.last().map(|l| l.delay));
+        assert_eq!(l.iter().find(|l| l.frame == 400).map(|l| l.delay), spread.iter().find(|l| l.frame == 400).map(|l| l.delay));
+        let start = with_same_frame_delays(vec![raw(0), raw(0), raw(1), raw(3)], 10, 0);
+        assert_eq!(start.iter().map(|l| (l.frame, l.action, l.delay)).collect::<Vec<_>>(), vec![(1, 5, 1), (1, 5, 1), (1, 5, 2), (3, 5, 7)]);
+        assert!(with_same_frame_delays(vec![], 100, 0).is_empty());
+    }
+
+    #[test]
+    fn same_frame_keeps_every_command_label_047_ac2_040_ac10() {
+        let lab = Labeler::new().unwrap();
+        let units: HashMap<u32, u16> = [(20, unit_id("Terran_Barracks")), (21, unit_id("Terran_Barracks")), (10, 0), (11, 0)].into_iter().collect();
+        let click = |x: u8, tag: u8| vec![x, 0, 64, 0, tag, 0, 0xe4, 0, 0];
+        let cmds = vec![
+            cmd(0, op::SELECT, sel(&[20])),
+            cmd(0, op::TRAIN, vec![0, 0]),
+            cmd(40, op::TRAIN, vec![0, 0]),
+            cmd(40, op::TRAIN, vec![0, 0]),
+            cmd(40, op::SELECT, sel(&[21])),
+            cmd(40, op::TRAIN, vec![0, 0]),
+            cmd(41, op::SELECT, sel(&[10, 11])),
+            cmd(41, op::RIGHT_CLICK, click(64, 0)),
+            cmd(41, op::RIGHT_CLICK, click(64, 0)),
+            cmd(41, op::RIGHT_CLICK, click(96, 11)),
+            cmd(41, op::RIGHT_CLICK, click(96, 11)),
+            cmd(41, op::TARGETED_ORDER, ATTACK.to_vec()),
+            cmd(41, 0x2d, vec![0]),
+            cmd(90, op::TARGETED_ORDER, ATTACK.to_vec()),
+        ];
+        let (spread, cov) = lab.label(&cmds, 200, |_| &units);
+        let (same, cov_same) = lab.label_with(&cmds, 200, |_| &units, Steps::SameFrame);
+        assert_eq!(cov, cov_same);
+        let command = |l: &&Label| l.action != 0;
+        let key = |l: &Label| (l.action, l.selected.clone(), l.target_unit, l.target_tile, l.queued);
+        let a: Vec<_> = spread.iter().filter(command).map(key).collect();
+        let b: Vec<_> = same.iter().filter(command).map(key).collect();
+        assert_eq!(a, b, "same labels, same order, same content");
+        assert_eq!(b.len() as u32, cov.commands, "one label per command, unknown included");
+        assert_eq!(same.iter().filter(command).map(|l| l.frame).collect::<Vec<_>>(), vec![1, 40, 40, 40, 41, 41, 41, 41, 41, 41, 90]);
+        assert_eq!(same[0].frame, GAME_START_FRAME);
+        let names: Vec<&str> = same.iter().filter(command).map(|l| name_of(&lab, l)).collect();
+        assert_eq!(names, vec!["Train_Marine", "Train_Marine", "Train_Marine", "Train_Marine", "Smart_Pos", "Smart_Pos", "Smart_Unit", "Smart_Unit", "Attack_Pos", "Unknown", "Attack_Pos"]);
     }
 
     #[test]

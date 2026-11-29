@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use anyhow::Result;
 
 pub const BRANCH_SRC: &str = "branch";
+pub const IRON_SRC: &str = "iron";
 pub use uranium_data::distill::{DISTILL_SRC, path_within};
 
 fn isolated(src: &str) -> bool {
@@ -29,8 +30,9 @@ pub fn check_build_args(src: &str, relabel: bool, memory_log: Option<&Path>, out
 
 pub fn check_games_arg(src: &str, relabel: Option<uranium_scripted::T0Build>, games: bool) -> Result<()> {
     let tp = relabel == Some(uranium_scripted::T0Build::TerranTp);
+    anyhow::ensure!(src != IRON_SRC || games, "--src {IRON_SRC} needs --games <the job's games.jsonl> (040-R26 9, 047-R1 3: only the players[0] Iron view)");
     anyhow::ensure!(!tp || games, "--relabel terran_tp needs --games <the job's games.jsonl> (022-R2 / 022-AC3: lobby races; only players[0], the model, is a view)");
-    anyhow::ensure!(!games || tp || (src == "botgen" && relabel.is_none()), "--games goes with --relabel terran_tp or --src botgen (the 022 teacher's botgen games, 022-R12) only");
+    anyhow::ensure!(!games || tp || ((src == "botgen" || src == IRON_SRC) && relabel.is_none()), "--games goes with --relabel terran_tp, --src botgen (the 022 teacher's botgen games, 022-R12) or --src iron (040-R26 9) only");
     Ok(())
 }
 
@@ -137,5 +139,14 @@ mod tests {
         for src in ["distill", "branch", "stardata"] {
             assert!(check_games_arg(src, None, true).is_err(), "{src}");
         }
+    }
+
+    #[test]
+    fn iron_build_needs_games_and_has_no_length_bar_040_r26_047_r1() {
+        assert!(check_games_arg(IRON_SRC, None, true).is_ok());
+        assert!(check_games_arg(IRON_SRC, None, false).unwrap_err().to_string().contains("040-R26"));
+        assert!(check_build_args(IRON_SRC, true, None, None, None).is_err(), "--relabel only with dagger");
+        assert!(check_build_args(IRON_SRC, false, None, None, None).is_ok());
+        assert_eq!(filter_rules(IRON_SRC, false), (true, true), "stage B, short games kept (047-R1 5 6)");
     }
 }

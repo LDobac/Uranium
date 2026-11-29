@@ -12,7 +12,7 @@ use super::{DUPLICATE_IN_SOURCE, View, Outcome, Record, hex};
 use super::excludes::{Duplicates, MapExcludes};
 use super::filter::{filter, filter_rules, invalid_label_filter};
 use super::view::{recorded_slot, ViewGame, ViewOptions, build_view, write_map_precompute};
-use super::args::DISTILL_SRC;
+use super::args::{DISTILL_SRC, IRON_SRC};
 
 pub struct BuildOptions {
     pub src: String,
@@ -154,6 +154,7 @@ fn process(index: usize, file: &Path, opt: &BuildOptions, cfg: &PlayConfig, fami
             until_frame: opt.until_frame,
             time_limit: opt.time_limit,
             relabel: opt.relabel.map(|b| b.name()),
+            same_frame_obs: (opt.src == IRON_SRC).then_some(true),
             outcome,
         };
         (r, None)
@@ -189,7 +190,7 @@ fn process(index: usize, file: &Path, opt: &BuildOptions, cfg: &PlayConfig, fami
         Err(reason) => return vec![rec(&sha, &rep.header.map_name, &family, None, Outcome::Filtered { reason })],
     };
     let views = match &opt.games {
-        Some(g) => match crate::lobby::players0_view(&rep, views, g.lobby(file), opt.relabel) {
+        Some(g) => match if opt.src == IRON_SRC { crate::lobby::iron_view(&rep, views, g.lobby(file)) } else { crate::lobby::players0_view(&rep, views, g.lobby(file), opt.relabel) } {
             Ok(v) => vec![v],
             Err((view, reason)) => return vec![rec(&sha, &rep.header.map_name, &family, view, Outcome::Filtered { reason })],
         },
@@ -221,7 +222,7 @@ fn process(index: usize, file: &Path, opt: &BuildOptions, cfg: &PlayConfig, fami
             out.push(rec(&sha, &rep.header.map_name, &family, Some(view), Outcome::Filtered { reason: "storage budget reached (040-R12)".into() }));
             continue;
         }
-        let vo = ViewOptions { until_frame: opt.until_frame, time_limit: opt.time_limit, relabel: opt.relabel, map_hash: &map_hash, memory: memory.as_deref(), distill: opt.src == DISTILL_SRC };
+        let vo = ViewOptions { until_frame: opt.until_frame, time_limit: opt.time_limit, relabel: opt.relabel, map_hash: &map_hash, memory: memory.as_deref(), distill: opt.src == DISTILL_SRC, same_frame: opt.src == IRON_SRC };
         let outcome = match build_view(&rep, &view, cfg, labeler, recorded_winner, vo) {
             Ok(Ok(ViewGame { steps, coverage, result, result_source, game_info, repeats_dropped, memory })) => {
                 let n = steps.len();
@@ -280,7 +281,7 @@ mod tests {
 
     fn written_record(n: u32) -> Record {
         let coverage = Coverage::default();
-        Record { index: n as usize, replay_sha256: format!("{n:064x}"), src: "t".into(), map_family: "other".into(), map_name: String::new(), map_hash: String::new(), recorded_winner: None, view: None, labeler_version: crate::label::LABELER_VERSION, until_frame: None, time_limit: None, relabel: None, outcome: Outcome::Written { steps: 3, coverage, result: 0, result_source: "none".into(), repeats_dropped: None, memory: None } }
+        Record { index: n as usize, replay_sha256: format!("{n:064x}"), src: "t".into(), map_family: "other".into(), map_name: String::new(), map_hash: String::new(), recorded_winner: None, view: None, labeler_version: crate::label::LABELER_VERSION, until_frame: None, time_limit: None, relabel: None, same_frame_obs: None, outcome: Outcome::Written { steps: 3, coverage, result: 0, result_source: "none".into(), repeats_dropped: None, memory: None } }
     }
 
     #[test]
@@ -420,6 +421,52 @@ mod tests {
         let path = dir.join(format!("g{id}.rep"));
         std::fs::write(&path, rep.to_legacy_file().unwrap()).unwrap();
         path
+    }
+
+    #[test]
+    fn iron_builds_keep_the_players0_iron_view_only_040_r26_047_ac4() {
+        use crate::header::{RACE_PROTOSS as P, RACE_TERRAN as T, RACE_ZERG as Z};
+        let dir = std::env::temp_dir().join(format!("uranium-iron-view-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let lines = [(1, "Terran", "Terran"), (2, "Terran", "Zerg"), (3, "Terran", "Protoss"), (4, "Terran", "Terran"), (5, "Terran", "Random")];
+        let text: String = lines.iter().map(|(id, a, b)| format!("{{\"game_id\":{id},\"matchup\":0,\"races\":[\"{a}\",\"{b}\"],\"outcome\":\"finished\"}}\n")).collect();
+        let games = crate::lobby::GamesLog::parse(&text).unwrap();
+        let families = MapFamilies::load().unwrap();
+        let excludes = MapExcludes::load(&families).unwrap();
+        let labeler = Labeler::new().unwrap();
+        let cfg = PlayConfig { launcher: dir.join("none"), bridge_lib: dir.join("none"), data_dir: dir.join("none"), work_dir: dir.join("w") };
+        let run = |path: &Path, src: &str, games: Option<crate::lobby::GamesLog>| {
+            let opt = BuildOptions { src: src.into(), shards_dir: dir.join("s"), staging_dir: dir.join("l"), recorded_winners: HashMap::new(), jobs: 1, shard_target_bytes: 1, budget_bytes: 1 << 30, first_shard_index: 0, skip_sha256: Default::default(), done: ResumeDone::default(), duplicates: Duplicates::find(&[path.to_path_buf()], &[0], 1), until_frame: None, time_limit: Some(86_400), relabel: None, memory_log: None, games };
+            process(0, path, &opt, &cfg, &families, &excludes, &labeler, &Mutex::new(0)).into_iter().map(|(r, g)| {
+                assert!(g.is_none());
+                let line: serde_json::Value = serde_json::to_value(&r).unwrap();
+                (r.view.map(|v| v.perspective), r.outcome, line)
+            }).collect::<Vec<_>>()
+        };
+        let filtered = |o: &Outcome| match o {
+            Outcome::Filtered { reason } => reason.clone(),
+            _ => String::new(),
+        };
+        let tvt = tp_replay(&dir, 1, [(0, T, "p1-steamhammer"), (1, T, "p0-iron")]);
+        let got = run(&tvt, "iron", Some(games.clone()));
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert_eq!(got[0].0, Some(1), "only players[0], Iron");
+        assert!(filtered(&got[0].1).is_empty(), "{:?}", got[0].1);
+        assert_eq!(got[0].2["same_frame_obs"], true);
+        assert_eq!(got[0].2["src"], "iron");
+        assert_eq!(got[0].2["time_limit"], 86_400);
+        for (id, enemy) in [(2, Z), (3, P), (5, Z)] {
+            let got = run(&tp_replay(&dir, id, [(0, enemy, "p1-zzzkbot"), (1, T, "p0-iron")]), "iron", Some(games.clone()));
+            assert!(got.len() == 1 && got[0].0 == Some(1) && filtered(&got[0].1).is_empty(), "{id}: {got:?}");
+        }
+        let got = run(&tp_replay(&dir, 4, [(0, T, "p0-steamhammer"), (1, T, "p1-iron")]), "iron", Some(games.clone()));
+        assert!(got.len() == 1 && got[0].0.is_none() && filtered(&got[0].1).contains("not Iron"), "{got:?}");
+        let got = run(&tp_replay(&dir, 9, [(0, T, "p1-steamhammer"), (1, T, "p0-iron")]), "iron", Some(games.clone()));
+        assert!(got.len() == 1 && filtered(&got[0].1).contains("no games.jsonl line"), "{got:?}");
+        let got = run(&tvt, "botgen", None);
+        assert_eq!(got.len(), 2, "botgen without --games keeps both Terran views");
+        assert!(got.iter().all(|g| g.2.get("same_frame_obs").is_none()), "no new record key outside iron");
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

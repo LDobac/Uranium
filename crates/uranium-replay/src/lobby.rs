@@ -9,6 +9,7 @@ use crate::header::{RACE_PROTOSS, RACE_RANDOM, RACE_TERRAN, RACE_ZERG};
 use crate::pipeline::View;
 
 pub const TP_TEACHER_NAME: &str = "T0-terran-terran_tp";
+pub const IRON_P0_NAME: &str = "p0-iron";
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct GamesLog {
@@ -98,23 +99,8 @@ pub fn unique_game_ids(files: &[std::path::PathBuf]) -> Result<()> {
 }
 
 pub fn players0_view(rep: &Replay, views: Vec<View>, lobby: Option<[u8; 2]>, relabel: Option<T0Build>) -> std::result::Result<View, (Option<View>, String)> {
-    let Some([own, enemy]) = lobby else {
-        return Err((None, "no games.jsonl line for this replay: lobby races unknown (022-R2, 022-R12)".into()));
-    };
-    let p0s: Vec<&crate::header::Player> = rep.header.players.iter().filter(|p| name_index(&p.name) == Some(0)).collect();
-    let [p0] = p0s.as_slice() else {
-        return Err((None, format!("{} players[0] player names, not one (hostd p0-<name> / uranium-p0, 020-R16)", p0s.len())));
-    };
-    if relabel.is_none() && p0.name != tp_teacher_p0().as_bytes() {
-        return Err((None, format!("players[0] is not the 022 teacher by its hostd name {} (022-R12: teacher view only; plan name overrides are not supported)", tp_teacher_p0())));
-    }
-    let Some(view) = views.into_iter().find(|v| v.perspective == p0.id) else {
-        return Err((None, "players[0] is not a Terran view".into()));
-    };
-    if own != RACE_TERRAN {
-        return Err((Some(view), format!("players[0] lobby race {} (games.jsonl), not Terran", race_name(own))));
-    }
-    let played = rep.active_players().into_iter().find(|(p, _)| p.id != p0.id).map(|(p, _)| p.race);
+    let (view, enemy) = players0(rep, views, lobby, relabel, false)?;
+    let played = rep.active_players().into_iter().find(|(p, _)| p.id != view.perspective).map(|(p, _)| p.race);
     let reason = match enemy {
         RACE_RANDOM => Some("lobby Random opponent: no 022 teacher data from Random games (022-R2)".to_string()),
         RACE_ZERG if relabel.is_some() => Some("lobby Zerg opponent: --relabel terran_tp relabels games against Terran / Protoss only (022-R2, 022-AC3, 022-R12 ②, 044-R8 ②, 041-R22)".to_string()),
@@ -126,6 +112,33 @@ pub fn players0_view(rep: &Replay, views: Vec<View>, lobby: Option<[u8; 2]>, rel
         Some(r) => Err((Some(view), r)),
         None => Ok(view),
     }
+}
+
+pub fn iron_view(rep: &Replay, views: Vec<View>, lobby: Option<[u8; 2]>) -> std::result::Result<View, (Option<View>, String)> {
+    players0(rep, views, lobby, None, true).map(|(v, _)| v)
+}
+
+fn players0(rep: &Replay, views: Vec<View>, lobby: Option<[u8; 2]>, relabel: Option<T0Build>, iron: bool) -> std::result::Result<(View, u8), (Option<View>, String)> {
+    let Some([own, enemy]) = lobby else {
+        return Err((None, "no games.jsonl line for this replay: lobby races unknown (022-R2, 022-R12)".into()));
+    };
+    let p0s: Vec<&crate::header::Player> = rep.header.players.iter().filter(|p| name_index(&p.name) == Some(0)).collect();
+    let [p0] = p0s.as_slice() else {
+        return Err((None, format!("{} players[0] player names, not one (hostd p0-<name> / uranium-p0, 020-R16)", p0s.len())));
+    };
+    if iron && p0.name != IRON_P0_NAME.as_bytes() {
+        return Err((None, format!("players[0] is not Iron by its hostd name {IRON_P0_NAME} (040-R26 9, 047-R1 3: Iron view only)")));
+    }
+    if !iron && relabel.is_none() && p0.name != tp_teacher_p0().as_bytes() {
+        return Err((None, format!("players[0] is not the 022 teacher by its hostd name {} (022-R12: teacher view only; plan name overrides are not supported)", tp_teacher_p0())));
+    }
+    let Some(view) = views.into_iter().find(|v| v.perspective == p0.id) else {
+        return Err((None, "players[0] is not a Terran view".into()));
+    };
+    if own != RACE_TERRAN {
+        return Err((Some(view), format!("players[0] lobby race {} (games.jsonl), not Terran", race_name(own))));
+    }
+    Ok((view, enemy))
 }
 
 #[cfg(test)]

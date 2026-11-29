@@ -13,7 +13,7 @@ pub use excludes::{Duplicates, MapExcludes};
 pub use filter::{filter, filter_rules, distill_filter_reason, DISTILL_FILTER_PREFIX, invalid_label_filter};
 pub(crate) use view::own_labels;
 pub use view::{judge, ViewGame, decision_steps, step_labels, distill_steps, attach_memory, memory_log_path, cut_after, write_map_precompute};
-pub use args::{BRANCH_SRC, DISTILL_SRC, check_build_args, check_games_arg, check_isolated_build, path_within, unique_stems};
+pub use args::{BRANCH_SRC, DISTILL_SRC, IRON_SRC, check_build_args, check_games_arg, check_isolated_build, path_within, unique_stems};
 pub use driver::{BuildOptions, ResumeDone, build};
 
 pub const MIN_GAME_MS: u64 = 5 * 60 * 1000;
@@ -81,6 +81,8 @@ pub struct Record {
     pub time_limit: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub relabel: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub same_frame_obs: Option<bool>,
     #[serde(flatten)]
     pub outcome: Outcome,
 }
