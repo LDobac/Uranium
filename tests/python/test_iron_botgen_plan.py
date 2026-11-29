@@ -146,7 +146,7 @@ def test_iron_topup_cap_reports_short_047_r6_ac6(tmp_path):
     s, x2 = ibp.write_topup(_plans(tmp_path), [run, run1], 2)
     assert x2 is None, "the cell and map used its 40 attempts"
     assert s.short == {(0, 0): 17} and s.need == {(0, 0): 17} and ibp.exit_code(s) == ibp.EXIT_SHORT
-    assert "SHORT: ualbertabot terran fighting_spirit: 17 valid games short, no attempt left of 40" in ibp.report(s)
+    assert "SHORT: ualbertabot terran fighting_spirit: 17 valid games short, no attempt left (40 attempts or 80 reserved seeds used" in ibp.report(s)
     assert (s.attempts, s.invalid, s.stop) == (460, 37, False)
     r = _cli("status", "--runs", run, run1)
     assert r.returncode == ibp.EXIT_SHORT and "SHORT" in r.stdout, r.stderr

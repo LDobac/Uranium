@@ -245,7 +245,7 @@ def report(s: Status) -> str:
     for (c, m), n in sorted(s.need.items()):
         lines.append(f"  {CELLS[c][0]} {CELLS[c][1]} {MAPS[m]}: {n} valid games missing")
     for (c, m), n in sorted(s.short.items()):
-        lines.append(f"SHORT: {CELLS[c][0]} {CELLS[c][1]} {MAPS[m]}: {n} valid games short, no attempt left of {MAX_ATTEMPTS} (047-R6 4)")
+        lines.append(f"SHORT: {CELLS[c][0]} {CELLS[c][1]} {MAPS[m]}: {n} valid games short, no attempt left ({MAX_ATTEMPTS} attempts or {SEEDS_PER_SLOT} reserved seeds used, 047-R6 4)")
     return "\n".join(lines)
 
 
