@@ -849,3 +849,6 @@
 - 08:36~11:22 — 문맥 길이(기억·묶음) 사전 조사: 덮는 시간, 이 PC 비용, Linux ROCm 호스트 예산 환산(어림) ([context_length](report/bench/2026_11_29_11_32_context_length.md))
 - 11:20 — 결정: 공개 봇 판 본보기는 주 목표, 80% 목표 유지, 기억 512·묶음 128·레인 16으로 t2 단계만 다시 학습 (사용자) ([direction_after_scaleup](report/investigation/2026_11_29_11_32_direction_after_scaleup.md) 6절)
 - 13:16 — 결정: 문맥 길이 줄기 spec 046 승인(대조 학습 포함, 학습률 그대로, ROCm 예산은 환산값으로 채택·직접 실측 뒤로) ([046](spec/2026_11_29_13_07_046-context-length-t2.md))
+- 13:08~13:28 — Iron 변환 사전 측정(22판): 무효 레이블 33%, 10/22시점이 20% 필터, 원인은 한 프레임 여러 명령의 레이블 밀림(53%가 1분 넘게) ([iron_conversion](report/investigation/2026_11_29_15_07_iron_conversion.md) 1절)
+- 13:38~14:53 — Iron 변환 설계 측정(98시점 시뮬 + 22판 앞 15분 실측): 중복 제거·묶기로는 16%, 같은 프레임 관측 공유면 밀림 0·무효 1.2% ([iron_conversion](report/investigation/2026_11_29_15_07_iron_conversion.md) 2~4절)
+- 시각 없음 — 결정: Iron 판을 교사 데이터에 더함, Iron만 같은 프레임 명령이 관측 하나를 같이 씀(모델·행동 공간 그대로), 명령 빼거나 묶지 않음 (사용자) ([iron_conversion](report/investigation/2026_11_29_15_07_iron_conversion.md) 6절)
