@@ -223,7 +223,9 @@ URANIUM_BC_FEED_THREADS=2                # 공급 스레드 (이 호스트는 3�
 - 절차: run마다 새 출력 폴더(`uranium-env run --plan <plan> --out <새 폴더>`) → 본 plan 끝 → `status` → 2면 멈춤, 아니면 `topup` → 보충 plan 실행 → `status`부터 반복.
 - 60분 상한([047-R6](../spec/2026_11_29_15_10_047-iron-teacher-data.md) ③): 패치 0017(BWAPI)이 든 런처가 필요. 런처는 `URANIUM_MAX_FRAMES` 프레임에서 AI의 그 프레임 `onFrame` 뒤 `leaveGame`(변수 없음·0·리플레이 재생·이미 끝난 판은 아무것도 안 함).
   - hostd는 플레이어가 모두 공개 봇인 판의 두 런처와 브리지 런처에만 `URANIUM_MAX_FRAMES`(plan `max_frames`)를 줌. 브리지 판의 공개 봇 런처에서는 지워 shim 판 동작이 그대로([047-AC8](../spec/2026_11_29_15_10_047-iron-teacher-data.md)).
-  - 측정용 빌드와 섞지 않기: `URANIUM_OPENBW_TREE=<repo>/local/work/<작업>/tp tools/openbw/build.sh`(Windows `$env:URANIUM_OPENBW_TREE=...; tools\openbw\build.ps1`) → Iron 판 전용 hostd를 다른 `URANIUM_HOSTD_LISTEN`·`URANIUM_HOSTD_PORT_BASE`·`URANIUM_HOSTD_WORK_DIR`과 `URANIUM_BWAPI_DIR=<그 폴더>/bwapi/build`로 띄움(`URANIUM_ENV_FILE`). run도 그 hostd만 적은 `URANIUM_HOSTS_FILE`과 다른 `URANIUM_AGENT_LISTEN`으로.
+  - 패치 0017이 든 BWAPI는 이 변경 이후의 hostd와 함께 쓴다. 옛 hostd는 브리지 판의 공개 봇 런처에도 변수를 줘서 두 런처가 같은 프레임에 나간다.
+  - 지금 쓰는 빌드를 건드리지 않으려면(운영상 선택): `URANIUM_OPENBW_TREE=<repo>/local/work/<작업>/tp tools/openbw/build.sh`(Windows `$env:URANIUM_OPENBW_TREE=...; tools\openbw\build.ps1`) → Iron 판 전용 hostd를 다른 `URANIUM_HOSTD_LISTEN`·`URANIUM_HOSTD_PORT_BASE`·`URANIUM_HOSTD_WORK_DIR`과 `URANIUM_BWAPI_DIR=<그 폴더>/bwapi/build`로 띄움(`URANIUM_ENV_FILE`). run도 그 hostd만 적은 `URANIUM_HOSTS_FILE`과 다른 `URANIUM_AGENT_LISTEN`으로.
+  - Linux에서 [047-AC8](../spec/2026_11_29_15_10_047-iron-teacher-data.md)을 확인하기 전에는 Linux 주 사본을 0017로 다시 빌드하지 않는다.
   - build는 `--time-limit 86400`(작은 값으로 확인할 때는 plan `max_frames`와 같은 값) → 상한에서 끝난 판 `result` 0·`result_source` `none`.
 
 ### DAgger ([041-R22](../spec/2026_10_15_22_24_041-imitation-learning.md), 출처 `dagger`)
