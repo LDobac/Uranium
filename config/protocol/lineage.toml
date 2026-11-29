@@ -10,9 +10,9 @@ description = "model 2 lineage (BC retrained with the fixes, the same points and
 run_prefix = "m2-"
 
 [lineage.m2b]
-description = "scale-up B lineage (045: candidate B sizes with the patch spatial path, the m2 lineage retrained); points s2e2b / t1b / t2b only, cue diagnostics without the sp_pool stage, no dead-channel statistics (045-R6 5)"
+description = "scale-up B lineage (045: candidate B sizes with the patch spatial path, the m2 lineage retrained); points s2e2b / t1b / t2b only, plus the 046 context-length points t2b-ctx / t2b-ctx64 (T1 300 only); cue diagnostics without the sp_pool stage, no dead-channel statistics (045-R6 5)"
 run_prefix = "m2b-"
-points = ["s2e2b", "t1b", "t2b"]
+points = ["s2e2b", "t1b", "t2b", "t2b-ctx", "t2b-ctx64"]
 cue_drop_stages = ["sp_pool"]
 
 [metric.val500]
@@ -651,3 +651,25 @@ compare = ["m2:t2", "ck1:r1"]
 t1_platforms = ["windows", "linux"]
 metrics = ["test", "val500", "val500_race", "val_loc", "t1", "t0_tp", "tvz", "rush", "macro", "teacher_mode", "cue_diag"]
 optional = ["per_action", "ops", "rush_combat"]
+
+[[point]]
+id = "t2b-ctx"
+family = "bc"
+lineages = ["m2b"]
+note = "context-length run (046-R5: the final checkpoint of m2b-ctx-t2, GTrXL memory 512, seq_len 128, lanes 16, from Checkpoint 4), T1 300 only with the plan, seeds and T1 platforms of t2b; compared with t2b (its T1 value reused); the 050-R10 gate is not applied, record only, no verdict threshold (user decision 2026-11-29)"
+run_pattern = "ctx-t2"
+compare = ["m2b:t2b"]
+t1_platforms = ["windows", "linux"]
+metrics = ["t1"]
+optional = ["ops", "rush_combat"]
+
+[[point]]
+id = "t2b-ctx64"
+family = "bc"
+lineages = ["m2b"]
+note = "context-length control run (046-R5: the final checkpoint of m2b-ctx64-t2, memory 64, seq_len 64, lanes 32 as Checkpoint 4, the same t2 stage once more from Checkpoint 4), T1 300 only with the plan, seeds and T1 platforms of t2b; compared with t2b; the 050-R10 gate is not applied, record only, no verdict threshold (user decision 2026-11-29)"
+run_pattern = "ctx64-t2"
+compare = ["m2b:t2b"]
+t1_platforms = ["windows", "linux"]
+metrics = ["t1"]
+optional = ["ops", "rush_combat"]

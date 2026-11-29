@@ -1,4 +1,5 @@
 import json
+import tomllib
 from pathlib import Path
 
 import pytest
@@ -8,6 +9,7 @@ from eval_helpers import CLEAN_GIT, CUE, HUMAN_DS, LIN, SHA, fake_game_order, re
 from uranium.measure import diag_table, protocol, spatial_logs
 
 M2B = ("s2e2b", "t1b", "t2b")
+CTX = {"t2b-ctx": "m2b-ctx-t2", "t2b-ctx64": "m2b-ctx64-t2"}
 
 
 def patch_outputs(out: Path) -> Path:
@@ -59,9 +61,9 @@ def fake_set_data(lin, name, shared=None, work=None, create=True):
 
 
 def test_m2b_lineage_points_045_r6():
-    assert LIN["lineage"]["m2b"]["run_prefix"] == "m2b-" and LIN["lineage"]["m2b"]["points"] == list(M2B)
+    assert LIN["lineage"]["m2b"]["run_prefix"] == "m2b-" and LIN["lineage"]["m2b"]["points"] == [*M2B, *CTX]
     s2e2b, t1b, t2b, t2 = (protocol.point(LIN, p) for p in (*M2B, "t2"))
-    assert [p["id"] for p in LIN["point"] if p.get("lineages")] == list(M2B)
+    assert [p["id"] for p in LIN["point"] if p.get("lineages")] == [*M2B, *CTX]
     assert set(s2e2b["metrics"]) == {"test", "val500", "val500_race", "val_loc"} and "cue_diag" in s2e2b["optional"]
     for pt in (t1b, t2b):
         assert set(pt["metrics"]) == set(t2["metrics"]) - {"dead_channels"} | {"val_loc"} and pt["t1_platforms"] == t2["t1_platforms"]
@@ -85,7 +87,7 @@ def test_m2b_lineage_points_045_r6():
             assert not ref_pt.get("lineages")
     assert s2e2b["compare"] == ["m2:s2e2", "ck1:r1"] and t1b["compare"] == ["m2:t1", "m2:D", "ck1:r1"] and t2b["compare"] == ["m2:t2", "ck1:r1"]
     for pid in ("s2e2", "t2", "r1"):
-        with pytest.raises(protocol.Refused, match="lineage m2b has the points s2e2b, t1b, t2b only"):
+        with pytest.raises(protocol.Refused, match="lineage m2b has the points s2e2b, t1b, t2b, t2b-ctx, t2b-ctx64 only"):
             protocol.check_new_measurement(LIN, "m2b", "val500", protocol.point(LIN, pid))
 
 
@@ -152,3 +154,67 @@ def test_val_loc_metric_045_r7(tmp_path, capsys, monkeypatch):
         f.write_text(json.dumps({**good, **edit}), encoding="utf-8")
         with pytest.raises(SystemExit, match=want):
             protocol.main(["check-bc-eval", str(f), "--metric", "val_loc"])
+
+
+def test_ctx_points_t1_only_046_r5_ac6():
+    t2b = protocol.point(LIN, "t2b")
+    for pid in CTX:
+        pt = protocol.point(LIN, pid)
+        assert (pt["family"], pt["lineages"], pt["metrics"], pt["compare"]) == ("bc", ["m2b"], ["t1"], ["m2b:t2b"])
+        assert pt["optional"] == ["ops", "rush_combat"] and not pt.get("ck1_checkpoint")
+        assert pt["t1_platforms"] == t2b["t1_platforms"]
+        assert protocol.metric_plans(LIN, pt, "t1") == protocol.metric_plans(LIN, t2b, "t1") == ["t1_bc"]
+        assert protocol.check_metric(LIN, pt, "t1") == LIN["metric"]["t1"]
+        protocol.check_new_measurement(LIN, "m2b", "t1", pt)
+        for m in ("test", "val500", "val_loc", "t0_tp", "cue_diag", "dead_channels"):
+            with pytest.raises(protocol.Refused, match=f"metric {m} is not in the menu of point {pid}"):
+                protocol.check_metric(LIN, pt, m)
+        for lineage in ("m2", "ck1"):
+            with pytest.raises(protocol.Refused, match=f"point {pid} is a point of lineage m2b only"):
+                protocol.check_new_measurement(LIN, lineage, "t1", pt)
+        hosts = [{"addr": "a", "platform": "windows"}, {"addr": "b", "platform": "linux"}]
+        assert protocol.check_t1_platform(pt, hosts) == protocol.check_t1_platform(t2b, hosts)
+        lineage, ref = pt["compare"][0].split(":")
+        protocol.check_new_measurement(LIN, lineage, "t1", protocol.point(LIN, ref))
+
+
+def test_ctx_run_names_046_r5_ac6():
+    runs = {**CTX, "t2b": "m2b-teacher-t2"}
+    for pid, run in runs.items():
+        pt = protocol.point(LIN, pid)
+        protocol.check_checkpoint(LIN, "m2b", pt, f"checkpoints/{run}/ckpt-3376")
+        for other in sorted({*runs.values(), "m2b-ctx-t2e2", "m2b-ctx128-t2", "m2b-xctx-t2", "m2b-teacher-ctx-t2"} - {run}):
+            with pytest.raises(protocol.Refused, match=rf"point {pid} takes runs m2b-<"):
+                protocol.check_checkpoint(LIN, "m2b", pt, f"checkpoints/{other}/ckpt-3376")
+        with pytest.raises(protocol.Refused, match="a point of lineage m2b only"):
+            protocol.check_checkpoint(LIN, "m2", pt, f"checkpoints/{run}/ckpt-3376")
+    for pid in ("s2e2b", "t1b"):
+        for run in CTX.values():
+            with pytest.raises(protocol.Refused, match=rf"point {pid} takes runs m2b-<"):
+                protocol.check_checkpoint(LIN, "m2b", protocol.point(LIN, pid), f"checkpoints/{run}/ckpt-3376")
+
+
+def test_ctx_t1_job_is_t2b_plan_046_r5_ac6(tmp_path, monkeypatch):
+    monkeypatch.setattr(protocol, "git_state", lambda: dict(CLEAN_GIT))
+    bots = tomllib.loads(protocol.BOTS.read_text(encoding="utf-8"))["bot"]
+    lines = tmp_path / "bots.txt"
+    lines.write_text("".join(f"h:7700 {b} {bots[b]['sha256'][0]}\n" for b in sorted(bots)), encoding="utf-8")
+    hosts = tmp_path / "hosts.toml"
+    hosts.write_text('[[host]]\naddr = "h:7700"\nplatform = "linux"\n', encoding="utf-8")
+    recs = {}
+    for pid, run in {**CTX, "t2b": "m2b-teacher-t2"}.items():
+        protocol.checkpoint_sha256.cache_clear()
+        ck = tmp_path / "checkpoints" / run / "ckpt-1"
+        ck.mkdir(parents=True)
+        (ck / "model.safetensors").write_bytes(run.encode())
+        out = tmp_path / "eval" / pid
+        protocol.main(["job", "--lineage", "m2b", "--point", pid, "--checkpoint", str(ck), "--metrics", "t1", "--job", "j",
+                       "--hosts", str(hosts), "--bot-hashes", str(lines), "--out-root", str(out)])
+        rec = json.loads((out / "j" / "protocol.json").read_text(encoding="utf-8"))
+        assert (rec["lineage"], rec["point"], rec["family"], rec["t1_platforms"]) == ("m2b", pid, "bc", ["linux"])
+        recs[pid] = [(p["plan"], p["conditions_sha256"]) for p in rec["plans"]]
+        if pid in CTX:
+            with pytest.raises(SystemExit, match=f"REFUSED: metric t0_tp is not in the menu of point {pid}"):
+                protocol.main(["job", "--lineage", "m2b", "--point", pid, "--checkpoint", str(ck), "--metrics", "t0_tp", "--job", "k",
+                               "--hosts", str(hosts), "--out-root", str(out)])
+    assert recs["t2b-ctx"] == recs["t2b-ctx64"] == recs["t2b"] and [x[0] for x in recs["t2b"]] == ["t1_bc"]

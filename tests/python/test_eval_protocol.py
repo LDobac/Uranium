@@ -598,7 +598,8 @@ def test_diag_settings_are_the_tools_050_r9():
     assert [p["id"] for p in LIN["point"] if p.get("diag_final_only")] == ["s1e2", "rl-fix"]
     for pt in LIN["point"]:
         if pt.get("lineages") == ["m2b"]:
-            assert "cue_diag" in set(pt["metrics"]) | set(pt["optional"]) and "dead_channels" not in set(pt["metrics"]) | set(pt["optional"]), pt["id"]
+            menu = set(pt["metrics"]) | set(pt["optional"])
+            assert ("cue_diag" in menu) == (pt["id"] not in ("t2b-ctx", "t2b-ctx64")) and "dead_channels" not in menu, pt["id"]
         else:
             assert {"cue_diag", "dead_channels"} <= set(pt["metrics"]), pt["id"]
         for s in CUE["sets"]:
