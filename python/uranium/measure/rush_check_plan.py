@@ -395,7 +395,7 @@ def branch_b2_block() -> set[int]:
 
 
 IRON_SEED_KEY = 12_000_000
-IRON_BLOCK = range(1, 881)
+IRON_BLOCK = range(1, 1761)
 T1_CEILING_SEED_KEY = 11_000_000
 T1_CEILING_BLOCK = range(1, 2221)
 

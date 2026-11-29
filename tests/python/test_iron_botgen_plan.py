@@ -1,4 +1,5 @@
 import json
+import os
 import subprocess
 import sys
 import tomllib
@@ -19,6 +20,7 @@ IRON = {"kind": "oss", "name": "iron", "race": "terran"}
 CELLS = {("ualbertabot", "terran"), ("ualbertabot", "protoss"), ("ualbertabot", "zerg"), ("steamhammer", "terran"), ("steamhammer", "protoss"),
          ("steamhammer", "zerg"), ("mcrave", "terran"), ("mcrave", "protoss"), ("mcrave", "zerg"), ("stardust", "protoss"), ("zzzkbot", "zerg")}
 MAPS = {"fighting_spirit", "circuit_breaker"}
+LOST = ("Aborted", False, "hostd connection lost: reset")
 
 
 def _load(p: Path) -> dict:
@@ -31,7 +33,7 @@ def _plans(root: Path) -> Path:
     return d
 
 
-def _run(root: Path, name: str, plan_text: str, outcome) -> Path:
+def _run(root: Path, name: str, plan_text: str, outcome, done: bool = True) -> Path:
     run = root / "runs" / name
     (run / "replays").mkdir(parents=True)
     (run / "plan.toml").write_text(plan_text, encoding="utf-8")
@@ -42,16 +44,22 @@ def _run(root: Path, name: str, plan_text: str, outcome) -> Path:
         o = outcome(n, m)
         if o is None:
             continue
-        kind, replay = o
-        rows.append(json.dumps({"game_id": n, "matchup": 0, "map": m["map"], "outcome": kind, "detail": None, "wall_s": 1}))
+        kind, replay, *detail = o
+        rows.append(json.dumps({"game_id": n, "matchup": 0, "map": m["map"], "outcome": kind, "detail": detail[0] if detail else None, "wall_s": 1}))
         if replay:
             (run / "replays" / f"g{n}.rep").write_bytes(b"rep")
     (run / "games.jsonl").write_text("\n".join(rows) + ("\n" if rows else ""), encoding="utf-8")
+    if done:
+        (run / "summary.md").write_text("done\n", encoding="utf-8")
     return run
 
 
 def _ok(n, m):
     return ("Finished", True)
+
+
+def _cli(*a):
+    return subprocess.run([sys.executable, str(SCRIPT), *map(str, a)], capture_output=True, text=True)
 
 
 def _slot_counter(plan: dict) -> Counter:
@@ -77,8 +85,9 @@ def test_iron_plan_composition_047_r6_ac6_020_r3():
 def test_iron_seeds_disjoint_047_r6_ac6_020_r20():
     plan = _load(TRACKED)
     block = rcp.iron_block()
-    assert len(block) == 880 and len(ibp.seed_table()) == 880
+    assert len(block) == 1760 and len(ibp.seed_table()) == 1760, "80 seeds per cell and map"
     assert plan["seeds"] == [rcp.splitmix64(12_000_000 + (c * 2 + m) * 40 + k) >> 32 for c in range(11) for m in range(2) for k in range(1, 21)]
+    assert ibp.seed(0, 0, 41) == rcp.splitmix64(12_000_000 + 881) >> 32 and ibp.seed(10, 1, 80) == rcp.splitmix64(12_000_000 + 1760) >> 32
     assert len(set(plan["seeds"])) == 440 and set(plan["seeds"]) <= block
     tracked = set()
     for p in PLANS.rglob("*.toml"):
@@ -95,6 +104,7 @@ def test_iron_generated_plans_have_no_comments_047_ac6(tmp_path):
     out = ibp.write_main(_plans(tmp_path))
     run = _run(tmp_path, "main", out.read_text(encoding="utf-8"), lambda n, m: ("Aborted", False) if n % 10 == 0 else _ok(n, m))
     _, top = ibp.write_topup(_plans(tmp_path), [run], 1)
+    assert top.name == "iron_botgen_extra1.toml" and _load(top)["name"] == "iron-botgen-extra1"
     for p in (TRACKED, out, top):
         assert "#" not in p.read_text(encoding="utf-8"), p
 
@@ -105,11 +115,11 @@ def test_iron_topup_replaces_invalid_games_047_r6_ac6(tmp_path):
     run = _run(tmp_path, "main", text, lambda n, m: bad.get(n, ("Finished", True)))
     (run / "replays" / "g7.rep").write_bytes(b"")
     s = ibp.status(ibp.collect([run]))
-    assert (s.attempts, s.valid, s.invalid, s.pending, s.stop) == (440, 434, 6, 0, False)
+    assert (s.attempts, s.valid, s.invalid, s.unplayed, s.pending, s.stop) == (439, 434, 5, 1, 0, False)
     _, out = ibp.write_topup(_plans(tmp_path), [run], 1)
-    assert out == tmp_path / "plans" / "iron_botgen_x1.toml"
+    assert out == tmp_path / "plans" / "iron_botgen_extra1.toml"
     plan = _load(out)
-    assert plan["name"] == "iron-botgen-x1" and plan["max_frames"] == 86400 and plan["wall_timeout_s"] == 7200 and plan["save_replay"] is True
+    assert plan["name"] == "iron-botgen-extra1" and plan["max_frames"] == 86400 and plan["wall_timeout_s"] == 7200 and plan["save_replay"] is True
     want = Counter({("ualbertabot", "terran", "fighting_spirit"): 4, ("ualbertabot", "terran", "circuit_breaker"): 1,
                     ("zzzkbot", "zerg", "circuit_breaker"): 1})
     assert _slot_counter(plan) == want and all(m["p0"] == IRON for m in plan["matchup"])
@@ -118,34 +128,43 @@ def test_iron_topup_replaces_invalid_games_047_r6_ac6(tmp_path):
     assert not set(seeds) & set(main_seeds) and len(set(seeds)) == 6
     run2 = _run(tmp_path, "x1", out.read_text(encoding="utf-8"), lambda n, m: ("Aborted", False) if n == 1 else _ok(n, m))
     s2, out2 = ibp.write_topup(_plans(tmp_path), [run, run2], 2)
-    assert (s2.attempts, s2.valid, s2.invalid) == (446, 439, 7)
+    assert (s2.attempts, s2.valid, s2.invalid) == (445, 439, 6)
     assert _load(out2)["seeds"] == [ibp.seed(0, 0, 25)]
     run3 = _run(tmp_path, "x2", out2.read_text(encoding="utf-8"), _ok)
     s3, out3 = ibp.write_topup(_plans(tmp_path), [run, run2, run3], 3)
-    assert out3 is None and not s3.need and not s3.short and s3.valid == 440
-    assert not (tmp_path / "plans" / "iron_botgen_x3.toml").exists()
+    assert out3 is None and not s3.need and not s3.short and s3.valid == 440 and ibp.exit_code(s3) == 0
+    assert not (tmp_path / "plans" / "iron_botgen_extra3.toml").exists()
 
 
 def test_iron_topup_cap_reports_short_047_r6_ac6(tmp_path):
     text, _ = ibp.render_main()
     run = _run(tmp_path, "main", text, lambda n, m: ("Aborted", False) if n <= 20 else _ok(n, m))
-    _, x1 = ibp.write_topup(_plans(tmp_path), [run], 1)
+    s0, x1 = ibp.write_topup(_plans(tmp_path), [run], 1)
+    assert not s0.short and "SHORT" not in ibp.report(s0), "attempts are left: not short yet"
     assert _load(x1)["seeds"] == [ibp.seed(0, 0, k) for k in range(21, 41)]
     run1 = _run(tmp_path, "x1", x1.read_text(encoding="utf-8"), lambda n, m: _ok(n, m) if n <= 3 else ("Aborted", False))
     s, x2 = ibp.write_topup(_plans(tmp_path), [run, run1], 2)
     assert x2 is None, "the cell and map used its 40 attempts"
-    assert s.short == {(0, 0): 17} and s.need == {(0, 0): 17}
-    assert "SHORT: ualbertabot terran fighting_spirit: 17 games short after 40 attempts" in ibp.report(s)
+    assert s.short == {(0, 0): 17} and s.need == {(0, 0): 17} and ibp.exit_code(s) == ibp.EXIT_SHORT
+    assert "SHORT: ualbertabot terran fighting_spirit: 17 valid games short, no attempt left of 40" in ibp.report(s)
     assert (s.attempts, s.invalid, s.stop) == (460, 37, False)
+    r = _cli("status", "--runs", run, run1)
+    assert r.returncode == ibp.EXIT_SHORT and "SHORT" in r.stdout, r.stderr
 
 
-def test_iron_topup_partial_cap_047_r6_ac6(tmp_path):
+def test_iron_not_played_games_are_not_attempts_047_r6(tmp_path):
     text, _ = ibp.render_main()
-    run = _run(tmp_path, "main", text, lambda n, m: ("Aborted", False) if n <= 20 else _ok(n, m))
-    _, x1 = ibp.write_topup(_plans(tmp_path), [run], 1)
-    run1 = _run(tmp_path, "x1", x1.read_text(encoding="utf-8"), lambda n, m: ("Aborted", False) if n <= 15 else _ok(n, m))
-    s, x2 = ibp.write_topup(_plans(tmp_path), [run, run1], 2)
-    assert s.short == {(0, 0): 15} and s.need == {(0, 0): 15} and x2 is None
+    run = _run(tmp_path, "main", text, lambda n, m: LOST if n <= 20 else ("Stopped", False) if n == 21 else None if n == 22 else _ok(n, m))
+    s, x1 = ibp.write_topup(_plans(tmp_path), [run], 1)
+    assert (s.attempts, s.invalid, s.unplayed, s.stop) == (418, 0, 22, False)
+    assert _load(x1)["seeds"] == [ibp.seed(0, 0, k) for k in range(21, 41)] + [ibp.seed(0, 1, 21), ibp.seed(0, 1, 22)]
+    run1 = _run(tmp_path, "x1", x1.read_text(encoding="utf-8"), lambda n, m: ("Aborted", False))
+    s1, x2 = ibp.write_topup(_plans(tmp_path), [run, run1], 2)
+    assert (s1.attempts, s1.invalid, s1.unplayed) == (440, 22, 22) and not s1.short
+    assert _load(x2)["seeds"][:20] == [ibp.seed(0, 0, k) for k in range(41, 61)], "the second seed half: 40 real attempts after 20 not played"
+    run2 = _run(tmp_path, "x2", x2.read_text(encoding="utf-8"), lambda n, m: ("Aborted", False) if n <= 20 else _ok(n, m))
+    s2, x3 = ibp.write_topup(_plans(tmp_path), [run, run1, run2], 3)
+    assert s2.short == {(0, 0): 20} and x3 is None, "40 real attempts of the cell and map"
 
 
 @pytest.mark.parametrize("invalid,stop", [(110, False), (111, True)])
@@ -155,18 +174,54 @@ def test_iron_stop_over_quarter_invalid_047_r12_ac6(tmp_path, invalid, stop):
     s, out = ibp.write_topup(_plans(tmp_path), [run], 1)
     assert s.stop is stop and (s.attempts, s.invalid) == (440, invalid)
     assert (out is None) is stop
-    r = subprocess.run([sys.executable, str(SCRIPT), "status", "--runs", str(run)], capture_output=True, text=True)
-    assert r.returncode == (2 if stop else 0), r.stderr
+    r = _cli("status", "--runs", run)
+    assert r.returncode == (ibp.EXIT_STOP if stop else 0), r.stderr
     assert ("STOP" in r.stdout) is stop
 
 
-def test_iron_stop_counts_partial_run_047_r12(tmp_path):
+def test_iron_running_run_is_progress_only_047_r12(tmp_path):
     text, _ = ibp.render_main()
-    run = _run(tmp_path, "main", text, lambda n, m: None if n > 40 else ("Aborted", False) if n <= 11 else _ok(n, m))
+    run = _run(tmp_path, "main", text, lambda n, m: None if n > 40 else ("Aborted", False) if n <= 11 else ("Finished", False) if n == 40 else _ok(n, m),
+               done=False)
+    with (run / "games.jsonl").open("a", encoding="utf-8") as f:
+        f.write('{"game_id": 41, "outc')
     s = ibp.status(ibp.collect([run]))
-    assert (s.attempts, s.invalid, s.pending, s.stop) == (40, 11, 400, True)
-    with pytest.raises(AssertionError, match="not played yet"):
+    assert (s.attempts, s.invalid, s.pending, s.running, s.stop, s.short) == (39, 11, 401, 1, False, {})
+    assert "progress only" in ibp.report(s) and ibp.exit_code(s) == 0
+    r = _cli("status", "--runs", run)
+    assert r.returncode == 0 and "STOP" not in r.stdout, r.stderr
+    with pytest.raises(AssertionError, match="not ended"):
         ibp.write_topup(_plans(tmp_path), [run], 1)
+    s_cut = ibp.status(ibp.collect([run], cut=[run]))
+    assert (s_cut.attempts, s_cut.invalid, s_cut.unplayed, s_cut.stop) == (40, 12, 400, True), "cut for good: no record = not played"
+    assert _cli("status", "--runs", run, "--cut", run).returncode == ibp.EXIT_STOP
+    with pytest.raises(AssertionError, match="not in --runs"):
+        ibp.collect([run], cut=[tmp_path])
+
+
+def test_iron_cut_run_does_not_block_topup_047_r6(tmp_path):
+    text, _ = ibp.render_main()
+    run = _run(tmp_path, "main", text, lambda n, m: None if n > 400 else _ok(n, m), done=False)
+    s, x1 = ibp.write_topup(_plans(tmp_path), [run], 1, cut=[run])
+    assert (s.attempts, s.unplayed, s.stop) == (400, 40, False)
+    assert _load(x1)["seeds"] == [ibp.seed(c, m, k) for c, m in ((10, 0), (10, 1)) for k in range(21, 41)]
+    r = _cli("topup", "--runs", run, "--cut", run, "--part", "1", "--out-dir", _plans(tmp_path))
+    assert r.returncode == 0, r.stderr
+
+
+def test_iron_broken_middle_line_and_stale_replay_047_r6(tmp_path):
+    text, _ = ibp.render_main()
+    run = _run(tmp_path, "a", text, _ok)
+    lines = (run / "games.jsonl").read_text(encoding="utf-8").splitlines()
+    lines[3] = lines[3][:10]
+    (run / "games.jsonl").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    with pytest.raises(AssertionError, match="line 4 is broken"):
+        ibp.collect([run])
+    run2 = _run(tmp_path, "b", text, _ok)
+    t = (run2 / "plan.toml").stat().st_mtime
+    os.utime(run2 / "replays" / "g5.rep", (t - 3600, t - 3600))
+    with pytest.raises(AssertionError, match="new folder per run"):
+        ibp.collect([run2])
 
 
 def test_iron_runs_checked_047_r6(tmp_path):
@@ -180,14 +235,14 @@ def test_iron_runs_checked_047_r6(tmp_path):
         ibp.collect([_run(tmp_path, "d", text.replace('name = "zzzkbot"', 'name = "ualbertabot"'), _ok)])
     with pytest.raises(AssertionError, match="not an Iron seed"):
         ibp.collect([_run(tmp_path, "e", text.replace(f" {ibp.seed(3, 1, 4)},", " 7,"), _ok)])
-    for bad in (0, -1, 21, 41):
+    for bad in (0, -1, 61, 81):
         with pytest.raises(AssertionError):
             ibp.write_topup(_plans(tmp_path), [run], bad)
 
 
 def test_iron_writer_rejects_taken_seed_and_overwrite_047_r6_ac6(tmp_path):
     (_plans(tmp_path) / "clash.toml").write_text(
-        f'name = "c"\nseeds = [{ibp.seed(5, 0, 33)}]\n[[matchup]]\nmap = "fighting_spirit"\ngames = 1\n'
+        f'name = "c"\nseeds = [{ibp.seed(5, 0, 63)}]\n[[matchup]]\nmap = "fighting_spirit"\ngames = 1\n'
         'p0 = { kind = "t0", race = "terran" }\np1 = { kind = "t0", race = "protoss" }\n', encoding="utf-8")
     with pytest.raises(AssertionError, match="another plan's"):
         ibp.write_main(_plans(tmp_path))
@@ -206,14 +261,13 @@ def test_iron_writer_rejects_taken_seed_and_overwrite_047_r6_ac6(tmp_path):
 
 
 def test_iron_cli_047_r6(tmp_path):
-    ok = subprocess.run([sys.executable, str(SCRIPT), "plan", "--out-dir", str(_plans(tmp_path))], capture_output=True, text=True)
+    ok = _cli("plan", "--out-dir", _plans(tmp_path))
     assert ok.returncode == 0, ok.stderr
     assert (tmp_path / "plans" / "iron_botgen.toml").read_text(encoding="utf-8") == TRACKED.read_text(encoding="utf-8")
     text, _ = ibp.render_main()
     run = _run(tmp_path, "main", text, lambda n, m: ("Aborted", False) if n == 21 else _ok(n, m))
-    r = subprocess.run([sys.executable, str(SCRIPT), "topup", "--runs", str(run), "--part", "1", "--out-dir", str(_plans(tmp_path))],
-                       capture_output=True, text=True)
+    r = _cli("topup", "--runs", run, "--part", "1", "--out-dir", _plans(tmp_path))
     assert r.returncode == 0, r.stderr
-    assert _load(tmp_path / "plans" / "iron_botgen_x1.toml")["seeds"] == [ibp.seed(0, 1, 21)]
-    for bad in (["topup", "--runs", str(run)], ["status"], ["plan", "--runs", str(run)]):
-        assert subprocess.run([sys.executable, str(SCRIPT), *bad], capture_output=True, text=True).returncode != 0, bad
+    assert _load(tmp_path / "plans" / "iron_botgen_extra1.toml")["seeds"] == [ibp.seed(0, 1, 21)]
+    for bad in (["topup", "--runs", run], ["status"], ["plan", "--runs", run]):
+        assert _cli(*bad).returncode != 0, bad

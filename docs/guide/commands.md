@@ -214,6 +214,14 @@ URANIUM_BC_FEED_THREADS=2                # 공급 스레드 (이 호스트는 3�
   - seed: 같은 키의 판 번호 10,000 + (K − 1) × 1,000 + i(K = 1..10, 보충마다 새 K), 같은 겹침 검사, 이미 있는 보충 plan은 다른 seed로 덮어쓰지 않음.
   - build는 botgen plan과 같이(`--src botgen --games … --until-frame 14400 --time-limit 14400`) 같은 `botgen/teacher-tp-<날짜>` 출처로. `filtered` 비율만큼 더 둠.
 
+### Iron 판 생성 ([spec 047](../spec/2026_11_29_15_10_047-iron-teacher-data.md) R6·R12)
+- plan: `python tools/eval/iron_botgen_plan.py plan` → `config/plans/iron_botgen.toml`(Iron 대 공개 봇 11칸 × 2맵 × 20 = 440판, `max_frames` 86,400, `wall_timeout_s` 7,200).
+- 상태: `python tools/eval/iron_botgen_plan.py status --runs <지금까지 모든 run 폴더> [--cut <끊고 안 이을 run>]`. 종료 코드 2 = 무효 > 25%(멈추고 보고), 3 = 시도 40번에 닿아 모자란 칸(보고). `summary.md`가 없는 run은 진행 상황만.
+- 보충: `python tools/eval/iron_botgen_plan.py topup --runs … --part K` → `config/plans/iron_botgen_extra<K>.toml`(plan 이름 `iron-botgen-extra<K>`, 무효 판 수만큼 같은 칸·맵 새 seed). 종료 코드는 `status`와 같음.
+- 유효 = `Finished` + 리플레이. `Stopped`·hostd 끊김·끝난 run의 기록 없는 판은 시도가 아니고 다시 둠.
+- seed: `splitmix64(12,000,000 + n) >> 32`, 칸·맵마다 80개(n 1..1,760), 다른 plan·예약 블록과 겹치면 생성기 멈춤.
+- 절차: run마다 새 출력 폴더(`uranium-env run --plan <plan> --out <새 폴더>`) → 본 plan 끝 → `status` → 2면 멈춤, 아니면 `topup` → 보충 plan 실행 → `status`부터 반복.
+
 ### DAgger ([041-R22](../spec/2026_10_15_22_24_041-imitation-learning.md), 출처 `dagger`)
 - 판 생성 plan: `python tools/eval/rush_check_plan.py --dagger --round R [--half] [--checkpoint <ckpt>]` → `config/plans/dagger_r<R>.toml`(기본 모델 `checkpoints/bc-mix-e10/ckpt-1053` stochastic, 10분 상한, 리플레이 저장).
   - 기본 러시 4상대 × 2맵 × 40 + 운영형 5상대 × 2맵 × 28 = 600판, `--half` × 20·× 14 = 300판.
