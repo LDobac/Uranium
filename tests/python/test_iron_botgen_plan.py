@@ -22,6 +22,7 @@ CELLS = {("ualbertabot", "terran"), ("ualbertabot", "protoss"), ("ualbertabot", 
 MAPS = {"fighting_spirit", "circuit_breaker"}
 LOST = ("Aborted", False, "hostd connection lost: reset")
 IN_LIMIT = 3000
+READ_FRAMES = ibp.replay_frames
 
 
 @pytest.fixture(autouse=True)
@@ -65,13 +66,15 @@ def _ok(n, m):
     return ("Finished", True)
 
 
-def _fake_replay_bin(root: Path, frames: int) -> Path:
+def _fake_replay_bin(root: Path, frames: int | None, out: str | None = None) -> Path:
+    line = out if out is not None else f'{{"frames": {frames}}}'
+    code = 1 if frames is None and out is None else 0
     if os.name == "nt":
         b = root / "fake_replay.cmd"
-        b.write_text(f'@echo {{"frames": {frames}}}\r\n', encoding="utf-8")
+        b.write_text(f"@echo {line}\r\n@exit /b {code}\r\n", encoding="utf-8")
     else:
         b = root / "fake_replay"
-        b.write_text(f"#!/bin/sh\necho '{{\"frames\": {frames}}}'\n", encoding="utf-8")
+        b.write_text(f"#!/bin/sh\necho '{line}'\nexit {code}\n", encoding="utf-8")
         b.chmod(0o755)
     return b
 
@@ -284,10 +287,11 @@ def test_iron_cli_047_r6(tmp_path):
     assert ok.returncode == 0, ok.stderr
     assert (tmp_path / "plans" / "iron_botgen.toml").read_text(encoding="utf-8") == TRACKED.read_text(encoding="utf-8")
     text, _ = ibp.render_main()
-    run = _run(tmp_path, "main", text, lambda n, m: ("Aborted", False) if n == 21 else _ok(n, m))
+    run = _run(tmp_path, "main", text, lambda n, m: ("Aborted", False) if n == 21 else _ok(n, m) if n <= 20 else None)
     r = _cli("topup", "--runs", run, "--part", "1", "--out-dir", _plans(tmp_path), replay_bin=_fake_replay_bin(tmp_path, IN_LIMIT))
     assert r.returncode == 0, r.stderr
-    assert _load(tmp_path / "plans" / "iron_botgen_extra1.toml")["seeds"] == [ibp.seed(0, 1, 21)]
+    seeds = _load(tmp_path / "plans" / "iron_botgen_extra1.toml")["seeds"]
+    assert len(seeds) == 420 and seeds[:20] == [ibp.seed(0, 1, k) for k in range(21, 41)]
     for bad in (["topup", "--runs", run], ["status"], ["plan", "--runs", run]):
         assert _cli(*bad).returncode != 0, bad
 
@@ -295,22 +299,39 @@ def test_iron_cli_047_r6(tmp_path):
 def test_iron_replay_longer_than_max_frames_is_invalid_047_r6(tmp_path, monkeypatch):
     text, _ = ibp.render_main()
     run = _run(tmp_path, "main", text, _ok)
-    long = {run / "replays" / "g3.rep": ibp.MAX_FRAMES + 1, run / "replays" / "g4.rep": None}
+    long = {run / "replays" / "g3.rep": ibp.MAX_FRAMES + 1}
     monkeypatch.setattr(ibp, "replay_frames", lambda rep: long.get(rep, ibp.MAX_FRAMES))
     s = ibp.status(ibp.collect([run]))
-    assert (s.valid, s.invalid, s.over) == (438, 2, 2), "a replay of exactly max_frames is a valid draw, one frame more or unreadable is invalid"
-    assert s.need == {(0, 0): 2}
-    assert "2 invalid games have a replay longer than max_frames 86400" in ibp.report(s)
+    assert (s.valid, s.invalid, s.over) == (439, 1, 1), "a replay of exactly max_frames is a valid draw, one frame more is invalid"
+    assert s.need == {(0, 0): 1}
+    assert "1 invalid games have a replay longer than max_frames 86400" in ibp.report(s)
     _, out = ibp.write_topup(_plans(tmp_path), [run], 1)
-    assert _load(out)["seeds"] == [ibp.seed(0, 0, 21), ibp.seed(0, 0, 22)]
+    assert _load(out)["seeds"] == [ibp.seed(0, 0, 21)]
 
 
 def test_iron_status_cli_reads_replay_frames_047_r6(tmp_path):
     text, _ = ibp.render_main()
+    few = _run(tmp_path, "few", text, lambda n, m: _ok(n, m) if n <= 20 else None)
+    ok = _cli("status", "--runs", few, replay_bin=_fake_replay_bin(tmp_path, ibp.MAX_FRAMES))
+    assert ok.returncode == 0 and "(valid 20, invalid 0," in ok.stdout, ok.stdout + ok.stderr
     run = _run(tmp_path, "main", text, _ok)
-    ok = _cli("status", "--runs", run, replay_bin=_fake_replay_bin(tmp_path, ibp.MAX_FRAMES))
-    assert ok.returncode == 0 and "invalid 0" in ok.stdout, ok.stdout + ok.stderr
     over = tmp_path / "over"
     over.mkdir()
     bad = _cli("status", "--runs", run, replay_bin=_fake_replay_bin(over, ibp.MAX_FRAMES + 1))
     assert bad.returncode == ibp.EXIT_STOP and "invalid 440" in bad.stdout, bad.stdout + bad.stderr
+
+
+def test_iron_unreadable_replay_stops_status_047_r6(tmp_path, monkeypatch):
+    rep = tmp_path / "g1.rep"
+    rep.write_bytes(b"rep")
+    monkeypatch.setenv("URANIUM_REPLAY_BIN", str(tmp_path / "missing" / "uranium-replay"))
+    with pytest.raises(SystemExit, match="cargo build --release -p uranium-replay"):
+        READ_FRAMES(rep)
+    for name, frames, out, why in (("fail", None, None, "inspect failed"), ("junk", None, "{}", "printed no frames")):
+        d = tmp_path / name
+        d.mkdir()
+        monkeypatch.setenv("URANIUM_REPLAY_BIN", str(_fake_replay_bin(d, frames, out)))
+        with pytest.raises(SystemExit, match=why):
+            READ_FRAMES(rep)
+    monkeypatch.setenv("URANIUM_REPLAY_BIN", str(_fake_replay_bin(tmp_path, ibp.MAX_FRAMES)))
+    assert READ_FRAMES(rep) == ibp.MAX_FRAMES

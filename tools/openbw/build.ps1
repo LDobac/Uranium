@@ -5,7 +5,7 @@ $Root = (Resolve-Path "$PSScriptRoot\..\..").Path
 $TP = Join-Path $Root 'third_party'
 $Tree = if ($env:URANIUM_OPENBW_TREE) { $env:URANIUM_OPENBW_TREE } else { $TP }
 New-Item -ItemType Directory -Force $Tree | Out-Null
-$Tree = (Resolve-Path $Tree).Path
+$Tree = (Resolve-Path -LiteralPath $Tree).ProviderPath
 $Generator = if ($env:URANIUM_CMAKE_GENERATOR) { $env:URANIUM_CMAKE_GENERATOR } else { 'Visual Studio 18 2026' }
 
 Get-PinnedGit "$Tree\openbw" (Get-Pin openbw_url) (Get-Pin openbw_commit)

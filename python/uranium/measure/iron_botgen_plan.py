@@ -33,6 +33,7 @@ EXTRA_PARTS = range(1, SEEDS_PER_SLOT - GAMES + 1)
 DONE_MARK = "summary.md"
 EXIT_STOP = 2
 EXIT_SHORT = 3
+INSPECT_TIMEOUT_S = 300
 RETRY_DETAILS = ("bridge never connected", "hostd connection lost")
 N_SLOTS = len(CELLS) * len(MAPS)
 assert N_SLOTS * SEEDS_PER_SLOT == len(rcp.IRON_BLOCK)
@@ -143,22 +144,24 @@ def read_rows(path: Path) -> dict[int, dict]:
     return rows
 
 
-def replay_frames(rep: Path) -> int | None:
+def replay_frames(rep: Path) -> int:
     binary = eval_common.replay_bin()
     if not binary.exists():
         raise SystemExit(f"no {binary}: cargo build --release -p uranium-replay (or set URANIUM_REPLAY_BIN); status reads each replay's frames (047-R6 3)")
-    p = subprocess.run([str(binary), "inspect", str(rep)], capture_output=True, text=True, encoding="utf-8", errors="replace")
+    try:
+        p = subprocess.run([str(binary), "inspect", str(rep)], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=INSPECT_TIMEOUT_S)
+    except subprocess.TimeoutExpired:
+        raise SystemExit(f"{rep}: uranium-replay inspect did not end within {INSPECT_TIMEOUT_S} s")
     if p.returncode != 0:
-        return None
+        raise SystemExit(f"{rep}: uranium-replay inspect failed (exit {p.returncode}): {p.stderr.strip()}")
     try:
         return int(json.loads(p.stdout)["frames"])
-    except (ValueError, KeyError, TypeError):
-        return None
+    except (ValueError, KeyError, TypeError) as e:
+        raise SystemExit(f"{rep}: uranium-replay inspect printed no frames ({e}): {p.stdout.strip()[:200]} {p.stderr.strip()}")
 
 
 def within_limit(rep: Path) -> bool:
-    frames = replay_frames(rep)
-    return frames is not None and frames <= MAX_FRAMES
+    return replay_frames(rep) <= MAX_FRAMES
 
 
 def not_played(row: dict) -> bool:
@@ -265,7 +268,7 @@ def report(s: Status) -> str:
     lines = [f"attempts {s.attempts} (valid {s.valid}, invalid {s.invalid}, invalid share {ratio:.1%}, stop above {MAX_INVALID:.0%}), "
              f"not played {s.unplayed}, still running {s.pending}"]
     if s.over:
-        lines.append(f"{s.over} invalid games have a replay longer than max_frames {MAX_FRAMES} (or an unreadable replay, 047-R6 3)")
+        lines.append(f"{s.over} invalid games have a replay longer than max_frames {MAX_FRAMES} (047-R6 3)")
     if s.running:
         lines.append(f"{s.running} runs not ended: progress only, no stop or short verdict (047-R12)")
     if s.stop:
