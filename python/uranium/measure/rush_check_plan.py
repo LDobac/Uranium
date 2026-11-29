@@ -394,8 +394,22 @@ def branch_b2_block() -> set[int]:
     return {branch_b2_seed(k) for k in BRANCH_B2_BLOCK}
 
 
+IRON_SEED_KEY = 12_000_000
+IRON_BLOCK = range(1, 881)
+T1_CEILING_SEED_KEY = 11_000_000
+T1_CEILING_BLOCK = range(1, 2221)
+
+
+def iron_block() -> set[int]:
+    return {splitmix64(IRON_SEED_KEY + k) >> 32 for k in IRON_BLOCK}
+
+
+def t1_ceiling_block() -> set[int]:
+    return {splitmix64(T1_CEILING_SEED_KEY + k) >> 32 for k in T1_CEILING_BLOCK}
+
+
 def reserved_seeds(skip_teacher_round: bool = False, skip_tp_extra_part: int | None = None, skip_teacher_round_z: bool = False,
-                   skip_explore: bool = False, skip_branch_b2: bool = False) -> set[int]:
+                   skip_explore: bool = False, skip_branch_b2: bool = False, skip_iron: bool = False) -> set[int]:
     n = RESERVED_ROUNDS * DAGGER_ROUND_STRIDE
     s = {splitmix64(DAGGER_SEED_KEY + k) >> 32 for k in range(1, n + 1)}
     s |= {splitmix64(DISTILL_SEED_KEY + k) >> 32 for k in range(1, DISTILL_ROUNDS_RESERVED * DISTILL_ROUND_STRIDE + 1)}
@@ -412,7 +426,9 @@ def reserved_seeds(skip_teacher_round: bool = False, skip_tp_extra_part: int | N
         s |= explore_block()
     if not skip_branch_b2:
         s |= branch_b2_block()
-    return s | tp_dev_seeds()
+    if not skip_iron:
+        s |= iron_block()
+    return s | tp_dev_seeds() | t1_ceiling_block()
 
 
 def render_tp(check: bool, name: str, extra: dict[str, int] | None = None, part: int = 1) -> tuple[str, list[int]]:
