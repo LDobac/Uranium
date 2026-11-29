@@ -855,3 +855,4 @@
 - 15:00 — 결정: Iron만 같은 프레임 명령이 관측 하나를 같이 씀(모델·행동 공간 그대로), 명령 빼거나 묶지 않음 (사용자) ([iron_conversion](report/investigation/2026_11_29_15_07_iron_conversion.md) 6절)
 - 15:10 — spec 초안: 047(Iron 본보기 데이터) Draft, 040-R26 Iron 같은 프레임 관측 공유·020·021·041·050 개정 초안, AMB-047-1~7 Open ([047](spec/2026_11_29_15_10_047-iron-teacher-data.md), [AMB-047-1~7](spec/README.md))
 - 15:18 — 결정·spec 승인: Iron 판 칸당 40판·합 440판(승패 모두), 나머지 기본안 채택, 학습 설계는 046 결과 뒤로 미룸; 047 Approved ([047](spec/2026_11_29_15_10_047-iron-teacher-data.md), [AMB-047-1~7](spec/README.md))
+- 15:40 — 결정: 공개 봇끼리 판 60분 상한은 BWAPI 포크 패치(C++ 범위 예외 승인)·벽시계 7,200초, Iron 판 길이 필터 없음, 보충 칸·맵당 최대 40번·무효 25% 넘으면 멈춤 (사용자) ([047](spec/2026_11_29_15_10_047-iron-teacher-data.md), [AMB-047-8~10](spec/README.md))
