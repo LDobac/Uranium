@@ -167,7 +167,12 @@ pub fn decode(bytes: &[u8]) -> Result<Shard> {
     }
 }
 
+pub fn default_validate_jobs() -> usize {
+    std::thread::available_parallelism().map_or(4, |n| n.get()).min(4)
+}
+
 pub fn validate_tree(dir: &Path, jobs: usize) -> Result<(usize, usize)> {
+    ensure!(jobs >= 1, "040-R17: jobs must be at least 1, got {jobs}");
     fn walk(d: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
         for e in std::fs::read_dir(d).with_context(|| format!("listing {}", d.display()))? {
             let e = e?;
@@ -187,7 +192,7 @@ pub fn validate_tree(dir: &Path, jobs: usize) -> Result<(usize, usize)> {
     let games = std::sync::atomic::AtomicUsize::new(0);
     let bad = std::sync::Mutex::new(Vec::new());
     std::thread::scope(|s| {
-        for _ in 0..jobs.clamp(1, 4) {
+        for _ in 0..jobs {
             s.spawn(|| {
                 while let Some(f) = files.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
                     match uranium_store::share_io::read_uncached(f).map_err(anyhow::Error::from).and_then(|p| decode(&zstd::decode_all(p.as_slice())?)) {
@@ -409,6 +414,22 @@ pub(crate) mod tests {
         std::fs::write(p3, &b).unwrap();
         let e = format!("{:#}", validate_tree(&dir.join("shared"), 2).unwrap_err());
         assert!(e.contains("3 of 4 shards") && e.contains("shard_00000") && e.contains("shard_00002") && e.contains("shard_00003") && !e.contains("shard_00001"), "{e}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn validate_tree_jobs_rule_040_r17_047_ac12() {
+        let dir = tmp_dir("validate-jobs");
+        let mut w = ShardWriter::new(dir.join("shared"), dir.join("local"), 0, 1).unwrap();
+        for n in 1..=3 {
+            w.add(game(n)).unwrap();
+        }
+        let cpus = std::thread::available_parallelism().map_or(4, |n| n.get());
+        assert_eq!(default_validate_jobs(), cpus.min(4));
+        for jobs in [1, default_validate_jobs(), cpus + 3] {
+            assert_eq!(validate_tree(&dir.join("shared"), jobs).unwrap(), (3, 3), "jobs {jobs}");
+        }
+        assert!(format!("{:#}", validate_tree(&dir.join("shared"), 0).unwrap_err()).contains("at least 1"));
         std::fs::remove_dir_all(&dir).ok();
     }
 

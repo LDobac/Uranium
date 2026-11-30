@@ -162,6 +162,9 @@ enum Cmd {
         dir: PathBuf,
         #[arg(long)]
         verify: bool,
+        /// Shard files decoded at once before writing (040-R17); default min(CPU count, 4). Use 1 for folders with very large shards.
+        #[arg(long, value_parser = parse_jobs)]
+        jobs: Option<usize>,
     },
     /// Build the z table (build order and unit mix per game) from target-map Terran views.
     ZTable {
@@ -323,6 +326,14 @@ fn parse_regex(s: &str) -> std::result::Result<regex::Regex, String> {
     regex::Regex::new(s).map_err(|e| e.to_string())
 }
 
+fn parse_jobs(s: &str) -> std::result::Result<usize, String> {
+    match s.parse::<usize>() {
+        Ok(0) => Err("must be at least 1 (040-R17)".into()),
+        Ok(n) => Ok(n),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
 fn main() -> Result<()> {
     uranium_store::dotenv::load_env();
     match Cli::parse().cmd {
@@ -353,11 +364,11 @@ fn main() -> Result<()> {
             println!("{}", serde_json::json!({ "games": seen, "z_entries": kept, "out": out }));
             Ok(())
         }
-        Cmd::Manifest { dir, verify } => {
+        Cmd::Manifest { dir, verify, jobs } => {
             let m = if verify {
                 uranium_store::storage::verify_dir(&dir)?
             } else {
-                let jobs = std::thread::available_parallelism().map_or(4, |n| n.get());
+                let jobs = jobs.unwrap_or_else(uranium_data::shard::default_validate_jobs);
                 let (shards, games) = uranium_data::shard::validate_tree(&dir, jobs)?;
                 if shards > 0 {
                     eprintln!("[manifest] {shards} shards decode ({games} games, 040-R17)");
