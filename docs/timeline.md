@@ -878,3 +878,4 @@
 
 ## 2026-12-01
 - 00:03 — Iron `IRN-3` 학습 확인 통과(11-30 22:22~): 85 update, 재개 일치, ROCm 환산 최장 판 10.23 GiB, update 시간 옛 경로 대비 1.00~1.008; 손실 상승·재개 직후 손실 차이는 원인 조사 중 ([iron_teacher](report/experiment/2026_11_30_14_07_iron_teacher.md) 5절)
+- 00:08 — 시작: Iron `IRN-5` 440판 전체 변환 (근거 `local/work/iron_irn5/`, [iron_teacher](report/experiment/2026_11_30_14_07_iron_teacher.md) 7절)
