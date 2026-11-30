@@ -8,6 +8,7 @@ publish.workspace = true
 
 [features]
 testkit = ["uranium-env/testkit"]
+reference = ["testkit"]
 
 [dependencies]
 uranium-env.workspace = true
@@ -23,4 +24,4 @@ toml.workspace = true
 zstd.workspace = true
 
 [dev-dependencies]
-uranium-data = { workspace = true, features = ["testkit"] }
+uranium-data = { workspace = true, features = ["testkit", "reference"] }
