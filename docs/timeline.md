@@ -866,6 +866,6 @@
 - 00:35 — 끝: 대조 run `m2b-ctx64-t2` 학습(non-finite 0) ([ctx_t2](report/experiment/2026_11_30_05_06_ctx_t2.md) 4절)
 - 00:39~04:52 — 측정 `t2b-ctx64` 공개 봇 300판: 64/298승(21.5%). Checkpoint 4 대 대조 p 0.355, 대조 대 문맥 p 0.843 → 이 300판·seed 1개로는 문맥 길이 효과가 보이지 않음 ([ctx_t2](report/experiment/2026_11_30_05_06_ctx_t2.md) 5절)
 - 05:06 — 새 리포트: 문맥 길이 t2 재학습 실험 ([ctx_t2](report/experiment/2026_11_30_05_06_ctx_t2.md))
-- 09:40 — Iron `IRN-2` 통과, `IRN-3` 학습 메모리 실패(로더가 판·shard 전체를 들고 있음, 세 실행 모두 0 update), 크래시로 끝난 판이 변환에 들어가는 결함 발견 (근거 `local/work/iron_irn2/`, `local/work/iron_loader/`)
+- 05:15~05:48 — Iron `IRN-2` 통과, `IRN-3` 학습 메모리 실패(로더가 판·shard 전체를 들고 있음, 세 실행 모두 0 update), 크래시로 끝난 판이 변환에 들어가는 결함 발견 (근거 `local/work/iron_irn2/`, `local/work/iron_loader/`)
+- 05:44~07:46 — 문맥 길이 실험 보조 손실 쌍 수 다시 세기: 로더만 다시 돌려 셈, 학습 로그와 update별 검증 일치, k = 32 쌍 update당 문맥 run 약 1.45배 ([ctx_t2](report/experiment/2026_11_30_05_06_ctx_t2.md) 4절)
 - 09:40 — 사용자 결정: 학습 로더 창 단위 스트리밍(batch 비트 동일, 항상 켬), 크래시 판은 Iron 변환에서 거름, `IRN-4` 440판 먼저, `IRN-3`은 33판 이상으로 다시 ([047](spec/2026_11_29_15_10_047-iron-teacher-data.md) R7·R6 ④·R12, [041](spec/2026_10_15_22_24_041-imitation-learning.md) R32)
-- 09:45 — 문맥 길이 실험 보조 손실 쌍 수 다시 세기 끝: 로더만 다시 돌려 셈, 학습 로그와 update별 검증 일치, k = 32 쌍 update당 문맥 run 약 1.45배 ([ctx_t2](report/experiment/2026_11_30_05_06_ctx_t2.md) 4절)
