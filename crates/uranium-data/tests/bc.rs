@@ -1216,6 +1216,41 @@ fn subsample_by_enemy_race_041_r26() {
 }
 
 #[test]
+fn iron_config_keeps_every_iron_game_047_r8_ac10() {
+    let dir = std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../config"));
+    let iron = BcConfig::load(&dir.join("bc_m2b_iron_t2.toml")).unwrap();
+    let base = BcConfig::load(&dir.join(if iron.lanes == 16 { "bc_m2b_ctx_t2.toml" } else { "bc_m2b_ctx64_t2.toml" })).unwrap();
+    let (sub, base_sub) = (iron.data.subsample.clone().unwrap(), base.data.subsample.clone().unwrap());
+    assert_eq!(sub.fraction_by_source, Some([("iron".to_string(), 1.0)].into()));
+    assert!(sub.check().is_ok() && !sub.keep_sources.iter().any(|s| s == "iron"));
+    let mut same = iron.clone();
+    same.data.subsample = base.data.subsample.clone();
+    same.steps = base.steps.clone();
+    assert_eq!(same, base, "047-AC10: only [data.subsample.fraction_by_source] and [steps] differ");
+    let meta = |i: u32, src: &str, mu: &str| {
+        let mut m = game().meta;
+        m.replay_sha256 = format!("{:064x}", u64::from(i).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        m.src = src.into();
+        m.matchup = mu.into();
+        m
+    };
+    let seed = iron.data.seed;
+    assert_eq!(seed, 18);
+    let mut i = 0u32;
+    for src in ["iron", "community", "botgen", "dagger", "distill"] {
+        for mu in ["TvT", "TvP", "TvZ", "TvR"] {
+            let metas: Vec<GameMeta> = (0..3_000).map(|_| { i += 1; meta(i, src, mu) }).collect();
+            if src == "iron" {
+                assert!(metas.iter().all(|m| sub.keeps(m, seed)), "047-R8 3c: every Iron game is kept ({mu})");
+                assert!(metas.iter().filter(|m| base_sub.keeps(m, seed)).count() < metas.len() / 2, "without the key the race fractions thin Iron ({mu})");
+            } else {
+                assert!(metas.iter().all(|m| sub.keeps(m, seed) == base_sub.keeps(m, seed)), "047-R8 3c: {src} {mu} selected as in the base config");
+            }
+        }
+    }
+}
+
+#[test]
 fn subsample_by_source_044_r5() {
     use uranium_data::split::Subsample;
     let by = Subsample { fraction: 0.25, keep_sources: vec!["botgen".into(), "dagger".into()], fraction_by_race: Some([("T".to_string(), 0.5), ("Z".to_string(), 0.1)].into()), fraction_by_source: None };

@@ -61,7 +61,7 @@ def _present(names):
 
 
 def test_m2b_config_files_known_045_ac1():
-    known = set(FIXED) | set(RECOUNTED) | {"bc_m2b_ctx_t2", "bc_m2b_ctx64_t2"}
+    known = set(FIXED) | set(RECOUNTED) | {"bc_m2b_ctx_t2", "bc_m2b_ctx64_t2", "bc_m2b_iron_t2"}
     assert {p.stem for p in ROOT.glob("bc_m2b_*.toml")} <= known
     assert set(_present(FIXED)) == set(FIXED)
     assert {p.stem for p in PLANS.glob("*m2b*.toml")} <= set(PLAN_MAP)

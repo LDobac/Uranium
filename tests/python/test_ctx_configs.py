@@ -11,6 +11,8 @@ BASE = "bc_m2b_teacher_t2"
 CTX = "bc_m2b_ctx_t2"
 CTX64 = "bc_m2b_ctx64_t2"
 CTX_STEPS = {"steps.s2": 3376, "steps.s2_warmup": 168}
+IRON = "bc_m2b_iron_t2"
+IRON_STEPS = {"steps.s2": 9330, "steps.s2_warmup": 466}
 
 
 def _flat(t, pre=""):
@@ -62,9 +64,37 @@ def test_ctx_configs_load_046_r1():
 def test_other_configs_keep_memory_and_batch_046_r1_ac1():
     assert CoreConfig().gtrxl_memory == 64
     for p in sorted(ROOT.glob("*.toml")):
-        if p.stem == CTX:
+        if p.stem in (CTX, IRON):
             continue
         t = tomllib.loads(p.read_text(encoding="utf-8"))
         assert "gtrxl_memory" not in t.get("net", {}).get("core", {}), p.name
         if "seq_len" in t or "lanes" in t:
             assert (t.get("lanes"), t.get("seq_len")) == (32, 64), p.name
+
+
+def _iron_base():
+    return CTX if _toml(IRON)["lanes"] == 16 else CTX64
+
+
+def test_iron_config_diff_047_r8_ac10():
+    base, iron, t2 = _flat(_toml(_iron_base())), _flat(_toml(IRON)), _flat(_toml(BASE))
+    diff = _diff(base, iron)
+    assert set(diff) == {"data.subsample.fraction_by_source.iron", *IRON_STEPS}
+    assert diff["data.subsample.fraction_by_source.iron"] == (None, 1.0)
+    assert _toml(IRON)["data"]["subsample"]["fraction_by_source"] == {"iron": 1.0}
+    assert "iron" not in iron["data.subsample.keep_sources"]
+    assert {k: iron[k] for k in IRON_STEPS} == IRON_STEPS
+    assert iron["steps.s2_warmup"] == round(iron["steps.s2"] * t2["steps.s2_warmup"] / t2["steps.s2"])
+    assert iron["data.seed"] == 18
+
+
+def test_iron_config_loads_047_r8_ac10():
+    cfg = json.loads(_core.bc_config(str(ROOT / f"{IRON}.toml"), "s2")[0])
+    ref = json.loads(_core.bc_config(str(ROOT / f"{_iron_base()}.toml"), "s2")[0])
+    steps = _toml(IRON)["steps"]
+    assert (cfg["total_steps"], cfg["warmup_steps"]) == (steps["s2"], steps["s2_warmup"])
+    assert cfg["data"]["subsample"] == {**ref["data"]["subsample"], "fraction_by_source": {"iron": 1.0}}
+    same = ("total_steps", "warmup_steps", "steps", "data")
+    assert {k: v for k, v in cfg.items() if k not in same} == {k: v for k, v in ref.items() if k not in same}
+    assert {k: v for k, v in cfg["data"].items() if k != "subsample"} == {k: v for k, v in ref["data"].items() if k != "subsample"}
+    assert model_net(str(ROOT / f"{IRON}.toml")) == model_net(str(ROOT / f"{_iron_base()}.toml"))
