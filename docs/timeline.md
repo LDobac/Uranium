@@ -881,3 +881,5 @@
 - 00:08 — 시작: Iron `IRN-5` 440판 전체 변환 (근거 `local/work/iron_irn5/`, [iron_teacher](report/experiment/2026_11_30_14_07_iron_teacher.md) 7절)
 - 00:17 — Iron `IRN-3` 손실 조사 끝: 손실 상승은 판 진행 구간 이동(학습률 0에서도 오름), 재개 직후 차이는 코어 기억만 새로 시작하는 기존 동작 (근거 `local/work/iron_irn3_diag/`, [iron_teacher](report/experiment/2026_11_30_14_07_iron_teacher.md) 5절)
 - 00:08~01:35 — Iron `IRN-5` 변환 전부 끝(통과): written 440·filtered 9(크래시·시간 초과 판)·error 0, 15,619,659스텝, 변환 메모리 최대 1.32 GiB, 승패 어림과 불일치 0; `manifest.json`·`selected_over_max` 1 남음 ([iron_teacher](report/experiment/2026_11_30_14_07_iron_teacher.md) 6절)
+- 01:50~02:22 — Iron `IRN-5` 뒤 확인: 사람 shard 로더 비교 통과(최종 빌드), `selected_over_max` 1은 결함 아님(학습 경로가 자름), `manifest.json`은 만드는 방식 결정 대기 (근거 `local/work/iron_irn5_checks/`, [iron_teacher](report/experiment/2026_11_30_14_07_iron_teacher.md) 5·6절)
+- 시각 없음 — 정정: 00:08 항목의 "[iron_teacher] 7절"(남은 단계)은 6절 추가로 8절이 됨 ([iron_teacher](report/experiment/2026_11_30_14_07_iron_teacher.md) 8절)
