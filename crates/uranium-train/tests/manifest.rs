@@ -63,9 +63,14 @@ fn manifest_lists_every_bad_shard_for_any_jobs_040_r17_047_ac12() {
     }
     let cpus = std::thread::available_parallelism().map_or(4, |n| n.get());
     let big = (cpus + 3).to_string();
+    let mut first: Option<String> = None;
     for jobs in [None, Some("1"), Some(big.as_str())] {
         let out = manifest(&shards, jobs);
-        let err = String::from_utf8_lossy(&out.stderr);
+        let err = String::from_utf8_lossy(&out.stderr).into_owned();
+        match &first {
+            None => first = Some(err.clone()),
+            Some(f) => assert_eq!(&err, f, "jobs {jobs:?}"),
+        }
         assert!(!out.status.success(), "jobs {jobs:?}");
         assert!(err.contains("2 of 5 shards"), "jobs {jobs:?}: {err}");
         for p in [&written[0], &written[3]] {
@@ -84,5 +89,8 @@ fn manifest_rejects_zero_jobs_040_r17_047_ac12() {
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("--jobs"), "{}", String::from_utf8_lossy(&out.stderr));
     assert!(!shards.join("manifest.json").exists());
+    let out = Command::new(env!("CARGO_BIN_EXE_uranium-train")).arg("manifest").arg(&shards).args(["--verify", "--jobs", "1"]).output().unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("--verify"), "{}", String::from_utf8_lossy(&out.stderr));
     std::fs::remove_dir_all(&root).ok();
 }

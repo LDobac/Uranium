@@ -163,7 +163,7 @@ enum Cmd {
         #[arg(long)]
         verify: bool,
         /// Shard files decoded at once before writing (040-R17); default min(CPU count, 4). Use 1 for folders with very large shards.
-        #[arg(long, value_parser = parse_jobs)]
+        #[arg(long, value_parser = parse_jobs, conflicts_with = "verify")]
         jobs: Option<usize>,
     },
     /// Build the z table (build order and unit mix per game) from target-map Terran views.

@@ -443,7 +443,7 @@ URANIUM_BC_FEED_THREADS=2                # 공급 스레드 (이 호스트는 3�
   - `eval-games --split <train|val|test> --games <n> [--seed 1] [--target-maps]`: `bc-eval --split <s> --games <n> --seed <k>`가 채점하는 게임, 게임마다 JSON 한 줄(키 `map_family`·`matchup`·`perspective_slot`·`replay_sha256`·`split`·`src`, 이름순). `--target-maps` = 그 분할의 대상 맵 게임만 같은 방식으로 섞음. 훑기 캐시만 읽음(스텝 안 읽음).
   - `feed-digest [--stage s1|s2] [--batches 3] [--group 1] [--pack]`: 첫 BC batch 레인 그룹별 SHA-256, batch마다 JSON 한 줄. `python -m uranium feed-digest --shards <dir>`(같은 인자)와 같아야 함(Rust·Python 공급 일치, [AMB-000-4](../spec/README.md)).
   - `label-check [--games N]`([034-AC3](../spec/2026_10_15_22_24_034-action-table.md)): `target_causes`(대상 없음·위치 거절 원인: 이전 목격 여부·경과 프레임, 건물 종류별 막는 조건, 실제로 지어졌는지), `per_game`(게임별 무효 수).
-  - `manifest <dir> [--verify] [--jobs <n>]`([061-R7](../spec/2026_10_15_22_24_061-shared-storage.md)): 만들 때 하위 shard를 끝까지 디코드, 실패하면 나열하고 쓰지 않음([040-R17](../spec/2026_10_15_22_24_040-replay-dataset.md)). `--jobs` = 동시에 디코드하는 파일 수(기본 min(CPU 수, 4), 준 값 그대로, 0 거부, 결과는 n과 무관). 아주 긴 판이 든 폴더(Iron)는 `--jobs 1`([047](../spec/2026_11_29_15_10_047-iron-teacher-data.md) R13 ①).
+  - `manifest <dir> [--verify] [--jobs <n>]`([061-R7](../spec/2026_10_15_22_24_061-shared-storage.md)): 만들 때 하위 shard를 끝까지 디코드, 실패하면 나열하고 쓰지 않음([040-R17](../spec/2026_10_15_22_24_040-replay-dataset.md)). `--jobs` = 동시에 디코드하는 파일 수(기본 min(CPU 수, 4), 준 값 그대로, 0 거부, 결과는 n과 무관, `--verify`와 함께 못 씀). 아주 긴 판이 든 폴더(Iron)는 `--jobs 1`([047](../spec/2026_11_29_15_10_047-iron-teacher-data.md) R13 ①).
 
 ### 큐 운영 ([060-R8](../spec/2026_10_15_22_24_060-infra.md))
 - Linux ROCm 호스트: 작업자 24시간(우선순위 1). CUDA 호스트: 쉬는 동안만 사용자가 켬(우선순위 10). PC를 써야 하면 **Ctrl+C** → `ckpt-N Pushed` 출력 후 종료까지 대기(약 30초).
