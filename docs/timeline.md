@@ -870,3 +870,5 @@
 - 05:44~07:46 — 문맥 길이 실험 보조 손실 쌍 수 다시 세기: 로더만 다시 돌려 셈, 학습 로그와 update별 검증 일치, k = 32 쌍 update당 문맥 run 약 1.45배 ([ctx_t2](report/experiment/2026_11_30_05_06_ctx_t2.md) 4절)
 - 09:40 — 사용자 결정: 학습 로더 창 단위 스트리밍(batch 비트 동일, 항상 켬), 크래시 판은 Iron 변환에서 거름, `IRN-4` 440판 먼저, `IRN-3`은 33판 이상으로 다시 ([047](spec/2026_11_29_15_10_047-iron-teacher-data.md) R7·R6 ④·R12, [041](spec/2026_10_15_22_24_041-imitation-learning.md) R32)
 - 09:59 — 사용자 확인(선호 없음 — 권고안 채택): Iron 변환 메모리 상한 변환 작업 하나당 2 GiB, `IRN-3` 재확인 판은 `IRN-4` 440판 가운데 40판 안팎, 로더 속도는 한계 없이 측정 보고 ([047](spec/2026_11_29_15_10_047-iron-teacher-data.md) R7 ①·R12)
+- 09:37~13:57 — Iron `IRN-4` 판 생성 끝: 시도 454, 유효 440(칸·맵 모두 20판), 무효 14(3.1%: Iron 크래시 6·상대 크래시 6·벽시계 초과 2), 60분 상한 판 26, 원본 `<shared>/datasets/replays/raw/iron/20261130/` ([iron_teacher](report/experiment/2026_11_30_14_07_iron_teacher.md) 3절)
+- 14:07 — 새 리포트: Iron 본보기 데이터 실험 ([iron_teacher](report/experiment/2026_11_30_14_07_iron_teacher.md))
