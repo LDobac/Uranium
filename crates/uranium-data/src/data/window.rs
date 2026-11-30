@@ -1,5 +1,5 @@
 use std::io::{Cursor, Read};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use anyhow::{Context, Result, bail, ensure};
 use serde::de::DeserializeOwned;
 use uranium_env::features::Strategy;
@@ -105,6 +105,7 @@ pub(crate) struct IndexedGame {
     offset: u64,
     len: usize,
     z: Option<Strategy>,
+    frames: Option<Vec<u32>>,
 }
 
 impl HasMeta for IndexedGame {
@@ -117,9 +118,10 @@ pub(crate) struct FileIndex {
     pub bytes: Arc<[u8]>,
     pub schema: u32,
     pub games: Vec<IndexedGame>,
+    pool: Pool,
 }
 
-pub(crate) fn index_file(bytes: Arc<[u8]>, until: Option<u32>, z: bool) -> Result<FileIndex> {
+pub(crate) fn index_file(bytes: Arc<[u8]>, keep_frames: bool, z: bool) -> Result<FileIndex> {
     let mut inf = Inflate::new(bytes.clone())?;
     let schema: u32 = inf.take().context("decoding shard header")?;
     ensure!((MIN_SCHEMA_VERSION..=SCHEMA_VERSION).contains(&schema), "shard schema {schema} != {SCHEMA_VERSION} (schemas {MIN_SCHEMA_VERSION}..{SCHEMA_VERSION} are read)");
@@ -133,7 +135,7 @@ pub(crate) fn index_file(bytes: Arc<[u8]>, until: Option<u32>, z: bool) -> Resul
         let game_info: GameInfo = inf.take()?;
         let steps: usize = inf.take()?;
         let offset = inf.offset();
-        let mut z = (z && until.is_none()).then(|| ZAcc::new(game_info.self_player));
+        let mut z = z.then(|| ZAcc::new(game_info.self_player));
         let mut frames = Vec::new();
         let mut privileged_none = 0;
         for _ in 0..steps {
@@ -142,30 +144,54 @@ pub(crate) fn index_file(bytes: Arc<[u8]>, until: Option<u32>, z: bool) -> Resul
             if let Some(z) = z.as_mut() {
                 z.push(&s);
             }
-            if until.is_some() {
+            if keep_frames {
                 frames.push(s.raw_frame.frame);
             }
         }
-        let len = match until {
-            Some(f) => frames.partition_point(|&x| x < f).max(1).min(steps),
-            None => steps,
-        };
-        games.push(IndexedGame { meta, game_info, steps, privileged_none, offset, len, z: z.map(ZAcc::finish) });
+        let frames = keep_frames.then_some(frames);
+        games.push(IndexedGame { meta, game_info, steps, privileged_none, offset, len: steps, z: z.map(ZAcc::finish), frames });
     }
     inf.drain()?;
-    Ok(FileIndex { bytes, schema, games })
+    Ok(FileIndex { bytes, schema, games, pool: Pool::default() })
+}
+
+pub const POOL_DECODERS: usize = 8;
+
+type Pool = Arc<Mutex<Vec<Inflate>>>;
+
+fn open_at(bytes: &Arc<[u8]>, pool: &Pool, offset: u64) -> Result<Inflate> {
+    let parked = {
+        let mut p = pool.lock().expect("decoder pool");
+        let best = p.iter().enumerate().filter(|(_, i)| i.offset() <= offset).max_by_key(|(_, i)| i.offset()).map(|(k, _)| k);
+        best.map(|k| p.swap_remove(k))
+    };
+    let mut inf = match parked {
+        Some(i) => i,
+        None => Inflate::new(bytes.clone())?,
+    };
+    inf.skip_to(offset)?;
+    Ok(inf)
+}
+
+fn park(pool: &Pool, inf: Inflate) {
+    let mut p = pool.lock().expect("decoder pool");
+    p.push(inf);
+    if p.len() > POOL_DECODERS {
+        let low = p.iter().enumerate().min_by_key(|(_, i)| i.offset()).map(|(k, _)| k).expect("a parked decoder");
+        p.swap_remove(low);
+    }
 }
 
 impl FileIndex {
     pub(crate) fn handle(&self, g: IndexedGame) -> GameHandle {
-        let feed = Feed::Stream { bytes: self.bytes.clone(), schema: self.schema, offset: g.offset, inf: None };
-        GameHandle { meta: g.meta, game_info: g.game_info, len: g.len, given: 0, z: g.z, feed }
+        let feed = Feed::Stream { bytes: self.bytes.clone(), schema: self.schema, offset: g.offset, inf: None, pool: self.pool.clone() };
+        GameHandle { meta: g.meta, game_info: g.game_info, len: g.len, given: 0, z: g.z, frames: g.frames, feed }
     }
 }
 
 enum Feed {
     Memory(std::vec::IntoIter<Step>),
-    Stream { bytes: Arc<[u8]>, schema: u32, offset: u64, inf: Option<Inflate> },
+    Stream { bytes: Arc<[u8]>, schema: u32, offset: u64, inf: Option<Inflate>, pool: Pool },
 }
 
 pub struct GameHandle {
@@ -174,12 +200,13 @@ pub struct GameHandle {
     len: usize,
     given: usize,
     z: Option<Strategy>,
+    frames: Option<Vec<u32>>,
     feed: Feed,
 }
 
 impl From<ShardGame> for GameHandle {
     fn from(g: ShardGame) -> Self {
-        Self { meta: g.meta, game_info: g.game_info, len: g.steps.len(), given: 0, z: None, feed: Feed::Memory(g.steps.into_iter()) }
+        Self { meta: g.meta, game_info: g.game_info, len: g.steps.len(), given: 0, z: None, frames: None, feed: Feed::Memory(g.steps.into_iter()) }
     }
 }
 
@@ -204,11 +231,16 @@ impl GameHandle {
         self.len == 0
     }
 
-    pub fn cut(&mut self, until: u32) {
-        let Feed::Memory(steps) = &mut self.feed else { return };
-        if self.given > 0 {
-            return;
+    pub fn cut(&mut self, until: u32) -> Result<()> {
+        ensure!(self.given == 0, "{}: cut after the first step", self.meta.replay_sha256);
+        if let Some(frames) = &mut self.frames {
+            let keep = frames.partition_point(|&x| x < until).max(1).min(self.len);
+            frames.truncate(keep);
+            self.len = keep;
+            self.z = None;
+            return Ok(());
         }
+        let Feed::Memory(steps) = &mut self.feed else { bail!("{}: a streamed game is cut only when its source keeps frames", self.meta.replay_sha256) };
         let mut v: Vec<Step> = std::mem::take(steps).collect();
         let keep = v.partition_point(|s| s.raw_frame.frame < until).max(1);
         v.truncate(keep);
@@ -216,6 +248,7 @@ impl GameHandle {
         self.len = v.len();
         self.z = None;
         self.feed = Feed::Memory(v.into_iter());
+        Ok(())
     }
 
     pub fn strategy(&mut self) -> Result<Strategy> {
@@ -225,13 +258,13 @@ impl GameHandle {
         let mut acc = ZAcc::new(self.game_info.self_player);
         match &self.feed {
             Feed::Memory(steps) => steps.as_slice().iter().take(self.len - self.given).for_each(|s| acc.push(s)),
-            Feed::Stream { bytes, schema, offset, .. } => {
+            Feed::Stream { bytes, schema, offset, pool, .. } => {
                 ensure!(self.given == 0, "the strategy of a streamed game is read before its first step");
-                let mut inf = Inflate::new(bytes.clone())?;
-                inf.skip_to(*offset)?;
+                let mut inf = open_at(bytes, pool, *offset)?;
                 for _ in 0..self.len {
                     acc.push(&inf.step(*schema)?);
                 }
+                park(pool, inf);
             }
         }
         let z = acc.finish();
@@ -248,18 +281,18 @@ impl GameHandle {
                 Some(s) => s,
                 None => bail!("the game ended after {} of {} steps", self.given, self.len),
             },
-            Feed::Stream { bytes, schema, offset, inf } => {
+            Feed::Stream { bytes, schema, offset, inf, pool } => {
                 if inf.is_none() {
-                    let mut i = Inflate::new(bytes.clone())?;
-                    i.skip_to(*offset)?;
-                    *inf = Some(i);
+                    *inf = Some(open_at(bytes, pool, *offset)?);
                 }
                 inf.as_mut().expect("an open stream").step(*schema)?
             }
         };
         self.given += 1;
-        if self.given == self.len {
-            self.feed = Feed::Memory(Vec::new().into_iter());
+        if self.given == self.len
+            && let Feed::Stream { inf: Some(inf), pool, .. } = std::mem::replace(&mut self.feed, Feed::Memory(Vec::new().into_iter()))
+        {
+            park(&pool, inf);
         }
         Ok(Some(s))
     }

@@ -39,7 +39,7 @@ impl StepSource for Until<'_> {
     fn next_game(&mut self) -> Result<Option<GameHandle>> {
         let mut g = self.src.next_game()?;
         if let (Some(g), Some(f)) = (g.as_mut(), self.frame) {
-            g.cut(f);
+            g.cut(f)?;
         }
         Ok(g)
     }
@@ -93,7 +93,7 @@ impl EvalStream {
                 let ids = eval_games(&src, &scan, n, sel.seed);
                 Source::Chosen(ChosenGames::with_until(src, &ids, sel.until_frame))
             }
-            None => Source::All(src.skip_empty(&scan).until(sel.until_frame)),
+            None => Source::All(src.skip_empty(&scan).keep_frames(sel.until_frame.is_some())),
         };
         Ok(Self { feeder, source, until_frame: sel.until_frame, has_open, judges: vec![None; cfg.lanes], sur: SurrenderEval::default(), held_frames: Vec::new(), open_se: 0.0, open_n: 0 })
     }

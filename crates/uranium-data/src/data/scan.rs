@@ -35,7 +35,7 @@ pub fn scan_files(files: &[PathBuf]) -> Result<Vec<Vec<GameSummary>>> {
                     if k >= files.len() {
                         return Ok(());
                     }
-                    let games = super::source::read_bytes(&files[k]).and_then(|b| index_file(b, None, false)).map_err(|e| anyhow::anyhow!("{}: {e:#}", files[k].display()))?.games;
+                    let games = super::source::read_bytes(&files[k]).and_then(|b| index_file(b, false, false)).map_err(|e| anyhow::anyhow!("{}: {e:#}", files[k].display()))?.games;
                     let items = games
                         .into_iter()
                         .map(|g| GameSummary { steps: g.steps, privileged_none: g.privileged_none, meta: g.meta })

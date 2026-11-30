@@ -17,7 +17,7 @@ pub struct ShardSource {
     dirs: Vec<PathBuf>,
     ahead: usize,
     reader: Option<Reader>,
-    until: Option<u32>,
+    frames: bool,
 }
 
 #[derive(Clone, Default)]
@@ -116,7 +116,7 @@ impl ShardSource {
             );
         }
         let (keys, files) = found.into_iter().unzip();
-        Ok(Self { files, keys, next_file: 0, games: VecDeque::new(), cur_file: 0, last: None, order: FileOrder::default(), only_files: None, dirs: dirs.to_vec(), ahead: 0, reader: None, until: None })
+        Ok(Self { files, keys, next_file: 0, games: VecDeque::new(), cur_file: 0, last: None, order: FileOrder::default(), only_files: None, dirs: dirs.to_vec(), ahead: 0, reader: None, frames: false })
     }
 
     pub fn select(mut self, sel: crate::split::Selection) -> Self {
@@ -202,13 +202,13 @@ impl ShardSource {
         }
     }
 
-    pub fn until(mut self, frame: Option<u32>) -> Self {
-        self.until = frame;
+    pub fn keep_frames(mut self, on: bool) -> Self {
+        self.frames = on;
         self
     }
 
     fn order_index(&self, k: usize, bytes: Arc<[u8]>) -> Result<Vec<GameHandle>> {
-        let mut idx: FileIndex = index_file(bytes, self.until, true).with_context(|| self.files[k].display().to_string())?;
+        let mut idx: FileIndex = index_file(bytes, self.frames, true).with_context(|| self.files[k].display().to_string())?;
         let games = std::mem::take(&mut idx.games);
         Ok(self.order.apply(k, games).into_iter().map(|g| idx.handle(g)).collect())
     }

@@ -37,10 +37,16 @@ impl ChosenGames {
         let ids: HashSet<GameId> = ids.iter().copied().collect();
         let files: std::collections::BTreeSet<usize> = ids.iter().map(|g| g.file).collect();
         let (tx, rx) = std::sync::mpsc::sync_channel(if until.is_some() { CHOSEN_PREFETCH_FILES_CUT } else { CHOSEN_PREFETCH_FILES });
-        let src = src.until(until);
+        let src = src.keep_frames(until.is_some());
         let thread = std::thread::spawn(move || {
             for k in files {
-                let r = src.file_games(k).map(|games| (k, games.into_iter().enumerate().filter(|(i, _)| ids.contains(&GameId { file: k, game: *i })).collect()));
+                let r = src.file_games(k).and_then(|games| {
+                    let mut kept: Vec<(usize, GameHandle)> = games.into_iter().enumerate().filter(|(i, _)| ids.contains(&GameId { file: k, game: *i })).collect();
+                    if let Some(f) = until {
+                        kept.iter_mut().try_for_each(|(_, g)| g.cut(f))?;
+                    }
+                    Ok((k, kept))
+                });
                 let failed = r.is_err();
                 if tx.send(r).is_err() || failed {
                     return;
