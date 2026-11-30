@@ -874,8 +874,9 @@
 - 14:07 — 새 리포트: Iron 본보기 데이터 실험 ([iron_teacher](report/experiment/2026_11_30_14_07_iron_teacher.md))
 - 14:09~14:17 — master 반영: Iron 크래시 판 필터(마지막 outcome이 `Finished` 아닌 판 filtered, 본 run 리플레이 남은 9판 해당) ([047](spec/2026_11_29_15_10_047-iron-teacher-data.md) AC9, [iron_teacher](report/experiment/2026_11_30_14_07_iron_teacher.md) 2절)
 - 14:21~14:41 — Iron `IRN-3` 표본 변환: 49판 → written 46·filtered 3, 2,046,423스텝, 변환 메모리 최대 0.76 GiB ([iron_teacher](report/experiment/2026_11_30_14_07_iron_teacher.md) 4절)
-- 14:07~21:56 — master 반영: 학습 로더 창 단위 스트리밍(옛 경로와 batch 비트 동일) ([041](spec/2026_10_15_22_24_041-imitation-learning.md) R32·AC9, [iron_teacher](report/experiment/2026_11_30_14_07_iron_teacher.md) 5절)
+- 21:28~21:56 — master 반영: 학습 로더 창 단위 스트리밍(옛 경로와 batch 비트 동일) ([041](spec/2026_10_15_22_24_041-imitation-learning.md) R32·AC9, [iron_teacher](report/experiment/2026_11_30_14_07_iron_teacher.md) 5절)
 
 ## 2026-12-01
-- 00:03 — Iron `IRN-3` 학습 확인 통과(11-30 22:22~): 85 update, 재개 일치, ROCm 환산 최장 판 10.23 GiB, update 시간 옛 경로 대비 1.00~1.008; 손실 상승·재개 직후 손실 차이는 원인 조사 중 ([iron_teacher](report/experiment/2026_11_30_14_07_iron_teacher.md) 5절)
+- 00:03 — Iron `IRN-3` 학습 확인 통과(11-30 22:22~): 85 update, 재개 데이터 집계 일치, ROCm 환산 최장 판 10.23 GiB, update 시간 옛 경로 대비 1.00~1.008; 손실 상승·재개 직후 손실 차이는 원인 조사 중 ([iron_teacher](report/experiment/2026_11_30_14_07_iron_teacher.md) 5절)
 - 00:08 — 시작: Iron `IRN-5` 440판 전체 변환 (근거 `local/work/iron_irn5/`, [iron_teacher](report/experiment/2026_11_30_14_07_iron_teacher.md) 7절)
+- 00:17 — Iron `IRN-3` 손실 조사 끝: 손실 상승은 판 진행 구간 이동(학습률 0에서도 오름), 재개 직후 차이는 코어 기억만 새로 시작하는 기존 동작 (근거 `local/work/iron_irn3_diag/`, [iron_teacher](report/experiment/2026_11_30_14_07_iron_teacher.md) 5절)
