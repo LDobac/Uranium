@@ -1,7 +1,7 @@
 use std::collections::{HashSet, VecDeque};
 use anyhow::Result;
-use crate::shard::ShardGame;
-use crate::data::{GameId, CHOSEN_PREFETCH_FILES, CHOSEN_PREFETCH_FILES_CUT};
+use uranium_data::shard::ShardGame;
+use uranium_data::data::{GameId, CHOSEN_PREFETCH_FILES, CHOSEN_PREFETCH_FILES_CUT};
 use super::{StepSource, ShardSource};
 
 pub struct ChosenGames {

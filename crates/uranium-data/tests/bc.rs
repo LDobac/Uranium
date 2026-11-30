@@ -781,7 +781,8 @@ fn eval_games_are_a_fixed_seed_sample_032_r17() {
         assert_eq!(cut.last_id(), whole.last_id());
         assert!(c.steps.len() >= 1 && c.steps.iter().skip(1).all(|s| s.raw_frame.frame < f));
         let mut g = g.into_game().unwrap();
-        uranium_data::data::cut_game(&mut g, f);
+        let keep = g.steps.partition_point(|s| s.raw_frame.frame < f).max(1);
+        g.steps.truncate(keep);
         assert_eq!(c, g);
         n += 1;
     }

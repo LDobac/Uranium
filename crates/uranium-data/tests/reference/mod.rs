@@ -1,7 +1,9 @@
+#![allow(dead_code)]
+
 use std::collections::VecDeque;
 use anyhow::Result;
-use crate::data::GameId;
-use crate::shard::ShardGame;
+use uranium_data::data::GameId;
+use uranium_data::shard::ShardGame;
 
 mod chosen;
 mod eval;
@@ -15,7 +17,7 @@ pub use eval::EvalStream;
 pub use feeder::Feeder;
 pub use scan::scan_files;
 pub use source::ShardSource;
-pub use stream::{GameStream, prepare, replay_z};
+pub use stream::{GameStream, replay_z};
 
 pub trait StepSource {
     fn next_game(&mut self) -> Result<Option<ShardGame>>;

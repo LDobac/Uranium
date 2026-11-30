@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use anyhow::{Context, Result};
 use super::{StepSource, GameId, SourcePos, HasMeta, Rng};
-use super::window::{FileIndex, GameHandle, index_file};
+use super::window::{FileIndex, GameHandle, Pool, close_pool, index_file};
 
 pub struct ShardSource {
     files: Vec<PathBuf>,
@@ -18,6 +18,7 @@ pub struct ShardSource {
     ahead: usize,
     reader: Option<Reader>,
     frames: bool,
+    pool: Option<Pool>,
 }
 
 #[derive(Clone, Default)]
@@ -116,7 +117,7 @@ impl ShardSource {
             );
         }
         let (keys, files) = found.into_iter().unzip();
-        Ok(Self { files, keys, next_file: 0, games: VecDeque::new(), cur_file: 0, last: None, order: FileOrder::default(), only_files: None, dirs: dirs.to_vec(), ahead: 0, reader: None, frames: false })
+        Ok(Self { files, keys, next_file: 0, games: VecDeque::new(), cur_file: 0, last: None, order: FileOrder::default(), only_files: None, dirs: dirs.to_vec(), ahead: 0, reader: None, frames: false, pool: None })
     }
 
     pub fn select(mut self, sel: crate::split::Selection) -> Self {
@@ -207,14 +208,24 @@ impl ShardSource {
         self
     }
 
-    fn order_index(&self, k: usize, bytes: Arc<[u8]>) -> Result<Vec<GameHandle>> {
+    fn order_index(&self, k: usize, bytes: Arc<[u8]>) -> Result<(Vec<GameHandle>, Pool)> {
         let mut idx: FileIndex = index_file(bytes, self.frames, true).with_context(|| self.files[k].display().to_string())?;
         let games = std::mem::take(&mut idx.games);
-        Ok(self.order.apply(k, games).into_iter().map(|g| idx.handle(g)).collect())
+        Ok((self.order.apply(k, games).into_iter().map(|g| idx.handle(g)).collect(), idx.pool))
+    }
+
+    pub(crate) fn file_games_pooled(&self, k: usize) -> Result<(Vec<GameHandle>, Pool)> {
+        self.order_index(k, read_bytes(&self.files[k])?)
     }
 
     pub fn file_games(&self, k: usize) -> Result<Vec<GameHandle>> {
-        self.order_index(k, read_bytes(&self.files[k])?)
+        Ok(self.file_games_pooled(k)?.0)
+    }
+
+    fn switch_pool(&mut self, pool: Option<Pool>) {
+        if let Some(old) = std::mem::replace(&mut self.pool, pool) {
+            close_pool(&old);
+        }
     }
 
     fn ahead_bytes(&mut self, k: usize) -> Result<Arc<[u8]>> {
@@ -232,9 +243,11 @@ impl ShardSource {
     pub fn seek(&mut self, pos: SourcePos) -> Result<()> {
         self.reader = None;
         self.games.clear();
+        self.switch_pool(None);
         self.next_file = pos.next.file;
         if pos.next.file < self.files.len() {
-            let games = self.file_games(pos.next.file)?;
+            let (games, pool) = self.file_games_pooled(pos.next.file)?;
+            self.switch_pool(Some(pool));
             self.cur_file = pos.next.file;
             self.next_file = pos.next.file + 1;
             self.games = games.into_iter().enumerate().skip(pos.next.game).collect();
@@ -279,7 +292,9 @@ impl StepSource for ShardSource {
             }
             self.cur_file = k;
             let bytes = if self.ahead > 0 { self.ahead_bytes(k)? } else { read_bytes(&self.files[k])? };
-            self.games = self.order_index(k, bytes)?.into_iter().enumerate().collect();
+            let (games, pool) = self.order_index(k, bytes)?;
+            self.switch_pool(Some(pool));
+            self.games = games.into_iter().enumerate().collect();
         }
         let (i, g) = self.games.pop_front().unwrap();
         self.last = Some(GameId { file: self.cur_file, game: i });

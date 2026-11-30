@@ -4,9 +4,9 @@ use uranium_env::features::augment::{Sym, transform_target_loc, transform_with_s
 use uranium_env::features::extract::{action_table, dims};
 use uranium_env::features::*;
 use uranium_env::features::label::{LabelWalker, UNKNOWN_REASON};
-use crate::shard::ShardGame;
+use uranium_data::shard::ShardGame;
 use uranium_env::maps::family_index;
-use crate::data::{TrainStep, GameSeq, MapStore, value_weight, enemy_race_masked, chained_step};
+use uranium_data::data::{TrainStep, GameSeq, MapStore, value_weight, enemy_race_masked, chained_step};
 
 pub struct GameStream {
     game: ShardGame,

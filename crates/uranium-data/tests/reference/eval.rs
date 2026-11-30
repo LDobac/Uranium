@@ -2,11 +2,11 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use anyhow::Result;
 use uranium_match::surrender::SurrenderJudge;
-use crate::shard::ShardGame;
-use crate::bc::{Batch, BcConfig};
-use crate::data::{GameId, MapStore, sample_games};
-use crate::eval::{EvalSelection, SurrenderEval};
-use crate::split::Selection;
+use uranium_data::shard::ShardGame;
+use uranium_data::bc::{Batch, BcConfig};
+use uranium_data::data::{GameId, MapStore, sample_games};
+use uranium_data::eval::{EvalSelection, SurrenderEval};
+use uranium_data::split::Selection;
 use super::{ChosenGames, Feeder, ShardSource, StepSource, cut_game, scan_files};
 
 struct Until<'a> {
@@ -79,7 +79,7 @@ impl EvalStream {
     }
 
     pub fn with_chain_start(mut self, sources: Vec<String>) -> Result<Self> {
-        crate::data::check_chain_start_sources(&sources)?;
+        uranium_data::data::check_chain_start_sources(&sources)?;
         self.feeder.set_chain_start(sources);
         Ok(self)
     }

@@ -1,8 +1,8 @@
 use std::path::PathBuf;
 use std::sync::Mutex;
 use anyhow::Result;
-use crate::shard::read;
-use crate::data::GameSummary;
+use uranium_data::shard::read;
+use uranium_data::data::GameSummary;
 
 pub fn scan_files(files: &[PathBuf]) -> Result<Vec<Vec<GameSummary>>> {
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).min(4);

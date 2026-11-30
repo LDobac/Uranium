@@ -1,8 +1,8 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
-use crate::shard::{ShardGame, read};
-use crate::data::{GameId, SourcePos, HasMeta, Rng, shuffle, shard_keys};
+use uranium_data::shard::{ShardGame, read};
+use uranium_data::data::{GameId, SourcePos, HasMeta, Rng, shuffle, shard_keys};
 use super::StepSource;
 
 
@@ -22,14 +22,14 @@ pub struct ShardSource {
 
 #[derive(Clone, Default)]
 struct FileOrder {
-    select: Option<crate::split::Selection>,
-    subsample: Option<(crate::split::Subsample, u64)>,
+    select: Option<uranium_data::split::Selection>,
+    subsample: Option<(uranium_data::split::Subsample, u64)>,
     seed: Option<u64>,
 }
 
 impl FileOrder {
-    fn keeps(&self, meta: &crate::shard::GameMeta) -> bool {
-        self.select.is_none_or(|sel| crate::split::selects(sel, meta)) && self.subsample.as_ref().is_none_or(|(sub, seed)| sub.keeps(meta, *seed))
+    fn keeps(&self, meta: &uranium_data::shard::GameMeta) -> bool {
+        self.select.is_none_or(|sel| uranium_data::split::selects(sel, meta)) && self.subsample.as_ref().is_none_or(|(sub, seed)| sub.keeps(meta, *seed))
     }
 
     fn apply<T: HasMeta>(&self, k: usize, mut games: Vec<T>) -> Vec<T> {
@@ -119,14 +119,14 @@ impl ShardSource {
         Ok(Self { files, keys, next_file: 0, games: VecDeque::new(), cur_file: 0, last: None, order: FileOrder::default(), only_files: None, dirs: dirs.to_vec(), ahead: 0, reader: None })
     }
 
-    pub fn select(mut self, sel: crate::split::Selection) -> Self {
+    pub fn select(mut self, sel: uranium_data::split::Selection) -> Self {
         self.order.select = Some(sel);
         self.only_files = None;
         self.reader = None;
         self
     }
 
-    pub fn subsample(mut self, sub: Option<crate::split::Subsample>, seed: u64) -> Self {
+    pub fn subsample(mut self, sub: Option<uranium_data::split::Subsample>, seed: u64) -> Self {
         self.order.subsample = sub.map(|s| (s, seed));
         self.only_files = None;
         self.reader = None;

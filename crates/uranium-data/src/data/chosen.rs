@@ -1,9 +1,8 @@
 use std::collections::{HashSet, VecDeque};
 use anyhow::Result;
-use crate::shard::ShardGame;
 use super::{StepSource, GameId};
 use super::source::ShardSource;
-use super::window::GameHandle;
+use super::window::{GameHandle, Pool, close_pool};
 
 pub const CHOSEN_PREFETCH_FILES: usize = 3;
 pub const CHOSEN_PREFETCH_FILES_CUT: usize = 24;
@@ -11,21 +10,16 @@ pub const CHOSEN_PREFETCH_FILES_CUT: usize = 24;
 pub struct ChosenGames {
     rx: std::sync::mpsc::Receiver<Result<ChosenFile>>,
     cur: VecDeque<(usize, GameHandle)>,
+    cur_pool: Option<Pool>,
     cur_file: usize,
     last: Option<GameId>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
-type ChosenFile = (usize, Vec<(usize, GameHandle)>);
+type ChosenFile = (usize, Vec<(usize, GameHandle)>, Pool);
 
 pub(super) fn panic_text(p: &(dyn std::any::Any + Send)) -> String {
     p.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| p.downcast_ref::<String>().cloned()).unwrap_or_else(|| "non-text panic".into())
-}
-
-pub fn cut_game(game: &mut ShardGame, until: u32) {
-    let keep = game.steps.partition_point(|s| s.raw_frame.frame < until).max(1);
-    game.steps.truncate(keep);
-    game.steps.shrink_to_fit();
 }
 
 impl ChosenGames {
@@ -40,12 +34,12 @@ impl ChosenGames {
         let src = src.keep_frames(until.is_some());
         let thread = std::thread::spawn(move || {
             for k in files {
-                let r = src.file_games(k).and_then(|games| {
+                let r = src.file_games_pooled(k).and_then(|(games, pool)| {
                     let mut kept: Vec<(usize, GameHandle)> = games.into_iter().enumerate().filter(|(i, _)| ids.contains(&GameId { file: k, game: *i })).collect();
                     if let Some(f) = until {
                         kept.iter_mut().try_for_each(|(_, g)| g.cut(f))?;
                     }
-                    Ok((k, kept))
+                    Ok((k, kept, pool))
                 });
                 let failed = r.is_err();
                 if tx.send(r).is_err() || failed {
@@ -53,7 +47,7 @@ impl ChosenGames {
                 }
             }
         });
-        Self { rx, cur: VecDeque::new(), cur_file: 0, last: None, thread: Some(thread) }
+        Self { rx, cur: VecDeque::new(), cur_pool: None, cur_file: 0, last: None, thread: Some(thread) }
     }
 }
 
@@ -66,7 +60,10 @@ impl StepSource for ChosenGames {
                 }
                 return Ok(None);
             };
-            let (k, games) = r?;
+            let (k, games, pool) = r?;
+            if let Some(old) = self.cur_pool.replace(pool) {
+                close_pool(&old);
+            }
             self.cur_file = k;
             self.cur = games.into();
         }
@@ -91,7 +88,7 @@ mod chosen_tests {
             let _tx = tx;
             panic!("decode failed");
         });
-        let mut c = ChosenGames { rx, cur: VecDeque::new(), cur_file: 0, last: None, thread: Some(thread) };
+        let mut c = ChosenGames { rx, cur: VecDeque::new(), cur_pool: None, cur_file: 0, last: None, thread: Some(thread) };
         let e = c.next_game().expect_err("a panic is an error");
         assert!(format!("{e:#}").contains("decode failed"));
     }

@@ -7,7 +7,7 @@ use uranium_proto::GameInfo;
 use crate::shard::{GameMeta, MIN_SCHEMA_VERSION, SCHEMA_VERSION, ShardGame, Step, StepV6};
 use super::{HasMeta, ZAcc};
 
-pub const INFLATE_CHUNK: usize = 1 << 18;
+const INFLATE_CHUNK: usize = 1 << 18;
 
 pub(crate) struct Inflate {
     dec: zstd::stream::read::Decoder<'static, Cursor<Arc<[u8]>>>,
@@ -28,7 +28,8 @@ impl Inflate {
         self.base + self.start as u64
     }
 
-    pub(crate) fn capacity(&self) -> usize {
+    #[cfg(feature = "testkit")]
+    fn capacity(&self) -> usize {
         self.buf.len()
     }
 
@@ -118,7 +119,7 @@ pub(crate) struct FileIndex {
     pub bytes: Arc<[u8]>,
     pub schema: u32,
     pub games: Vec<IndexedGame>,
-    pool: Pool,
+    pub pool: Pool,
 }
 
 pub(crate) fn index_file(bytes: Arc<[u8]>, keep_frames: bool, z: bool) -> Result<FileIndex> {
@@ -155,15 +156,27 @@ pub(crate) fn index_file(bytes: Arc<[u8]>, keep_frames: bool, z: bool) -> Result
     Ok(FileIndex { bytes, schema, games, pool: Pool::default() })
 }
 
-pub const POOL_DECODERS: usize = 8;
+const POOL_DECODERS: usize = 8;
 
-type Pool = Arc<Mutex<Vec<Inflate>>>;
+#[derive(Default)]
+pub(crate) struct Parked {
+    closed: bool,
+    decoders: Vec<Inflate>,
+}
+
+pub(crate) type Pool = Arc<Mutex<Parked>>;
+
+pub(crate) fn close_pool(pool: &Pool) {
+    let mut p = pool.lock().expect("decoder pool");
+    p.closed = true;
+    p.decoders.clear();
+}
 
 fn open_at(bytes: &Arc<[u8]>, pool: &Pool, offset: u64) -> Result<Inflate> {
     let parked = {
         let mut p = pool.lock().expect("decoder pool");
-        let best = p.iter().enumerate().filter(|(_, i)| i.offset() <= offset).max_by_key(|(_, i)| i.offset()).map(|(k, _)| k);
-        best.map(|k| p.swap_remove(k))
+        let best = p.decoders.iter().enumerate().filter(|(_, i)| i.offset() <= offset).max_by_key(|(_, i)| i.offset()).map(|(k, _)| k);
+        best.map(|k| p.decoders.swap_remove(k))
     };
     let mut inf = match parked {
         Some(i) => i,
@@ -175,10 +188,13 @@ fn open_at(bytes: &Arc<[u8]>, pool: &Pool, offset: u64) -> Result<Inflate> {
 
 fn park(pool: &Pool, inf: Inflate) {
     let mut p = pool.lock().expect("decoder pool");
-    p.push(inf);
-    if p.len() > POOL_DECODERS {
-        let low = p.iter().enumerate().min_by_key(|(_, i)| i.offset()).map(|(k, _)| k).expect("a parked decoder");
-        p.swap_remove(low);
+    if p.closed {
+        return;
+    }
+    p.decoders.push(inf);
+    if p.decoders.len() > POOL_DECODERS {
+        let low = p.decoders.iter().enumerate().min_by_key(|(_, i)| i.offset()).map(|(k, _)| k).expect("a parked decoder");
+        p.decoders.swap_remove(low);
     }
 }
 
@@ -255,11 +271,11 @@ impl GameHandle {
         if let Some(z) = &self.z {
             return Ok(z.clone());
         }
+        ensure!(self.given == 0, "{}: the strategy of a game is read before its first step", self.meta.replay_sha256);
         let mut acc = ZAcc::new(self.game_info.self_player);
         match &self.feed {
-            Feed::Memory(steps) => steps.as_slice().iter().take(self.len - self.given).for_each(|s| acc.push(s)),
+            Feed::Memory(steps) => steps.as_slice().iter().take(self.len).for_each(|s| acc.push(s)),
             Feed::Stream { bytes, schema, offset, pool, .. } => {
-                ensure!(self.given == 0, "the strategy of a streamed game is read before its first step");
                 let mut inf = open_at(bytes, pool, *offset)?;
                 for _ in 0..self.len {
                     acc.push(&inf.step(*schema)?);
@@ -297,6 +313,7 @@ impl GameHandle {
         Ok(Some(s))
     }
 
+    #[cfg(feature = "testkit")]
     pub fn buffered_bytes(&self) -> usize {
         match &self.feed {
             Feed::Memory(_) => 0,

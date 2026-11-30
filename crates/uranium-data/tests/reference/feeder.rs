@@ -1,9 +1,9 @@
 use std::sync::Arc;
 use anyhow::Result;
 use uranium_env::features::augment::Sym;
-use crate::bc::{Batch, BcConfig, FeedState, LaneState, feed_threads};
-use crate::data::{GameId, MapStore, Rng, SourcePos};
-use crate::pack::Planes;
+use uranium_data::bc::{Batch, BcConfig, FeedState, LaneState, feed_threads};
+use uranium_data::data::{GameId, MapStore, Rng, SourcePos};
+use uranium_data::pack::Planes;
 use super::{GameStream, ShardSource, StepSource};
 
 struct Lane {

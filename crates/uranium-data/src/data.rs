@@ -18,10 +18,10 @@ mod window;
 pub use source::{ShardSource, shuffle, shard_keys, shard_files};
 pub use maps::MapStore;
 pub use scan::{GameSummary, scan_files, check_maps, scan_cache_dir, scan_cached, scan_cached_in, dataset_fingerprint};
-pub use chosen::{CHOSEN_PREFETCH_FILES, CHOSEN_PREFETCH_FILES_CUT, ChosenGames, cut_game};
+pub use chosen::{CHOSEN_PREFETCH_FILES, CHOSEN_PREFETCH_FILES_CUT, ChosenGames};
 pub use label_diag::{LabelStats, label_check};
 pub use stream::{enemy_race_masked, GameStream, chained_step, CHAIN_START_SOURCES, check_chain_start_sources, prepare};
-pub use window::{GameHandle, INFLATE_CHUNK};
+pub use window::GameHandle;
 pub(crate) use stream::{SUBSAMPLE_SALT, game_unit};
 
 pub trait StepSource {
@@ -115,12 +115,6 @@ pub fn sample_games(counts: &[usize], n: usize, seed: u64) -> Vec<GameId> {
 pub struct ZEntry {
     pub build: Vec<u16>,
     pub units: Vec<f32>,
-}
-
-pub fn replay_z(game: &ShardGame) -> Strategy {
-    let mut z = ZAcc::new(game.game_info.self_player);
-    game.steps.iter().for_each(|s| z.push(s));
-    z.finish()
 }
 
 pub(crate) struct ZAcc {

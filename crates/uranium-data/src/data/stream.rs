@@ -125,10 +125,12 @@ impl GameStream {
         self.z.is_some()
     }
 
+    #[cfg(feature = "testkit")]
     pub fn held_steps(&self) -> usize {
         self.chain_from.is_some() as usize
     }
 
+    #[cfg(feature = "testkit")]
     pub fn buffered_bytes(&self) -> usize {
         self.game.buffered_bytes()
     }
