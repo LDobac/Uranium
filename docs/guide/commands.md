@@ -226,7 +226,7 @@ URANIUM_BC_FEED_THREADS=2                # 공급 스레드 (이 호스트는 3�
   - hostd는 플레이어가 모두 공개 봇인 판의 두 런처와 브리지 런처에만 `URANIUM_MAX_FRAMES`(plan `max_frames`)를 줌. 브리지 판의 공개 봇 런처에서는 지워 shim 판 동작이 그대로([047-AC8](../spec/2026_11_29_15_10_047-iron-teacher-data.md)).
   - 패치 0017이 든 BWAPI는 [020-R17](../spec/2026_10_15_22_24_020-env-orchestration.md)대로 런처에 나눠 주는 hostd와 함께 쓴다. 옛 hostd는 브리지 판의 공개 봇 런처에도 변수를 줘서 두 런처가 같은 프레임에 나간다.
   - 지금 쓰는 빌드를 건드리지 않으려면(운영상 선택): `URANIUM_OPENBW_TREE=<repo>/local/work/<작업>/tp tools/openbw/build.sh`(Windows `$env:URANIUM_OPENBW_TREE=...; tools\openbw\build.ps1`) → Iron 판 전용 hostd를 다른 `URANIUM_HOSTD_LISTEN`·`URANIUM_HOSTD_PORT_BASE`·`URANIUM_HOSTD_WORK_DIR`과 `URANIUM_BWAPI_DIR=<그 폴더>/bwapi/build`로 띄움(`URANIUM_ENV_FILE`). run도 그 hostd만 적은 `URANIUM_HOSTS_FILE`과 다른 `URANIUM_AGENT_LISTEN`으로.
-  - Linux에서 [047-AC8](../spec/2026_11_29_15_10_047-iron-teacher-data.md)을 확인하기 전에는 Linux 주 사본을 0017로 다시 빌드하지 않는다.
+  - Linux 빌드도 [047-AC8](../spec/2026_11_29_15_10_047-iron-teacher-data.md) 확인 끝(2026-12-01 `IRN-L` 통과) → Linux 주 사본도 0017로 빌드해도 됨.
   - build는 `--time-limit 86400`(작은 값으로 확인할 때는 plan `max_frames`와 같은 값) → 상한에서 끝난 판 `result` 0·`result_source` `none`.
 
 ### DAgger ([041-R22](../spec/2026_10_15_22_24_041-imitation-learning.md), 출처 `dagger`)
