@@ -880,3 +880,4 @@
 - 00:03 — Iron `IRN-3` 학습 확인 통과(11-30 22:22~): 85 update, 재개 데이터 집계 일치, ROCm 환산 최장 판 10.23 GiB, update 시간 옛 경로 대비 1.00~1.008; 손실 상승·재개 직후 손실 차이는 원인 조사 중 ([iron_teacher](report/experiment/2026_11_30_14_07_iron_teacher.md) 5절)
 - 00:08 — 시작: Iron `IRN-5` 440판 전체 변환 (근거 `local/work/iron_irn5/`, [iron_teacher](report/experiment/2026_11_30_14_07_iron_teacher.md) 7절)
 - 00:17 — Iron `IRN-3` 손실 조사 끝: 손실 상승은 판 진행 구간 이동(학습률 0에서도 오름), 재개 직후 차이는 코어 기억만 새로 시작하는 기존 동작 (근거 `local/work/iron_irn3_diag/`, [iron_teacher](report/experiment/2026_11_30_14_07_iron_teacher.md) 5절)
+- 00:08~01:35 — Iron `IRN-5` 변환 전부 끝(통과): written 440·filtered 9(크래시·시간 초과 판)·error 0, 15,619,659스텝, 변환 메모리 최대 1.32 GiB, 승패 어림과 불일치 0; `manifest.json`·`selected_over_max` 1 남음 ([iron_teacher](report/experiment/2026_11_30_14_07_iron_teacher.md) 6절)
