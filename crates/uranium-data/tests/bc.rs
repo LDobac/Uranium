@@ -102,7 +102,7 @@ fn enemy_race_mask_per_game_030_r11() {
 
     let race = |g: &ShardGame, ratio: f64| {
         let mut s = GameStream::new(g.clone(), false, Sym::IDENTITY, &MapStore::synthetic()).unwrap().with_race_mask(ratio, 1);
-        s.next_chunk(1).0[0].obs.obs.scalar_cat[0]
+        s.next_chunk(1).unwrap().0[0].obs.obs.scalar_cat[0]
     };
     let g = game();
     assert_eq!(race(&g, 0.0), 2, "Zerg from the lobby");
@@ -723,8 +723,8 @@ fn batched_game_lookup_matches_single_reads_b13() {
     let src = ShardSource::new(&root).unwrap().shuffled(5);
     let ids = [GameId { file: 2, game: 1 }, GameId { file: 0, game: 3 }, GameId { file: 2, game: 0 }, GameId { file: 1, game: 2 }];
     let got = src.games(&ids).unwrap();
-    for (id, g) in ids.iter().zip(&got) {
-        assert_eq!(&src.game(*id).unwrap(), g, "{id:?}");
+    for (id, g) in ids.iter().zip(got) {
+        assert_eq!(src.game(*id).unwrap().into_game().unwrap(), g.into_game().unwrap(), "{id:?}");
     }
     assert!(src.games(&[GameId { file: 0, game: 0 }, GameId { file: 0, game: 0 }]).is_err(), "a game is asked for once");
     std::fs::remove_dir_all(&root).ok();
@@ -763,23 +763,24 @@ fn eval_games_are_a_fixed_seed_sample_032_r17() {
     while let Some(g) = whole.next_game().unwrap() {
         let id = whole.last_id().unwrap();
         if ids.contains(&id) {
-            want.push((id, g.meta.replay_sha256.clone(), g.steps.len()));
+            want.push((id, g.meta.replay_sha256.clone(), g.len()));
         }
     }
     let mut chosen = ChosenGames::new(src(), &ids);
     let mut got = Vec::new();
     while let Some(g) = chosen.next_game().unwrap() {
-        got.push((chosen.last_id().unwrap(), g.meta.replay_sha256.clone(), g.steps.len()));
+        got.push((chosen.last_id().unwrap(), g.meta.replay_sha256.clone(), g.len()));
     }
     assert_eq!(got, want);
     let f = 50;
     let mut cut = ChosenGames::with_until(src(), &ids, Some(f));
     let mut whole = ChosenGames::new(src(), &ids);
     let mut n = 0;
-    while let Some(mut g) = whole.next_game().unwrap() {
-        let c = cut.next_game().unwrap().expect("the same games");
+    while let Some(g) = whole.next_game().unwrap() {
+        let c = cut.next_game().unwrap().expect("the same games").into_game().unwrap();
         assert_eq!(cut.last_id(), whole.last_id());
         assert!(c.steps.len() >= 1 && c.steps.iter().skip(1).all(|s| s.raw_frame.frame < f));
+        let mut g = g.into_game().unwrap();
         uranium_data::data::cut_game(&mut g, f);
         assert_eq!(c, g);
         n += 1;

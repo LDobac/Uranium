@@ -3,10 +3,11 @@ use uranium_env::features::augment::{Sym, transform_target_loc, transform_with_s
 use uranium_env::features::extract::dims;
 use uranium_env::features::*;
 use uranium_env::features::label::{LabelWalker, UNKNOWN_REASON};
-use crate::shard::ShardGame;
+use crate::shard::{ShardGame, Step};
 use uranium_env::maps::family_index;
-use super::{TrainStep, GameSeq, value_weight, replay_z};
+use super::{TrainStep, GameSeq, value_weight};
 use super::maps::MapStore;
+use super::window::GameHandle;
 
 pub fn enemy_race_masked(replay_sha256: &str, seed: u64, ratio: f64) -> bool {
     if ratio <= 0.0 {
@@ -30,20 +31,6 @@ pub(crate) fn game_unit(replay_sha256: &str, seed: u64, salt: u64) -> f64 {
     (z >> 11) as f64 / (1u64 << 53) as f64
 }
 
-pub struct GameStream {
-    game: ShardGame,
-    walker: LabelWalker,
-    z: Option<Strategy>,
-    sym: Sym,
-    pos: usize,
-    zero_priv: PrivilegedTensors,
-    pub result: f32,
-    pub value_weight: f32,
-    chain_start: bool,
-    chain_from: usize,
-    pending_events: Vec<uranium_proto::GameEvent>,
-}
-
 pub fn chained_step(steps: &[crate::shard::Step], i: usize) -> bool {
     i > 0 && i < steps.len() && steps[i].raw_frame.frame <= steps[i - 1].raw_frame.frame.saturating_add(1) && steps[i - 1].action_label.action != NOOP_ACTION
 }
@@ -60,14 +47,33 @@ pub fn check_chain_start_sources(sources: &[String]) -> Result<()> {
     Ok(())
 }
 
+pub struct GameStream {
+    game: GameHandle,
+    walker: LabelWalker,
+    z: Option<Strategy>,
+    sym: Sym,
+    pos: usize,
+    zero_priv: PrivilegedTensors,
+    pub result: f32,
+    pub value_weight: f32,
+    chain_start: bool,
+    prev: Option<(u32, u16)>,
+    chain_from: Option<Step>,
+    pending_events: Vec<uranium_proto::GameEvent>,
+}
+
 impl GameStream {
     pub fn new(game: ShardGame, z_present: bool, sym: Sym, maps: &MapStore) -> Result<Self> {
+        Self::open(game.into(), z_present, sym, maps)
+    }
+
+    pub fn open(mut game: GameHandle, z_present: bool, sym: Sym, maps: &MapStore) -> Result<Self> {
         let walker = LabelWalker::new(&game.game_info, family_index(&game.meta.map_family), maps.get(&game.meta.map_hash)?.as_deref(), game.meta.enemy_random)?;
-        let z = z_present.then(|| replay_z(&game));
+        let z = if z_present { Some(game.strategy()?) } else { None };
         let zero_priv = PrivilegedTensors { summary: vec![0.0; dims().privileged()] };
         let result = game.meta.result as f32;
         let value_weight = value_weight(&game.meta);
-        Ok(Self { game, walker, z, sym, pos: 0, zero_priv, result, value_weight, chain_start: false, chain_from: 0, pending_events: Vec::new() })
+        Ok(Self { game, walker, z, sym, pos: 0, zero_priv, result, value_weight, chain_start: false, prev: None, chain_from: None, pending_events: Vec::new() })
     }
 
     pub fn with_chain_start(mut self, sources: &[String]) -> Self {
@@ -104,7 +110,7 @@ impl GameStream {
     }
 
     pub fn remaining(&self) -> usize {
-        self.game.steps.len() - self.pos
+        self.game.len() - self.pos
     }
 
     pub fn pos(&self) -> usize {
@@ -119,34 +125,42 @@ impl GameStream {
         self.z.is_some()
     }
 
-    pub fn advance_to(&mut self, pos: usize) {
-        while self.pos < pos.min(self.game.steps.len()) {
-            let n = (pos - self.pos).min(64);
-            self.next_chunk(n);
-        }
+    pub fn held_steps(&self) -> usize {
+        self.chain_from.is_some() as usize
     }
 
-    pub fn next_chunk(&mut self, n: usize) -> (Vec<TrainStep>, usize) {
-        let end = self.pos.saturating_add(n).min(self.game.steps.len());
+    pub fn buffered_bytes(&self) -> usize {
+        self.game.buffered_bytes()
+    }
+
+    pub fn advance_to(&mut self, pos: usize) -> Result<()> {
+        while self.pos < pos.min(self.game.len()) {
+            let n = (pos - self.pos).min(64);
+            self.next_chunk(n)?;
+        }
+        Ok(())
+    }
+
+    pub fn next_chunk(&mut self, n: usize) -> Result<(Vec<TrainStep>, usize)> {
+        let end = self.pos.saturating_add(n).min(self.game.len());
         let mut steps = Vec::with_capacity(end - self.pos);
         let mut invalid = 0;
         for i in self.pos..end {
-            let s = &self.game.steps[i];
-            let chained = self.chain_start && chained_step(&self.game.steps, i);
+            let Some(s) = self.game.next_step()? else { anyhow::bail!("{}: the game ended at step {i}", self.game.meta.replay_sha256) };
+            let chained = self.chain_start && self.prev.is_some_and(|(f, a)| s.raw_frame.frame <= f.saturating_add(1) && a != NOOP_ACTION);
             let owned: Option<uranium_proto::RawFrame>;
             let obs_step = if chained {
                 self.pending_events.extend(s.raw_frame.events.iter().cloned());
-                let c = &self.game.steps[self.chain_from];
+                let c = self.chain_from.as_ref().expect("a chain-start step before a chained step");
                 owned = Some(uranium_proto::RawFrame { events: Vec::new(), ..c.raw_frame.clone() });
                 c
             } else {
-                self.chain_from = i;
                 owned = (!self.pending_events.is_empty()).then(|| {
                     let mut events = std::mem::take(&mut self.pending_events);
                     events.extend(s.raw_frame.events.iter().cloned());
                     uranium_proto::RawFrame { events, ..s.raw_frame.clone() }
                 });
-                s
+                &s
             };
             let frame = owned.as_ref().unwrap_or(&s.raw_frame);
             let (o, mut label, why) = self.walker.step_with_memory(frame, &s.action_label, self.z.as_ref(), s.memory_action.as_deref());
@@ -164,14 +178,19 @@ impl GameStream {
             let privileged = obs_step.privileged.as_ref().map_or_else(|| self.zero_priv.clone(), privileged);
             let has_privileged = obs_step.privileged.is_some();
             steps.push(TrainStep { obs: o, label, privileged, has_privileged, weight: if ok { 1.0 } else { 0.0 }, frame: frame.frame, surrender_rule });
+            self.prev = Some((s.raw_frame.frame, s.action_label.action));
+            if self.chain_start && !chained {
+                self.chain_from = Some(s);
+            }
         }
         self.pos = end;
-        (steps, invalid)
+        Ok((steps, invalid))
     }
 }
 
 pub fn prepare(game: &ShardGame, z_present: bool, sym: Sym, maps: &MapStore) -> Result<GameSeq> {
     let mut stream = GameStream::new(game.clone(), z_present, sym, maps)?;
-    let (steps, invalid_labels) = stream.next_chunk(usize::MAX);
+    let (steps, invalid_labels) = stream.next_chunk(usize::MAX)?;
     Ok(GameSeq { steps, result: stream.result, invalid_labels })
 }
+

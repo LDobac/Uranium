@@ -423,14 +423,14 @@ impl Feeder {
                     }
                     return Ok(false);
                 };
-                if !game.steps.is_empty() {
+                if !game.is_empty() {
                     break game;
                 }
             };
             let z_present = self.rng.unit() >= self.z_drop;
             let sym = if self.augment { Sym::augment()[(self.rng.next() % 4) as usize] } else { Sym::IDENTITY };
             self.games += 1;
-            let g = GameStream::new(game, z_present, sym, &self.maps)?.with_race_mask(self.race_mask, self.seed).with_chain_start(&self.chain_start);
+            let g = GameStream::open(game, z_present, sym, &self.maps)?.with_race_mask(self.race_mask, self.seed).with_chain_start(&self.chain_start);
             self.no_result_games += (g.value_weight == 0.0) as usize;
             self.lanes[i] = Lane { game: Some(g), id: src.last_id(), fresh: true };
         }
@@ -452,12 +452,13 @@ impl Feeder {
         let mut planes = Vec::new();
         let (seq_len, pack) = (self.seq_len, self.pack);
         let made = par_lanes(&mut self.lanes, self.threads, |lane| {
-            lane.game.as_mut().map(|g| {
-                let (mut chunk, invalid) = g.next_chunk(seq_len);
+            lane.game.as_mut().map(|g| -> Result<_> {
+                let (mut chunk, invalid) = g.next_chunk(seq_len)?;
                 let p: Vec<Planes> = if pack { chunk.iter_mut().map(|s| Planes::take(&mut s.obs)).collect() } else { Vec::new() };
-                (chunk, invalid, p)
+                Ok((chunk, invalid, p))
             })
         });
+        let made: Vec<_> = made.into_iter().map(Option::transpose).collect::<Result<_>>()?;
         for (lane, made) in self.lanes.iter_mut().zip(made) {
             let (Some(g), Some((chunk, invalid, p))) = (lane.game.as_mut(), made) else {
                 if self.pack {
@@ -548,8 +549,8 @@ impl Feeder {
             *lane = Lane::empty();
             let Some(s) = saved else { continue };
             let game = games.next().expect("one game per saved lane");
-            let mut g = GameStream::new(game, s.z_present, Sym::augment()[s.sym as usize % 4], &self.maps)?.with_race_mask(self.race_mask, self.seed).with_chain_start(&self.chain_start);
-            g.advance_to(s.pos);
+            let mut g = GameStream::open(game, s.z_present, Sym::augment()[s.sym as usize % 4], &self.maps)?.with_race_mask(self.race_mask, self.seed).with_chain_start(&self.chain_start);
+            g.advance_to(s.pos)?;
             if g.remaining() > 0 {
                 *lane = Lane { game: Some(g), id: Some(s.id), fresh: true };
             }

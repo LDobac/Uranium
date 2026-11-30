@@ -140,7 +140,7 @@ impl InputGames {
 }
 
 impl StepSource for InputGames {
-    fn next_game(&mut self) -> Result<Option<ShardGame>> {
+    fn next_game(&mut self) -> Result<Option<crate::data::GameHandle>> {
         while self.cur.is_empty() {
             if self.next_file >= self.files.len() {
                 return Ok(None);
@@ -154,7 +154,7 @@ impl StepSource for InputGames {
         }
         let (i, g) = self.cur.pop_front().expect("a game");
         self.last = Some(GameId { file: self.cur_file, game: i });
-        Ok(Some(g))
+        Ok(Some(g.into()))
     }
 
     fn last_id(&self) -> Option<GameId> {

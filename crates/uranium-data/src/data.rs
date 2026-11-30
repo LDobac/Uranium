@@ -13,6 +13,7 @@ mod maps;
 mod scan;
 mod source;
 mod stream;
+mod window;
 
 pub use source::{ShardSource, shuffle, shard_keys, shard_files};
 pub use maps::MapStore;
@@ -20,10 +21,11 @@ pub use scan::{GameSummary, scan_files, check_maps, scan_cache_dir, scan_cached,
 pub use chosen::{CHOSEN_PREFETCH_FILES, CHOSEN_PREFETCH_FILES_CUT, ChosenGames, cut_game};
 pub use label_diag::{LabelStats, label_check};
 pub use stream::{enemy_race_masked, GameStream, chained_step, CHAIN_START_SOURCES, check_chain_start_sources, prepare};
+pub use window::{GameHandle, INFLATE_CHUNK};
 pub(crate) use stream::{SUBSAMPLE_SALT, game_unit};
 
 pub trait StepSource {
-    fn next_game(&mut self) -> Result<Option<ShardGame>>;
+    fn next_game(&mut self) -> Result<Option<GameHandle>>;
 
     fn last_id(&self) -> Option<GameId> {
         None
@@ -54,8 +56,8 @@ impl HasMeta for ShardGame {
 pub struct VecSource(pub VecDeque<ShardGame>);
 
 impl StepSource for VecSource {
-    fn next_game(&mut self) -> Result<Option<ShardGame>> {
-        Ok(self.0.pop_front())
+    fn next_game(&mut self) -> Result<Option<GameHandle>> {
+        Ok(self.0.pop_front().map(GameHandle::from))
     }
 }
 
@@ -116,32 +118,46 @@ pub struct ZEntry {
 }
 
 pub fn replay_z(game: &ShardGame) -> Strategy {
-    let table = action_table();
-    let build: Vec<u16> = game
-        .steps
-        .iter()
-        .map(|s| s.action_label.action)
-        .filter(|&a| table.actions.get(a as usize).is_some_and(|x| matches!(x.command.as_str(), "Build" | "BuildAddon" | "Train" | "Research" | "Upgrade")))
-        .take(20)
-        .collect();
-    let d = dims();
-    let me = game.game_info.self_player;
-    let mut seen: HashSet<u32> = HashSet::new();
-    let mut counts = vec![0f32; d.z_units()];
-    for s in &game.steps {
-        for u in s.raw_frame.units.iter().filter(|u| u.owner == me) {
+    let mut z = ZAcc::new(game.game_info.self_player);
+    game.steps.iter().for_each(|s| z.push(s));
+    z.finish()
+}
+
+pub(crate) struct ZAcc {
+    me: u8,
+    build: Vec<u16>,
+    seen: HashSet<u32>,
+    counts: Vec<f32>,
+}
+
+impl ZAcc {
+    pub(crate) fn new(me: u8) -> Self {
+        Self { me, build: Vec::new(), seen: HashSet::new(), counts: vec![0f32; dims().z_units()] }
+    }
+
+    pub(crate) fn push(&mut self, s: &crate::shard::Step) {
+        let a = s.action_label.action;
+        if self.build.len() < 20 && action_table().actions.get(a as usize).is_some_and(|x| matches!(x.command.as_str(), "Build" | "BuildAddon" | "Train" | "Research" | "Upgrade")) {
+            self.build.push(a);
+        }
+        let d = dims();
+        for u in s.raw_frame.units.iter().filter(|u| u.owner == self.me) {
             if let Some(i) = d.terran_types.iter().position(|&t| t == u.unit_type) {
-                if seen.insert(u.id) {
-                    counts[i] += 1.0;
+                if self.seen.insert(u.id) {
+                    self.counts[i] += 1.0;
                 }
             }
         }
     }
-    let total: f32 = counts.iter().sum();
-    if total > 0.0 {
-        counts.iter_mut().for_each(|c| *c /= total);
+
+    pub(crate) fn finish(self) -> Strategy {
+        let mut counts = self.counts;
+        let total: f32 = counts.iter().sum();
+        if total > 0.0 {
+            counts.iter_mut().for_each(|c| *c /= total);
+        }
+        Strategy { build: self.build, units: counts }
     }
-    Strategy { build, units: counts }
 }
 
 #[derive(Debug, Clone)]

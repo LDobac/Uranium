@@ -58,7 +58,7 @@ struct ShardV5 {
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
-struct StepV6 {
+pub(crate) struct StepV6 {
     raw_frame: RawFrame,
     privileged: Option<PrivilegedSummary>,
     action_label: Label,
@@ -75,6 +75,12 @@ struct ShardGameV6 {
 struct ShardV6 {
     header: ShardHeader,
     games: Vec<ShardGameV6>,
+}
+
+impl From<StepV6> for Step {
+    fn from(s: StepV6) -> Self {
+        Step { raw_frame: s.raw_frame, privileged: s.privileged, action_label: s.action_label, memory_action: None }
+    }
 }
 
 impl From<ShardGameV6> for ShardGame {

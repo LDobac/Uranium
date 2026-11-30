@@ -3,19 +3,20 @@ use anyhow::Result;
 use crate::shard::ShardGame;
 use super::{StepSource, GameId};
 use super::source::ShardSource;
+use super::window::GameHandle;
 
 pub const CHOSEN_PREFETCH_FILES: usize = 3;
 pub const CHOSEN_PREFETCH_FILES_CUT: usize = 24;
 
 pub struct ChosenGames {
     rx: std::sync::mpsc::Receiver<Result<ChosenFile>>,
-    cur: VecDeque<(usize, ShardGame)>,
+    cur: VecDeque<(usize, GameHandle)>,
     cur_file: usize,
     last: Option<GameId>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
-type ChosenFile = (usize, Vec<(usize, ShardGame)>);
+type ChosenFile = (usize, Vec<(usize, GameHandle)>);
 
 pub(super) fn panic_text(p: &(dyn std::any::Any + Send)) -> String {
     p.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| p.downcast_ref::<String>().cloned()).unwrap_or_else(|| "non-text panic".into())
@@ -36,15 +37,10 @@ impl ChosenGames {
         let ids: HashSet<GameId> = ids.iter().copied().collect();
         let files: std::collections::BTreeSet<usize> = ids.iter().map(|g| g.file).collect();
         let (tx, rx) = std::sync::mpsc::sync_channel(if until.is_some() { CHOSEN_PREFETCH_FILES_CUT } else { CHOSEN_PREFETCH_FILES });
+        let src = src.until(until);
         let thread = std::thread::spawn(move || {
             for k in files {
-                let r = src.file_games(k).map(|games| {
-                    let mut kept: Vec<(usize, ShardGame)> = games.into_iter().enumerate().filter(|(i, _)| ids.contains(&GameId { file: k, game: *i })).collect();
-                    if let Some(f) = until {
-                        kept.iter_mut().for_each(|(_, g)| cut_game(g, f));
-                    }
-                    (k, kept)
-                });
+                let r = src.file_games(k).map(|games| (k, games.into_iter().enumerate().filter(|(i, _)| ids.contains(&GameId { file: k, game: *i })).collect()));
                 let failed = r.is_err();
                 if tx.send(r).is_err() || failed {
                     return;
@@ -56,7 +52,7 @@ impl ChosenGames {
 }
 
 impl StepSource for ChosenGames {
-    fn next_game(&mut self) -> Result<Option<ShardGame>> {
+    fn next_game(&mut self) -> Result<Option<GameHandle>> {
         while self.cur.is_empty() {
             let Ok(r) = self.rx.recv() else {
                 if let Some(t) = self.thread.take() {

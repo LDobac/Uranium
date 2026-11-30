@@ -1,14 +1,15 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use anyhow::{Context, Result};
-use crate::shard::{ShardGame, read};
 use super::{StepSource, GameId, SourcePos, HasMeta, Rng};
+use super::window::{FileIndex, GameHandle, index_file};
 
 pub struct ShardSource {
     files: Vec<PathBuf>,
     keys: Vec<String>,
     next_file: usize,
-    games: VecDeque<(usize, ShardGame)>,
+    games: VecDeque<(usize, GameHandle)>,
     cur_file: usize,
     last: Option<GameId>,
     order: FileOrder,
@@ -16,6 +17,7 @@ pub struct ShardSource {
     dirs: Vec<PathBuf>,
     ahead: usize,
     reader: Option<Reader>,
+    until: Option<u32>,
 }
 
 #[derive(Clone, Default)]
@@ -37,23 +39,23 @@ impl FileOrder {
         }
         games
     }
+}
 
-    fn read(&self, k: usize, f: &Path) -> Result<Vec<ShardGame>> {
-        Ok(self.apply(k, read(f).with_context(|| f.display().to_string())?.games))
-    }
+pub(crate) fn read_bytes(f: &Path) -> Result<Arc<[u8]>> {
+    Ok(std::fs::read(f).with_context(|| format!("reading {}", f.display()))?.into())
 }
 
 struct Reader {
-    rx: Option<std::sync::mpsc::Receiver<(usize, Result<Vec<ShardGame>>)>>,
+    rx: Option<std::sync::mpsc::Receiver<(usize, Result<Arc<[u8]>>)>>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Reader {
-    fn start(todo: Vec<(usize, PathBuf)>, order: FileOrder, ahead: usize) -> Self {
+    fn start(todo: Vec<(usize, PathBuf)>, ahead: usize) -> Self {
         let (tx, rx) = std::sync::mpsc::sync_channel(ahead.saturating_sub(1));
         let thread = std::thread::spawn(move || {
             for (k, f) in todo {
-                let r = order.read(k, &f);
+                let r = read_bytes(&f);
                 let failed = r.is_err();
                 if tx.send((k, r)).is_err() || failed {
                     return;
@@ -63,7 +65,7 @@ impl Reader {
         Self { rx: Some(rx), thread: Some(thread) }
     }
 
-    fn next(&mut self, k: usize) -> Result<Vec<ShardGame>> {
+    fn next(&mut self, k: usize) -> Result<Arc<[u8]>> {
         match self.rx.as_ref().expect("an open reader").recv() {
             Ok((got, r)) => {
                 anyhow::ensure!(got == k, "the shard read-ahead thread gave file {got}, not {k}");
@@ -114,7 +116,7 @@ impl ShardSource {
             );
         }
         let (keys, files) = found.into_iter().unzip();
-        Ok(Self { files, keys, next_file: 0, games: VecDeque::new(), cur_file: 0, last: None, order: FileOrder::default(), only_files: None, dirs: dirs.to_vec(), ahead: 0, reader: None })
+        Ok(Self { files, keys, next_file: 0, games: VecDeque::new(), cur_file: 0, last: None, order: FileOrder::default(), only_files: None, dirs: dirs.to_vec(), ahead: 0, reader: None, until: None })
     }
 
     pub fn select(mut self, sel: crate::split::Selection) -> Self {
@@ -185,10 +187,6 @@ impl ShardSource {
         format!("{}:{hex}", self.files.len())
     }
 
-    pub fn file_games(&self, k: usize) -> Result<Vec<ShardGame>> {
-        self.order.read(k, &self.files[k])
-    }
-
     pub fn order_file<T: HasMeta>(&self, k: usize, games: Vec<T>) -> Vec<T> {
         self.order.apply(k, games)
     }
@@ -197,23 +195,38 @@ impl ShardSource {
         self.only_files.as_ref().is_some_and(|keep| !keep.contains(&k))
     }
 
-    fn ahead_games(&mut self, k: usize) -> Result<Vec<ShardGame>> {
+    pub fn position(&self) -> SourcePos {
+        match self.games.front() {
+            Some((g, _)) => SourcePos { next: GameId { file: self.cur_file, game: *g } },
+            None => SourcePos { next: GameId { file: self.next_file, game: 0 } },
+        }
+    }
+
+    pub fn until(mut self, frame: Option<u32>) -> Self {
+        self.until = frame;
+        self
+    }
+
+    fn order_index(&self, k: usize, bytes: Arc<[u8]>) -> Result<Vec<GameHandle>> {
+        let mut idx: FileIndex = index_file(bytes, self.until, true).with_context(|| self.files[k].display().to_string())?;
+        let games = std::mem::take(&mut idx.games);
+        Ok(self.order.apply(k, games).into_iter().map(|g| idx.handle(g)).collect())
+    }
+
+    pub fn file_games(&self, k: usize) -> Result<Vec<GameHandle>> {
+        self.order_index(k, read_bytes(&self.files[k])?)
+    }
+
+    fn ahead_bytes(&mut self, k: usize) -> Result<Arc<[u8]>> {
         if self.reader.is_none() {
             let todo = (k..self.files.len()).filter(|&i| !self.skipped(i)).map(|i| (i, self.files[i].clone())).collect();
-            self.reader = Some(Reader::start(todo, self.order.clone(), self.ahead));
+            self.reader = Some(Reader::start(todo, self.ahead));
         }
         let r = self.reader.as_mut().expect("a reader").next(k);
         if r.is_err() {
             self.reader = None;
         }
         r
-    }
-
-    pub fn position(&self) -> SourcePos {
-        match self.games.front() {
-            Some((g, _)) => SourcePos { next: GameId { file: self.cur_file, game: *g } },
-            None => SourcePos { next: GameId { file: self.next_file, game: 0 } },
-        }
     }
 
     pub fn seek(&mut self, pos: SourcePos) -> Result<()> {
@@ -229,20 +242,20 @@ impl ShardSource {
         Ok(())
     }
 
-    pub fn game(&self, id: GameId) -> Result<ShardGame> {
+    pub fn game(&self, id: GameId) -> Result<GameHandle> {
         let mut games = self.file_games(id.file)?;
         anyhow::ensure!(id.game < games.len(), "{:?} is past the end of {}", id, self.files[id.file].display());
         Ok(games.swap_remove(id.game))
     }
 
-    pub fn games(&self, ids: &[GameId]) -> Result<Vec<ShardGame>> {
+    pub fn games(&self, ids: &[GameId]) -> Result<Vec<GameHandle>> {
         let mut by_file: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
         for (slot, id) in ids.iter().enumerate() {
             by_file.entry(id.file).or_default().push(slot);
         }
-        let mut out: Vec<Option<ShardGame>> = (0..ids.len()).map(|_| None).collect();
+        let mut out: Vec<Option<GameHandle>> = (0..ids.len()).map(|_| None).collect();
         for (file, slots) in by_file {
-            let mut games: Vec<Option<ShardGame>> = self.file_games(file)?.into_iter().map(Some).collect();
+            let mut games: Vec<Option<GameHandle>> = self.file_games(file)?.into_iter().map(Some).collect();
             for slot in slots {
                 let id = ids[slot];
                 anyhow::ensure!(id.game < games.len(), "{:?} is past the end of {}", id, self.files[file].display());
@@ -250,6 +263,31 @@ impl ShardSource {
             }
         }
         Ok(out.into_iter().map(|g| g.expect("every slot filled")).collect())
+    }
+}
+
+impl StepSource for ShardSource {
+    fn next_game(&mut self) -> Result<Option<GameHandle>> {
+        while self.games.is_empty() {
+            if self.next_file >= self.files.len() {
+                return Ok(None);
+            }
+            let k = self.next_file;
+            self.next_file += 1;
+            if self.skipped(k) {
+                continue;
+            }
+            self.cur_file = k;
+            let bytes = if self.ahead > 0 { self.ahead_bytes(k)? } else { read_bytes(&self.files[k])? };
+            self.games = self.order_index(k, bytes)?.into_iter().enumerate().collect();
+        }
+        let (i, g) = self.games.pop_front().unwrap();
+        self.last = Some(GameId { file: self.cur_file, game: i });
+        Ok(Some(g))
+    }
+
+    fn last_id(&self) -> Option<GameId> {
+        self.last
     }
 }
 
@@ -308,27 +346,3 @@ pub fn shard_files(dir: &std::path::Path) -> Result<Vec<PathBuf>> {
     Ok(files)
 }
 
-impl StepSource for ShardSource {
-    fn next_game(&mut self) -> Result<Option<ShardGame>> {
-        while self.games.is_empty() {
-            if self.next_file >= self.files.len() {
-                return Ok(None);
-            }
-            let k = self.next_file;
-            self.next_file += 1;
-            if self.skipped(k) {
-                continue;
-            }
-            self.cur_file = k;
-            let games = if self.ahead > 0 { self.ahead_games(k)? } else { self.file_games(k)? };
-            self.games = games.into_iter().enumerate().collect();
-        }
-        let (i, g) = self.games.pop_front().unwrap();
-        self.last = Some(GameId { file: self.cur_file, game: i });
-        Ok(Some(g))
-    }
-
-    fn last_id(&self) -> Option<GameId> {
-        self.last
-    }
-}

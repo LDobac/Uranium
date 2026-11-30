@@ -2,7 +2,8 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use anyhow::{Context, Result};
-use crate::shard::{GameMeta, read};
+use crate::shard::GameMeta;
+use super::window::index_file;
 use super::source::{ShardSource, key_hash_text};
 use super::HasMeta;
 use super::maps::MapStore;
@@ -34,10 +35,10 @@ pub fn scan_files(files: &[PathBuf]) -> Result<Vec<Vec<GameSummary>>> {
                     if k >= files.len() {
                         return Ok(());
                     }
-                    let games = read(&files[k]).map_err(|e| anyhow::anyhow!("{}: {e:#}", files[k].display()))?.games;
+                    let games = super::source::read_bytes(&files[k]).and_then(|b| index_file(b, None, false)).map_err(|e| anyhow::anyhow!("{}: {e:#}", files[k].display()))?.games;
                     let items = games
                         .into_iter()
-                        .map(|g| GameSummary { steps: g.steps.len(), privileged_none: g.steps.iter().filter(|s| s.privileged.is_none()).count(), meta: g.meta })
+                        .map(|g| GameSummary { steps: g.steps, privileged_none: g.privileged_none, meta: g.meta })
                         .collect();
                     results.lock().unwrap()[k] = Some(items);
                 }

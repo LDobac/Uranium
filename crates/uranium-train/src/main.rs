@@ -332,7 +332,7 @@ fn main() -> Result<()> {
             let mut src = ShardSource::new(&shards)?;
             let mut f = std::io::BufWriter::new(std::fs::File::create(&out)?);
             let (mut seen, mut kept) = (0usize, 0usize);
-            while let Some(g) = uranium_data::data::StepSource::next_game(&mut src)? {
+            while let Some(mut g) = uranium_data::data::StepSource::next_game(&mut src)? {
                 seen += 1;
                 let me = g.game_info.players.iter().find(|p| p.id == g.game_info.self_player);
                 if me.map(|p| p.race) != Some(uranium_proto::Race::Terran) {
@@ -341,7 +341,7 @@ fn main() -> Result<()> {
                 if !all_maps && families.classify(&g.game_info.map_name, "") == "other" {
                     continue;
                 }
-                let z = uranium_data::data::replay_z(&g);
+                let z = g.strategy()?;
                 if z.build.is_empty() {
                     continue;
                 }
@@ -401,7 +401,7 @@ fn main() -> Result<()> {
             uranium_data::data::check_maps(&src, None, &maps)?;
             let (mut st, mut n) = (uranium_data::data::LabelStats::default(), 0usize);
             while let Some(g) = uranium_data::data::StepSource::next_game(&mut src)? {
-                uranium_data::data::label_check(&g, &mut st, &maps)?;
+                uranium_data::data::label_check(&g.into_game()?, &mut st, &maps)?;
                 n += 1;
                 if games.is_some_and(|m| n >= m) {
                     break;

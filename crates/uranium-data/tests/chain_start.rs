@@ -105,7 +105,7 @@ fn key(s: &[TrainStep]) -> Vec<Key> {
 
 fn stream(g: &ShardGame, z: bool, sym: Sym, sources: &[String]) -> Vec<TrainStep> {
     let mut s = GameStream::new(g.clone(), z, sym, &MapStore::synthetic()).unwrap().with_chain_start(sources);
-    s.next_chunk(usize::MAX).0
+    s.next_chunk(usize::MAX).unwrap().0
 }
 
 fn botgen() -> Vec<String> {
@@ -179,14 +179,14 @@ fn chain_start_across_chunks_and_resume_041_r30() {
         let mut s = GameStream::new(g.clone(), true, Sym::all()[3], &MapStore::synthetic()).unwrap().with_chain_start(&botgen());
         let mut got = vec![];
         while s.remaining() > 0 {
-            got.extend(s.next_chunk(n).0);
+            got.extend(s.next_chunk(n).unwrap().0);
         }
         assert_eq!(key(&got), key(&whole), "chunks of {n}");
     }
     for at in [2, 3, 4, 7] {
         let mut s = GameStream::new(g.clone(), true, Sym::all()[3], &MapStore::synthetic()).unwrap().with_chain_start(&botgen());
-        s.advance_to(at);
-        assert_eq!(key(&s.next_chunk(usize::MAX).0), key(&whole[at..]), "resume at {at}");
+        s.advance_to(at).unwrap();
+        assert_eq!(key(&s.next_chunk(usize::MAX).unwrap().0), key(&whole[at..]), "resume at {at}");
     }
 }
 
