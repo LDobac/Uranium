@@ -589,7 +589,7 @@ mod tests {
         let iron = |id: u64, enemy: u8| tp_replay(&dir, id, [(0, enemy, "p1-zzzkbot"), (1, T, "p0-iron")]);
         for (id, enemy) in [(1, Z), (4, T)] {
             let got = run(&iron(id, enemy), "iron", &games, 86_400, ResumeDone::default());
-            assert!(got.len() == 1 && got[0].view.as_ref().map(|v| v.perspective) == Some(1) && !reason(&got[0]).starts_with(not_finished), "{id}: last line Finished, built as before: {got:?}");
+            assert!(got.len() == 1 && got[0].view.as_ref().map(|v| v.perspective) == Some(1) && !reason(&got[0]).starts_with(not_finished), "{id}: last line Finished (1: before the cut last line), built as before: {got:?}");
         }
         for (id, enemy, outcome) in [(2, Z, "Aborted"), (3, P, "finished"), (5, P, "Aborted"), (6, Z, "Stopped")] {
             let got = run(&iron(id, enemy), "iron", &games, 86_400, ResumeDone::default());
@@ -600,7 +600,7 @@ mod tests {
         }
         for id in [7, 8] {
             let got = run(&iron(id, Z), "iron", &games, 86_400, ResumeDone::default());
-            assert!(got.len() == 1 && got[0].view.is_none() && reason(&got[0]).contains("no games.jsonl line"), "{id}: no line (8: the cut last line): {got:?}");
+            assert!(got.len() == 1 && got[0].view.is_none() && reason(&got[0]).contains("no games.jsonl line"), "{id}: no line: {got:?}");
         }
         let crashed = iron(2, Z);
         let got = run(&crashed, "iron", &games, 7_999, ResumeDone::default());
@@ -609,8 +609,7 @@ mod tests {
         done.add_line(&serde_json::to_string(&got[0]).unwrap());
         assert!(run(&crashed, "iron", &games, 86_400, done).is_empty(), "a resumed build does not write the filtered line again");
         let tp = "p0-T0-terran-terran_tp";
-        let line = |outcome: &str| format!("{{\"game_id\":1,\"matchup\":0,\"races\":[\"Terran\",\"Terran\"],\"outcome\":\"{outcome}\"}}
-");
+        let line = |outcome: &str| format!("{{\"game_id\":1,\"matchup\":0,\"races\":[\"Terran\",\"Terran\"],\"outcome\":\"{outcome}\"}}\n");
         let teacher = tp_replay(&dir, 1, [(0, T, "p1-T0-terran"), (1, T, tp)]);
         let lines: Vec<String> = ["Finished", "Aborted", "finished"].iter().map(|o| {
             let g = crate::lobby::GamesLog::parse(&line(o)).unwrap();

@@ -92,10 +92,7 @@ impl GamesLog {
     }
 
     pub fn not_finished(&self, file: &Path) -> Option<String> {
-        let Some(outcome) = game_id(file).and_then(|id| self.outcomes.get(&id)) else {
-            return Some(format!("{NOT_FINISHED} (040-R26 12, 047-R6 4): no games.jsonl line for this replay"));
-        };
-        match outcome {
+        match game_id(file).and_then(|id| self.outcomes.get(&id))? {
             Some(serde_json::Value::String(s)) if s == FINISHED => None,
             Some(v) => Some(format!("{NOT_FINISHED} (040-R26 12, 047-R6 4): last line outcome {v}, a crashed or unfinished game")),
             None => Some(format!("{NOT_FINISHED} (040-R26 12, 047-R6 4): last line has no outcome")),
@@ -212,35 +209,45 @@ pub(crate) mod tests {
         let text = iron_fixture();
         let log = GamesLog::parse_iron(&text).unwrap();
         let g = |id: u64| PathBuf::from(format!("replays/g{id}.rep"));
-        let finished: Vec<u64> = (1..=9).filter(|&id| log.not_finished(&g(id)).is_none()).collect();
-        assert_eq!(finished, vec![1, 4], "Finished last lines only; the same set as iron_botgen_plan status (tests/python/test_iron_botgen_plan.py)");
-        for id in [2, 3, 5, 6, 7, 8, 9] {
+        let valid = |log: &GamesLog| (1..=9).filter(|&id| log.lobby(&g(id)).is_some() && log.not_finished(&g(id)).is_none()).collect::<Vec<u64>>();
+        assert_eq!(valid(&log), vec![1, 4], "Finished last lines only; the same set as iron_botgen_plan status (tests/python/test_iron_botgen_plan.py)");
+        for id in [2, 3, 5, 6] {
             assert!(log.not_finished(&g(id)).unwrap().starts_with(NOT_FINISHED), "{id}");
+        }
+        for id in [7, 8, 9] {
+            assert_eq!(log.lobby(&g(id)), None, "{id}: no line, filtered by iron_view (no games.jsonl line)");
         }
         assert!(log.not_finished(&g(3)).unwrap().contains("\"finished\""), "case-sensitive");
         assert!(log.not_finished(&g(5)).unwrap().contains("\"Aborted\""), "the last line of game 5 wins over its earlier Finished");
-        assert!(log.not_finished(Path::new("x.rep")).unwrap().contains("no games.jsonl line"));
         assert_eq!(log.cut_last_line(), Some(9));
-        assert_eq!(log.lobby(&g(8)), None, "the cut line is skipped");
-        assert_eq!(log.lobby(&g(5)), Some([RACE_TERRAN, RACE_PROTOSS]));
+        assert_eq!(log.not_finished(&g(1)), None, "game 1: the cut last line is skipped, its earlier Finished line counts");
         assert!(GamesLog::parse(&text).is_err(), "outside iron a cut last line still stops the build");
-        let no_outcome = GamesLog::parse_iron("{\"game_id\":1,\"races\":[\"Terran\",\"Zerg\"]}
-{\"game_id\":2,\"races\":[\"Terran\",\"Zerg\"],\"outcome\":null}").unwrap();
+        let stopped_then_cut = format!("{}{{\"game_id\":6,\"matchup\":0,\"races\":[\"Terran\",\"Zerg\"],\"outcome\":\"Fini", text.lines().take(8).map(|l| format!("{l}\n")).collect::<String>());
+        let log6 = GamesLog::parse_iron(&stopped_then_cut).unwrap();
+        assert_eq!(log6.cut_last_line(), Some(9));
+        assert!(log6.not_finished(&g(6)).unwrap().contains("\"Stopped\""), "game 6: a cut Finished line after Stopped stays Stopped");
+        let no_outcome = GamesLog::parse_iron("{\"game_id\":1,\"races\":[\"Terran\",\"Zerg\"]}\n{\"game_id\":2,\"races\":[\"Terran\",\"Zerg\"],\"outcome\":null}").unwrap();
         assert!(no_outcome.not_finished(&g(1)).is_some() && no_outcome.not_finished(&g(2)).is_some());
-        let mid: String = text.lines().enumerate().map(|(i, l)| if i == 2 { "{\"game_id\":3,\"rac
-".to_string() } else { format!("{l}
-") }).collect();
+        let mid: String = text.lines().enumerate().map(|(i, l)| if i == 2 { "{\"game_id\":3,\"rac\n".to_string() } else { format!("{l}\n") }).collect();
         let e = GamesLog::parse_iron(&mid).unwrap_err();
         assert!(format!("{e:#}").contains("line 3"), "a broken line that is not the last is an error: {e:#}");
-        let whole: String = text.lines().take(8).map(|l| format!("{l}
-
-")).collect();
+        let whole: String = text.lines().take(8).map(|l| format!("{l}\n\n")).collect();
         let log = GamesLog::parse_iron(&whole).unwrap();
         assert_eq!(log.cut_last_line(), None);
-        assert_eq!((1..=9).filter(|&id| log.not_finished(&g(id)).is_none()).collect::<Vec<_>>(), vec![1, 4], "blank lines are not last lines");
-        let cut_then_blank = format!("{text}
-
-");
+        assert_eq!(valid(&log), vec![1, 4], "blank lines are not last lines");
+        let cut_then_blank = format!("{text}\n\n");
         assert_eq!(GamesLog::parse_iron(&cut_then_blank).unwrap().cut_last_line(), Some(9));
+    }
+
+    #[test]
+    fn games_load_skips_a_cut_last_line_for_iron_only_047_ac9() {
+        let path = std::env::temp_dir().join(format!("uranium-games-load-{}.jsonl", std::process::id()));
+        std::fs::write(&path, iron_fixture()).unwrap();
+        let iron = GamesLog::load(&path, true).unwrap();
+        assert_eq!(iron.cut_last_line(), Some(9));
+        assert_eq!(iron.not_finished(Path::new("g1.rep")), None);
+        let e = GamesLog::load(&path, false).unwrap_err();
+        assert!(format!("{e:#}").contains("line 9"), "{e:#}");
+        std::fs::remove_file(&path).ok();
     }
 }

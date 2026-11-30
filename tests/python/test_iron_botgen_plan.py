@@ -337,7 +337,14 @@ def test_iron_unreadable_replay_stops_status_047_r6(tmp_path, monkeypatch):
     assert READ_FRAMES(rep) == ibp.MAX_FRAMES
 
 
-def test_finished_games_match_the_iron_build_047_ac9():
-    rows = ibp.read_rows(ROOT / "tests" / "fixtures" / "iron_games_047_ac9.jsonl")
-    assert {n for n, r in rows.items() if r.get("outcome") == "Finished"} == {1, 4}
-    assert 8 not in rows
+def test_valid_games_match_the_iron_build_047_ac9(tmp_path, monkeypatch):
+    text, _ = ibp.render_main()
+    run = _run(tmp_path, "main", text, lambda n, m: None)
+    (run / "games.jsonl").write_bytes((ROOT / "tests" / "fixtures" / "iron_games_047_ac9.jsonl").read_bytes())
+    for n in range(1, 10):
+        (run / "replays" / f"g{n}.rep").write_bytes(b"rep")
+    read = []
+    monkeypatch.setattr(ibp, "replay_frames", lambda rep: read.append(rep.name) or IN_LIMIT)
+    st = ibp.collect([run])
+    assert sorted(read) == ["g1.rep", "g4.rep"] and st.valid == {(0, 0): 2}, "the same valid set as the Rust build test (lobby.rs, driver.rs)"
+    assert st.invalid == {(0, 0): 3}, "games 2, 3, 5; game 6 Stopped is not played"
