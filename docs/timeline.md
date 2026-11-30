@@ -883,3 +883,4 @@
 - 00:08~01:35 — Iron `IRN-5` 변환 전부 끝(통과): written 440·filtered 9(크래시·시간 초과 판)·error 0, 15,619,659스텝, 변환 메모리 최대 1.32 GiB, 승패 어림과 불일치 0; `manifest.json`·`selected_over_max` 1 남음 ([iron_teacher](report/experiment/2026_11_30_14_07_iron_teacher.md) 6절)
 - 01:50~02:22 — Iron `IRN-5` 뒤 확인: 사람 shard 로더 비교 통과(최종 빌드), `selected_over_max` 1은 결함 아님(학습 경로가 자름), `manifest.json`은 만드는 방식 결정 대기 (근거 `local/work/iron_irn5_checks/`, [iron_teacher](report/experiment/2026_11_30_14_07_iron_teacher.md) 5·6절)
 - 02:31 — 정정: 00:08 항목의 "[iron_teacher] 7절"(남은 단계)은 6절 추가로 8절이 됨 ([iron_teacher](report/experiment/2026_11_30_14_07_iron_teacher.md) 8절)
+- 02:35 — 사용자 결정: Iron 학습 설계(Checkpoint 4에서 t2 단계 다시, 기억 512·묶음 128·레인 16(넘으면 64/64/32), t2 데이터 + Iron 전부, Iron val 채점, 마지막 체크포인트 300판·문턱 없음, Linux 확인·ZZZKBot·교사 합격 기준은 `IRN-7` 뒤) ([047](spec/2026_11_29_15_10_047-iron-teacher-data.md) R8·R10·R13)
