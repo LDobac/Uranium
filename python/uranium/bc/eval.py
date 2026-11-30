@@ -28,6 +28,10 @@ UNITS = {
     "by_enemy_race.<race>": "steps, action_top1 and nll.<head> (as above) over the steps of games against that race (the race the view's enemy played, GameInfo; 050-R9 val500_race)",
     "aux_*, jepa_tgt_std": "032-R24 aux losses before the loss weight over the split (models with the modules only, 041-R23 5)",
 }
+PER_GAME_UNIT = ("047-R10 5 (--per-game): one row per scored game view, key replay_sha256 (with perspective_slot), sorted by both: steps = scored steps, "
+                 "action_top1_count = scored steps whose label action is the argmax, nll_sum.<head> = sum of -log p of the label over the scored steps "
+                 "that use the head, nll_steps.<head> = those steps; summed over the rows they give steps, action_top1 * steps, nll.<head> * nll_steps.<head> "
+                 "and nll_steps.<head> of the report")
 
 
 @functools.cache
@@ -59,6 +63,8 @@ def add_parser(sub) -> None:
                    help="also report mean p(Build_Bunker) on scored steps before this frame, per enemy race (4:00 = 5760)")
     p.add_argument("--chain-start-sources", nargs="+", metavar="SRC", choices=["botgen", "dagger"],
                    help="score these sources' chained steps from their chain-start observation (default none; config ignored)")
+    p.add_argument("--per-game", action="store_true",
+                   help="also report one row per game (key replay_sha256: steps, action top-1 count, per-head NLL sums and steps) under per_game")
     p.add_argument("--maps-dir", help=argparse.SUPPRESS)
     p.add_argument("--synthetic-maps", action="store_true", help=argparse.SUPPRESS)
     p.set_defaults(fn=main)
@@ -75,10 +81,11 @@ class Acc:
         self.nll = [0.0] * len(HEADS)
         self.nll_n = [0] * len(HEADS)
         self.by_race: dict = {}
+        self.by_game: dict = {}
         self.loc_groups = torch.zeros(1 + len(LOC_GROUPS), 5, dtype=torch.float64)
 
     @torch.no_grad()
-    def score(self, out: dict, g: dict, has_loc, sel_len, races: dict | None = None) -> None:
+    def score(self, out: dict, g: dict, has_loc, sel_len, races: dict | None = None, games: dict | None = None) -> None:
         d, lp = out["dists"], out["logp"]
         dev = d["action"].device
         ok = torch.as_tensor(g["weights"], device=dev) > 0
@@ -136,6 +143,20 @@ class Acc:
                 used = r_ok if k in ("action", "delay") else r_ok & uses[k].bool()
                 acc["nll"][h] -= float((lp[k].double() * used).sum())
                 acc["nll_n"][h] += int(used.sum())
+        for key, rows in (games or {}).items():
+            g_ok = ok & torch.as_tensor(rows, device=dev)
+            acc = self.by_game.setdefault(key, {"steps": 0, "top1": 0, "nll": [0.0] * len(HEADS), "nll_n": [0] * len(HEADS)})
+            acc["steps"] += int(g_ok.sum())
+            acc["top1"] += int(((better == 0) & g_ok).sum())
+            for h, k in enumerate(HEADS):
+                used = g_ok if k in ("action", "delay") else g_ok & uses[k].bool()
+                acc["nll"][h] -= float((lp[k].double() * used).sum())
+                acc["nll_n"][h] += int(used.sum())
+
+    def game_report(self) -> list:
+        return [{"replay_sha256": sha, "perspective_slot": slot, "steps": a["steps"], "action_top1_count": a["top1"],
+                 "nll_sum": {k: a["nll"][h] for h, k in enumerate(HEADS)}, "nll_steps": {k: a["nll_n"][h] for h, k in enumerate(HEADS)}}
+                for (sha, slot), a in sorted(self.by_game.items())]
 
     def score_loc(self, dist, logp, lab: dict, rows) -> None:
         p = dist[rows].argmax(1)
@@ -226,7 +247,7 @@ class BunkerAcc:
 
 @torch.no_grad()
 def evaluate(dirs: list[str], ckpt_dir: str, split: str, games, seed: int, config: str, device, precision: str, core=None, maps_dir=None, synthetic_maps=False,
-             bunker_before: int | None = None, chain_start_sources: list[str] | None = None) -> dict:
+             bunker_before: int | None = None, chain_start_sources: list[str] | None = None, per_game: bool = False) -> dict:
     from uranium import _core
     from uranium.device import autocast
     from uranium.model import to_obs
@@ -242,10 +263,12 @@ def evaluate(dirs: list[str], ckpt_dir: str, split: str, games, seed: int, confi
     acc = Acc(json.loads(_core.feature_dims())["delay_buckets"])
     aux = AuxAcc(net) if net.cfg.variant.aux() else None
     bunker = BunkerAcc(bunker_before) if bunker_before is not None else None
-    lane_race, seen = None, -1
+    lane_race, lane_game, seen = None, None, -1
     for bi, b, gi, start, end, _, hg in fp.groups(stream):
         if bi != seen:
             lane_race, seen = [r or "unknown" for r in b.lane_enemy_races()], bi
+            if per_game:
+                lane_game = list(zip(b.lane_games(), b.lane_perspectives()))
         obs, labels = to_obs(hg, device), net.labels(hg, device)
         priv = torch.as_tensor(hg["privileged"]).to(device, torch.float32)
         s0 = fp.state0(hg, fp.states[gi])
@@ -254,7 +277,11 @@ def evaluate(dirs: list[str], ckpt_dir: str, split: str, games, seed: int, confi
         fp.states[gi] = out["state"]
         has_loc, sel_len = b.label_extras(start, end, t)
         rows = [lane_race[l] for l in range(start, end) for _ in range(t)]
-        acc.score(out, hg, has_loc, sel_len, {r: torch.tensor([x == r for x in rows]) for r in set(rows)})
+        game_rows = None
+        if per_game:
+            keys = [lane_game[l] for l in range(start, end) for _ in range(t)]
+            game_rows = {k: torch.tensor([x == k for x in keys]) for k in set(keys) if k[0]}
+        acc.score(out, hg, has_loc, sel_len, {r: torch.tensor([x == r for x in rows]) for r in set(rows)}, game_rows)
         if bunker is not None:
             bunker.add(out, hg, rows)
         if aux is not None:
@@ -270,6 +297,8 @@ def evaluate(dirs: list[str], ckpt_dir: str, split: str, games, seed: int, confi
         rep["bunker_before"] = bunker.report()
     if chain_start_sources:
         rep["chain_start_sources"] = list(chain_start_sources)
+    if per_game:
+        rep["per_game"], rep["per_game_unit"] = acc.game_report(), PER_GAME_UNIT
     return rep
 
 
@@ -328,7 +357,7 @@ def main(a) -> int:
     configure(backend)
     precision = getattr(a, "precision", None) or precision
     rep = evaluate(dirs, ckpt_dir, a.split, a.games, a.seed, a.config, device, precision, a.core, a.maps_dir, a.synthetic_maps,
-                   a.bunker_before, getattr(a, "chain_start_sources", None))
+                   a.bunker_before, getattr(a, "chain_start_sources", None), getattr(a, "per_game", False))
     rep["backend"], rep["precision"] = backend, precision
     text = json.dumps(rep, indent=2)
     print(text)
