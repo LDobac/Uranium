@@ -252,7 +252,7 @@ fn process(index: usize, file: &Path, opt: &BuildOptions, cfg: &PlayConfig, fami
         return Vec::new();
     }
     if opt.src == IRON_SRC {
-        if let Some(reason) = iron_time_limit_filter(rep.header.frames, opt.time_limit) {
+        if let Some(reason) = opt.games.as_ref().and_then(|g| g.not_finished(file)).or_else(|| iron_time_limit_filter(rep.header.frames, opt.time_limit)) {
             return views.into_iter().map(|v| rec(&sha, &rep.header.map_name, &family, Some(v), Outcome::Filtered { reason: reason.clone() })).collect();
         }
     }
@@ -495,8 +495,8 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("uranium-iron-view-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let lines = [(1, "Terran", "Terran"), (2, "Terran", "Zerg"), (3, "Terran", "Protoss"), (4, "Terran", "Terran"), (5, "Terran", "Random")];
-        let text: String = lines.iter().map(|(id, a, b)| format!("{{\"game_id\":{id},\"matchup\":0,\"races\":[\"{a}\",\"{b}\"],\"outcome\":\"finished\"}}\n")).collect();
-        let games = crate::lobby::GamesLog::parse(&text).unwrap();
+        let text: String = lines.iter().map(|(id, a, b)| format!("{{\"game_id\":{id},\"matchup\":0,\"races\":[\"{a}\",\"{b}\"],\"outcome\":\"Finished\"}}\n")).collect();
+        let games = crate::lobby::GamesLog::parse_iron(&text).unwrap();
         let families = MapFamilies::load().unwrap();
         let excludes = MapExcludes::load(&families).unwrap();
         let labeler = Labeler::new().unwrap();
@@ -540,7 +540,7 @@ mod tests {
         use crate::header::RACE_TERRAN as T;
         let dir = std::env::temp_dir().join(format!("uranium-iron-limit-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let games = crate::lobby::GamesLog::parse("{\"game_id\":1,\"matchup\":0,\"races\":[\"Terran\",\"Terran\"],\"outcome\":\"finished\"}\n").unwrap();
+        let games = crate::lobby::GamesLog::parse_iron("{\"game_id\":1,\"matchup\":0,\"races\":[\"Terran\",\"Terran\"],\"outcome\":\"Finished\"}\n").unwrap();
         let families = MapFamilies::load().unwrap();
         let excludes = MapExcludes::load(&families).unwrap();
         let labeler = Labeler::new().unwrap();
@@ -561,6 +561,64 @@ mod tests {
         done.add_line(&serde_json::to_string(&got[0]).unwrap());
         assert!(run(7_999, done.clone()).is_empty(), "a resumed build does not write the filtered line again");
         assert!(run(7_999, done).is_empty(), "nor on a second resume");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn iron_crashed_games_are_filtered_047_ac9_040_r26() {
+        use crate::header::{RACE_PROTOSS as P, RACE_TERRAN as T, RACE_ZERG as Z};
+        let dir = std::env::temp_dir().join(format!("uranium-iron-crash-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let games = crate::lobby::GamesLog::parse_iron(&crate::lobby::tests::iron_fixture()).unwrap();
+        let families = MapFamilies::load().unwrap();
+        let excludes = MapExcludes::load(&families).unwrap();
+        let labeler = Labeler::new().unwrap();
+        let cfg = PlayConfig { launcher: dir.join("none"), bridge_lib: dir.join("none"), data_dir: dir.join("none"), work_dir: dir.join("w") };
+        let run = |path: &Path, src: &str, games: &crate::lobby::GamesLog, limit: u32, done: ResumeDone| {
+            let opt = BuildOptions { src: src.into(), shards_dir: dir.join("s"), staging_dir: dir.join("l"), recorded_winners: HashMap::new(), jobs: 1, shard_target_bytes: 1, budget_bytes: 1 << 30, first_shard_index: 0, skip_sha256: Default::default(), done, duplicates: Duplicates::find(&[path.to_path_buf()], &[0], 1), until_frame: None, time_limit: Some(limit), relabel: None, memory_log: None, games: Some(games.clone()) };
+            process(0, path, &opt, &cfg, &families, &excludes, &labeler, &Mutex::new(0)).into_iter().map(|(r, g)| {
+                assert!(g.is_none());
+                r
+            }).collect::<Vec<_>>()
+        };
+        let reason = |r: &Record| match &r.outcome {
+            Outcome::Filtered { reason } => reason.clone(),
+            _ => String::new(),
+        };
+        let not_finished = crate::lobby::NOT_FINISHED;
+        let iron = |id: u64, enemy: u8| tp_replay(&dir, id, [(0, enemy, "p1-zzzkbot"), (1, T, "p0-iron")]);
+        for (id, enemy) in [(1, Z), (4, T)] {
+            let got = run(&iron(id, enemy), "iron", &games, 86_400, ResumeDone::default());
+            assert!(got.len() == 1 && got[0].view.as_ref().map(|v| v.perspective) == Some(1) && !reason(&got[0]).starts_with(not_finished), "{id}: last line Finished, built as before: {got:?}");
+        }
+        for (id, enemy, outcome) in [(2, Z, "Aborted"), (3, P, "finished"), (5, P, "Aborted"), (6, Z, "Stopped")] {
+            let got = run(&iron(id, enemy), "iron", &games, 86_400, ResumeDone::default());
+            assert_eq!(got.len(), 1, "{id}");
+            assert_eq!(got[0].view.as_ref().map(|v| v.perspective), Some(1), "{id}: the Iron view");
+            assert!(reason(&got[0]).starts_with(not_finished) && reason(&got[0]).contains(outcome), "{id}: {:?}", got[0].outcome);
+            assert_eq!(got[0].same_frame_obs, Some(true));
+        }
+        for id in [7, 8] {
+            let got = run(&iron(id, Z), "iron", &games, 86_400, ResumeDone::default());
+            assert!(got.len() == 1 && got[0].view.is_none() && reason(&got[0]).contains("no games.jsonl line"), "{id}: no line (8: the cut last line): {got:?}");
+        }
+        let crashed = iron(2, Z);
+        let got = run(&crashed, "iron", &games, 7_999, ResumeDone::default());
+        assert!(got.len() == 1 && reason(&got[0]).starts_with(not_finished), "a crashed game over the limit is counted once, as crashed: {got:?}");
+        let mut done = ResumeDone::default();
+        done.add_line(&serde_json::to_string(&got[0]).unwrap());
+        assert!(run(&crashed, "iron", &games, 86_400, done).is_empty(), "a resumed build does not write the filtered line again");
+        let tp = "p0-T0-terran-terran_tp";
+        let line = |outcome: &str| format!("{{\"game_id\":1,\"matchup\":0,\"races\":[\"Terran\",\"Terran\"],\"outcome\":\"{outcome}\"}}
+");
+        let teacher = tp_replay(&dir, 1, [(0, T, "p1-T0-terran"), (1, T, tp)]);
+        let lines: Vec<String> = ["Finished", "Aborted", "finished"].iter().map(|o| {
+            let g = crate::lobby::GamesLog::parse(&line(o)).unwrap();
+            let got = run(&teacher, "botgen", &g, 14_400, ResumeDone::default());
+            assert!(got.len() == 1 && got[0].view.is_some() && !reason(&got[0]).starts_with(not_finished), "{o}: {got:?}");
+            serde_json::to_string(&got[0]).unwrap()
+        }).collect();
+        assert!(lines.iter().all(|l| *l == lines[0]), "022 teacher --games builds ignore the outcome: {lines:?}");
         std::fs::remove_dir_all(&dir).ok();
     }
 

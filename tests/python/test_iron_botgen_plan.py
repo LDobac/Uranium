@@ -335,3 +335,9 @@ def test_iron_unreadable_replay_stops_status_047_r6(tmp_path, monkeypatch):
             READ_FRAMES(rep)
     monkeypatch.setenv("URANIUM_REPLAY_BIN", str(_fake_replay_bin(tmp_path, ibp.MAX_FRAMES)))
     assert READ_FRAMES(rep) == ibp.MAX_FRAMES
+
+
+def test_finished_games_match_the_iron_build_047_ac9():
+    rows = ibp.read_rows(ROOT / "tests" / "fixtures" / "iron_games_047_ac9.jsonl")
+    assert {n for n, r in rows.items() if r.get("outcome") == "Finished"} == {1, 4}
+    assert 8 not in rows

@@ -127,7 +127,7 @@ enum Cmd {
     /// Build BC shards from a replay folder (filter, desync check, labels, shards).
     Build {
         dir: PathBuf,
-        /// Source tag: stardata scr_public community personal user bot botgen scr_ladder dagger distill branch
+        /// Source tag: stardata scr_public community personal user bot botgen scr_ladder dagger distill branch iron
         #[arg(long)]
         src: String,
         /// Shard output folder (default `<URANIUM_SHARED_DIR>/datasets/replays/shards/<src>`).
@@ -318,7 +318,11 @@ fn main() -> Result<()> {
             let memory_log = memory_log.as_deref().map(uranium_replay::act_log::MemoryLogDir::open).transpose()?;
             let relabel = relabel.as_deref().map(uranium_replay::relabel::teacher_build).transpose()?;
             uranium_replay::pipeline::check_games_arg(&src, relabel, games.is_some())?;
-            let games = games.as_deref().map(uranium_replay::lobby::GamesLog::load).transpose()?;
+            let iron = src == uranium_replay::pipeline::IRON_SRC;
+            let games = games.as_deref().map(|p| uranium_replay::lobby::GamesLog::load(p, iron)).transpose()?;
+            if let Some(n) = games.as_ref().and_then(|g| g.cut_last_line()) {
+                eprintln!("--games: last line {n} is not JSON (cut while writing), skipped (047-R6 4)");
+            }
             let skip_sha256 = match skip_hashes {
                 Some(p) => std::fs::read_to_string(&p)?.lines().filter_map(|l| l.split_whitespace().next().map(str::to_string)).collect(),
                 None => Default::default(),
