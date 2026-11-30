@@ -435,6 +435,7 @@ URANIUM_BC_FEED_THREADS=2                # 공급 스레드 (이 호스트는 3�
   - `--games N`: 분할 전체를 고정 seed(`--seed`, 기본 1)로 섞어 앞 N게임(체크포인트·코어 무관 같은 게임, 032-R17 ②).
   - 단위: `delay_mae_frames` = 프레임(bucket 값), `delay_mae_buckets` = bucket 번호, `nll.<head>` = 그 헤드를 쓰는 스텝(`nll_steps.<head>`)만의 평균. 출력 `units`에 설명.
   - 엔티티 재계산 없이 돌므로 메모리 큰 CUDA 호스트에서. 예: `python -m uranium bc-eval $DATA --checkpoint <shared>/checkpoints/bc-s2-pt --split test`.
+  - `--per-game`([047-R10](../spec/2026_11_29_15_10_047-iron-teacher-data.md) ⑤): 보고에 `per_game`(판 시점마다 한 행, 키 `replay_sha256`·`perspective_slot`, `steps`·`action_top1_count`·`nll_sum.<head>`·`nll_steps.<head>`)과 `per_game_unit`을 더함. 행을 모두 더하면 스텝 평균 지표와 같음. 없으면 출력은 그대로. 판 평균·칸별 표는 이 행과 records·`games.jsonl`로 따로 셈.
 - `python -m uranium bc-profile`: [2](#2-벤치프로파일).
 - T0 대전: `python -m uranium run --plan config/plans/bc-vs-t0.toml`(plan 체크포인트 경로를 새 run으로). 다른 호스트 게임을 쓰면 에이전트 PC `.env` `URANIUM_AGENT_LISTEN`/`URANIUM_AGENT_PUBLIC_ADDR`를 LAN 주소로(기본 127.0.0.1이면 다른 호스트 판이 모델 없이 0초에 끝남). GTrXL은 큰 장면 추론이 무거우므로 `wall_timeout_s` 넉넉히(코어 비교 7,200초).
 - `uranium-train`(모두 `--dataset`/`--shards`):
