@@ -369,13 +369,15 @@ def _mass_runs(root: Path, outcome=_ok, done=True) -> list[Path]:
 
 
 def test_iron_mass_seed_block_047_r15_ac13():
-    seeds, skipped = rcp.iron_mass_walk()
+    seeds = rcp.iron_mass_seeds()
     assert len(seeds) == len(set(seeds)) == 14 * 1720 == rcp.IRON_MASS_SIZE
-    assert skipped == (4865, 16972, 20701) and (seeds[0], seeds[-1]) == (4156985563, 348206261)
+    assert rcp.IRON_MASS_SKIP == (4865, 16972, 20701) and (seeds[0], seeds[-1]) == (4156985563, 348206261)
+    assert hashlib.sha256(",".join(map(str, seeds)).encode()).hexdigest() == "af48ab92eccae04112f9e4a97268751f0b9ceecc6256758f065b946b0029c64e", "the block is fixed"
     old = rcp.reserved_seeds(skip_iron_mass=True)
     assert (len(old), _seed_hash(old)) == (141076, "9cc707b43b61ebd8677e4b1d8f2355034cb3acb14e95caccf79056c3936c7162"), "the blocks reserved before 047-R15 are unchanged"
-    skip = old | rcp.generated_seeds() | set(rcp.tp_seeds(True)[1]) | set(rcp.tp_seeds(False)[1])
-    assert all(rcp.splitmix64(rcp.IRON_MASS_SEED_KEY + n) >> 32 in skip for n in skipped), "a skipped value is an existing seed"
+    skip = rcp.iron_mass_skip_set()
+    assert rcp.iron_mass_walk(skip) == (seeds, rcp.IRON_MASS_SKIP), "the fixed skips are the values taken when the block was made"
+    assert all(rcp.splitmix64(rcp.IRON_MASS_SEED_KEY + n) >> 32 in skip for n in rcp.IRON_MASS_SKIP)
     block = rcp.iron_mass_block()
     assert not block & skip and not block & rcp.iron_block()
     assert rcp.reserved_seeds() == old | block and block <= rcp.reserved_seeds(skip_iron=True)
@@ -495,27 +497,69 @@ def test_iron_mass_attempt_cap_047_r15_ac13():
 
 
 @pytest.mark.parametrize("bad,stopped", [(10, False), (11, True)])
-def test_iron_mass_cell_stop_047_r15_ac13(tmp_path, bad, stopped):
-    plans = _plans(tmp_path)
-    ibp.write_parts(plans)
+def test_iron_mass_cell_stop_ended_runs_047_r15_ac13(tmp_path, bad, stopped):
     p01 = _run(tmp_path, "p01", ibp.render_part(1)[0], _first_slot_bad(bad))
     p02 = _run(tmp_path, "p02", ibp.render_part(2)[0], lambda n, m: ("Aborted", False) if (n - 1) % 14 == 1 else None, done=False)
     s = ibp.status(ibp.collect([p01, p02], kind=ibp.MASS), ibp.MASS)
     assert s.stopped == ({(0, 0): (bad, 43)} if stopped else {}), "ended runs only: the running part's 43 bad games of one slot do not stop it"
     assert ("CELL STOP" in ibp.report(s)) is stopped and not s.stop and ibp.exit_code(s) == 0
-    ibp.write_parts(plans, [p01, p02])
-    assert (plans / "iron_mass_p01.toml").read_text(encoding="utf-8") == ibp.render_part(1)[0], "a part that has run is kept"
-    assert (plans / "iron_mass_p02.toml").read_text(encoding="utf-8") == ibp.render_part(2)[0], "a running part is kept"
+
+
+@pytest.mark.parametrize("tried,bad,stopped", [(39, 10, False), (40, 10, False), (40, 11, True)])
+def test_iron_mass_cell_stop_needs_40_attempts_047_r15_ac13(tmp_path, tried, bad, stopped):
+    run = _run(tmp_path, "p01", ibp.render_part(1)[0],
+               lambda n, m: ("Aborted", False) if (n - 1) % 14 == 0 and (n - 1) // 14 < bad else None if (n - 1) % 14 == 0 and (n - 1) // 14 >= tried else _ok(n, m))
+    s = ibp.status(ibp.collect([run], kind=ibp.MASS), ibp.MASS)
+    assert ibp.collect([run], kind=ibp.MASS).done_invalid[(0, 0)] == bad and s.attempts == 602 - (43 - tried)
+    assert ((0, 0) in s.stopped) is stopped
+
+
+def test_iron_mass_cell_stays_stopped_047_r15_ac13(tmp_path):
+    plans = _plans(tmp_path)
+    ibp.write_parts(plans)
+    tracked = {p: (plans / f"iron_mass_p{p:02d}.toml").read_bytes() for p in range(1, 11)}
+    p01 = _run(tmp_path, "p01", ibp.render_part(1)[0], _first_slot_bad(11))
+    p02 = _run(tmp_path, "p02", ibp.render_part(2)[0], _ok)
+    s = ibp.status(ibp.collect([p01, p02], kind=ibp.MASS), ibp.MASS)
+    assert s.stopped == {(0, 0): (11, 86)}, "stopped when p01 ended (11 of 43); p02's valid games (11 of 86) do not lift it"
+    first = ("steamhammer", "protoss", "fighting_spirit")
+    runs = [p01, p02]
     for p in range(3, 11):
-        plan = _load(plans / f"iron_mass_p{p:02d}.toml")
-        if stopped:
-            assert len(plan["seeds"]) == 559 and ("steamhammer", "protoss", "fighting_spirit") not in _slot_counter(plan)
-            assert set(plan["seeds"]) < set(ibp.render_part(p)[1])
-        else:
-            assert plan["seeds"] == ibp.render_part(p)[1]
-    if stopped:
-        r = _cli("mass-plan", "--out-dir", plans)
-        assert r.returncode != 0 and "refusing to overwrite" in r.stderr, "the full parts do not come back over the shrunk ones"
+        out, drop = ibp.write_run_plan(p, tmp_path / "run_plans" / f"iron_mass_p{p:02d}.toml", runs, plans=plans)
+        plan = _load(out)
+        assert drop == {(0, 0)} and len(plan["seeds"]) == 559 and first not in _slot_counter(plan) and plan["name"] == f"iron-mass-p{p:02d}"
+        assert set(plan["seeds"]) < set(ibp.render_part(p)[1])
+        runs.append(_run(tmp_path, f"p{p:02d}", out.read_text(encoding="utf-8"),
+                         lambda n, m: ("Aborted", False) if p == 3 and n == 1 else _ok(n, m)))
+    assert {p: (plans / f"iron_mass_p{p:02d}.toml").read_bytes() for p in range(1, 11)} == tracked, "the tracked part plans are never rewritten"
+    s = ibp.status(ibp.collect(runs, kind=ibp.MASS), ibp.MASS)
+    assert (0, 0) in s.stopped and not s.short and not s.stop and ibp.exit_code(s) == 0
+    r = _cli("mass-status", "--runs", *runs)
+    assert r.returncode == 0 and "CELL STOP: steamhammer protoss fighting_spirit" in r.stdout, r.stdout + r.stderr
+    s, x1 = ibp.write_topup(plans, runs, 1, kind=ibp.MASS)
+    assert _slot_counter(_load(x1)) == Counter({("steamhammer", "protoss", "circuit_breaker"): 1}), "the top-up leaves the stopped cell and map out"
+
+
+def test_iron_mass_run_plan_047_r15_ac13(tmp_path):
+    plans = _plans(tmp_path)
+    ibp.write_parts(plans)
+    out = tmp_path / "run_plans" / "p04.toml"
+    ibp.write_run_plan(4, out, plans=plans)
+    assert out.read_bytes() == _lf(PLANS / "iron_mass_p04.toml"), "no run and no stopped cell: the tracked part"
+    p01 = _run(tmp_path, "p01", ibp.render_part(1)[0], _ok)
+    r = _cli("mass-plan", "--part", "4", "--runs", p01, "--out", out, "--out-dir", plans)
+    assert r.returncode == 0 and out.read_bytes() == _lf(PLANS / "iron_mass_p04.toml"), r.stderr
+    assert _cli("mass-plan", "--part", "4", "--out-dir", plans).returncode != 0, "--part needs --out"
+    assert _cli("mass-plan", "--runs", p01, "--out-dir", plans).returncode != 0, "--runs goes with --part"
+    with pytest.raises(AssertionError, match="outside"):
+        ibp.write_run_plan(4, plans / "x.toml", plans=plans)
+    bad = _run(tmp_path, "p01b", ibp.render_part(1)[0].replace('name = "iron-mass-p01"', 'name = "iron-mass-p02"'), _ok)
+    with pytest.raises(AssertionError, match="seeds outside iron_mass_p02"):
+        ibp.collect([bad], kind=ibp.MASS)
+    p = plans / "iron_mass_p03.toml"
+    p.write_text(p.read_text(encoding="utf-8").replace("games = 1", "games = 2", 1), encoding="utf-8")
+    r = _cli("mass-plan", "--out-dir", plans)
+    assert r.returncode != 0 and "mass-plan --part K" in r.stderr and "use another --part" not in r.stderr
 
 
 def test_iron_mass_topup_seed_cap_047_r15(tmp_path):
@@ -556,7 +600,7 @@ def test_iron_mass_and_botgen_runs_apart_047_r15(tmp_path):
         ibp.collect([part])
     with pytest.raises(AssertionError, match="not an Iron mass seed"):
         ibp.collect([main], kind=ibp.MASS)
-    with pytest.raises(AssertionError, match="both"):
+    with pytest.raises(AssertionError, match="in --runs twice"):
         ibp.collect([part, _run(tmp_path, "p01b", ibp.render_part(1)[0], _ok)], kind=ibp.MASS)
     r = _cli("mass-status", "--runs", part)
     assert r.returncode == 0 and "(valid 602, invalid 0," in r.stdout, r.stdout + r.stderr

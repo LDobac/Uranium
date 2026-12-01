@@ -418,11 +418,14 @@ IRON_MASS_SEED_KEY = 13_000_000
 IRON_MASS_SLOTS = 14
 IRON_MASS_SEEDS_PER_SLOT = 1720
 IRON_MASS_SIZE = IRON_MASS_SLOTS * IRON_MASS_SEEDS_PER_SLOT
+IRON_MASS_SKIP = (4865, 16972, 20701)
 
 
-@functools.cache
-def iron_mass_walk() -> tuple[tuple[int, ...], tuple[int, ...]]:
-    skip = reserved_seeds(skip_iron_mass=True) | generated_seeds() | set(tp_seeds(True)[1]) | set(tp_seeds(False)[1])
+def iron_mass_skip_set() -> set[int]:
+    return reserved_seeds(skip_iron_mass=True) | generated_seeds() | set(tp_seeds(True)[1]) | set(tp_seeds(False)[1])
+
+
+def iron_mass_walk(skip: set[int] | None = None) -> tuple[tuple[int, ...], tuple[int, ...]]:
     seeds: list[int] = []
     skipped: list[int] = []
     seen: set[int] = set()
@@ -430,7 +433,7 @@ def iron_mass_walk() -> tuple[tuple[int, ...], tuple[int, ...]]:
     while len(seeds) < IRON_MASS_SIZE:
         n += 1
         s = splitmix64(IRON_MASS_SEED_KEY + n) >> 32
-        if s in skip or s in seen:
+        if (n in IRON_MASS_SKIP if skip is None else s in skip) or s in seen:
             skipped.append(n)
             continue
         seen.add(s)
@@ -438,8 +441,11 @@ def iron_mass_walk() -> tuple[tuple[int, ...], tuple[int, ...]]:
     return tuple(seeds), tuple(skipped)
 
 
+@functools.cache
 def iron_mass_seeds() -> tuple[int, ...]:
-    return iron_mass_walk()[0]
+    seeds, skipped = iron_mass_walk()
+    assert skipped == IRON_MASS_SKIP, "the Iron mass seed block repeats a value: it must stay fixed (047-R15)"
+    return seeds
 
 
 def iron_mass_block() -> set[int]:
