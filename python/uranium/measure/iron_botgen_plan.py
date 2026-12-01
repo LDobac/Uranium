@@ -35,6 +35,7 @@ EXIT_STOP = 2
 EXIT_SHORT = 3
 INSPECT_TIMEOUT_S = 300
 RETRY_DETAILS = ("bridge never connected", "hostd connection lost")
+QUARANTINE_DETAIL = "configuration quarantined"
 N_SLOTS = len(CELLS) * len(MAPS)
 assert N_SLOTS * SEEDS_PER_SLOT == len(rcp.IRON_BLOCK)
 
@@ -226,6 +227,7 @@ class Slots:
     done_invalid: dict[Slot, int] = field(default_factory=dict)
     ended: list[tuple[float, str, dict[Slot, int], dict[Slot, int]]] = field(default_factory=list)
     part_slots: dict[int, set[Slot]] = field(default_factory=dict)
+    rejected: dict[Slot, int] = field(default_factory=dict)
 
     def add(self, d: dict[Slot, int], s: Slot) -> None:
         d[s] = d.get(s, 0) + 1
@@ -272,6 +274,10 @@ def within_limit(rep: Path) -> bool:
 def not_played(row: dict) -> bool:
     detail = row.get("detail") or ""
     return row.get("outcome") == "Stopped" or any(detail.startswith(d) for d in RETRY_DETAILS)
+
+
+def quarantined(row: dict) -> bool:
+    return row.get("outcome") == "Rejected" and (row.get("detail") or "").startswith(QUARANTINE_DETAIL)
 
 
 def ended(run: Path, cut: set[Path]) -> bool:
@@ -344,6 +350,8 @@ def collect(runs: list[Path], cut: list[Path] = (), kind: Kind = BOTGEN) -> Slot
             row = rows.get(n)
             if row is None or not_played(row):
                 st.add(st.unplayed if done else st.pending, slot)
+            elif kind.mass and quarantined(row) and not rep.is_file():
+                st.add(st.rejected, slot)
             elif row.get("outcome") == "Finished" and rep.is_file() and rep.stat().st_size > 0:
                 if within_limit(rep):
                     st.add(st.valid, slot)
@@ -404,6 +412,7 @@ class Status:
     done_invalid: int = 0
     kind: Kind = BOTGEN
     stopped: dict[Slot, tuple[int, int]] = field(default_factory=dict)
+    rejected: dict[Slot, int] = field(default_factory=dict)
 
 
 def status(st: Slots, kind: Kind = BOTGEN) -> Status:
@@ -436,7 +445,7 @@ def status(st: Slots, kind: Kind = BOTGEN) -> Status:
                 topup.append((c, m, free[:min(gap, left)]))
             if final and gap > 0 and left == 0:
                 short[s] = gap
-    return Status(attempts, valid, invalid, unplayed, pending, len(st.running), over, stop, need, short, topup, done_attempts, done_invalid, kind, stopped)
+    return Status(attempts, valid, invalid, unplayed, pending, len(st.running), over, stop, need, short, topup, done_attempts, done_invalid, kind, stopped, dict(st.rejected))
 
 
 def report(s: Status) -> str:
@@ -458,6 +467,9 @@ def report(s: Status) -> str:
         lines.append(f"CELL STOP: {kind.cells[c][0]} {kind.cells[c][1]} {MAPS[m]}: invalid {bad} of {tried} attempts in ended runs; stopped once its invalid share went over {MAX_INVALID:.0%} "
                      f"at {SLOT_STOP_MIN} attempts or more when a run ended, or left out of a part plan that ran: "
                      f"no more games in later part run plans and top-ups ({kind.stop_rule})")
+    for (c, m), n in sorted(s.rejected.items()):
+        lines.append(f"REJECTED: {kind.cells[c][0]} {kind.cells[c][1]} {MAPS[m]} {n}: games hostd rejected ({QUARANTINE_DETAIL}), not played: "
+                     f"no attempt and not invalid, missing valid games ({kind.stop_rule})")
     for (c, m), n in sorted(s.need.items()):
         lines.append(f"  {kind.cells[c][0]} {kind.cells[c][1]} {MAPS[m]}: {n} valid games missing")
     for (c, m), n in sorted(s.short.items()):

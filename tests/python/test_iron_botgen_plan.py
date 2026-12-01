@@ -686,3 +686,44 @@ def test_iron_mass_end_tie_ignores_path_form_047_r15_ac13(tmp_path, monkeypatch)
     forms = ([good, bad], [bad, good], [rel_good, bad], [bad, rel_good], [good, rel_bad], [rel_bad, rel_good])
     got = [ibp.stopped_slots(ibp.collect(runs, kind=ibp.MASS), ibp.MASS) for runs in forms]
     assert got == [{}] * len(forms), "the same end time: the resolved path breaks the tie, whatever the order or path form of --runs"
+
+
+QUARANTINED = ("Rejected", False, "configuration quarantined after 3 aborts: zzzkbot zerg fighting_spirit")
+
+
+def _first_slot(plan: dict):
+    return lambda n, m: plan.get((n - 1) // 14, ("Finished", True)) if (n - 1) % 14 == 0 else _ok(n, m)
+
+
+def test_iron_mass_quarantined_games_not_attempts_047_r15_ac13(tmp_path):
+    p01 = _run(tmp_path, "p01", ibp.render_part(1)[0], _first_slot({i: ("Aborted", False) if i < 3 else QUARANTINED for i in range(24)}))
+    p02 = _run(tmp_path, "p02", ibp.render_part(2)[0], _first_slot({i: ("Aborted", False) for i in range(4)}))
+    st = ibp.collect([p01, p02], kind=ibp.MASS)
+    assert (st.valid[(0, 0)], st.invalid[(0, 0)], st.rejected, st.attempts((0, 0))) == (58, 7, {(0, 0): 21}, 65)
+    s = ibp.status(st, ibp.MASS)
+    assert s.stopped == {} and not s.stop and ibp.exit_code(s) == 0, "7 invalid of 22 + 43 attempts: the 21 rejected games are no attempts"
+    assert (s.done_attempts, s.done_invalid, s.attempts, s.invalid) == (1183, 7, 1183, 7)
+    assert s.need[(0, 0)] == 430 - 58 and [len(ks) for c, m, ks in s.topup if (c, m) == (0, 0)] == [372], "rejected games are missing valid games"
+    assert "REJECTED: steamhammer protoss fighting_spirit 21: games hostd rejected" in ibp.report(s)
+    r = _cli("mass-status", "--runs", p01, p02)
+    assert r.returncode == 0 and "REJECTED: steamhammer protoss fighting_spirit 21" in r.stdout and "CELL STOP" not in r.stdout, r.stdout + r.stderr
+
+
+def test_iron_mass_other_invalid_unchanged_047_r15_ac13(tmp_path):
+    other = ("Rejected", False, "control version 1 != 2")
+    p01 = _run(tmp_path, "p01", ibp.render_part(1)[0], _first_slot({i: ("Aborted", False) if i < 3 else other for i in range(24)}))
+    s = ibp.status(ibp.collect([p01], kind=ibp.MASS), ibp.MASS)
+    assert s.rejected == {} and s.stopped == {(0, 0): (24, 43)} and "REJECTED" not in ibp.report(s), "only the quarantine record is left out of the attempts"
+    p01q = _run(tmp_path, "p01q", ibp.render_part(1)[0], _first_slot({i: ("Aborted", False) if i < 11 else QUARANTINED for i in range(13)}))
+    s = ibp.status(ibp.collect([p01q], kind=ibp.MASS), ibp.MASS)
+    assert s.rejected == {(0, 0): 2} and s.stopped == {(0, 0): (11, 41)}, "11 aborted of 41 attempts still stops the cell and map"
+    p01n = _run(tmp_path, "p01n", ibp.render_part(1)[0], _first_slot({i: ("Aborted", False) for i in range(11)}))
+    s = ibp.status(ibp.collect([p01n], kind=ibp.MASS), ibp.MASS)
+    assert s.rejected == {} and s.stopped == {(0, 0): (11, 43)} and "REJECTED" not in ibp.report(s)
+
+
+def test_iron_botgen_quarantined_still_invalid_047_r15_ac13(tmp_path):
+    run = _run(tmp_path, "main", ibp.render_main()[0], lambda n, m: QUARANTINED if n <= 5 else _ok(n, m))
+    s = ibp.status(ibp.collect([run]))
+    assert (s.attempts, s.valid, s.invalid, s.unplayed, s.rejected) == (440, 435, 5, 0, {}) and "REJECTED" not in ibp.report(s), \
+        "the 440-game status keeps a rejected game an invalid attempt"
