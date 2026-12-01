@@ -198,7 +198,11 @@ def write_parts(out_dir: Path = PLANS) -> list[Path]:
 
 def write_run_plan(part: int, out: Path, runs: list[Path] = (), cut: list[Path] = (), plans: Path = PLANS) -> tuple[Path, frozenset[Slot]]:
     assert not out.resolve().is_relative_to(plans.resolve()), f"{out}: the run plan goes outside {plans} (the tracked part plans stay whole)"
-    drop = frozenset(stopped_slots(collect(runs, cut, MASS), MASS)) if runs else frozenset()
+    assert runs or part == 1, (f"--part {part} needs --runs (all mass run folders so far): without them the stopped cells and maps are not known "
+                               f"and the run plan would keep them ({MASS.stop_rule})")
+    st = collect(runs, cut, MASS) if runs else Slots()
+    assert part not in st.part_slots, f"{part_stem(part)} is already in --runs: a part runs once (top up after every part plan has run, {MASS.rule})"
+    drop = frozenset(stopped_slots(st, MASS))
     text, seeds = render_part(part, drop)
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_bytes(text.encode("utf-8"))
@@ -357,7 +361,7 @@ def collect(runs: list[Path], cut: list[Path] = (), kind: Kind = BOTGEN) -> Slot
                 st.done_valid[s] = st.done_valid.get(s, 0) + n
             for s, n in run_invalid.items():
                 st.done_invalid[s] = st.done_invalid.get(s, 0) + n
-            st.ended.append((end_time(run), str(run), run_valid, run_invalid))
+            st.ended.append((end_time(run), str(run.resolve()), run_valid, run_invalid))
     return st
 
 
@@ -497,7 +501,7 @@ def main(argv=None) -> None:
     p.add_argument("--part", type=int, default=None,
                    help=f"write the run plan of this part (1..{MASS_PARTS}) to --out, without the cells and maps stopped in --runs (047-R15 4)")
     p.add_argument("--out", type=Path, default=None, help="--part: the run plan file, outside config/plans")
-    p.add_argument("--runs", type=Path, nargs="*", default=[], help="--part: all mass run folders so far (the copied raw folders)")
+    p.add_argument("--runs", type=Path, nargs="*", default=[], help="--part: all mass run folders so far (the copied raw folders), needed from part 2 on, without part K")
     p.add_argument("--cut", type=Path, nargs="*", default=[], help="--part: runs of --runs cut off for good (no summary.md)")
     for prefix, kind in (("", BOTGEN), ("mass-", MASS)):
         for name, text in (("status", f"count valid / invalid games of the runs; exit {EXIT_STOP} = stop (invalid over 25%%), {EXIT_SHORT} = a cell is short"),

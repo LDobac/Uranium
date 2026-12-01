@@ -227,7 +227,7 @@ URANIUM_BC_FEED_THREADS=2                # 공급 스레드 (이 호스트는 3�
   - 실행용 plan: `python tools/eval/iron_botgen_plan.py mass-plan --part K --runs <원본 run 폴더들> [--cut …] --out <추적하지 않는 파일>` → 멈춘 칸·맵을 뺀 그 부분 plan(멈춘 칸이 없으면 추적 파일과 같은 내용). 그 파일로 `python -m uranium run --plan <그 파일> --out <새 run 폴더>`.
   - 상태: `python tools/eval/iron_botgen_plan.py mass-status --runs <원본 run 폴더 전부> [--cut …]`. 종료 코드 2 = 끝난 run의 전체 무효 > 25%, 3 = 모자란 칸. `CELL STOP` 줄 = 칸·맵 멈춤(어느 run이 끝난 때 그 칸·맵 누적 시도 40판 이상에서 무효 > 25%였거나, 돈 부분 plan에 그 칸·맵이 빠짐; 한 번 멈추면 풀리지 않음, 종료 코드는 그대로).
   - 보충: `python tools/eval/iron_botgen_plan.py mass-topup --runs <원본 run 폴더 전부> --part K [--cut …]` → `config/plans/iron_mass_extra<K>.toml`. 부분 1~10이 모두 `--runs`에 있고 끝나야 함, 멈춘 칸·맵은 뺌, 칸·맵당 시도 860번·seed 1,720개, seed는 칸·맵의 1,720개 중 번호가 큰 쪽부터(뒤에 부분 plan을 더해도 기존 seed 그대로).
-  - 원본 복사는 수정 시각을 보존(`cp -a`·`rsync -a`)하고 `summary.md`까지(없으면 안 끝난 run).
+  - 원본 복사는 임시 이름 폴더로 수정 시각을 보존해 복사(`cp -a`·`rsync -a`)한 뒤 run 폴더 이름으로 바꿈(`summary.md`가 리플레이보다 먼저 보이지 않게), `summary.md`까지(없으면 안 끝난 run). 부분 3부터는 `mass-plan --part K`로 만든 실행용 plan으로 돌림(부분 2 이상은 `--runs` 필수, 이미 `--runs`에 있는 부분은 거부).
 - 60분 상한([047-R6](../spec/2026_11_29_15_10_047-iron-teacher-data.md) ③): 패치 0017(BWAPI)이 든 런처가 필요. 런처는 `URANIUM_MAX_FRAMES` 프레임에서 AI의 그 프레임 `onFrame` 뒤 `leaveGame`(변수 없음·0·리플레이 재생·이미 끝난 판은 아무것도 안 함).
   - hostd는 플레이어가 모두 공개 봇인 판의 두 런처와 브리지 런처에만 `URANIUM_MAX_FRAMES`(plan `max_frames`)를 줌. 브리지 판의 공개 봇 런처에서는 지워 shim 판 동작이 그대로([047-AC8](../spec/2026_11_29_15_10_047-iron-teacher-data.md)).
   - 패치 0017이 든 BWAPI는 [020-R17](../spec/2026_10_15_22_24_020-env-orchestration.md)대로 런처에 나눠 주는 hostd와 함께 쓴다. 옛 hostd는 브리지 판의 공개 봇 런처에도 변수를 줘서 두 런처가 같은 프레임에 나간다.

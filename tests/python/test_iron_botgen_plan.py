@@ -544,8 +544,8 @@ def test_iron_mass_run_plan_047_r15_ac13(tmp_path):
     plans = _plans(tmp_path)
     ibp.write_parts(plans)
     out = tmp_path / "run_plans" / "p04.toml"
-    ibp.write_run_plan(4, out, plans=plans)
-    assert out.read_bytes() == _lf(PLANS / "iron_mass_p04.toml"), "no run and no stopped cell: the tracked part"
+    ibp.write_run_plan(1, out, plans=plans)
+    assert out.read_bytes() == _lf(PLANS / "iron_mass_p01.toml"), "part 1 without runs: the tracked part"
     p01 = _run(tmp_path, "p01", ibp.render_part(1)[0], _ok)
     r = _cli("mass-plan", "--part", "4", "--runs", p01, "--out", out, "--out-dir", plans)
     assert r.returncode == 0 and out.read_bytes() == _lf(PLANS / "iron_mass_p04.toml"), r.stderr
@@ -604,3 +604,85 @@ def test_iron_mass_and_botgen_runs_apart_047_r15(tmp_path):
         ibp.collect([part, _run(tmp_path, "p01b", ibp.render_part(1)[0], _ok)], kind=ibp.MASS)
     r = _cli("mass-status", "--runs", part)
     assert r.returncode == 0 and "(valid 602, invalid 0," in r.stdout, r.stdout + r.stderr
+
+
+def test_iron_mass_run_plan_refuses_047_r15_ac13(tmp_path):
+    plans = _plans(tmp_path)
+    out = tmp_path / "run_plans" / "p03.toml"
+    for p in (2, 4, 10):
+        with pytest.raises(AssertionError, match="needs --runs"):
+            ibp.write_run_plan(p, out, plans=plans)
+    r = _cli("mass-plan", "--part", "3", "--out", out, "--out-dir", plans)
+    assert r.returncode != 0 and "needs --runs" in r.stderr and not out.exists(), r.stderr
+    p01 = _run(tmp_path, "p01", ibp.render_part(1)[0], _ok)
+    p03 = _run(tmp_path, "p03", ibp.render_part(3)[0], lambda n, m: None, done=False)
+    with pytest.raises(AssertionError, match="iron_mass_p01 is already in --runs"):
+        ibp.write_run_plan(1, out, [p01], plans=plans)
+    r = _cli("mass-plan", "--part", "3", "--runs", p01, p03, "--out", out, "--out-dir", plans)
+    assert r.returncode != 0 and "iron_mass_p03 is already in --runs" in r.stderr and not out.exists(), r.stderr
+    r = _cli("mass-plan", "--part", "3", "--runs", p01, "--out", out, "--out-dir", plans)
+    assert r.returncode == 0 and out.read_bytes() == _lf(PLANS / "iron_mass_p03.toml"), r.stderr
+
+
+END_T = 2_000_000_000.0
+
+
+def _ended_at(run: Path, t: float, name: str = "summary.md") -> Path:
+    os.utime(run / name, (t, t))
+    return run
+
+
+@pytest.mark.parametrize("bad_first", [True, False])
+def test_iron_mass_cell_stop_follows_end_time_047_r15_ac13(tmp_path, bad_first):
+    t = END_T
+    bad_name, good_name = ("p02", "p01") if bad_first else ("p01", "p02")
+    bad = _run(tmp_path, bad_name, ibp.render_part(int(bad_name[1:]))[0], _first_slot_bad(11))
+    good = _run(tmp_path, good_name, ibp.render_part(int(good_name[1:]))[0], _ok)
+    _ended_at(bad, t if bad_first else t + 100)
+    _ended_at(good, t + 100 if bad_first else t)
+    runs = [good, bad] if bad_first else [bad, good]
+    s = ibp.status(ibp.collect(runs, kind=ibp.MASS), ibp.MASS)
+    assert s.stopped == ({(0, 0): (11, 86)} if bad_first else {}), \
+        "bad part ended first: 11 of 43 stops the cell; good part ended first: 11 of 86 does not (the run listed or named first ends last)"
+    p03 = tmp_path / "run_plans" / "p03.toml"
+    _, drop = ibp.write_run_plan(3, p03, runs, plans=_plans(tmp_path))
+    assert drop == ({(0, 0)} if bad_first else frozenset())
+
+
+def test_iron_mass_part_without_cell_stops_it_047_r15_ac13(tmp_path):
+    p01 = _run(tmp_path, "p01", ibp.render_part(1, frozenset({(3, 1)}))[0], _ok)
+    st = ibp.collect([p01], kind=ibp.MASS)
+    assert st.part_slots == {1: {(c, m) for c in range(7) for m in range(2)} - {(3, 1)}}
+    s = ibp.status(st, ibp.MASS)
+    assert s.stopped == {(3, 1): (0, 0)} and s.done_invalid == 0 and not s.stop, "no invalid game: only the part plan that ran without it stops it"
+    assert "CELL STOP: zzzkbot zerg circuit_breaker: invalid 0 of 0 attempts" in ibp.report(s)
+    out, drop = ibp.write_run_plan(2, tmp_path / "run_plans" / "p02.toml", [p01], plans=_plans(tmp_path))
+    assert drop == {(3, 1)} and ("zzzkbot", "zerg", "circuit_breaker") not in _slot_counter(_load(out)) and len(_load(out)["seeds"]) == 559
+
+
+@pytest.mark.parametrize("cut_first", [True, False])
+def test_iron_mass_cut_run_ends_at_games_log_047_r15_ac13(tmp_path, cut_first):
+    t = END_T
+    cut = _run(tmp_path, "p01", ibp.render_part(1)[0], _first_slot_bad(11), done=False)
+    good = _run(tmp_path, "p02", ibp.render_part(2)[0], _ok)
+    _ended_at(cut, t - 1000, "plan.toml")
+    for rep in (cut / "replays").iterdir():
+        os.utime(rep, (t - 500, t - 500))
+    _ended_at(cut, t if cut_first else t + 200, "games.jsonl")
+    _ended_at(good, t + 100)
+    st = ibp.collect([cut, good], cut=[cut], kind=ibp.MASS)
+    assert not st.running and sorted(e[0] for e in st.ended) == sorted([t if cut_first else t + 200, t + 100])
+    s = ibp.status(st, ibp.MASS)
+    assert s.stopped == ({(0, 0): (11, 86)} if cut_first else {}), "a cut run without summary.md ends at its games.jsonl time, not its plan.toml time"
+    assert ibp.status(ibp.collect([cut, good], kind=ibp.MASS), ibp.MASS).stopped == {}, "a run not ended is not in the cell stop verdict"
+
+
+def test_iron_mass_end_tie_ignores_path_form_047_r15_ac13(tmp_path, monkeypatch):
+    t = END_T
+    good = _ended_at(_run(tmp_path, "p01", ibp.render_part(1)[0], _ok), t)
+    bad = _ended_at(_run(tmp_path, "p02", ibp.render_part(2)[0], _first_slot_bad(11)), t)
+    monkeypatch.chdir(tmp_path)
+    rel_good, rel_bad = good.relative_to(tmp_path), bad.relative_to(tmp_path)
+    forms = ([good, bad], [bad, good], [rel_good, bad], [bad, rel_good], [good, rel_bad], [rel_bad, rel_good])
+    got = [ibp.stopped_slots(ibp.collect(runs, kind=ibp.MASS), ibp.MASS) for runs in forms]
+    assert got == [{}] * len(forms), "the same end time: the resolved path breaks the tie, whatever the order or path form of --runs"
