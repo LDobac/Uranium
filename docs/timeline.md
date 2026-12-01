@@ -896,3 +896,8 @@
 - 06:08 — 시작: Iron 본 학습 `m2b-iron-t2`(Checkpoint 4에서 t2 단계, 9,330 update, 레인 그룹 1) (근거 `local/work/iron_irn6/main/`, [iron_teacher](report/experiment/2026_11_30_14_07_iron_teacher.md) 10절)
 - 15:24 — 끝: `m2b-iron-t2` 정상 종료(9,330 update, 비유한·OOM·다시 시작 0, 3.48초/update, 벽시계 약 9.3시간, `LATEST` `ckpt-9330`); 손실은 1,000 update 구간 평균으로 오르지 않음 ([iron_teacher](report/experiment/2026_11_30_14_07_iron_teacher.md) 10절)
 - 15:3x — 정정: 05:20 항목의 "[iron_teacher] 10절"(남은 단계)은 9·10절 추가로 12절, 05:30 항목의 "9절"(산출물)은 11절이 됨 ([iron_teacher](report/experiment/2026_11_30_14_07_iron_teacher.md) 11·12절)
+- 04:45~06:41 — 끝: `CTX-R` Linux ROCm 호스트(1호기) 직접 메모리 실측, 30 update 세 케이스 10.10~11.11 GiB 모두 12 GiB 이하(Iron 설정 11.07), 추론 서버는 이 측정에서 안 잼 ([ctx_t2](report/experiment/2026_11_30_05_06_ctx_t2.md) 9절, [060](spec/2026_10_15_22_24_060-infra.md) AMB-060-4)
+- 15:30 — 시작: Iron `IRN-7` 마지막 체크포인트(`ckpt-9330`) Iron val 채점 (근거 `local/work/iron_irn7/logs/`, [iron_teacher](report/experiment/2026_11_30_14_07_iron_teacher.md) 12절)
+- 16:00 — 시작: 학습에 실리지 않은 Iron 스텝 세기(Linux ROCm 호스트, 로더만 실행, 실행자 보고) (근거 `local/work/iron_irn7/scripts/`, [iron_teacher](report/experiment/2026_11_30_14_07_iron_teacher.md) 12절)
+- 16:06 — 끝: Iron `IRN-7` 마지막 체크포인트 Iron val 채점(결과는 측정 뒤 정리) (근거 `local/work/iron_irn7/logs/`, [iron_teacher](report/experiment/2026_11_30_14_07_iron_teacher.md) 12절)
+- 16:07 — 시작: Iron 300판 측정 `t2b-iron` (근거 `local/work/iron_irn7/games/`, [iron_teacher](report/experiment/2026_11_30_14_07_iron_teacher.md) 12절)
