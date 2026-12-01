@@ -1,10 +1,11 @@
-"""Writes the Iron teacher game plans (047-R6): the 440-game plan, top-up plans for invalid games, and the run status"""
+"""Writes the Iron teacher game plans: the 440-game plan (047-R6), the mass generation part plans (047-R15), top-up plans for invalid games, and the run status"""
 
 import argparse
 import json
 import subprocess
 import sys
 import tomllib
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -38,21 +39,67 @@ RETRY_DETAILS = ("bridge never connected", "hostd connection lost")
 N_SLOTS = len(CELLS) * len(MAPS)
 assert N_SLOTS * SEEDS_PER_SLOT == len(rcp.IRON_BLOCK)
 
+MASS_STEM = "iron_mass"
+MASS_CELLS = (
+    ("steamhammer", "protoss"), ("steamhammer", "terran"), ("steamhammer", "zerg"),
+    ("zzzkbot", "zerg"),
+    ("mcrave", "protoss"), ("mcrave", "terran"), ("mcrave", "zerg"),
+)
+MASS_GAMES = 430
+MASS_MAX_ATTEMPTS = 860
+MASS_SEEDS_PER_SLOT = 1720
+MASS_PARTS = 10
+MASS_PART_GAMES = MASS_GAMES // MASS_PARTS
+assert MASS_PART_GAMES * MASS_PARTS == MASS_GAMES
+assert len(MASS_CELLS) * len(MAPS) == rcp.IRON_MASS_SLOTS and MASS_SEEDS_PER_SLOT == rcp.IRON_MASS_SEEDS_PER_SLOT
+
 Slot = tuple[int, int]
 
 
-def seed(cell: int, m: int, k: int) -> int:
-    assert 0 <= cell < len(CELLS) and 0 <= m < len(MAPS) and 1 <= k <= SEEDS_PER_SLOT, (cell, m, k)
+@dataclass(frozen=True)
+class Kind:
+    stem: str
+    label: str
+    cells: tuple[tuple[str, str], ...]
+    games: int
+    max_attempts: int
+    seeds_per_slot: int
+    head: int
+    seed_at: Callable[[int], int]
+    block: Callable[[], set[int]]
+    skip: str
+    rule: str
+    stop_rule: str
+    stop_ended: bool
+    parts: int
+
+    @property
+    def n_slots(self) -> int:
+        return len(self.cells) * len(MAPS)
+
+    @property
+    def extra_parts(self) -> range:
+        return range(1, self.seeds_per_slot - self.games + 1)
+
+
+BOTGEN = Kind(STEM, "Iron", CELLS, GAMES, MAX_ATTEMPTS, SEEDS_PER_SLOT, SEEDS_PER_SLOT // 2,
+              lambda n: rcp.splitmix64(rcp.IRON_SEED_KEY + n) >> 32, rcp.iron_block, "skip_iron", "047-R6 4", "047-R12", False, 0)
+MASS = Kind(MASS_STEM, "Iron mass", MASS_CELLS, MASS_GAMES, MASS_MAX_ATTEMPTS, MASS_SEEDS_PER_SLOT, MASS_GAMES,
+            lambda n: rcp.iron_mass_seeds()[n - 1], rcp.iron_mass_block, "skip_iron_mass", "047-R15 4", "047-R15 4", True, MASS_PARTS)
+
+
+def seed(cell: int, m: int, k: int, kind: Kind = BOTGEN) -> int:
+    assert 0 <= cell < len(kind.cells) and 0 <= m < len(MAPS) and 1 <= k <= kind.seeds_per_slot, (cell, m, k)
     slot = cell * len(MAPS) + m
-    half = SEEDS_PER_SLOT // 2
-    n = slot * half + k if k <= half else N_SLOTS * half + slot * half + (k - half)
-    return rcp.splitmix64(rcp.IRON_SEED_KEY + n) >> 32
+    head, tail = kind.head, kind.seeds_per_slot - kind.head
+    n = slot * head + k if k <= head else kind.n_slots * head + slot * tail + (k - head)
+    return kind.seed_at(n)
 
 
-def seed_table() -> dict[int, tuple[int, int, int]]:
-    t = {seed(c, m, k): (c, m, k) for c in range(len(CELLS)) for m in range(len(MAPS)) for k in range(1, SEEDS_PER_SLOT + 1)}
-    assert len(t) == len(rcp.IRON_BLOCK), "Iron seeds repeat"
-    assert set(t) == rcp.iron_block()
+def seed_table(kind: Kind = BOTGEN) -> dict[int, tuple[int, int, int]]:
+    t = {seed(c, m, k, kind): (c, m, k) for c in range(len(kind.cells)) for m in range(len(MAPS)) for k in range(1, kind.seeds_per_slot + 1)}
+    assert len(t) == kind.n_slots * kind.seeds_per_slot, f"{kind.label} seeds repeat"
+    assert set(t) == kind.block()
     return t
 
 
@@ -60,23 +107,27 @@ def oss(name: str, race: str) -> str:
     return f'{{ kind = "oss", name = "{name}", race = "{race}" }}'
 
 
-def render(name: str, blocks: list[tuple[int, int, list[int]]]) -> tuple[str, list[int]]:
-    seeds = [seed(c, m, k) for c, m, ks in blocks for k in ks]
-    assert seeds and len(set(seeds)) == len(seeds), "a plan seed repeats"
-    lines = [
+def header(name: str) -> list[str]:
+    return [
         f'name = "{name}"',
         "save_replay = true",
         f"wall_timeout_s = {WALL_TIMEOUT_S}",
         f"max_frames = {MAX_FRAMES}",
         "seeds = [",
     ]
+
+
+def render(name: str, blocks: list[tuple[int, int, list[int]]], kind: Kind = BOTGEN) -> tuple[str, list[int]]:
+    seeds = [seed(c, m, k, kind) for c, m, ks in blocks for k in ks]
+    assert seeds and len(set(seeds)) == len(seeds), "a plan seed repeats"
+    lines = header(name)
     for c, m, ks in blocks:
-        block = [seed(c, m, k) for k in ks]
+        block = [seed(c, m, k, kind) for k in ks]
         for i in range(0, len(block), 8):
             lines.append("  " + ", ".join(str(s) for s in block[i:i + 8]) + ",")
     lines.append("]")
     for c, m, ks in blocks:
-        lines += ["[[matchup]]", f'map = "{MAPS[m]}"', f"games = {len(ks)}", f"p0 = {oss(*IRON)}", f"p1 = {oss(*CELLS[c])}"]
+        lines += ["[[matchup]]", f'map = "{MAPS[m]}"', f"games = {len(ks)}", f"p0 = {oss(*IRON)}", f"p1 = {oss(*kind.cells[c])}"]
     return "\n".join(lines) + "\n", seeds
 
 
@@ -84,20 +135,44 @@ def render_main() -> tuple[str, list[int]]:
     return render(STEM.replace("_", "-"), [(c, m, list(range(1, GAMES + 1))) for c in range(len(CELLS)) for m in range(len(MAPS))])
 
 
-def is_own(path: Path) -> bool:
-    return path.name.startswith(STEM) and path.suffix == ".toml"
+def part_stem(part: int) -> str:
+    assert 1 <= part <= MASS_PARTS, f"part must be in 1..{MASS_PARTS}"
+    return f"{MASS_STEM}_p{part:02d}"
 
 
-def others(out_dir: Path) -> set[int]:
-    skip = tuple(p for p in out_dir.rglob("*.toml") if is_own(p))
-    return rcp.taken_seeds(out_dir, skip) | rcp.reserved_seeds(skip_iron=True)
+def part_games(part: int) -> list[tuple[int, int, int]]:
+    assert 1 <= part <= MASS_PARTS, f"part must be in 1..{MASS_PARTS}"
+    first = (part - 1) * MASS_PART_GAMES
+    return [(c, m, first + i + 1) for i in range(MASS_PART_GAMES) for c in range(len(MASS_CELLS)) for m in range(len(MAPS))]
 
 
-def write(out_dir: Path, stem: str, text: str, seeds: list[int]) -> Path:
-    taken = others(out_dir)
-    assert not taken & rcp.iron_block(), "an Iron seed is another plan's (config/plans or a reserved block)"
+def render_part(part: int) -> tuple[str, list[int]]:
+    games = part_games(part)
+    seeds = [seed(c, m, k, MASS) for c, m, k in games]
+    assert len(set(seeds)) == len(seeds), "a plan seed repeats"
+    lines = header(part_stem(part).replace("_", "-"))
+    for i in range(0, len(seeds), 8):
+        lines.append("  " + ", ".join(str(s) for s in seeds[i:i + 8]) + ",")
+    lines.append("]")
+    for c, m, _ in games:
+        lines += ["[[matchup]]", f'map = "{MAPS[m]}"', "games = 1", f"p0 = {oss(*IRON)}", f"p1 = {oss(*MASS_CELLS[c])}"]
+    return "\n".join(lines) + "\n", seeds
+
+
+def is_own(path: Path, kind: Kind = BOTGEN) -> bool:
+    return path.name.startswith(kind.stem) and path.suffix == ".toml"
+
+
+def others(out_dir: Path, kind: Kind = BOTGEN) -> set[int]:
+    skip = tuple(p for p in out_dir.rglob("*.toml") if is_own(p, kind))
+    return rcp.taken_seeds(out_dir, skip) | rcp.reserved_seeds(**{kind.skip: True})
+
+
+def write(out_dir: Path, stem: str, text: str, seeds: list[int], kind: Kind = BOTGEN) -> Path:
+    taken = others(out_dir, kind)
+    assert not taken & kind.block(), f"an {kind.label} seed is another plan's (config/plans or a reserved block)"
     for p in out_dir.rglob("*.toml"):
-        if is_own(p) and p.name != f"{stem}.toml":
+        if is_own(p, kind) and p.name != f"{stem}.toml":
             assert not rcp.plan_seeds(p) & set(seeds), f"a seed of this plan is already in {p.name}"
     out = out_dir / f"{stem}.toml"
     if out.exists():
@@ -112,6 +187,10 @@ def write_main(out_dir: Path = PLANS) -> Path:
     return write(out_dir, STEM, text, seeds)
 
 
+def write_parts(out_dir: Path = PLANS) -> list[Path]:
+    return [write(out_dir, part_stem(p), *render_part(p), MASS) for p in range(1, MASS_PARTS + 1)]
+
+
 @dataclass
 class Slots:
     seeds: dict[Slot, set[int]] = field(default_factory=dict)
@@ -121,6 +200,8 @@ class Slots:
     pending: dict[Slot, int] = field(default_factory=dict)
     over: dict[Slot, int] = field(default_factory=dict)
     running: list[Path] = field(default_factory=list)
+    done_valid: int = 0
+    done_invalid: int = 0
 
     def add(self, d: dict[Slot, int], s: Slot) -> None:
         d[s] = d.get(s, 0) + 1
@@ -173,8 +254,8 @@ def ended(run: Path, cut: set[Path]) -> bool:
     return (run / DONE_MARK).is_file() or run.resolve() in cut
 
 
-def collect(runs: list[Path], cut: list[Path] = ()) -> Slots:
-    table = seed_table()
+def collect(runs: list[Path], cut: list[Path] = (), kind: Kind = BOTGEN) -> Slots:
+    table = seed_table(kind)
     cut_set = {p.resolve() for p in cut}
     assert cut_set <= {r.resolve() for r in runs}, "--cut names a folder that is not in --runs"
     st = Slots()
@@ -195,14 +276,14 @@ def collect(runs: list[Path], cut: list[Path] = ()) -> Slots:
         assert set(rows) <= set(range(1, len(seeds) + 1)), f"{run}: games.jsonl has game ids outside the plan"
         plan_time = plan_file.stat().st_mtime
         for n, (m, s) in enumerate(zip(games, seeds), start=1):
-            assert s in table, f"{run}: game {n} seed {s} is not an Iron seed"
+            assert s in table, f"{run}: game {n} seed {s} is not an {kind.label} seed"
             assert s not in seen, f"seed {s} is in both {seen[s]} and {run}"
             seen[s] = run
             c, mi, k = table[s]
             p0, p1 = m["p0"], m["p1"]
             assert (p0.get("kind"), p0.get("name"), p0.get("race")) == ("oss", *IRON), f"{run}: game {n} players[0] is not Iron"
-            assert (p1.get("kind"), p1.get("name"), p1.get("race")) == ("oss", *CELLS[c]) and m["map"] == MAPS[mi], \
-                f"{run}: game {n} seed {s} belongs to {CELLS[c]} on {MAPS[mi]}"
+            assert (p1.get("kind"), p1.get("name"), p1.get("race")) == ("oss", *kind.cells[c]) and m["map"] == MAPS[mi], \
+                f"{run}: game {n} seed {s} belongs to {kind.cells[c]} on {MAPS[mi]}"
             slot = (c, mi)
             st.seeds.setdefault(slot, set()).add(k)
             rep = run / "replays" / f"g{n}.rep"
@@ -214,13 +295,16 @@ def collect(runs: list[Path], cut: list[Path] = ()) -> Slots:
             elif row.get("outcome") == "Finished" and rep.is_file() and rep.stat().st_size > 0:
                 if within_limit(rep):
                     st.add(st.valid, slot)
+                    st.done_valid += done
                 else:
                     st.add(st.invalid, slot)
                     st.add(st.over, slot)
+                    st.done_invalid += done
             elif row.get("outcome") == "Finished" and not done:
                 st.add(st.pending, slot)
             else:
                 st.add(st.invalid, slot)
+                st.done_invalid += done
     return st
 
 
@@ -237,46 +321,59 @@ class Status:
     need: dict[Slot, int]
     short: dict[Slot, int]
     topup: list[tuple[int, int, list[int]]]
+    done_attempts: int = 0
+    done_invalid: int = 0
+    kind: Kind = BOTGEN
 
 
-def status(st: Slots) -> Status:
+def status(st: Slots, kind: Kind = BOTGEN) -> Status:
     valid, invalid, unplayed, pending, over = (sum(d.values()) for d in (st.valid, st.invalid, st.unplayed, st.pending, st.over))
     attempts = valid + invalid
     final = not st.running
-    stop = final and attempts > 0 and invalid > MAX_INVALID * attempts
+    done_attempts = st.done_valid + st.done_invalid
+    if kind.stop_ended:
+        stop = done_attempts > 0 and st.done_invalid > MAX_INVALID * done_attempts
+    else:
+        stop = final and attempts > 0 and invalid > MAX_INVALID * attempts
     need, short, topup = {}, {}, []
-    for c in range(len(CELLS)):
+    for c in range(len(kind.cells)):
         for m in range(len(MAPS)):
             s = (c, m)
-            want = GAMES - st.valid.get(s, 0)
+            want = kind.games - st.valid.get(s, 0)
             if want <= 0:
                 continue
             need[s] = want
             gap = want - st.pending.get(s, 0)
             used = st.seeds.get(s, set())
-            free = [k for k in range(1, SEEDS_PER_SLOT + 1) if k not in used]
-            left = min(MAX_ATTEMPTS - st.attempts(s), len(free))
+            free = [k for k in range(1, kind.seeds_per_slot + 1) if k not in used]
+            left = min(kind.max_attempts - st.attempts(s), len(free))
             if gap > 0 and left > 0:
                 topup.append((c, m, free[:min(gap, left)]))
             if final and gap > 0 and left == 0:
                 short[s] = gap
-    return Status(attempts, valid, invalid, unplayed, pending, len(st.running), over, stop, need, short, topup)
+    return Status(attempts, valid, invalid, unplayed, pending, len(st.running), over, stop, need, short, topup, done_attempts, st.done_invalid, kind)
 
 
 def report(s: Status) -> str:
+    kind = s.kind
     ratio = s.invalid / s.attempts if s.attempts else 0.0
     lines = [f"attempts {s.attempts} (valid {s.valid}, invalid {s.invalid}, invalid share {ratio:.1%}, stop above {MAX_INVALID:.0%}), "
              f"not played {s.unplayed}, still running {s.pending}"]
     if s.over:
         lines.append(f"{s.over} invalid games have a replay longer than max_frames {MAX_FRAMES} (047-R6 3)")
-    if s.running:
+    if s.running and kind.stop_ended:
+        done_ratio = s.done_invalid / s.done_attempts if s.done_attempts else 0.0
+        lines.append(f"{s.running} runs not ended: their games are progress only, no short verdict; the stop verdict counts ended runs only: "
+                     f"attempts {s.done_attempts}, invalid {s.done_invalid}, invalid share {done_ratio:.1%} ({kind.stop_rule})")
+    elif s.running:
         lines.append(f"{s.running} runs not ended: progress only, no stop or short verdict (047-R12)")
     if s.stop:
-        lines.append(f"STOP: invalid games are over {MAX_INVALID:.0%} of the attempts (047-R12)")
+        lines.append(f"STOP: invalid games are over {MAX_INVALID:.0%} of the attempts ({kind.stop_rule})")
     for (c, m), n in sorted(s.need.items()):
-        lines.append(f"  {CELLS[c][0]} {CELLS[c][1]} {MAPS[m]}: {n} valid games missing")
+        lines.append(f"  {kind.cells[c][0]} {kind.cells[c][1]} {MAPS[m]}: {n} valid games missing")
     for (c, m), n in sorted(s.short.items()):
-        lines.append(f"SHORT: {CELLS[c][0]} {CELLS[c][1]} {MAPS[m]}: {n} valid games short, no attempt left ({MAX_ATTEMPTS} attempts or {SEEDS_PER_SLOT} reserved seeds used, 047-R6 4)")
+        lines.append(f"SHORT: {kind.cells[c][0]} {kind.cells[c][1]} {MAPS[m]}: {n} valid games short, no attempt left "
+                     f"({kind.max_attempts} attempts or {kind.seeds_per_slot} reserved seeds used, {kind.rule})")
     return "\n".join(lines)
 
 
@@ -284,16 +381,24 @@ def exit_code(s: Status) -> int:
     return EXIT_STOP if s.stop else EXIT_SHORT if s.short else 0
 
 
-def write_topup(out_dir: Path, runs: list[Path], part: int, cut: list[Path] = ()) -> tuple[Status, Path | None]:
-    assert part in EXTRA_PARTS, f"--part must be in {EXTRA_PARTS[0]}..{EXTRA_PARTS[-1]}"
-    st = collect(runs, cut)
+def missing_parts(st: Slots) -> list[int]:
+    return [p for p in range(1, MASS_PARTS + 1) if any(k not in st.seeds.get((c, m), set()) for c, m, k in part_games(p))]
+
+
+def write_topup(out_dir: Path, runs: list[Path], part: int, cut: list[Path] = (), kind: Kind = BOTGEN) -> tuple[Status, Path | None]:
+    parts = kind.extra_parts
+    assert part in parts, f"--part must be in {parts[0]}..{parts[-1]}"
+    st = collect(runs, cut, kind)
     assert not st.running, f"runs not ended (no {DONE_MARK}): {', '.join(str(r) for r in st.running)}; top up after they end, or name a run cut off for good with --cut"
-    s = status(st)
+    if kind.parts:
+        gone = missing_parts(st)
+        assert not gone, f"part plans not in --runs: {', '.join(part_stem(p) for p in gone)}; top up after every part plan has run ({kind.rule})"
+    s = status(st, kind)
     if s.stop or not s.topup:
         return s, None
-    stem = f"{STEM}_{EXTRA}{part}"
-    text, seeds = render(stem.replace("_", "-"), s.topup)
-    return s, write(out_dir, stem, text, seeds)
+    stem = f"{kind.stem}_{EXTRA}{part}"
+    text, seeds = render(stem.replace("_", "-"), s.topup, kind)
+    return s, write(out_dir, stem, text, seeds, kind)
 
 
 def main(argv=None) -> None:
@@ -301,24 +406,32 @@ def main(argv=None) -> None:
     sub = ap.add_subparsers(dest="cmd", required=True)
     p = sub.add_parser("plan", help="write config/plans/iron_botgen.toml (11 cells x 2 maps x 20 games)")
     p.add_argument("--out-dir", type=Path, default=PLANS, help="output folder, also scanned for seed overlap")
-    for name, text in (("status", f"count valid / invalid games of the runs; exit {EXIT_STOP} = stop (invalid over 25%%), {EXIT_SHORT} = a cell is short"),
-                       ("topup", f"write iron_botgen_extra<part>.toml with new seeds for the missing valid games; exit {EXIT_STOP} / {EXIT_SHORT} as status")):
-        q = sub.add_parser(name, help=text)
-        q.add_argument("--runs", type=Path, nargs="+", required=True,
-                       help=f"run output folders (plan.toml, games.jsonl, replays/; a new folder per run) of all Iron plans so far; a run has ended when it has {DONE_MARK}")
-        q.add_argument("--cut", type=Path, nargs="*", default=[], help="runs of --runs cut off for good (no summary.md): their games without a record are not played")
-        if name == "topup":
-            q.add_argument("--part", type=int, required=True, help="top-up number, 1 for the first top-up, 2 for the next, ...")
-            q.add_argument("--out-dir", type=Path, default=PLANS, help="output folder, also scanned for seed overlap")
+    p = sub.add_parser("mass-plan", help=f"write config/plans/{part_stem(1)}.toml..{part_stem(MASS_PARTS)}.toml "
+                                         f"(7 cells x 2 maps x {MASS_GAMES} games in {MASS_PARTS} parts, 047-R15)")
+    p.add_argument("--out-dir", type=Path, default=PLANS, help="output folder, also scanned for seed overlap")
+    for prefix, kind in (("", BOTGEN), ("mass-", MASS)):
+        for name, text in (("status", f"count valid / invalid games of the runs; exit {EXIT_STOP} = stop (invalid over 25%%), {EXIT_SHORT} = a cell is short"),
+                           ("topup", f"write {kind.stem}_extra<part>.toml with new seeds for the missing valid games; exit {EXIT_STOP} / {EXIT_SHORT} as status")):
+            q = sub.add_parser(prefix + name, help=text)
+            q.add_argument("--runs", type=Path, nargs="+", required=True,
+                           help=f"run output folders (plan.toml, games.jsonl, replays/; a new folder per run) of all {kind.label} plans so far; a run has ended when it has {DONE_MARK}")
+            q.add_argument("--cut", type=Path, nargs="*", default=[], help="runs of --runs cut off for good (no summary.md): their games without a record are not played")
+            if name == "topup":
+                q.add_argument("--part", type=int, required=True, help="top-up number, 1 for the first top-up, 2 for the next, ...")
+                q.add_argument("--out-dir", type=Path, default=PLANS, help="output folder, also scanned for seed overlap")
     a = ap.parse_args(argv)
     if a.cmd == "plan":
         write_main(a.out_dir)
         return
-    if a.cmd == "status":
-        s = status(collect(a.runs, a.cut))
+    if a.cmd == "mass-plan":
+        write_parts(a.out_dir)
+        return
+    kind = MASS if a.cmd.startswith("mass-") else BOTGEN
+    if a.cmd.endswith("status"):
+        s = status(collect(a.runs, a.cut, kind), kind)
         print(report(s))
         sys.exit(exit_code(s))
-    s, out = write_topup(a.out_dir, a.runs, a.part, a.cut)
+    s, out = write_topup(a.out_dir, a.runs, a.part, a.cut, kind)
     print(report(s))
     if out is None and not s.stop:
         print("no top-up plan: every cell and map has its valid games or no attempt left")

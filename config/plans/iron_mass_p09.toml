@@ -1,0 +1,3092 @@
+name = "iron-mass-p09"
+save_replay = true
+wall_timeout_s = 7200
+max_frames = 86400
+seeds = [
+  3309093389, 268308312, 1512566616, 175272157, 3213047944, 729007289, 2653741914, 855241715,
+  3679376750, 4154785183, 1344644286, 475383163, 4179809225, 2052408183, 254549572, 1479132234,
+  1388877071, 462301480, 792881757, 1245941276, 3759227618, 2373354515, 2053524088, 1005470931,
+  3554091494, 492875262, 3549138798, 809947399, 2502918795, 3388640931, 2687858107, 458046067,
+  2191576007, 907978040, 3274011111, 2454874021, 1143569336, 1252992364, 2110396359, 2682316523,
+  2249560112, 2395734541, 3821894547, 2022221346, 1660476631, 3859995541, 2290407699, 2140370628,
+  3115051079, 4146492181, 1845929760, 1893163273, 513903956, 2526318849, 1294836319, 220675154,
+  2991692168, 153911294, 566588479, 2342932289, 3563713436, 1350211352, 294716841, 3008607010,
+  2331584429, 2797695808, 3037699496, 3743281580, 3585201625, 2166992394, 1963226873, 94236935,
+  520764866, 2972275111, 4099354568, 3069632750, 3455772871, 914061003, 1390568866, 4062939859,
+  4217768456, 2127654457, 2780499517, 45686084, 2920074943, 2323074720, 2394653965, 2959573216,
+  1776549835, 438692218, 1494263727, 95542096, 2967031196, 1027704784, 972122400, 3595365957,
+  2115548702, 2439095593, 3244619441, 3120634931, 1232921452, 4041328781, 1307008818, 2398761806,
+  3022559243, 2083089568, 3268694193, 3761390164, 2078938538, 1787562958, 133955180, 1972138813,
+  1917913774, 2728274381, 2209690508, 858080999, 3101786201, 4244215519, 531361653, 310085860,
+  806090202, 3245045272, 389185939, 1741831086, 1971677340, 1171309660, 2636965324, 420490214,
+  1608139502, 4183091388, 4097154944, 292052127, 2100596612, 2768699678, 2194239335, 651644435,
+  2692184481, 2272427859, 2554897334, 1745081895, 4249761175, 214471987, 2481269145, 372373502,
+  738479502, 1220871583, 2832640915, 421435033, 164258944, 2431218161, 1370532989, 1733887825,
+  2277874119, 2041526939, 2542357183, 3946402368, 3637392203, 393142746, 2062673681, 3012283906,
+  127796851, 2249690415, 3557769265, 4014794817, 3111833182, 4035694066, 3553358929, 1022169900,
+  2614426911, 2253113940, 1362883255, 955848752, 3842016177, 365050823, 517656376, 3411441148,
+  82462479, 3237265526, 3722275266, 3682421754, 581065902, 3322826196, 2197621633, 4108953046,
+  3092134184, 3939428131, 2097733192, 1219496680, 3974003338, 3087390787, 3080679559, 2184142002,
+  1819231183, 4112116481, 2260882376, 4092793934, 1763033104, 2156437283, 4133734615, 3101264594,
+  1320558367, 2058837063, 32942227, 3531471876, 4073612915, 66556671, 244196099, 11764629,
+  350936442, 2164468501, 3952994321, 2484683095, 125277939, 1916563110, 3115985628, 30852173,
+  105756995, 2944206678, 3025890980, 2017653328, 3647959145, 3742257187, 3036403992, 1516130703,
+  817293433, 2196432869, 579204872, 2529834472, 4182562632, 1437309516, 1039834490, 1306130098,
+  1941769780, 2676467380, 2519491841, 3715262047, 680182341, 1127362014, 1847374569, 3849557220,
+  935529219, 4195527573, 1710376354, 2045060398, 2861267189, 3841876762, 1852762757, 3798558907,
+  2715920404, 4231277531, 806697198, 2211959484, 1274873696, 1931688973, 2094228548, 3905270211,
+  634969773, 1884343663, 3420376994, 976124602, 3348955268, 3747794254, 3025465768, 1793389090,
+  3679736223, 2672367799, 2068027792, 3775880184, 3765835991, 351205625, 151325548, 1363228096,
+  3435511952, 690728096, 3384406022, 1026525201, 1562466493, 2269512650, 329587891, 3714558841,
+  4084544754, 1928776717, 3029169557, 1974204594, 1536734932, 2208370839, 888473624, 2106783296,
+  238111736, 2074707085, 28182977, 2683229071, 4253356855, 510206852, 3580408760, 3567720449,
+  2654075562, 2461102352, 309378586, 2832343890, 3572001755, 3087102100, 2298262638, 3928073336,
+  2703555455, 1233069760, 767460479, 1221679206, 1917326185, 1176025483, 773021095, 2217313107,
+  3405619051, 1614799927, 3666844947, 4234821091, 3559130923, 3315521280, 2049049665, 1099527386,
+  2861503127, 1180272690, 1397279895, 688770301, 2327729849, 3313321899, 270437018, 3024397123,
+  2708984566, 1124168057, 3503919435, 748472200, 2409494006, 2959270042, 3525943827, 1295453507,
+  3628844754, 1419703965, 206733698, 3327567207, 2813748342, 874109304, 2445499357, 2104547199,
+  3632783190, 2468142565, 2992980908, 3268665962, 750029096, 3942638257, 1271004464, 1934661101,
+  779582388, 4183459342, 1250685830, 2255962480, 3011675132, 1900902765, 944550722, 3070256708,
+  4109463564, 3092908677, 729964487, 3854334941, 2176863916, 1695960720, 2456941081, 1403687175,
+  3982947430, 1097245958, 1198950145, 1952828619, 1719319512, 1354388653, 2226599820, 3273273805,
+  4187219143, 4236127942, 54297157, 1916421979, 3999838942, 3506607708, 914776000, 1881877418,
+  1720569122, 4137469015, 341711130, 1738504480, 676668702, 2048463546, 2189228798, 1923696727,
+  314980275, 859636562, 175125173, 216945018, 1680177071, 1432346050, 3389946642, 4282958381,
+  2922648965, 302745822, 3151729061, 2666379512, 1129187697, 1360103545, 2121494837, 3184342202,
+  4085014822, 3118929645, 379981741, 2774520090, 2506395014, 2975422188, 848044493, 3375210661,
+  3660968928, 3132261751, 2419929324, 1253692387, 875478491, 2828815956, 2824088211, 3009921838,
+  944625045, 2241155996, 316888616, 4077485359, 2313451469, 86933933, 2584139970, 713906629,
+  2816038987, 4010486179, 1714271008, 3282219820, 674637161, 3716169491, 44863381, 2120255189,
+  632211970, 751338953, 4013071864, 3869206635, 349058199, 845094020, 3624856888, 3241617589,
+  3569314002, 722482920, 3173806387, 1130017836, 504431619, 1305921723, 3231639390, 1513477297,
+  3482566282, 3101854917, 3566552451, 657146200, 3407822300, 1361805165, 506842063, 1771679968,
+  2639663208, 1288967868, 1352260215, 1800003540, 1637738773, 3176467691, 2384724923, 2201267495,
+  603631979, 810440573, 3881883657, 1400091939, 2347221536, 3658342579, 244391883, 3037328394,
+  182371382, 894415604, 3768708259, 1577643993, 1775294731, 2911207686, 1300075749, 1355423154,
+  3365107976, 3197197079, 3233403099, 590931630, 2342746766, 119446447, 2286889463, 1733262202,
+  1320320492, 3961618739, 3779727583, 2957748627, 1979727969, 2293727595, 3377608381, 829722953,
+  2169866189, 2475907758, 832973882, 3882554959, 1345841778, 1973774573, 3476062856, 1792650906,
+  2654839617, 2501932594, 2098993939, 3317721574, 1522579645, 1815596118, 2149371169, 543938808,
+  2745282144, 2762830822, 1490650601, 1706983426, 785255947, 1706066034, 3974202119, 2920461159,
+  900315147, 4243755354, 1301787430, 1770044772, 2070036051, 3273158996, 83564834, 1676138462,
+  1195587471, 3534979263, 1498488123, 3361512539, 200434581, 221122367, 457969652, 1058990765,
+  1848185401, 268072811, 1218903656, 3429586633, 2359651219, 3756779563, 1327128366, 1637458322,
+  1111658580, 1300854329, 2344269997, 1951728623, 4225053604, 2536865088, 683892859, 331515319,
+  2274019960, 3887615415, 3691556755, 1932726300, 2281386454, 2509384653, 2895981898, 315321402,
+  1005178860, 3964978190, 957845248, 1611702333, 1104764597, 1354925043, 3122691486, 2423712536,
+  2434173884, 672500469, 1526037043, 4064722245, 395449363, 3919000998, 2066915192, 2191642301,
+  2242791799, 1597265348, 2107281757, 1626488708, 4250467697, 2342819860, 4207402761, 222717911,
+  4096723256, 265642225, 66873981, 824366655, 2142490451, 2336335383, 3337024557, 1276249461,
+  582598072, 1118906937,
+]
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "protoss" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "protoss" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "terran" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "terran" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "zerg" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "zerg" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "zzzkbot", race = "zerg" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "zzzkbot", race = "zerg" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "protoss" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "protoss" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "terran" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "terran" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "zerg" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "zerg" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "protoss" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "protoss" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "terran" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "terran" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "zerg" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "zerg" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "zzzkbot", race = "zerg" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "zzzkbot", race = "zerg" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "protoss" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "protoss" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "terran" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "terran" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "zerg" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "zerg" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "protoss" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "protoss" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "terran" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "terran" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "zerg" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "zerg" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "zzzkbot", race = "zerg" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "zzzkbot", race = "zerg" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "protoss" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "protoss" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "terran" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "terran" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "zerg" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "zerg" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "protoss" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "protoss" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "terran" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "terran" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "zerg" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "zerg" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "zzzkbot", race = "zerg" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "zzzkbot", race = "zerg" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "protoss" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "protoss" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "terran" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "terran" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "zerg" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "zerg" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "protoss" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "protoss" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "terran" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "terran" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "zerg" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "zerg" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "zzzkbot", race = "zerg" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "zzzkbot", race = "zerg" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "protoss" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "protoss" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "terran" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "terran" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "zerg" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "zerg" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "protoss" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "protoss" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "terran" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "terran" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "zerg" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "zerg" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "zzzkbot", race = "zerg" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "zzzkbot", race = "zerg" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "protoss" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "protoss" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "terran" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "terran" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "zerg" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "zerg" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "protoss" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "protoss" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "terran" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "terran" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "zerg" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "zerg" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "zzzkbot", race = "zerg" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "zzzkbot", race = "zerg" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "protoss" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "protoss" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "terran" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "terran" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "zerg" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "zerg" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "protoss" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "protoss" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "terran" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "terran" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "zerg" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "zerg" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "zzzkbot", race = "zerg" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "zzzkbot", race = "zerg" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "protoss" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "protoss" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "terran" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "terran" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "zerg" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "zerg" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "protoss" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "protoss" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "terran" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "terran" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "zerg" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "zerg" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "zzzkbot", race = "zerg" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "zzzkbot", race = "zerg" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "protoss" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "protoss" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "terran" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "terran" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "zerg" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "zerg" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "protoss" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "protoss" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "terran" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "terran" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "zerg" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "zerg" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "zzzkbot", race = "zerg" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "zzzkbot", race = "zerg" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "protoss" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "protoss" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "terran" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "terran" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "zerg" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "zerg" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "protoss" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "protoss" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "terran" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "terran" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "zerg" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "zerg" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "zzzkbot", race = "zerg" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "zzzkbot", race = "zerg" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "protoss" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "protoss" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "terran" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "terran" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "zerg" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "zerg" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "protoss" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "protoss" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "terran" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "terran" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "zerg" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "zerg" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "zzzkbot", race = "zerg" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "zzzkbot", race = "zerg" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "protoss" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "protoss" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "terran" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "terran" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "zerg" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "zerg" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "protoss" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "protoss" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "terran" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "terran" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "zerg" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "zerg" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "zzzkbot", race = "zerg" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "zzzkbot", race = "zerg" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "protoss" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "protoss" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "terran" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "terran" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "zerg" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "zerg" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "protoss" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "protoss" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "terran" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "terran" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "zerg" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "zerg" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "zzzkbot", race = "zerg" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "zzzkbot", race = "zerg" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "protoss" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "protoss" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "terran" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "terran" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "zerg" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "zerg" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "protoss" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "protoss" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "terran" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "terran" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "zerg" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "zerg" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "zzzkbot", race = "zerg" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "zzzkbot", race = "zerg" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "protoss" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "protoss" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "terran" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "terran" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "zerg" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "zerg" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "protoss" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "protoss" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "terran" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "terran" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "zerg" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "zerg" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "zzzkbot", race = "zerg" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "zzzkbot", race = "zerg" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "protoss" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "protoss" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "terran" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "terran" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "zerg" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "zerg" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "protoss" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "protoss" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "terran" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "terran" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "zerg" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "zerg" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "zzzkbot", race = "zerg" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "zzzkbot", race = "zerg" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "protoss" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "protoss" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "terran" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "terran" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "zerg" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "zerg" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "protoss" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "protoss" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "terran" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "terran" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "zerg" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "zerg" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "zzzkbot", race = "zerg" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "zzzkbot", race = "zerg" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "protoss" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "protoss" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "terran" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "terran" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "zerg" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "zerg" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "protoss" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "protoss" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "terran" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "terran" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "zerg" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "zerg" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "zzzkbot", race = "zerg" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "zzzkbot", race = "zerg" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "protoss" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "protoss" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "terran" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "terran" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "zerg" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "zerg" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "protoss" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "protoss" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "terran" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "terran" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "zerg" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "zerg" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "zzzkbot", race = "zerg" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "zzzkbot", race = "zerg" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "protoss" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "protoss" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "terran" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "terran" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "zerg" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "zerg" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "protoss" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "protoss" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "terran" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "terran" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "zerg" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "zerg" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "zzzkbot", race = "zerg" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "zzzkbot", race = "zerg" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "protoss" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "protoss" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "terran" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "terran" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "zerg" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "zerg" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "protoss" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "protoss" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "terran" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "terran" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "zerg" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "zerg" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "zzzkbot", race = "zerg" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "zzzkbot", race = "zerg" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "protoss" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "protoss" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "terran" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "terran" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "zerg" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "zerg" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "protoss" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "protoss" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "terran" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "terran" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "zerg" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "zerg" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "zzzkbot", race = "zerg" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "zzzkbot", race = "zerg" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "protoss" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "protoss" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "terran" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "terran" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "zerg" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "zerg" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "protoss" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "protoss" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "terran" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "terran" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "zerg" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "zerg" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "zzzkbot", race = "zerg" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "zzzkbot", race = "zerg" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "protoss" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "protoss" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "terran" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "terran" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "zerg" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "zerg" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "protoss" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "protoss" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "terran" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "terran" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "zerg" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "zerg" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "zzzkbot", race = "zerg" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "zzzkbot", race = "zerg" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "protoss" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "protoss" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "terran" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "terran" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "zerg" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "zerg" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "protoss" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "protoss" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "terran" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "terran" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "zerg" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "zerg" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "zzzkbot", race = "zerg" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "zzzkbot", race = "zerg" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "protoss" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "protoss" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "terran" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "terran" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "zerg" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "zerg" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "protoss" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "protoss" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "terran" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "terran" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "zerg" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "zerg" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "zzzkbot", race = "zerg" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "zzzkbot", race = "zerg" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "protoss" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "protoss" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "terran" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "terran" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "zerg" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "zerg" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "protoss" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "protoss" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "terran" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "terran" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "zerg" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "zerg" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "zzzkbot", race = "zerg" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "zzzkbot", race = "zerg" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "protoss" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "protoss" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "terran" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "terran" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "zerg" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "zerg" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "protoss" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "protoss" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "terran" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "terran" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "zerg" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "zerg" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "zzzkbot", race = "zerg" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "zzzkbot", race = "zerg" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "protoss" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "protoss" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "terran" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "terran" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "zerg" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "zerg" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "protoss" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "protoss" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "terran" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "terran" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "zerg" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "zerg" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "zzzkbot", race = "zerg" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "zzzkbot", race = "zerg" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "protoss" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "protoss" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "terran" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "terran" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "zerg" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "zerg" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "protoss" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "protoss" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "terran" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "terran" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "zerg" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "zerg" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "zzzkbot", race = "zerg" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "zzzkbot", race = "zerg" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "protoss" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "protoss" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "terran" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "terran" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "zerg" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "zerg" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "protoss" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "protoss" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "terran" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "terran" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "zerg" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "zerg" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "zzzkbot", race = "zerg" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "zzzkbot", race = "zerg" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "protoss" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "protoss" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "terran" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "terran" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "zerg" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "zerg" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "protoss" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "protoss" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "terran" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "terran" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "zerg" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "zerg" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "zzzkbot", race = "zerg" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "zzzkbot", race = "zerg" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "protoss" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "protoss" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "terran" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "terran" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "zerg" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "zerg" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "protoss" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "protoss" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "terran" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "terran" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "zerg" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "zerg" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "zzzkbot", race = "zerg" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "zzzkbot", race = "zerg" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "protoss" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "protoss" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "terran" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "terran" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "zerg" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "zerg" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "protoss" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "protoss" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "terran" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "terran" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "zerg" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "zerg" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "zzzkbot", race = "zerg" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "zzzkbot", race = "zerg" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "protoss" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "protoss" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "terran" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "terran" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "zerg" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "zerg" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "protoss" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "protoss" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "terran" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "terran" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "zerg" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "zerg" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "zzzkbot", race = "zerg" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "zzzkbot", race = "zerg" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "protoss" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "protoss" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "terran" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "terran" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "zerg" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "zerg" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "protoss" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "protoss" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "terran" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "terran" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "zerg" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "zerg" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "zzzkbot", race = "zerg" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "zzzkbot", race = "zerg" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "protoss" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "protoss" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "terran" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "terran" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "zerg" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "zerg" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "protoss" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "protoss" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "terran" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "terran" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "zerg" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "zerg" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "zzzkbot", race = "zerg" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "zzzkbot", race = "zerg" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "protoss" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "protoss" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "terran" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "terran" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "zerg" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "zerg" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "protoss" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "protoss" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "terran" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "terran" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "zerg" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "zerg" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "zzzkbot", race = "zerg" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "zzzkbot", race = "zerg" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "protoss" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "protoss" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "terran" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "terran" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "zerg" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "zerg" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "protoss" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "protoss" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "terran" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "terran" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "zerg" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "zerg" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "zzzkbot", race = "zerg" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "zzzkbot", race = "zerg" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "protoss" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "protoss" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "terran" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "terran" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "zerg" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "zerg" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "protoss" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "protoss" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "terran" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "terran" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "zerg" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "zerg" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "zzzkbot", race = "zerg" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "zzzkbot", race = "zerg" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "protoss" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "protoss" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "terran" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "terran" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "zerg" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "zerg" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "protoss" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "protoss" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "terran" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "terran" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "zerg" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "zerg" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "zzzkbot", race = "zerg" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "zzzkbot", race = "zerg" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "protoss" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "protoss" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "terran" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "terran" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "zerg" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "zerg" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "protoss" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "protoss" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "terran" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "terran" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "zerg" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "steamhammer", race = "zerg" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "zzzkbot", race = "zerg" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "zzzkbot", race = "zerg" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "protoss" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "protoss" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "terran" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "terran" }
+[[matchup]]
+map = "fighting_spirit"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "zerg" }
+[[matchup]]
+map = "circuit_breaker"
+games = 1
+p0 = { kind = "oss", name = "iron", race = "terran" }
+p1 = { kind = "oss", name = "mcrave", race = "zerg" }

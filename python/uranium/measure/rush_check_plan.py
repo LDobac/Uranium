@@ -1,6 +1,7 @@
 """Writes the rush check plan and the teacher, botgen, DAgger and distillation game plans"""
 
 import argparse
+import functools
 import tomllib
 from pathlib import Path
 
@@ -222,11 +223,16 @@ def distill_seeds(rnd: int, games: int, extra: int = 0, part: int = 1) -> tuple[
     return first, [splitmix64(DISTILL_SEED_KEY + k) >> 32 for k in range(first, first + games)]
 
 
-def taken_seeds(out_dir: Path, skip: tuple[Path, ...]) -> set[int]:
+def generated_seeds() -> set[int]:
     n_prev = (len(BOTGEN_RUSH) * BOTGEN_RUSH_GAMES + len(BOTGEN_MACRO) * BOTGEN_MACRO_GAMES) * len(MAPS)
     taken = set(botgen_seeds(1, n_prev + 400)) | set(_core.rush_check_seeds(len(OPPONENTS) * len(MAPS), FIRST_SEED))
     for base, count in CHECK_SEED_RANGES:
         taken.update(range(base + 1, base + count + 1))
+    return taken
+
+
+def taken_seeds(out_dir: Path, skip: tuple[Path, ...]) -> set[int]:
+    taken = generated_seeds()
     skip = tuple(p.resolve() for p in skip)
     for other in sorted(out_dir.rglob("*.toml")):
         if other.resolve() not in skip and not is_m2b_copy(other):
@@ -408,8 +414,40 @@ def t1_ceiling_block() -> set[int]:
     return {splitmix64(T1_CEILING_SEED_KEY + k) >> 32 for k in T1_CEILING_BLOCK}
 
 
+IRON_MASS_SEED_KEY = 13_000_000
+IRON_MASS_SLOTS = 14
+IRON_MASS_SEEDS_PER_SLOT = 1720
+IRON_MASS_SIZE = IRON_MASS_SLOTS * IRON_MASS_SEEDS_PER_SLOT
+
+
+@functools.cache
+def iron_mass_walk() -> tuple[tuple[int, ...], tuple[int, ...]]:
+    skip = reserved_seeds(skip_iron_mass=True) | generated_seeds() | set(tp_seeds(True)[1]) | set(tp_seeds(False)[1])
+    seeds: list[int] = []
+    skipped: list[int] = []
+    seen: set[int] = set()
+    n = 0
+    while len(seeds) < IRON_MASS_SIZE:
+        n += 1
+        s = splitmix64(IRON_MASS_SEED_KEY + n) >> 32
+        if s in skip or s in seen:
+            skipped.append(n)
+            continue
+        seen.add(s)
+        seeds.append(s)
+    return tuple(seeds), tuple(skipped)
+
+
+def iron_mass_seeds() -> tuple[int, ...]:
+    return iron_mass_walk()[0]
+
+
+def iron_mass_block() -> set[int]:
+    return set(iron_mass_seeds())
+
+
 def reserved_seeds(skip_teacher_round: bool = False, skip_tp_extra_part: int | None = None, skip_teacher_round_z: bool = False,
-                   skip_explore: bool = False, skip_branch_b2: bool = False, skip_iron: bool = False) -> set[int]:
+                   skip_explore: bool = False, skip_branch_b2: bool = False, skip_iron: bool = False, skip_iron_mass: bool = False) -> set[int]:
     n = RESERVED_ROUNDS * DAGGER_ROUND_STRIDE
     s = {splitmix64(DAGGER_SEED_KEY + k) >> 32 for k in range(1, n + 1)}
     s |= {splitmix64(DISTILL_SEED_KEY + k) >> 32 for k in range(1, DISTILL_ROUNDS_RESERVED * DISTILL_ROUND_STRIDE + 1)}
@@ -428,6 +466,8 @@ def reserved_seeds(skip_teacher_round: bool = False, skip_tp_extra_part: int | N
         s |= branch_b2_block()
     if not skip_iron:
         s |= iron_block()
+    if not skip_iron_mass:
+        s |= iron_mass_block()
     return s | tp_dev_seeds() | t1_ceiling_block()
 
 
