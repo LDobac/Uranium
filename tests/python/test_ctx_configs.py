@@ -104,7 +104,7 @@ def test_iron_config_loads_047_r8_ac10():
 
 def test_irononly_config_diff_047_r14_ac14():
     iron, only, t2 = _flat(_toml(IRON)), _flat(_toml(IRONONLY)), _flat(_toml(BASE))
-    assert set(_diff(iron, only)) <= set(IRONONLY_STEPS)
+    assert set(_diff(iron, only)) == set(IRONONLY_STEPS)
     assert {k: only[k] for k in IRONONLY_STEPS} == IRONONLY_STEPS
     assert only["steps.s2_warmup"] == round(only["steps.s2"] * t2["steps.s2_warmup"] / t2["steps.s2"])
     assert only["data.seed"] == 18 and (only["lanes"], only["seq_len"], only["micro_lanes"], only["net.core.gtrxl_memory"]) == (16, 128, 1, 512)
