@@ -901,3 +901,6 @@
 - 16:00 — 시작: 학습에 실리지 않은 Iron 스텝 세기(Linux ROCm 호스트, 로더만 실행, 실행자 보고) (근거 `local/work/iron_irn7/scripts/`, [iron_teacher](report/experiment/2026_11_30_14_07_iron_teacher.md) 12절)
 - 16:06 — 끝: Iron `IRN-7` 마지막 체크포인트 Iron val 채점(결과는 측정 뒤 정리) (근거 `local/work/iron_irn7/logs/`, [iron_teacher](report/experiment/2026_11_30_14_07_iron_teacher.md) 12절)
 - 16:07 — 시작: Iron 300판 측정 `t2b-iron` (근거 `local/work/iron_irn7/games/`, [iron_teacher](report/experiment/2026_11_30_14_07_iron_teacher.md) 12절)
+- 15:30~16:06 — Iron 마지막 체크포인트(`ckpt-9330`) Iron val 채점 결과(41판): action top-1 0.604 → 0.742(판 평균 0.531 → 0.685), NLL action 1.556 → 0.741, 41판 모두 top-1 오름; 두 채점은 기억 길이 설정이 다름 ([iron_teacher](report/experiment/2026_11_30_14_07_iron_teacher.md) 13절)
+- 16:10~16:1x — 추론 서버 직접 실측(기억 64·512, Linux ROCm 호스트 2호기) 첫 조합(기억 64 기준값 재현)에서 GPU 메모리 접근 오류로 중단, 측정값 없음, 원인 확인 안 됨·다시 실행은 사용자 결정 대기 (근거 `local/work/ctx_r_infer/`, [ctx_t2](report/experiment/2026_11_30_05_06_ctx_t2.md) 9절, [060](spec/2026_10_15_22_24_060-infra.md) AMB-060-4)
+- 18:56 — 300판 측정 `t2b-iron` 끝: 65/300 = 21.7% [17.4, 26.7], 무효 0·무승부 12 (기준 `t2b-ctx` 67/299, p 0.84; Checkpoint 4 54/297, p 0.31), 문턱 없음·판단은 사용자 ([iron_teacher](report/experiment/2026_11_30_14_07_iron_teacher.md) 14절)
