@@ -50,6 +50,7 @@ MASS_MAX_ATTEMPTS = 860
 MASS_SEEDS_PER_SLOT = 1720
 MASS_PARTS = 10
 MASS_PART_GAMES = MASS_GAMES // MASS_PARTS
+SLOT_STOP_MIN = 40
 assert MASS_PART_GAMES * MASS_PARTS == MASS_GAMES
 assert len(MASS_CELLS) * len(MAPS) == rcp.IRON_MASS_SLOTS and MASS_SEEDS_PER_SLOT == rcp.IRON_MASS_SEEDS_PER_SLOT
 
@@ -70,7 +71,7 @@ class Kind:
     skip: str
     rule: str
     stop_rule: str
-    stop_ended: bool
+    mass: bool
     parts: int
 
     @property
@@ -146,8 +147,9 @@ def part_games(part: int) -> list[tuple[int, int, int]]:
     return [(c, m, first + i + 1) for i in range(MASS_PART_GAMES) for c in range(len(MASS_CELLS)) for m in range(len(MAPS))]
 
 
-def render_part(part: int) -> tuple[str, list[int]]:
-    games = part_games(part)
+def render_part(part: int, drop: frozenset[Slot] = frozenset()) -> tuple[str, list[int]]:
+    games = [g for g in part_games(part) if g[:2] not in drop]
+    assert games, f"{part_stem(part)}: every cell and map is stopped, no game left"
     seeds = [seed(c, m, k, MASS) for c, m, k in games]
     assert len(set(seeds)) == len(seeds), "a plan seed repeats"
     lines = header(part_stem(part).replace("_", "-"))
@@ -168,15 +170,16 @@ def others(out_dir: Path, kind: Kind = BOTGEN) -> set[int]:
     return rcp.taken_seeds(out_dir, skip) | rcp.reserved_seeds(**{kind.skip: True})
 
 
-def write(out_dir: Path, stem: str, text: str, seeds: list[int], kind: Kind = BOTGEN) -> Path:
+def write(out_dir: Path, stem: str, text: str, seeds: list[int], kind: Kind = BOTGEN, shrink: bool = False) -> Path:
     taken = others(out_dir, kind)
     assert not taken & kind.block(), f"an {kind.label} seed is another plan's (config/plans or a reserved block)"
     for p in out_dir.rglob("*.toml"):
         if is_own(p, kind) and p.name != f"{stem}.toml":
             assert not rcp.plan_seeds(p) & set(seeds), f"a seed of this plan is already in {p.name}"
     out = out_dir / f"{stem}.toml"
-    if out.exists():
-        assert out.read_text(encoding="utf-8") == text, f"{out} exists with other games: refusing to overwrite it (games of it may be played); use another --part"
+    if out.exists() and out.read_text(encoding="utf-8") != text:
+        assert shrink and set(seeds) < rcp.plan_seeds(out), \
+            f"{out} exists with other games: refusing to overwrite it (games of it may be played); use another --part"
     out.write_bytes(text.encode("utf-8"))
     print(f"{out}: {len(seeds)} games, {len(taken)} other seeds disjoint")
     return out
@@ -187,8 +190,26 @@ def write_main(out_dir: Path = PLANS) -> Path:
     return write(out_dir, STEM, text, seeds)
 
 
-def write_parts(out_dir: Path = PLANS) -> list[Path]:
-    return [write(out_dir, part_stem(p), *render_part(p), MASS) for p in range(1, MASS_PARTS + 1)]
+def run_parts(st: "Slots") -> set[int]:
+    return {p for p in range(1, MASS_PARTS + 1) if any(k in st.seeds.get((c, m), set()) for c, m, k in part_games(p))}
+
+
+def write_parts(out_dir: Path = PLANS, runs: list[Path] = (), cut: list[Path] = ()) -> list[Path]:
+    drop: frozenset[Slot] = frozenset()
+    played: set[int] = set()
+    if runs:
+        st = collect(runs, cut, MASS)
+        drop = frozenset(stopped_slots(st, MASS))
+        played = run_parts(st)
+        for c, m in sorted(drop):
+            print(f"{MASS_CELLS[c][0]} {MASS_CELLS[c][1]} {MAPS[m]}: stopped (047-R15 4), left out of the part plans not run yet")
+    out = []
+    for p in range(1, MASS_PARTS + 1):
+        if p in played:
+            print(f"{part_stem(p)}: has run, kept as it is")
+            continue
+        out.append(write(out_dir, part_stem(p), *render_part(p, drop), MASS, shrink=bool(drop)))
+    return out
 
 
 @dataclass
@@ -200,8 +221,8 @@ class Slots:
     pending: dict[Slot, int] = field(default_factory=dict)
     over: dict[Slot, int] = field(default_factory=dict)
     running: list[Path] = field(default_factory=list)
-    done_valid: int = 0
-    done_invalid: int = 0
+    done_valid: dict[Slot, int] = field(default_factory=dict)
+    done_invalid: dict[Slot, int] = field(default_factory=dict)
 
     def add(self, d: dict[Slot, int], s: Slot) -> None:
         d[s] = d.get(s, 0) + 1
@@ -295,17 +316,31 @@ def collect(runs: list[Path], cut: list[Path] = (), kind: Kind = BOTGEN) -> Slot
             elif row.get("outcome") == "Finished" and rep.is_file() and rep.stat().st_size > 0:
                 if within_limit(rep):
                     st.add(st.valid, slot)
-                    st.done_valid += done
+                    if done:
+                        st.add(st.done_valid, slot)
                 else:
                     st.add(st.invalid, slot)
                     st.add(st.over, slot)
-                    st.done_invalid += done
+                    if done:
+                        st.add(st.done_invalid, slot)
             elif row.get("outcome") == "Finished" and not done:
                 st.add(st.pending, slot)
             else:
                 st.add(st.invalid, slot)
-                st.done_invalid += done
+                if done:
+                    st.add(st.done_invalid, slot)
     return st
+
+
+def stopped_slots(st: Slots, kind: Kind = MASS) -> dict[Slot, tuple[int, int]]:
+    if not kind.mass:
+        return {}
+    out = {}
+    for s, bad in st.done_invalid.items():
+        tried = bad + st.done_valid.get(s, 0)
+        if tried >= SLOT_STOP_MIN and bad > MAX_INVALID * tried:
+            out[s] = (bad, tried)
+    return out
 
 
 @dataclass
@@ -324,17 +359,20 @@ class Status:
     done_attempts: int = 0
     done_invalid: int = 0
     kind: Kind = BOTGEN
+    stopped: dict[Slot, tuple[int, int]] = field(default_factory=dict)
 
 
 def status(st: Slots, kind: Kind = BOTGEN) -> Status:
     valid, invalid, unplayed, pending, over = (sum(d.values()) for d in (st.valid, st.invalid, st.unplayed, st.pending, st.over))
     attempts = valid + invalid
     final = not st.running
-    done_attempts = st.done_valid + st.done_invalid
-    if kind.stop_ended:
-        stop = done_attempts > 0 and st.done_invalid > MAX_INVALID * done_attempts
+    done_invalid = sum(st.done_invalid.values())
+    done_attempts = sum(st.done_valid.values()) + done_invalid
+    if kind.mass:
+        stop = done_attempts > 0 and done_invalid > MAX_INVALID * done_attempts
     else:
         stop = final and attempts > 0 and invalid > MAX_INVALID * attempts
+    stopped = stopped_slots(st, kind)
     need, short, topup = {}, {}, []
     for c in range(len(kind.cells)):
         for m in range(len(MAPS)):
@@ -343,15 +381,18 @@ def status(st: Slots, kind: Kind = BOTGEN) -> Status:
             if want <= 0:
                 continue
             need[s] = want
+            if s in stopped:
+                continue
             gap = want - st.pending.get(s, 0)
             used = st.seeds.get(s, set())
-            free = [k for k in range(1, kind.seeds_per_slot + 1) if k not in used]
+            order = range(kind.seeds_per_slot, 0, -1) if kind.mass else range(1, kind.seeds_per_slot + 1)
+            free = [k for k in order if k not in used]
             left = min(kind.max_attempts - st.attempts(s), len(free))
             if gap > 0 and left > 0:
                 topup.append((c, m, free[:min(gap, left)]))
             if final and gap > 0 and left == 0:
                 short[s] = gap
-    return Status(attempts, valid, invalid, unplayed, pending, len(st.running), over, stop, need, short, topup, done_attempts, st.done_invalid, kind)
+    return Status(attempts, valid, invalid, unplayed, pending, len(st.running), over, stop, need, short, topup, done_attempts, done_invalid, kind, stopped)
 
 
 def report(s: Status) -> str:
@@ -361,14 +402,17 @@ def report(s: Status) -> str:
              f"not played {s.unplayed}, still running {s.pending}"]
     if s.over:
         lines.append(f"{s.over} invalid games have a replay longer than max_frames {MAX_FRAMES} (047-R6 3)")
-    if s.running and kind.stop_ended:
+    if s.running and kind.mass:
         done_ratio = s.done_invalid / s.done_attempts if s.done_attempts else 0.0
-        lines.append(f"{s.running} runs not ended: their games are progress only, no short verdict; the stop verdict counts ended runs only: "
+        lines.append(f"{s.running} runs not ended: their games are progress only, no short verdict; the stop verdicts count ended runs only: "
                      f"attempts {s.done_attempts}, invalid {s.done_invalid}, invalid share {done_ratio:.1%} ({kind.stop_rule})")
     elif s.running:
         lines.append(f"{s.running} runs not ended: progress only, no stop or short verdict (047-R12)")
     if s.stop:
         lines.append(f"STOP: invalid games are over {MAX_INVALID:.0%} of the attempts ({kind.stop_rule})")
+    for (c, m), (bad, tried) in sorted(s.stopped.items()):
+        lines.append(f"CELL STOP: {kind.cells[c][0]} {kind.cells[c][1]} {MAPS[m]}: invalid {bad} of {tried} attempts in ended runs, "
+                     f"over {MAX_INVALID:.0%} at {SLOT_STOP_MIN} attempts or more: left out of the later part plans and top-ups ({kind.stop_rule})")
     for (c, m), n in sorted(s.need.items()):
         lines.append(f"  {kind.cells[c][0]} {kind.cells[c][1]} {MAPS[m]}: {n} valid games missing")
     for (c, m), n in sorted(s.short.items()):
@@ -382,7 +426,9 @@ def exit_code(s: Status) -> int:
 
 
 def missing_parts(st: Slots) -> list[int]:
-    return [p for p in range(1, MASS_PARTS + 1) if any(k not in st.seeds.get((c, m), set()) for c, m, k in part_games(p))]
+    stopped = stopped_slots(st, MASS)
+    return [p for p in range(1, MASS_PARTS + 1)
+            if any(k not in st.seeds.get((c, m), set()) for c, m, k in part_games(p) if (c, m) not in stopped)]
 
 
 def write_topup(out_dir: Path, runs: list[Path], part: int, cut: list[Path] = (), kind: Kind = BOTGEN) -> tuple[Status, Path | None]:
@@ -409,6 +455,9 @@ def main(argv=None) -> None:
     p = sub.add_parser("mass-plan", help=f"write config/plans/{part_stem(1)}.toml..{part_stem(MASS_PARTS)}.toml "
                                          f"(7 cells x 2 maps x {MASS_GAMES} games in {MASS_PARTS} parts, 047-R15)")
     p.add_argument("--out-dir", type=Path, default=PLANS, help="output folder, also scanned for seed overlap")
+    p.add_argument("--runs", type=Path, nargs="*", default=[],
+                   help="mass run folders so far: rewrite the part plans not run yet without the stopped cells and maps (047-R15 4)")
+    p.add_argument("--cut", type=Path, nargs="*", default=[], help="runs of --runs cut off for good (no summary.md)")
     for prefix, kind in (("", BOTGEN), ("mass-", MASS)):
         for name, text in (("status", f"count valid / invalid games of the runs; exit {EXIT_STOP} = stop (invalid over 25%%), {EXIT_SHORT} = a cell is short"),
                            ("topup", f"write {kind.stem}_extra<part>.toml with new seeds for the missing valid games; exit {EXIT_STOP} / {EXIT_SHORT} as status")):
@@ -424,7 +473,7 @@ def main(argv=None) -> None:
         write_main(a.out_dir)
         return
     if a.cmd == "mass-plan":
-        write_parts(a.out_dir)
+        write_parts(a.out_dir, a.runs, a.cut)
         return
     kind = MASS if a.cmd.startswith("mass-") else BOTGEN
     if a.cmd.endswith("status"):

@@ -450,28 +450,72 @@ def test_iron_mass_plan_cli_047_r15_ac13(tmp_path):
     assert bad.returncode != 0 and "refusing to overwrite" in bad.stderr
 
 
-def test_iron_mass_topup_cap_and_seeds_047_r15_ac13(tmp_path):
+def _first_slot_bad(per_part: int):
+    return lambda n, m: ("Aborted", False) if (n - 1) % 14 == 0 and (n - 1) // 14 < per_part else _ok(n, m)
+
+
+def test_iron_mass_topup_seeds_047_r15_ac13(tmp_path):
     first = ("steamhammer", "protoss", "fighting_spirit")
-    runs = _mass_runs(tmp_path, lambda n, m: ("Aborted", False) if (m["p1"]["name"], m["p1"]["race"], m["map"]) == first else _ok(n, m))
+    runs = _mass_runs(tmp_path, _first_slot_bad(9))
     s = ibp.status(ibp.collect(runs, kind=ibp.MASS), ibp.MASS)
-    assert (s.attempts, s.valid, s.invalid, s.stop, s.short) == (6020, 5590, 430, False, {})
-    assert s.need == {(0, 0): 430}
+    assert (s.attempts, s.valid, s.invalid, s.stop, s.short, s.stopped) == (6020, 5930, 90, False, {}, {})
+    assert s.need == {(0, 0): 90}
+    later = _plans(tmp_path) / "iron_mass_p11.toml"
+    later.write_text(ibp.render("iron-mass-p11", [(c, m, list(range(431, 474))) for c in range(7) for m in range(2)], ibp.MASS)[0], encoding="utf-8")
     _, x1 = ibp.write_topup(_plans(tmp_path), runs, 1, kind=ibp.MASS)
     assert x1 == tmp_path / "plans" / "iron_mass_extra1.toml" and "#" not in x1.read_text(encoding="utf-8")
     plan = _load(x1)
     assert plan["name"] == "iron-mass-extra1" and plan["max_frames"] == 86400 and plan["wall_timeout_s"] == 7200 and plan["save_replay"] is True
-    assert plan["seeds"] == [ibp.seed(0, 0, k, ibp.MASS) for k in range(431, 861)]
-    assert _slot_counter(plan) == Counter({first: 430})
-    assert not set(plan["seeds"]) & (rcp.reserved_seeds(skip_iron_mass=True) | set().union(*(rcp.plan_seeds(p) for p in MASS_TRACKED)))
+    assert plan["seeds"] == [ibp.seed(0, 0, k, ibp.MASS) for k in range(1720, 1630, -1)], "top-up seeds from the top of the slot: a part plan added later keeps its seeds"
+    assert _slot_counter(plan) == Counter({first: 90})
+    assert not set(plan["seeds"]) & (rcp.reserved_seeds(skip_iron_mass=True) | set().union(*(rcp.plan_seeds(p) for p in [*MASS_TRACKED, later])))
+    later.unlink()
+    x1.unlink()
+    assert ibp.write_topup(_plans(tmp_path), runs, 1, kind=ibp.MASS)[1].read_text(encoding="utf-8") == ibp.render("iron-mass-extra1", [(0, 0, list(range(1720, 1630, -1)))], ibp.MASS)[0], \
+        "the same state gives the same top-up seeds with or without a later plan"
     x1run = _run(tmp_path, "x1", x1.read_text(encoding="utf-8"), lambda n, m: ("Stopped", False))
     s2, x2 = ibp.write_topup(_plans(tmp_path), runs + [x1run], 2, kind=ibp.MASS)
-    assert (s2.attempts, s2.unplayed) == (6020, 430) and _load(x2)["seeds"] == [ibp.seed(0, 0, k, ibp.MASS) for k in range(861, 1291)], "games not played are not attempts"
+    assert (s2.attempts, s2.unplayed) == (6020, 90) and _load(x2)["seeds"] == [ibp.seed(0, 0, k, ibp.MASS) for k in range(1630, 1540, -1)], "games not played are not attempts"
     x2run = _run(tmp_path, "x2", x2.read_text(encoding="utf-8"), lambda n, m: ("Timeout", False))
     s3, x3 = ibp.write_topup(_plans(tmp_path), runs + [x1run, x2run], 3, kind=ibp.MASS)
-    assert x3 is None and s3.short == {(0, 0): 430} and ibp.exit_code(s3) == ibp.EXIT_SHORT and not s3.stop
-    assert "SHORT: steamhammer protoss fighting_spirit: 430 valid games short, no attempt left (860 attempts or 1720 reserved seeds used, 047-R15 4)" in ibp.report(s3)
+    assert x3 is None and s3.stopped == {(0, 0): (180, 520)} and not s3.short and not s3.stop and ibp.exit_code(s3) == 0
+    assert "CELL STOP: steamhammer protoss fighting_spirit: invalid 180 of 520 attempts in ended runs" in ibp.report(s3)
     with pytest.raises(AssertionError):
         ibp.write_topup(_plans(tmp_path), runs, 1291, kind=ibp.MASS)
+
+
+def test_iron_mass_attempt_cap_047_r15_ac13():
+    st = ibp.Slots(seeds={(0, 0): set(range(1, 861))}, valid={(0, 0): 300}, invalid={(0, 0): 560})
+    s = ibp.status(st, ibp.MASS)
+    assert s.short == {(0, 0): 130} and all(t[:2] != (0, 0) for t in s.topup)
+    assert "SHORT: steamhammer protoss fighting_spirit: 130 valid games short, no attempt left (860 attempts or 1720 reserved seeds used, 047-R15 4)" in ibp.report(s)
+    st.invalid[(0, 0)] = 559
+    s = ibp.status(st, ibp.MASS)
+    assert not s.short and s.topup[0] == (0, 0, [1720])
+
+
+@pytest.mark.parametrize("bad,stopped", [(10, False), (11, True)])
+def test_iron_mass_cell_stop_047_r15_ac13(tmp_path, bad, stopped):
+    plans = _plans(tmp_path)
+    ibp.write_parts(plans)
+    p01 = _run(tmp_path, "p01", ibp.render_part(1)[0], _first_slot_bad(bad))
+    p02 = _run(tmp_path, "p02", ibp.render_part(2)[0], lambda n, m: ("Aborted", False) if (n - 1) % 14 == 1 else None, done=False)
+    s = ibp.status(ibp.collect([p01, p02], kind=ibp.MASS), ibp.MASS)
+    assert s.stopped == ({(0, 0): (bad, 43)} if stopped else {}), "ended runs only: the running part's 43 bad games of one slot do not stop it"
+    assert ("CELL STOP" in ibp.report(s)) is stopped and not s.stop and ibp.exit_code(s) == 0
+    ibp.write_parts(plans, [p01, p02])
+    assert (plans / "iron_mass_p01.toml").read_text(encoding="utf-8") == ibp.render_part(1)[0], "a part that has run is kept"
+    assert (plans / "iron_mass_p02.toml").read_text(encoding="utf-8") == ibp.render_part(2)[0], "a running part is kept"
+    for p in range(3, 11):
+        plan = _load(plans / f"iron_mass_p{p:02d}.toml")
+        if stopped:
+            assert len(plan["seeds"]) == 559 and ("steamhammer", "protoss", "fighting_spirit") not in _slot_counter(plan)
+            assert set(plan["seeds"]) < set(ibp.render_part(p)[1])
+        else:
+            assert plan["seeds"] == ibp.render_part(p)[1]
+    if stopped:
+        r = _cli("mass-plan", "--out-dir", plans)
+        assert r.returncode != 0 and "refusing to overwrite" in r.stderr, "the full parts do not come back over the shrunk ones"
 
 
 def test_iron_mass_topup_seed_cap_047_r15(tmp_path):
@@ -498,7 +542,7 @@ def test_iron_mass_stop_counts_ended_runs_047_r15_ac13(tmp_path, invalid, stop):
     s = ibp.status(ibp.collect([ended, running], kind=ibp.MASS), ibp.MASS)
     assert (s.attempts, s.invalid, s.done_attempts, s.done_invalid, s.running) == (902, invalid + 300, 602, invalid, 1)
     assert s.stop is stop and not s.short, "the stop verdict counts ended runs only, no short verdict while a run goes on"
-    assert "ended runs only" in ibp.report(s) and ("STOP" in ibp.report(s)) is stop
+    assert "ended runs only" in ibp.report(s) and ("STOP: invalid games" in ibp.report(s)) is stop
     r = _cli("mass-status", "--runs", ended, running)
     assert r.returncode == (ibp.EXIT_STOP if stop else 0), r.stdout + r.stderr
     old = ibp.status(ibp.collect([_run(tmp_path, "botgen", ibp.render_main()[0], lambda n, m: ("Timeout", False) if n <= 200 else None, done=False)]))
