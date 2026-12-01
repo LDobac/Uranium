@@ -906,3 +906,6 @@
 - 18:56 — 300판 측정 `t2b-iron` 끝: 65/300 = 21.7% [17.4, 26.7], 무효 0·무승부 12 (기준 `t2b-ctx` 67/299, p 0.84; Checkpoint 4 54/297, p 0.31), 문턱 없음·판단은 사용자 ([iron_teacher](report/experiment/2026_11_30_14_07_iron_teacher.md) 14절)
 - 19:45 — 끝: 300판 판 내용 분석: 기준 run 대비 생산 구성·건물 시각·SCV 수 차이가 보이지 않음(p ≥ 0.119), `stop` 많은 판 1 → 34, 메카닉 몫 0.12(Iron 판 0.79), 무승부 12판 중 10판 건물 띄우기 ([iron_teacher](report/experiment/2026_11_30_14_07_iron_teacher.md) 15절)
 - 19:57~21:26 — 끝: 생산 레이블 진단(Iron val 41판): 4분 이후 Iron 생산 레이블은 두 체크포인트 모두 거의 못 맞힘(새 모델은 그 스텝 대부분에서 이동 명령을 1순위로 고름), 5분 안 생산 레이블 중 Iron 몫은 botgen·dagger·Iron 가운데(사람 출처 제외) 어림 약 5% ([iron_teacher](report/experiment/2026_11_30_14_07_iron_teacher.md) 16절)
+- 22:37 — 끝: 학습하지 않은 Iron 스텝 셈(Linux ROCm 호스트, 로더만, 학습 로그와 update별 어긋남 0): 394,454스텝(Iron train의 3.142%), 잘린 판 10·시작 못 한 판 0 ([iron_teacher](report/experiment/2026_11_30_14_07_iron_teacher.md) 17절)
+- 22:59 — 끝: 전략 조건 z 시험(채점만): z에 Iron 빌드를 넣어도 규칙 교사 판에서 새 모델의 팩토리·벌처 예측이 옮겨 가지 않음(차이 0.02회 이하), 스텝 1순위 97.0~99.7% 그대로 ([iron_teacher](report/experiment/2026_11_30_14_07_iron_teacher.md) 18절)
+- 23:08 — 끝: 실전 300판 명령 박자 분석: `stop` 많은 34판은 초반형 19판(1/2/16)과 후반형 15판(8/4/3, 분당 명령이 구조 상한 1,440 가까이)으로 나뉨, 34판 승률 차이가 보이지 않음(CMH p 0.626) ([iron_teacher](report/experiment/2026_11_30_14_07_iron_teacher.md) 19절)
