@@ -892,3 +892,7 @@
 - 04:13~05:14 — Iron `IRN-6` 사전 확인 통과: update 9,330, Iron 356판·몫 65.9%, 2.69초/update, 재개·측정 경로 통과, 최악 모양 ROCm 환산 10.56 GiB → 512/128/16·레인 그룹 1 그대로 ([iron_teacher](report/experiment/2026_11_30_14_07_iron_teacher.md) 7절)
 - 05:20 — 정정: 02:31 항목의 "[iron_teacher] 8절"(남은 단계)은 7·8절 추가로 10절이 됨 ([iron_teacher](report/experiment/2026_11_30_14_07_iron_teacher.md) 10절)
 - 05:30 — 정정: [iron_teacher] 3절의 "기록 위치는 7절"(산출물)은 7·8절 추가로 9절이 됨, 리포트에서 고침 ([iron_teacher](report/experiment/2026_11_30_14_07_iron_teacher.md) 9절)
+- 05:18~06:07 — Iron Checkpoint 4 val 채점(41판, 채점 1,419,471스텝): action top-1 0.604(판 평균 0.531); 첫 시도는 커널 시작 검사의 디코드 오류로 실패, 환경변수를 ASCII 값으로 덮어써 우회(코드 안 고침) (근거 `local/work/iron_irn6/main/`, [iron_teacher](report/experiment/2026_11_30_14_07_iron_teacher.md) 9절)
+- 06:08 — 시작: Iron 본 학습 `m2b-iron-t2`(Checkpoint 4에서 t2 단계, 9,330 update, 레인 그룹 1) (근거 `local/work/iron_irn6/main/`, [iron_teacher](report/experiment/2026_11_30_14_07_iron_teacher.md) 10절)
+- 15:24 — 끝: `m2b-iron-t2` 정상 종료(9,330 update, 비유한·OOM·다시 시작 0, 3.48초/update, 벽시계 약 9.3시간, `LATEST` `ckpt-9330`); 손실은 1,000 update 구간 평균으로 오르지 않음 ([iron_teacher](report/experiment/2026_11_30_14_07_iron_teacher.md) 10절)
+- 15:3x — 정정: 05:20 항목의 "[iron_teacher] 10절"(남은 단계)은 9·10절 추가로 12절, 05:30 항목의 "9절"(산출물)은 11절이 됨 ([iron_teacher](report/experiment/2026_11_30_14_07_iron_teacher.md) 11·12절)
