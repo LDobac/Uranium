@@ -10,9 +10,9 @@ description = "model 2 lineage (BC retrained with the fixes, the same points and
 run_prefix = "m2-"
 
 [lineage.m2b]
-description = "scale-up B lineage (045: candidate B sizes with the patch spatial path, the m2 lineage retrained); points s2e2b / t1b / t2b only, plus the 046 context-length points t2b-ctx / t2b-ctx64 and the 047 Iron point t2b-iron (T1 300 only); cue diagnostics without the sp_pool stage, no dead-channel statistics (045-R6 5)"
+description = "scale-up B lineage (045: candidate B sizes with the patch spatial path, the m2 lineage retrained); points s2e2b / t1b / t2b only, plus the 046 context-length points t2b-ctx / t2b-ctx64 and the 047 Iron points t2b-iron / t2b-irononly (T1 300 only); cue diagnostics without the sp_pool stage, no dead-channel statistics (045-R6 5)"
 run_prefix = "m2b-"
-points = ["s2e2b", "t1b", "t2b", "t2b-ctx", "t2b-ctx64", "t2b-iron"]
+points = ["s2e2b", "t1b", "t2b", "t2b-ctx", "t2b-ctx64", "t2b-iron", "t2b-irononly"]
 cue_drop_stages = ["sp_pool"]
 
 [metric.val500]
@@ -680,6 +680,17 @@ family = "bc"
 lineages = ["m2b"]
 note = "Iron teacher run (047-R10 4: the final checkpoint of m2b-iron-t2, the t2 stage once more from Checkpoint 4 with the t2 data plus all Iron games), T1 300 only with the plan, seeds and T1 platforms of t2b; compared with t2b (its T1 value reused), the report also sets it beside t2b-ctx / t2b-ctx64; the 050-R10 gate is not applied, record only, no verdict threshold (user decision 2026-12-01)"
 run_pattern = "iron-t2"
+compare = ["m2b:t2b"]
+t1_platforms = ["windows", "linux"]
+metrics = ["t1"]
+optional = ["ops", "rush_combat"]
+
+[[point]]
+id = "t2b-irononly"
+family = "bc"
+lineages = ["m2b"]
+note = "Iron-only pretraining run (047-R14: the final checkpoint of m2b-irononly-t2, weights from m2b-iron-t2 ckpt-9330 and one epoch of the Iron train games only), T1 300 only with the plan, seeds and T1 platforms of t2b; compared with t2b (its T1 value reused), the report also sets it beside t2b-iron / t2b-ctx; the 050-R10 gate is not applied, record only, no verdict threshold (047-R14 6)"
+run_pattern = "irononly-t2"
 compare = ["m2b:t2b"]
 t1_platforms = ["windows", "linux"]
 metrics = ["t1"]

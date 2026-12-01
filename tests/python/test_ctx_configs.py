@@ -13,6 +13,8 @@ CTX64 = "bc_m2b_ctx64_t2"
 CTX_STEPS = {"steps.s2": 3376, "steps.s2_warmup": 168}
 IRON = "bc_m2b_iron_t2"
 IRON_STEPS = {"steps.s2": 9330, "steps.s2_warmup": 466}
+IRONONLY = "bc_m2b_irononly_t2"
+IRONONLY_STEPS = {"steps.s2": 5731, "steps.s2_warmup": 286}
 
 
 def _flat(t, pre=""):
@@ -64,7 +66,7 @@ def test_ctx_configs_load_046_r1():
 def test_other_configs_keep_memory_and_batch_046_r1_ac1():
     assert CoreConfig().gtrxl_memory == 64
     for p in sorted(ROOT.glob("*.toml")):
-        if p.stem in (CTX, IRON):
+        if p.stem in (CTX, IRON, IRONONLY):
             continue
         t = tomllib.loads(p.read_text(encoding="utf-8"))
         assert "gtrxl_memory" not in t.get("net", {}).get("core", {}), p.name
@@ -98,3 +100,22 @@ def test_iron_config_loads_047_r8_ac10():
     assert {k: v for k, v in cfg.items() if k not in same} == {k: v for k, v in ref.items() if k not in same}
     assert {k: v for k, v in cfg["data"].items() if k != "subsample"} == {k: v for k, v in ref["data"].items() if k != "subsample"}
     assert model_net(str(ROOT / f"{IRON}.toml")) == model_net(str(ROOT / f"{_iron_base()}.toml"))
+
+
+def test_irononly_config_diff_047_r14_ac14():
+    iron, only, t2 = _flat(_toml(IRON)), _flat(_toml(IRONONLY)), _flat(_toml(BASE))
+    assert set(_diff(iron, only)) <= set(IRONONLY_STEPS)
+    assert {k: only[k] for k in IRONONLY_STEPS} == IRONONLY_STEPS
+    assert only["steps.s2_warmup"] == round(only["steps.s2"] * t2["steps.s2_warmup"] / t2["steps.s2"])
+    assert only["data.seed"] == 18 and (only["lanes"], only["seq_len"], only["micro_lanes"], only["net.core.gtrxl_memory"]) == (16, 128, 1, 512)
+    assert _toml(IRONONLY)["data"]["subsample"]["fraction_by_source"] == {"iron": 1.0}
+
+
+def test_irononly_config_loads_047_r14_ac14():
+    cfg = json.loads(_core.bc_config(str(ROOT / f"{IRONONLY}.toml"), "s2")[0])
+    ref = json.loads(_core.bc_config(str(ROOT / f"{IRON}.toml"), "s2")[0])
+    steps = _toml(IRONONLY)["steps"]
+    assert (cfg["total_steps"], cfg["warmup_steps"]) == (steps["s2"], steps["s2_warmup"])
+    same = ("total_steps", "warmup_steps", "steps")
+    assert {k: v for k, v in cfg.items() if k not in same} == {k: v for k, v in ref.items() if k not in same}
+    assert model_net(str(ROOT / f"{IRONONLY}.toml")) == model_net(str(ROOT / f"{IRON}.toml"))
