@@ -904,3 +904,5 @@
 - 15:30~16:06 — Iron 마지막 체크포인트(`ckpt-9330`) Iron val 채점 결과(41판): action top-1 0.604 → 0.742(판 평균 0.531 → 0.685), NLL action 1.556 → 0.741, 41판 모두 top-1 오름; 두 채점은 기억 길이 설정이 다름 ([iron_teacher](report/experiment/2026_11_30_14_07_iron_teacher.md) 13절)
 - 16:10~16:1x — 추론 서버 직접 실측(기억 64·512, Linux ROCm 호스트 2호기) 첫 조합(기억 64 기준값 재현)에서 GPU 메모리 접근 오류로 중단, 측정값 없음, 원인 확인 안 됨·다시 실행은 사용자 결정 대기 (근거 `local/work/ctx_r_infer/`, [ctx_t2](report/experiment/2026_11_30_05_06_ctx_t2.md) 9절, [060](spec/2026_10_15_22_24_060-infra.md) AMB-060-4)
 - 18:56 — 300판 측정 `t2b-iron` 끝: 65/300 = 21.7% [17.4, 26.7], 무효 0·무승부 12 (기준 `t2b-ctx` 67/299, p 0.84; Checkpoint 4 54/297, p 0.31), 문턱 없음·판단은 사용자 ([iron_teacher](report/experiment/2026_11_30_14_07_iron_teacher.md) 14절)
+- 19:45 — 끝: 300판 판 내용 분석: 기준 run 대비 생산 구성·건물 시각·SCV 수 차이 없음(p ≥ 0.119), `stop` 많은 판 1 → 34, 메카닉 몫 0.12(Iron 판 0.79), 무승부 12판 중 10판 건물 띄우기 ([iron_teacher](report/experiment/2026_11_30_14_07_iron_teacher.md) 15절)
+- 19:57~21:26 — 끝: 생산 레이블 진단(Iron val 41판): 4분 이후 Iron 생산 레이블은 두 체크포인트 모두 거의 못 맞힘(새 모델은 대부분 이동), 5분 안 생산 레이블 중 Iron 몫 어림 약 5% ([iron_teacher](report/experiment/2026_11_30_14_07_iron_teacher.md) 16절)
