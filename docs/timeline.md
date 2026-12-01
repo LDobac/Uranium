@@ -915,3 +915,6 @@
 
 ## 2026-12-02
 - 시각 없음(00:00 뒤) — 사용자 결정(답 문자 그대로): 단계별 본 학습 "Iron 판만, 앞 단계에서 이어서 (Recommended)"(새로 쌓인 판만 1 epoch, 합 약 110시간), 나머지 "기본안대로 시작 (Recommended)"(7칸 × 2맵 × 430판, 단계마다 300판, 새 판 검증 채점 생략, McRave 테란 판 그대로, 사전 학습 결과가 나쁘면 본 학습 전에 물음) → spec 047 개정 R14~R17; 사용자에게 아직 보이지 않은 값 6개는 1단계 전에 물음(AMB-047-13·14·15·19·20·21 Deferred) ([047](spec/2026_11_29_15_10_047-iron-teacher-data.md) R16, [iron_teacher](report/experiment/2026_11_30_14_07_iron_teacher.md) 20절)
+- 00:42 — 끝: Iron 대량 생성 Linux 표본(12-01 23:49 시작, 호스트 3대 × 7칸 × 2맵 × 2판): 유효 75/84, 한 호스트에서만 McRave 저그 4판 모두 무효, 변환 오류 0; 생성은 2대·남은 1대는 변환(코디네이터 결정) → 새 리포트, spec 047 R15 개정 2 ([iron_mass](report/experiment/2026_12_02_00_49_iron_mass.md) 3·5절, [047](spec/2026_11_29_15_10_047-iron-teacher-data.md) R15)
+- 00:43 — master `66dc2de7` 반영: spec 047 개정(R14~R17)·사전 학습 설정·측정 지점 `t2b-irononly` ([047](spec/2026_11_29_15_10_047-iron-teacher-data.md) R14)
+- 00:46 — 시작: Iron 사전 학습 `IRN-8` 사전 확인 (근거 `local/work/iron_irn8/precheck/`, [iron_teacher](report/experiment/2026_11_30_14_07_iron_teacher.md) 12절)
