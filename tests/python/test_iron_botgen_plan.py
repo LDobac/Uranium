@@ -613,13 +613,13 @@ def test_iron_mass_run_plan_refuses_047_r15_ac13(tmp_path):
         with pytest.raises(AssertionError, match="needs --runs"):
             ibp.write_run_plan(p, out, plans=plans)
     r = _cli("mass-plan", "--part", "3", "--out", out, "--out-dir", plans)
-    assert r.returncode != 0 and "needs --runs" in r.stderr and not out.exists(), r.stderr
+    assert r.returncode != 0 and "needs --runs" in r.stderr and "config/plans/iron_mass_p03.toml" in r.stderr and not out.exists(), r.stderr
     p01 = _run(tmp_path, "p01", ibp.render_part(1)[0], _ok)
     p03 = _run(tmp_path, "p03", ibp.render_part(3)[0], lambda n, m: None, done=False)
     with pytest.raises(AssertionError, match="iron_mass_p01 is already in --runs"):
         ibp.write_run_plan(1, out, [p01], plans=plans)
     r = _cli("mass-plan", "--part", "3", "--runs", p01, p03, "--out", out, "--out-dir", plans)
-    assert r.returncode != 0 and "iron_mass_p03 is already in --runs" in r.stderr and not out.exists(), r.stderr
+    assert r.returncode != 0 and "iron_mass_p03 is already in --runs" in r.stderr and "leave its cut-off folder out" in r.stderr and not out.exists(), r.stderr
     r = _cli("mass-plan", "--part", "3", "--runs", p01, "--out", out, "--out-dir", plans)
     assert r.returncode == 0 and out.read_bytes() == _lf(PLANS / "iron_mass_p03.toml"), r.stderr
 

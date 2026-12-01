@@ -199,9 +199,10 @@ def write_parts(out_dir: Path = PLANS) -> list[Path]:
 def write_run_plan(part: int, out: Path, runs: list[Path] = (), cut: list[Path] = (), plans: Path = PLANS) -> tuple[Path, frozenset[Slot]]:
     assert not out.resolve().is_relative_to(plans.resolve()), f"{out}: the run plan goes outside {plans} (the tracked part plans stay whole)"
     assert runs or part == 1, (f"--part {part} needs --runs (all mass run folders so far): without them the stopped cells and maps are not known "
-                               f"and the run plan would keep them ({MASS.stop_rule})")
+                               f"and the run plan would keep them ({MASS.stop_rule}); while no run has ended yet, run the tracked config/plans/{part_stem(part)}.toml")
     st = collect(runs, cut, MASS) if runs else Slots()
-    assert part not in st.part_slots, f"{part_stem(part)} is already in --runs: a part runs once (top up after every part plan has run, {MASS.rule})"
+    assert part not in st.part_slots, (f"{part_stem(part)} is already in --runs: a part runs once (top up after every part plan has run, {MASS.rule}); "
+                                       f"to run a cut-off part again from the start, leave its cut-off folder out of --runs")
     drop = frozenset(stopped_slots(st, MASS))
     text, seeds = render_part(part, drop)
     out.parent.mkdir(parents=True, exist_ok=True)
