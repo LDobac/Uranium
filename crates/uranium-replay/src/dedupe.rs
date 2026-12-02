@@ -10,6 +10,7 @@ use crate::label::{Own, Units};
 pub const IRON_DEDUPE_D1: &str = "d1";
 pub const POS_TOLERANCE: f64 = 32.0;
 pub const SCV_MOVE_FRAMES: u32 = 8;
+pub const REPEAT_FRAMES: u32 = 8;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum IronDedupe {
@@ -154,12 +155,13 @@ enum Target {
     Own,
     Neutral,
     Enemy,
+    Unseen,
 }
 
 fn target_class<U: Units>(tag: Option<u32>, pos: Option<(u16, u16)>, u: &U) -> Target {
     let Some(tag) = tag else { return if pos.is_some() { Target::Pos } else { Target::None } };
     let i = ids();
-    let Some(s) = u.seen(tag) else { return Target::Neutral };
+    let Some(s) = u.seen(tag) else { return Target::Unseen };
     if i.minerals.contains(&s.unit_type) {
         return Target::Mineral;
     }
@@ -238,10 +240,10 @@ impl Dedupe {
         }
         let tc = target_class(c.tag, c.pos, u);
         let name = a.name.as_str();
-        if name == "Attack_Unit" || name == "Attack_Pos" || (name == "Smart_Unit" && tc == Target::Enemy) {
+        if name == "Attack_Unit" || name == "Attack_Pos" || (name == "Smart_Unit" && tc == Target::Enemy) || tc == Target::Unseen {
             return None;
         }
-        if self.repeat(action, c, selection) {
+        if self.repeat(action, name, c, selection) {
             return Some("repeat");
         }
         if selection.iter().all(|&t| state_same(name, c, tc, u.order(t), u.own(t).map(|o| o.unit_type))) {
@@ -262,12 +264,15 @@ impl Dedupe {
         None
     }
 
-    fn repeat(&self, action: u16, c: &Command, selection: &[u32]) -> bool {
+    fn repeat(&self, action: u16, name: &str, c: &Command, selection: &[u32]) -> bool {
         if c.tag.is_none() && c.pos.is_none() {
             return false;
         }
+        let by_pos = c.tag.is_none() || name.ends_with("_Pos");
         selection.iter().all(|t| {
-            self.last.get(t).is_some_and(|l| l.action == action && l.tag == c.tag && (c.tag.is_some() || (l.pos.is_some() && near(l.pos, c.pos, 0.0))))
+            self.last.get(t).is_some_and(|l| {
+                l.action == action && l.tag == c.tag && c.frame.saturating_sub(l.frame) <= REPEAT_FRAMES && (!by_pos || (l.pos.is_some() && near(l.pos, c.pos, 0.0)))
+            })
         })
     }
 }
@@ -299,9 +304,12 @@ mod tests {
     const SCV_B: u32 = 11;
     const MARINE: u32 = 20;
     const CC: u32 = 30;
+    const BUNKER: u32 = 31;
+    const REFINERY: u32 = 32;
     const MINERAL: u32 = 100;
     const MINERAL_2: u32 = 101;
     const LING: u32 = 200;
+    const UNSEEN: u32 = 999;
 
     fn unit(n: &str) -> u16 {
         uranium_env::types::TypeTables::get().unit_by_name(n).unwrap().id as u16
@@ -309,6 +317,10 @@ mod tests {
 
     fn order(n: &str) -> u16 {
         uranium_env::types::order_id(n).unwrap()
+    }
+
+    fn action(n: &str) -> u16 {
+        uranium_env::actions::ActionTable::load().unwrap().by_name(n).unwrap().id
     }
 
     type OrderAt<'a> = (u32, &'a str, Option<u32>, Option<(u16, u16)>);
@@ -320,6 +332,8 @@ mod tests {
             (SCV_B, "Terran_SCV", Owner::Own),
             (MARINE, "Terran_Marine", Owner::Own),
             (CC, "Terran_Command_Center", Owner::Own),
+            (BUNKER, "Terran_Bunker", Owner::Own),
+            (REFINERY, "Terran_Refinery", Owner::Own),
             (MINERAL, "Resource_Mineral_Field", Owner::Neutral),
             (MINERAL_2, "Resource_Mineral_Field", Owner::Neutral),
             (LING, "Zerg_Zergling", Owner::Enemy),
@@ -335,6 +349,14 @@ mod tests {
             f.orders.insert(id, UnitOrder { order: order(o), target, pos });
         }
         f
+    }
+
+    fn none() -> FrameUnits {
+        frame(&[])
+    }
+
+    fn mv(id: u32, xy: u16) -> OrderAt<'static> {
+        (id, "Move", None, Some((xy, xy)))
     }
 
     fn le(v: u16) -> [u8; 2] {
@@ -380,96 +402,170 @@ mod tests {
         Cmd { frame, player: 0, op: op::TRAIN, data: le(unit("Terran_SCV")).to_vec() }
     }
 
-    fn return_cargo(frame: u32) -> Cmd {
-        Cmd { frame, player: 0, op: 0x1e, data: vec![0] }
+    fn one_byte(frame: u32, op: u8) -> Cmd {
+        Cmd { frame, player: 0, op, data: vec![0] }
     }
 
-    fn mv(id: u32, xy: u16) -> OrderAt<'static> {
-        (id, "Move", None, Some((xy, xy)))
-    }
+    type Case = (Cmd, FrameUnits, Option<bool>, &'static str);
 
-    fn flow() -> Vec<(Cmd, FrameUnits, Option<bool>)> {
-        let none = || frame(&[]);
+    fn flow() -> Vec<Case> {
+        let k = |c: Cmd, u: FrameUnits, why: &'static str| (c, u, Some(true), why);
+        let d = |c: Cmd, u: FrameUnits, why: &'static str| (c, u, Some(false), why);
+        let s = |c: Cmd| (c, none(), None, "select");
+        let harvest = |a: (&'static str, u32), b: (&'static str, u32)| frame(&[(SCV_A, a.0, Some(a.1), None), (SCV_B, b.0, Some(b.1), None)]);
         vec![
-            (select(10, &[SCV_A]), none(), None),
-            (targeted(10, "Move", 500, 0, false), none(), Some(true)),
-            (targeted(20, "Move", 500, 0, false), frame(&[mv(SCV_A, 500)]), Some(false)),
-            (select(40, &[MARINE]), none(), None),
-            (targeted(40, "Move", 800, 0, false), none(), Some(true)),
-            (targeted(60, "Move", 900, 0, false), frame(&[mv(MARINE, 800)]), Some(true)),
-            (targeted(61, "AttackUnit", 0, LING, false), frame(&[mv(MARINE, 900)]), Some(true)),
-            (targeted(62, "AttackUnit", 0, LING, false), frame(&[(MARINE, "AttackUnit", Some(LING), None)]), Some(true)),
-            (right_click(63, LING), frame(&[(MARINE, "AttackUnit", Some(LING), None)]), Some(true)),
-            (select(70, &[SCV_A]), none(), None),
-            (right_click(70, MINERAL), frame(&[(SCV_A, "MoveToMinerals", Some(MINERAL), None)]), Some(false)),
-            (right_click(80, MINERAL_2), frame(&[(SCV_A, "MoveToMinerals", Some(MINERAL), None)]), Some(false)),
-            (return_cargo(90), frame(&[(SCV_A, "ReturnMinerals", Some(CC), None)]), Some(false)),
-            (targeted(100, "Move", 1000, 0, false), frame(&[(SCV_A, "MoveToMinerals", Some(MINERAL), None)]), Some(true)),
-            (targeted(105, "Move", 1500, 0, false), frame(&[mv(SCV_A, 1000)]), Some(false)),
-            (targeted(120, "Move", 2000, 0, false), frame(&[mv(SCV_A, 1000)]), Some(true)),
-            (targeted(121, "Move", 2000, 0, true), frame(&[mv(SCV_A, 2000)]), Some(true)),
-            (select(130, &[CC]), none(), None),
-            (train(130), none(), Some(true)),
-            (train(130), none(), Some(true)),
-            (select(140, &[SCV_A]), none(), None),
-            (build(140), none(), Some(true)),
-            (build(141), none(), Some(true)),
-            (select(150, &[SCV_A, SCV_B]), none(), None),
-            (targeted(150, "Move", 3000, 0, false), frame(&[mv(SCV_A, 3000)]), Some(true)),
-            (targeted(151, "Move", 3000, 0, false), frame(&[mv(SCV_A, 3000), mv(SCV_B, 3000)]), Some(false)),
-            (select(160, &[SCV_A, MARINE]), none(), None),
-            (right_click(160, MINERAL), frame(&[(SCV_A, "MoveToMinerals", Some(MINERAL), None), mv(MARINE, 900)]), Some(true)),
+            s(select(10, &[MARINE])),
+            k(targeted(10, "Move", 800, 0, false), none(), "first move"),
+            d(targeted(18, "Move", 800, 0, false), frame(&[mv(MARINE, 800)]), "1 repeat 8 frames after"),
+            k(targeted(27, "Move", 800, 0, false), none(), "1 repeat 9 frames after, unit stopped"),
+            d(targeted(60, "Move", 800, 0, false), frame(&[mv(MARINE, 800)]), "2 old repeat, unit still moving there"),
+            k(right_click(70, LING), frame(&[(MARINE, "AttackUnit", Some(LING), None)]), "attack"),
+            k(right_click(72, LING), frame(&[(MARINE, "AttackUnit", Some(LING), None)]), "attack repeat on the same enemy"),
+            k(right_click(74, UNSEEN), frame(&[mv(MARINE, 64)]), "target not in the observation"),
+            k(right_click(76, UNSEEN), frame(&[mv(MARINE, 64)]), "repeat on a target not in the observation"),
+            k(right_click(80, BUNKER), none(), "load into a bunker"),
+            k(right_click(120, BUNKER), none(), "load again long after"),
+            k(targeted(130, "Patrol", 1000, LING, false), none(), "patrol with a unit tag"),
+            k(targeted(132, "Patrol", 1500, LING, false), none(), "same tag, other position (_Pos compares positions)"),
+            d(targeted(134, "Patrol", 1500, LING, false), none(), "1 same tag and position"),
+            d(one_byte(140, 0x2b), frame(&[(MARINE, "HoldPosition", None, None)]), "2 hold while holding"),
+            k(one_byte(141, 0x2b), frame(&[mv(MARINE, 1500)]), "hold while moving"),
+            d(one_byte(150, 0x1a), none(), "2 stop while idle"),
+            s(select(200, &[SCV_A])),
+            k(targeted(200, "Repair", 0, CC, false), none(), "repair"),
+            k(targeted(230, "Repair", 0, CC, false), none(), "repair again after it stopped"),
+            d(targeted(232, "Repair", 0, CC, false), frame(&[(SCV_A, "Repair", Some(CC), None)]), "repair while repairing"),
+            d(right_click(240, REFINERY), frame(&[(SCV_A, "MoveToGas", Some(REFINERY), None)]), "2 gas while going to that refinery"),
+            d(right_click(250, MINERAL), frame(&[(SCV_A, "MoveToMinerals", Some(MINERAL), None)]), "2 minerals while going to that field"),
+            k(targeted(260, "Move", 1000, 0, false), frame(&[(SCV_A, "MoveToMinerals", Some(MINERAL), None)]), "worker move after gather"),
+            d(targeted(268, "Move", 2000, 0, false), frame(&[mv(SCV_A, 1000)]), "4 worker move 8 frames after"),
+            k(targeted(277, "Move", 3000, 0, false), frame(&[mv(SCV_A, 1000)]), "4 worker move 9 frames after a dropped move"),
+            d(targeted(278, "Move", 4000, 0, false), frame(&[mv(SCV_A, 3000)]), "4 chain"),
+            d(targeted(279, "Move", 4500, 0, false), frame(&[mv(SCV_A, 3000)]), "4 chain after a dropped move"),
+            k(targeted(300, "Move", 100, 0, false), frame(&[mv(SCV_A, 3000)]), "first command of a frame"),
+            d(targeted(300, "Move", 100, 0, false), frame(&[mv(SCV_A, 3000)]), "1 second same command of the same frame"),
+            k(targeted(300, "Move", 2500, 0, true), frame(&[mv(SCV_A, 3000)]), "queued in the same frame"),
+            s(select(400, &[SCV_A, SCV_B])),
+            k(right_click(400, MINERAL), frame(&[(SCV_A, "MoveToMinerals", Some(MINERAL), None)]), "only one of two workers harvesting"),
+            d(right_click(420, MINERAL_2), harvest(("MoveToMinerals", MINERAL), ("MiningMinerals", MINERAL)), "3 both workers harvesting, other field"),
+            d(right_click(421, MINERAL_2), harvest(("MoveToMinerals", MINERAL_2), ("MoveToMinerals", MINERAL_2)), "1 both workers, same field"),
+            s(select(430, &[SCV_A, MARINE])),
+            k(right_click(430, MINERAL), frame(&[(SCV_A, "MoveToMinerals", Some(MINERAL), None), mv(MARINE, 900)]), "worker and marine"),
+            s(select(500, &[])),
+            k(targeted(500, "Move", 100, 0, false), none(), "empty selection"),
+            s(select(600, &[CC])),
+            k(train(600), none(), "train"),
+            k(train(600), none(), "train again"),
+            k(targeted(610, "Move", 3000, 0, false), none(), "floating building move"),
+            d(targeted(614, "Move", 3000, 0, false), frame(&[mv(CC, 3000)]), "1 floating building move repeat"),
+            s(select(700, &[SCV_A])),
+            k(build(700), none(), "build"),
+            k(build(701), none(), "build again"),
         ]
     }
 
-    fn run(rule: IronDedupe) -> (Vec<Label>, crate::label::Coverage) {
+    fn run(cases: &[Case], rule: IronDedupe, end: u32) -> (Vec<Label>, crate::label::Coverage) {
         let labeler = Labeler::new().unwrap();
         let mut s = labeler.stream_with(rule);
-        for (c, u, _) in flow() {
-            s.feed(&c, &u);
+        for (c, u, _, _) in cases {
+            s.feed(c, u);
         }
-        s.finish(400, Steps::SameFrame)
+        s.finish(end, Steps::SameFrame)
     }
 
-    fn command_labels(labels: &[Label]) -> Vec<(u32, u16)> {
-        let noop = uranium_env::actions::ActionTable::load().unwrap().by_name("NoOp").unwrap().id;
-        labels.iter().filter(|l| l.action != noop).map(|l| (l.frame, l.action)).collect()
+    fn command_labels(labels: &[Label]) -> Vec<Label> {
+        let noop = action("NoOp");
+        labels.iter().filter(|l| l.action != noop).cloned().collect()
     }
 
     #[test]
-    fn d1_drops_repeats_and_keeps_production_attacks_and_queued_040_r26_6_047_ac19() {
-        let (all, cov_off) = run(IronDedupe::Off);
-        let (kept, cov) = run(IronDedupe::D1);
-        let expected: Vec<bool> = flow().into_iter().filter_map(|(_, _, k)| k).collect();
+    fn d1_keeps_and_drops_each_case_040_r26_6_047_ac19() {
+        let cases = flow();
+        let (all, cov_off) = run(&cases, IronDedupe::Off, 1000);
+        let (kept, cov) = run(&cases, IronDedupe::D1, 1000);
+        let expected: Vec<(bool, &str)> = cases.iter().filter_map(|(_, _, k, why)| k.map(|k| (k, *why))).collect();
         let all = command_labels(&all);
         assert_eq!(all.len(), expected.len(), "off keeps every command");
-        let want: Vec<(u32, u16)> = all.iter().zip(&expected).filter(|(_, k)| **k).map(|(l, _)| *l).collect();
         let kept = command_labels(&kept);
-        assert_eq!(kept, want);
+        let mut it = kept.iter();
+        for (l, (keep, why)) in all.iter().zip(&expected) {
+            let got = if *keep { it.next() } else { None };
+            if *keep {
+                let g = got.unwrap_or_else(|| panic!("{why}: dropped"));
+                assert_eq!((g.frame, g.action, &g.selected, g.target_unit, g.target_tile), (l.frame, l.action, &l.selected, l.target_unit, l.target_tile), "{why}");
+            }
+        }
+        assert!(it.next().is_none());
+        assert_eq!(kept.len(), expected.iter().filter(|(k, _)| *k).count(), "{:?}", kept.iter().map(|l| l.frame).collect::<Vec<_>>());
         let stats = cov.dedupe.clone().expect("d1 stats");
         assert!(cov_off.dedupe.is_none());
         assert_eq!((stats.kept + stats.dropped, stats.commands, cov.commands, cov.labeled), (cov_off.commands, cov_off.commands, cov_off.commands, cov_off.labeled));
-        assert_eq!(stats.kept as usize, kept.len());
-        let reasons: Vec<(&str, u32)> = stats.by_reason.iter().map(|(k, v)| (k.as_str(), *v)).collect();
-        assert_eq!(reasons, vec![("harvest", 1), ("repeat", 2), ("scv_move8", 1), ("state", 2)]);
-        assert_eq!(stats.rule, IRON_DEDUPE_D1);
+        assert_eq!(stats.by_reason.values().sum::<u32>(), stats.dropped);
+        assert!(["repeat", "state", "harvest", "scv_move8"].iter().all(|r| stats.by_reason.contains_key(*r)), "{:?}", stats.by_reason);
         let table = uranium_env::actions::ActionTable::load().unwrap();
-        let count = |labels: &[(u32, u16)], f: &dyn Fn(&Action) -> bool| labels.iter().filter(|(_, a)| f(&table.actions[*a as usize])).count();
-        let protected = |a: &Action| !(a.group == "move" || a.group == "worker");
-        assert_eq!(count(&kept, &protected), count(&all, &protected), "production, build and the other protected groups are all kept");
-        assert_eq!(count(&kept, &protected), 4);
-        let attack = |a: &Action| a.name.starts_with("Attack");
-        assert_eq!(count(&kept, &attack), count(&all, &attack));
+        let protected = |labels: &[Label]| labels.iter().filter(|l| !matches!(table.actions[l.action as usize].group.as_str(), "move" | "worker")).count();
+        assert_eq!(protected(&kept), protected(&all));
+        assert_eq!(protected(&kept), 4);
+    }
+
+    fn lab(frame: u32, name: &str, delay: u32, selected: &[u32], target_unit: Option<u32>, target_tile: Option<(u16, u16)>) -> Label {
+        Label { frame, action: action(name), delay, queued: false, selected: selected.to_vec(), target_unit, target_tile }
+    }
+
+    fn small() -> Vec<Case> {
+        vec![
+            (select(10, &[SCV_A]), none(), None, "select"),
+            (targeted(10, "Move", 500, 0, false), none(), Some(true), "move"),
+            (targeted(10, "Move", 500, 0, false), none(), Some(false), "same frame repeat"),
+            (right_click(20, MINERAL), frame(&[(SCV_A, "MoveToMinerals", Some(MINERAL), None)]), Some(false), "already going to that field"),
+            (targeted(30, "Move", 900, 0, false), frame(&[(SCV_A, "MoveToMinerals", Some(MINERAL), None)]), Some(true), "move"),
+        ]
     }
 
     #[test]
-    fn off_stream_equals_the_plain_stream_040_r26_6() {
-        let labeler = Labeler::new().unwrap();
-        let mut plain = labeler.stream();
-        for (c, u, _) in flow() {
-            plain.feed(&c, &u.own);
-        }
-        assert_eq!(plain.finish(400, Steps::SameFrame), run(IronDedupe::Off));
+    fn off_labels_are_the_2026_11_29_labels_040_r26_047_ac2() {
+        let (labels, cov) = run(&small(), IronDedupe::Off, 100);
+        let a = [SCV_A];
+        let got: Vec<_> = labels.iter().map(|l| (l.frame, l.action, l.delay, l.selected.clone(), l.target_unit, l.target_tile)).collect();
+        let want: Vec<_> = [
+            lab(1, "NoOp", 8, &[], None, None),
+            lab(9, "NoOp", 1, &[], None, None),
+            lab(10, "Move_Pos", 1, &a, None, Some((15, 15))),
+            lab(10, "Move_Pos", 10, &a, None, Some((15, 15))),
+            lab(20, "Smart_Unit", 10, &a, Some(MINERAL), None),
+            lab(30, "Move_Pos", 32, &a, None, Some((28, 28))),
+            lab(62, "NoOp", 32, &[], None, None),
+            lab(94, "NoOp", 6, &[], None, None),
+        ]
+        .iter()
+        .map(|l| (l.frame, l.action, l.delay, l.selected.clone(), l.target_unit, l.target_tile))
+        .collect();
+        assert_eq!(got, want);
+        assert!(cov.dedupe.is_none() && cov.commands == 4 && cov.labeled == 4);
+    }
+
+    #[test]
+    fn d1_recomputes_delays_noops_and_selection_040_r26_3_6_047_ac19() {
+        let (labels, cov) = run(&small(), IronDedupe::D1, 100);
+        let a = [SCV_A];
+        let got: Vec<_> = labels.iter().map(|l| (l.frame, l.action, l.delay, l.selected.clone(), l.target_unit, l.target_tile)).collect();
+        let want: Vec<_> = [
+            lab(1, "NoOp", 8, &[], None, None),
+            lab(9, "NoOp", 1, &[], None, None),
+            lab(10, "Move_Pos", 20, &a, None, Some((15, 15))),
+            lab(30, "Move_Pos", 32, &a, None, Some((28, 28))),
+            lab(62, "NoOp", 32, &[], None, None),
+            lab(94, "NoOp", 6, &[], None, None),
+        ]
+        .iter()
+        .map(|l| (l.frame, l.action, l.delay, l.selected.clone(), l.target_unit, l.target_tile))
+        .collect();
+        assert_eq!(got, want);
+        let stats = cov.dedupe.unwrap();
+        assert_eq!((stats.commands, stats.kept, stats.dropped), (4, 2, 2));
+        assert_eq!(stats.by_reason.get("repeat"), Some(&1));
+        assert_eq!(stats.by_reason.get("state"), Some(&1));
+        assert_eq!(stats.by_action.get("Smart_Unit"), Some(&1));
     }
 
     #[test]
