@@ -72,6 +72,17 @@ def test_part_config_cli_047_r16(tmp_path, capsys):
     assert rec["config"] == str(out.resolve()) and rec["s2"] == 4321 and out.is_file()
 
 
+@pytest.mark.parametrize("encoding", ["utf-8", "utf-8-sig", "utf-16"])
+def test_part_config_reads_bom_epoch_047_r16(tmp_path, capsys, encoding):
+    ep = tmp_path / "epoch.json"
+    ep.write_bytes(json.dumps(_epoch(), indent=2).encode(encoding))
+    assert ipc.read_epoch(ep) == _epoch()
+    out = tmp_path / "run.toml"
+    ipc.main(["--epoch", str(ep), "--out", str(out)])
+    assert json.loads(capsys.readouterr().out)["s2"] == 4321
+    assert not out.read_bytes().startswith(b"\xef\xbb\xbf")
+
+
 def test_part_config_loads_047_r16_ac17(tmp_path):
     from uranium import _core
 

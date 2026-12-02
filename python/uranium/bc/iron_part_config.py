@@ -63,6 +63,11 @@ def check_only_steps(template_text: str, out_text: str, s2: int, s2_warmup: int)
         raise SystemExit(f"run config differs from the template outside [steps] s2 / s2_warmup: {sorted(diff)}")
 
 
+def read_epoch(path: Path) -> dict:
+    raw = path.read_bytes()
+    return json.loads(raw.decode("utf-16" if raw[:2] in (b"\xff\xfe", b"\xfe\xff") else "utf-8-sig"))
+
+
 def write(epoch: dict, out: Path, template: Path = TEMPLATE, ratio: Path = RATIO) -> dict:
     out = out.resolve()
     if out.is_relative_to(CONFIG.resolve()):
@@ -83,11 +88,11 @@ def write(epoch: dict, out: Path, template: Path = TEMPLATE, ratio: Path = RATIO
 
 def main(argv=None) -> None:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap.add_argument("--epoch", type=Path, required=True, help="bc-epoch JSON output of the part folder, counted with --config <template>")
+    ap.add_argument("--epoch", type=Path, required=True, help="bc-epoch JSON output of the part folder, counted with --config <template> (UTF-8 with or without BOM, or UTF-16 with BOM)")
     ap.add_argument("--out", type=Path, required=True, help="run config to write, outside config/ (e.g. local/work/iron_mass_train/bc_m2b_ironp01_t2.toml)")
     ap.add_argument("--template", type=Path, default=TEMPLATE, help="tracked template config (default: the Iron-only pretraining config)")
     a = ap.parse_args(argv)
-    print(json.dumps(write(json.loads(a.epoch.read_text(encoding="utf-8")), a.out, a.template), indent=2))
+    print(json.dumps(write(read_epoch(a.epoch), a.out, a.template), indent=2))
 
 
 if __name__ == "__main__":
