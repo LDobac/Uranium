@@ -92,6 +92,14 @@ pub trait Units {
     fn own_type(&self, tag: u32) -> Option<u16> {
         self.own(tag).map(|o| o.unit_type)
     }
+
+    fn order(&self, _tag: u32) -> Option<crate::dedupe::UnitOrder> {
+        None
+    }
+
+    fn seen(&self, _tag: u32) -> Option<crate::dedupe::Seen> {
+        None
+    }
 }
 
 impl Units for HashMap<u32, Own> {
@@ -125,6 +133,8 @@ pub struct Coverage {
     pub unknown: u32,
     pub unknown_ops: Vec<(u8, u32)>,
     pub unknown_orders: Vec<(u8, u32)>,
+    #[serde(skip)]
+    pub dedupe: Option<crate::dedupe::DedupeStats>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -200,7 +210,11 @@ impl Labeler {
     }
 
     pub fn stream(&self) -> LabelStream<'_> {
-        LabelStream { labeler: self, cov: Coverage::default(), unknown_ops: HashMap::new(), unknown_orders: HashMap::new(), selection: Vec::new(), groups: HashMap::new(), raws: Vec::new() }
+        self.stream_with(crate::dedupe::IronDedupe::Off)
+    }
+
+    pub fn stream_with(&self, dedupe: crate::dedupe::IronDedupe) -> LabelStream<'_> {
+        LabelStream { labeler: self, cov: Coverage::default(), unknown_ops: HashMap::new(), unknown_orders: HashMap::new(), selection: Vec::new(), groups: HashMap::new(), raws: Vec::new(), dedupe: crate::dedupe::Dedupe::new(dedupe) }
     }
 
     pub fn uses_executor(&self, action: u16) -> bool {
@@ -216,16 +230,30 @@ pub struct LabelStream<'l> {
     selection: Vec<u32>,
     groups: HashMap<u8, Vec<u32>>,
     raws: Vec<Raw>,
+    dedupe: Option<crate::dedupe::Dedupe>,
 }
 
 impl LabelStream<'_> {
     pub fn feed<U: Units>(&mut self, c: &Cmd, u: &U) {
-        let LabelStream { labeler, cov, unknown_ops, unknown_orders, selection, groups, raws } = self;
+        let LabelStream { labeler, cov, unknown_ops, unknown_orders, selection, groups, raws, dedupe } = self;
         let labeler: &Labeler = labeler;
         let d = &c.data;
         selection.retain(|t| u.own(*t).is_some_and(|o| !o.loaded));
+        let (raw_tag, raw_pos) = match c.op {
+            op::RIGHT_CLICK | op::TARGETED_ORDER => (valid_tag(u16_at(d, 4)), Some((u16_at(d, 0), u16_at(d, 2)))),
+            op::BUILD => (None, Some((u16_at(d, 1).saturating_mul(32), u16_at(d, 3).saturating_mul(32)))),
+            _ => (None, None),
+        };
         let mut push = |action: Option<u16>, queued: bool, sel: bool, target_unit: Option<u32>, target_tile: Option<(u16, u16)>, cov: &mut Coverage| {
             cov.commands += 1;
+            if let Some(dd) = dedupe.as_mut() {
+                let spec = action.map(|a| &labeler.table.actions[a as usize]);
+                let command = crate::dedupe::Command { frame: c.frame, action, spec, queued, tag: raw_tag, pos: raw_pos };
+                if dd.decide(&command, selection, sel && spec.is_some_and(|a| a.uses_select), u) {
+                    cov.labeled += 1;
+                    return;
+                }
+            }
             let Some(action) = action else {
                 cov.unknown += 1;
                 *unknown_ops.entry(c.op).or_insert(0) += 1;
@@ -340,7 +368,8 @@ impl LabelStream<'_> {
             v.sort();
             v
         };
-        let LabelStream { labeler, mut cov, unknown_ops, unknown_orders, raws, .. } = self;
+        let LabelStream { labeler, mut cov, unknown_ops, unknown_orders, raws, dedupe, .. } = self;
+        cov.dedupe = dedupe.map(crate::dedupe::Dedupe::stats);
         cov.unknown_ops = sorted(unknown_ops);
         cov.unknown_orders = sorted(unknown_orders);
         let noop = labeler.id("NoOp").unwrap_or(0);

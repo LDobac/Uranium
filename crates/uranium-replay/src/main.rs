@@ -170,6 +170,9 @@ enum Cmd {
         /// The generating job's games.jsonl (lobby races); required with `--relabel terran_tp`.
         #[arg(long)]
         games: Option<PathBuf>,
+        /// Iron repeat-command rule (required with `--src iron`): `off` keeps every command (old rule), `d1` drops repeats (040-R26 6).
+        #[arg(long)]
+        iron_dedupe: Option<String>,
     },
     /// Compare per-player command counts and APM with the screp reference parser.
     CheckScrep {
@@ -310,11 +313,12 @@ fn main() -> Result<()> {
                 }
             }
         }
-        Cmd::Build { dir, src, out, records, jobs, limit, budget_gb, skip_hashes, part, parts, ladder_records, until_frame, time_limit, relabel, memory_log, games } => {
+        Cmd::Build { dir, src, out, records, jobs, limit, budget_gb, skip_hashes, part, parts, ladder_records, until_frame, time_limit, relabel, memory_log, games, iron_dedupe } => {
             anyhow::ensure!(parts >= 1 && part < parts, "--part must be below --parts");
             let bc_shards_root = std::env::var_os("URANIUM_SHARED_DIR").map(|d| PathBuf::from(d).join("datasets/replays/shards"));
             uranium_replay::pipeline::check_build_args(&src, relabel.is_some(), memory_log.as_deref(), out.as_deref(), bc_shards_root.as_deref())?;
             uranium_replay::pipeline::check_isolated_build(&src, &records, time_limit)?;
+            let iron_dedupe = uranium_replay::pipeline::check_iron_dedupe(&src, iron_dedupe.as_deref(), out.as_deref(), &records, bc_shards_root.as_deref())?;
             let memory_log = memory_log.as_deref().map(uranium_replay::act_log::MemoryLogDir::open).transpose()?;
             let relabel = relabel.as_deref().map(uranium_replay::relabel::teacher_build).transpose()?;
             uranium_replay::pipeline::check_games_arg(&src, relabel, games.is_some())?;
@@ -359,7 +363,7 @@ fn main() -> Result<()> {
             };
             eprintln!("recorded winners: {} (040-R8)", recorded_winners.len());
             let rec_dir = records.parent().map(PathBuf::from).unwrap_or_default();
-            let mut done = uranium_replay::pipeline::ResumeDone::default();
+            let mut done = uranium_replay::pipeline::ResumeDone::for_iron_dedupe(iron_dedupe);
             for e in std::fs::read_dir(if rec_dir.as_os_str().is_empty() { Path::new(".") } else { &rec_dir })?.flatten() {
                 let name = e.file_name().to_string_lossy().to_string();
                 if !(name.starts_with(&src) && name.ends_with(".jsonl")) {
@@ -371,7 +375,7 @@ fn main() -> Result<()> {
             }
             uranium_env::maps::maps_dir()?;
             let staging_dir = uranium_replay::shard::staging_dir();
-            let opt = uranium_replay::pipeline::BuildOptions { src, shards_dir, staging_dir, recorded_winners, jobs, shard_target_bytes: 512 << 20, budget_bytes: budget_gb << 30, first_shard_index: first, skip_sha256, done, duplicates, until_frame, time_limit, relabel, memory_log, games };
+            let opt = uranium_replay::pipeline::BuildOptions { src, shards_dir, staging_dir, recorded_winners, jobs, shard_target_bytes: 512 << 20, budget_bytes: budget_gb << 30, first_shard_index: first, skip_sha256, done, duplicates, until_frame, time_limit, relabel, memory_log, games, iron_dedupe };
             let out_file = std::sync::Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(&records)?);
             let counts = std::sync::Mutex::new(std::collections::BTreeMap::<String, usize>::new());
             uranium_replay::pipeline::build(&files, &opt, &cfg, &|r| {

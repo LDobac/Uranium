@@ -13,6 +13,7 @@ CTX = {"t2b-ctx": "m2b-ctx-t2", "t2b-ctx64": "m2b-ctx64-t2"}
 IRON = {"t2b-iron": "m2b-iron-t2", "t2b-irononly": "m2b-irononly-t2"}
 IRON_PARTS = {"t2b-ironp01": "m2b-ironp01-t2", "t2b-iron1k": "m2b-ironp02-t2", "t2b-iron3k": "m2b-ironp05-t2", "t2b-iron6k": "m2b-ironp10-t2"}
 IRON.update(IRON_PARTS)
+IRON["t2b-irond1"] = "m2b-irond1-t2"
 T1_ONLY = {**CTX, **IRON}
 
 
@@ -91,7 +92,7 @@ def test_m2b_lineage_points_045_r6():
             assert not ref_pt.get("lineages")
     assert s2e2b["compare"] == ["m2:s2e2", "ck1:r1"] and t1b["compare"] == ["m2:t1", "m2:D", "ck1:r1"] and t2b["compare"] == ["m2:t2", "ck1:r1"]
     for pid in ("s2e2", "t2", "r1"):
-        with pytest.raises(protocol.Refused, match="lineage m2b has the points s2e2b, t1b, t2b, t2b-ctx, t2b-ctx64, t2b-iron, t2b-irononly, t2b-ironp01, t2b-iron1k, t2b-iron3k, t2b-iron6k only"):
+        with pytest.raises(protocol.Refused, match="lineage m2b has the points s2e2b, t1b, t2b, t2b-ctx, t2b-ctx64, t2b-iron, t2b-irononly, t2b-ironp01, t2b-iron1k, t2b-iron3k, t2b-iron6k, t2b-irond1 only"):
             protocol.check_new_measurement(LIN, "m2b", "val500", protocol.point(LIN, pid))
 
 
@@ -238,7 +239,19 @@ def test_iron_part_point_runs_047_r16_ac17():
             else:
                 with pytest.raises(protocol.Refused, match=rf"point {pid} takes runs m2b-<"):
                     protocol.check_checkpoint(LIN, "m2b", pt, ck)
-    for pid in ("t2b-iron", "t2b-irononly", "t2b"):
+    for pid in ("t2b-iron", "t2b-irononly", "t2b-irond1", "t2b"):
         for run in parts:
             with pytest.raises(protocol.Refused, match=rf"point {pid} takes runs m2b-<"):
                 protocol.check_checkpoint(LIN, "m2b", protocol.point(LIN, pid), f"checkpoints/{run}/ckpt-100")
+
+
+def test_irond1_point_run_047_r18():
+    pt = protocol.point(LIN, "t2b-irond1")
+    protocol.check_checkpoint(LIN, "m2b", pt, "checkpoints/m2b-irond1-t2/ckpt-100")
+    for run in ("m2b-irononly-t2", "m2b-iron-t2", "m2b-ironp01-t2", "m2b-irond1p01-t2"):
+        with pytest.raises(protocol.Refused, match=r"point t2b-irond1 takes runs m2b-<"):
+            protocol.check_checkpoint(LIN, "m2b", pt, f"checkpoints/{run}/ckpt-100")
+    for pid in ("t2b-irononly", "t2b-ironp01", "t2b-iron6k"):
+        with pytest.raises(protocol.Refused, match=rf"point {pid} takes runs m2b-<"):
+            protocol.check_checkpoint(LIN, "m2b", protocol.point(LIN, pid), "checkpoints/m2b-irond1-t2/ckpt-100")
+    assert pt["metrics"] == ["t1"] and pt["compare"] == ["m2b:t2b"]

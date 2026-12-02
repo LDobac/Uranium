@@ -10,10 +10,14 @@ use uranium_env::maps::maps_dir;
 use super::{View, Outcome};
 use super::filter::distill_filter_reason;
 
-pub(crate) fn own_labels(rep: &Replay, perspective: u8, labeler: &Labeler, units_at: &HashMap<u32, HashMap<u32, crate::label::Own>>, steps: crate::label::Steps) -> Result<(Vec<crate::label::Label>, Coverage)> {
+pub(crate) fn own_labels<U: crate::label::Units + Default>(rep: &Replay, perspective: u8, labeler: &Labeler, units_at: &HashMap<u32, U>, steps: crate::label::Steps, dedupe: crate::dedupe::IronDedupe) -> Result<(Vec<crate::label::Label>, Coverage)> {
     let cmds = own_cmds(rep, perspective)?;
-    let empty = HashMap::new();
-    Ok(labeler.label_with(&cmds, rep.header.frames, |f| units_at.get(&f).unwrap_or(&empty), steps))
+    let empty = U::default();
+    let mut s = labeler.stream_with(dedupe);
+    for c in &cmds {
+        s.feed(c, units_at.get(&c.frame).unwrap_or(&empty));
+    }
+    Ok(s.finish(rep.header.frames, steps))
 }
 
 pub(super) fn own_cmds(rep: &Replay, perspective: u8) -> Result<Vec<cmd::Cmd>> {
@@ -67,6 +71,7 @@ pub(super) struct ViewOptions<'a> {
     pub(super) same_frame: bool,
     pub(super) spill: Option<&'a Path>,
     pub(super) map_family: &'a str,
+    pub(super) dedupe: crate::dedupe::IronDedupe,
 }
 
 pub(super) fn build_view(rep: &Replay, view: &View, cfg: &PlayConfig, labeler: &Labeler, recorded_winner: Option<u8>, o: ViewOptions) -> Result<std::result::Result<ViewGame, Outcome>> {
@@ -97,16 +102,17 @@ pub(super) fn build_view(rep: &Replay, view: &View, cfg: &PlayConfig, labeler: &
     };
     let (mut a, mut labels, coverage, repeats_dropped) = match o.relabel {
         None => {
-            let mut units_at: HashMap<u32, HashMap<u32, crate::label::Own>> = HashMap::new();
+            let mut units_at: HashMap<u32, crate::dedupe::FrameUnits> = HashMap::new();
+            let with_state = o.dedupe != crate::dedupe::IronDedupe::Off;
             let a = play_with(rep, view.perspective, cfg, &check_frames, &mut |f, _| {
-                let own: HashMap<u32, crate::label::Own> = f.units.iter().filter(|u| u.owner == me).map(|u| (u.id, crate::label::Own::from_state(u))).collect();
+                let units = crate::dedupe::FrameUnits::new(&f.units, me, with_state);
                 if check_frames.binary_search(&f.frame).is_ok() {
-                    own_at.insert(f.frame, own.keys().copied().collect());
+                    own_at.insert(f.frame, units.own.keys().copied().collect());
                 }
-                units_at.insert(f.frame, own);
+                units_at.insert(f.frame, units);
             })?;
             let rule = if o.same_frame { crate::label::Steps::SameFrame } else { crate::label::Steps::Spread };
-            let (labels, coverage) = own_labels(rep, view.perspective, labeler, &units_at, rule)?;
+            let (labels, coverage) = own_labels(rep, view.perspective, labeler, &units_at, rule, o.dedupe)?;
             (a, labels, coverage, None)
         }
         Some(build) => {
@@ -438,7 +444,7 @@ pub(super) mod tests {
         let r = attach_memory(&mut s, bind_log(&complete(vec![(9, m(4, vec![5])), (17, m(4, vec![6]))], 0), 0, 502), 100, &own);
         assert!(unique_stems(&[PathBuf::from("a/replays/g1.rep"), PathBuf::from("a/replays/g2.rep")]).is_ok());
         assert!(unique_stems(&[PathBuf::from("a/replays/g1.rep"), PathBuf::from("b/replays/g1.rep")]).is_err());
-        let text = serde_json::to_string(&Outcome::Written { steps: 3, coverage: Default::default(), result: 0, result_source: "none".into(), repeats_dropped: Some(0), memory: Some(r) }).unwrap();
+        let text = serde_json::to_string(&Outcome::Written { steps: 3, coverage: Default::default(), result: 0, result_source: "none".into(), repeats_dropped: Some(0), dedupe: None, memory: Some(r) }).unwrap();
         assert!(text.contains(r#""memory":{"status":"unit_mismatch","decisions":2,"checked":2,"mismatched":1}"#), "{text}");
         assert_eq!(memory_log_path(Path::new("m"), Path::new("x/replays/g12.rep")), Path::new("m").join("g12.jsonl"));
     }
@@ -669,7 +675,7 @@ pub(super) mod tests {
         let cfg = PlayConfig::from_env(crate::play::work_dir_default().join("relabel-test")).unwrap();
         let labeler = Labeler::new().unwrap();
         let run = |relabel| {
-            let vo = ViewOptions { until_frame: Some(11_520), time_limit: Some(14_400), relabel, map_hash: &map_hash, memory: None, distill: false, same_frame: false, spill: None, map_family: &family };
+            let vo = ViewOptions { until_frame: Some(11_520), time_limit: Some(14_400), relabel, map_hash: &map_hash, memory: None, distill: false, same_frame: false, spill: None, map_family: &family, dedupe: crate::dedupe::IronDedupe::Off };
             match build_view(&rep, &view, &cfg, &labeler, None, vo).unwrap() {
                 Ok(g) => g,
                 Err(o) => panic!("{o:?}"),
@@ -715,7 +721,7 @@ pub(super) mod tests {
         let cfg = PlayConfig::from_env(crate::play::work_dir_default().join("relabel-test")).unwrap();
         let labeler = Labeler::new().unwrap();
         let run = |relabel| {
-            let vo = ViewOptions { until_frame: Some(until_frame), time_limit: Some(14_400), relabel, map_hash: &map_hash, memory: None, distill: false, same_frame: false, spill: None, map_family: &family };
+            let vo = ViewOptions { until_frame: Some(until_frame), time_limit: Some(14_400), relabel, map_hash: &map_hash, memory: None, distill: false, same_frame: false, spill: None, map_family: &family, dedupe: crate::dedupe::IronDedupe::Off };
             match build_view(&rep, &view, &cfg, &labeler, None, vo).unwrap() {
                 Ok(g) => g,
                 Err(o) => panic!("{o:?}"),

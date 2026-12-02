@@ -1,9 +1,9 @@
 use std::cell::RefCell;
-use std::collections::HashMap;
 use std::path::Path;
 use anyhow::Result;
 use uranium_env::features::label::{LabelValidity, LabelWalker, UNKNOWN_REASON};
-use crate::label::{Label, Labeler, Own, Steps};
+use crate::dedupe::{FrameUnits, IronDedupe};
+use crate::label::{Label, Labeler, Steps};
 use crate::play::{PlayConfig, play_observe, play_with, slot_of};
 use crate::shard::Step;
 use crate::spill::StepSpill;
@@ -62,19 +62,24 @@ impl ValidityWalk {
     }
 }
 
-pub(super) struct CmdFeed<'c, 'l> {
+pub(super) struct CmdFeed<'c, 'l, U> {
     stream: crate::label::LabelStream<'l>,
     cmds: &'c [crate::cmd::Cmd],
     next: usize,
-    empty: HashMap<u32, Own>,
+    empty: U,
 }
 
-impl<'c, 'l> CmdFeed<'c, 'l> {
+impl<'c, 'l, U: crate::label::Units + Default> CmdFeed<'c, 'l, U> {
+    #[cfg(test)]
     pub(super) fn new(labeler: &'l Labeler, cmds: &'c [crate::cmd::Cmd]) -> Self {
-        Self { stream: labeler.stream(), cmds, next: 0, empty: HashMap::new() }
+        Self::with(labeler, cmds, IronDedupe::Off)
     }
 
-    pub(super) fn observe(&mut self, frame: u32, own: impl FnOnce() -> HashMap<u32, Own>) {
+    pub(super) fn with(labeler: &'l Labeler, cmds: &'c [crate::cmd::Cmd], dedupe: IronDedupe) -> Self {
+        Self { stream: labeler.stream_with(dedupe), cmds, next: 0, empty: U::default() }
+    }
+
+    pub(super) fn observe(&mut self, frame: u32, own: impl FnOnce() -> U) {
         while let Some(c) = self.cmds.get(self.next).filter(|c| c.frame < frame) {
             self.stream.feed(c, &self.empty);
             self.next += 1;
@@ -96,11 +101,11 @@ impl<'c, 'l> CmdFeed<'c, 'l> {
     }
 }
 
-pub(super) fn stream_labels(rep: &Replay, view: &View, cfg: &PlayConfig, labeler: &Labeler) -> Result<(crate::play::PlayResult, Vec<Label>, crate::label::Coverage)> {
+pub(super) fn stream_labels(rep: &Replay, view: &View, cfg: &PlayConfig, labeler: &Labeler, dedupe: IronDedupe) -> Result<(crate::play::PlayResult, Vec<Label>, crate::label::Coverage)> {
     let me = slot_of(rep, view.perspective)?;
     let cmds = own_cmds(rep, view.perspective)?;
-    let mut feed = CmdFeed::new(labeler, &cmds);
-    let a = play_with(rep, view.perspective, cfg, &[], &mut |f, _| feed.observe(f.frame, || f.units.iter().filter(|u| u.owner == me).map(|u| (u.id, Own::from_state(u))).collect()))?;
+    let mut feed = CmdFeed::with(labeler, &cmds, dedupe);
+    let a = play_with(rep, view.perspective, cfg, &[], &mut |f, _| feed.observe(f.frame, || FrameUnits::new(&f.units, me, dedupe != IronDedupe::Off)))?;
     let (labels, coverage) = feed.finish(rep.header.frames);
     Ok((a, labels, coverage))
 }
@@ -108,7 +113,7 @@ pub(super) fn stream_labels(rep: &Replay, view: &View, cfg: &PlayConfig, labeler
 pub(super) fn build_spilled_view(rep: &Replay, view: &View, cfg: &PlayConfig, labeler: &Labeler, recorded_winner: Option<u8>, o: ViewOptions, path: &Path) -> Result<std::result::Result<ViewGame, Outcome>> {
     anyhow::ensure!(o.relabel.is_none() && o.memory.is_none() && !o.distill, "the 047-R7 spilled build is for iron views only");
     let me = slot_of(rep, view.perspective)?;
-    let (mut a, mut labels, coverage) = stream_labels(rep, view, cfg, labeler)?;
+    let (mut a, mut labels, coverage) = stream_labels(rep, view, cfg, labeler, o.dedupe)?;
     a.drop_time_limit_leave(o.time_limit);
     let reasons = a.desync_reasons(recorded_winner);
     if !reasons.is_empty() {
@@ -191,6 +196,8 @@ pub(super) fn build_spilled_view(rep: &Replay, view: &View, cfg: &PlayConfig, la
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashMap;
+    use crate::label::Own;
     use super::super::view::same_frame_steps;
     use super::super::view::tests::observed;
 
@@ -295,7 +302,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs OpenBW (.env) and URANIUM_TEST_IRON_REP (optional URANIUM_TEST_IRON_UNTIL)"]
+    #[ignore = "needs OpenBW (.env) and URANIUM_TEST_IRON_REP (optional URANIUM_TEST_IRON_UNTIL, URANIUM_TEST_IRON_DEDUPE)"]
     fn spilled_iron_view_equals_the_whole_view_047_ac5() {
         use sha2::{Digest, Sha256};
         uranium_store::dotenv::load_env();
@@ -310,7 +317,7 @@ mod tests {
         let labeler = Labeler::new().unwrap();
         let spill = std::env::temp_dir().join(format!("uranium-iron-spill-{}.steps.zst", std::process::id()));
         let run = |spill: Option<&Path>| {
-            let vo = ViewOptions { until_frame, time_limit: Some(86_400), relabel: None, map_hash: &map_hash, memory: None, distill: false, same_frame: true, spill, map_family: &family };
+            let vo = ViewOptions { until_frame, time_limit: Some(86_400), relabel: None, map_hash: &map_hash, memory: None, distill: false, same_frame: true, spill, map_family: &family, dedupe: std::env::var("URANIUM_TEST_IRON_DEDUPE").map_or(IronDedupe::Off, |v| IronDedupe::parse(&v).unwrap()) };
             match super::super::view::build_view(&rep, &view, &cfg, &labeler, None, vo).unwrap() {
                 Ok(g) => g,
                 Err(o) => panic!("{o:?}"),

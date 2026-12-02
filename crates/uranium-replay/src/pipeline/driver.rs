@@ -32,18 +32,27 @@ pub struct BuildOptions {
     pub relabel: Option<uranium_scripted::T0Build>,
     pub memory_log: Option<crate::act_log::MemoryLogDir>,
     pub games: Option<crate::lobby::GamesLog>,
+    pub iron_dedupe: crate::dedupe::IronDedupe,
 }
 
 #[derive(Debug, Default, Clone)]
 pub struct ResumeDone {
     pub whole: std::collections::HashSet<String>,
     pub views: std::collections::HashSet<(String, u8)>,
+    pub iron_dedupe: Option<&'static str>,
 }
 
 impl ResumeDone {
+    pub fn for_iron_dedupe(rule: crate::dedupe::IronDedupe) -> Self {
+        Self { iron_dedupe: rule.record_tag(), ..Default::default() }
+    }
+
     pub fn add_line(&mut self, line: &str) {
         let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else { return };
         let Some(sha) = v["replay_sha256"].as_str().filter(|s| !s.is_empty()) else { return };
+        if v["iron_dedupe"].as_str() != self.iron_dedupe {
+            return;
+        }
         if v["reason"].as_str().is_some_and(|r| r.starts_with(DUPLICATE_IN_SOURCE)) {
             return;
         }
@@ -202,6 +211,7 @@ fn process(index: usize, file: &Path, opt: &BuildOptions, cfg: &PlayConfig, fami
             time_limit: opt.time_limit,
             relabel: opt.relabel.map(|b| b.name()),
             same_frame_obs: (opt.src == IRON_SRC).then_some(true),
+            iron_dedupe: opt.iron_dedupe.record_tag(),
             outcome,
         };
         (r, None)
@@ -275,7 +285,7 @@ fn process(index: usize, file: &Path, opt: &BuildOptions, cfg: &PlayConfig, fami
             continue;
         }
         let spill_path = (opt.src == IRON_SRC).then(|| spill_dir(&opt.staging_dir).join(format!("{}-{index}-{}-p{}.steps.zst", std::process::id(), &sha[..16], view.perspective)));
-        let vo = ViewOptions { until_frame: opt.until_frame, time_limit: opt.time_limit, relabel: opt.relabel, map_hash: &map_hash, memory: memory.as_deref(), distill: opt.src == DISTILL_SRC, same_frame: opt.src == IRON_SRC, spill: spill_path.as_deref(), map_family: &family };
+        let vo = ViewOptions { until_frame: opt.until_frame, time_limit: opt.time_limit, relabel: opt.relabel, map_hash: &map_hash, memory: memory.as_deref(), distill: opt.src == DISTILL_SRC, same_frame: opt.src == IRON_SRC, spill: spill_path.as_deref(), map_family: &family, dedupe: opt.iron_dedupe };
         let outcome = match build_view(&rep, &view, cfg, labeler, recorded_winner, vo) {
             Ok(Ok(ViewGame { steps, coverage, result, result_source, game_info, repeats_dropped, memory, spilled })) => {
                 let n = spilled.as_ref().map_or(steps.len(), |s| s.steps);
@@ -307,7 +317,7 @@ fn process(index: usize, file: &Path, opt: &BuildOptions, cfg: &PlayConfig, fami
                     }
                     let game = SpilledGame { meta, game_info, steps: s.steps, step_bytes: s.step_bytes, file: s.file };
                     *written.lock().unwrap() += game.serialized_size() as u64;
-                    let (r, _) = rec(&sha, &rep.header.map_name, &family, Some(view), Outcome::Written { steps: n, coverage, result, result_source: result_source.to_string(), repeats_dropped, memory });
+                    let (r, _) = rec(&sha, &rep.header.map_name, &family, Some(view), Outcome::Written { steps: n, dedupe: coverage.dedupe.clone(), coverage, result, result_source: result_source.to_string(), repeats_dropped, memory });
                     out.push((r, Some(Built::Spilled(game))));
                     continue;
                 }
@@ -324,7 +334,7 @@ fn process(index: usize, file: &Path, opt: &BuildOptions, cfg: &PlayConfig, fami
                     }
                 }
                 *written.lock().unwrap() += postcard::experimental::serialized_size(&game).unwrap_or(0) as u64;
-                let (r, _) = rec(&sha, &rep.header.map_name, &family, Some(view), Outcome::Written { steps: n, coverage, result, result_source: result_source.to_string(), repeats_dropped, memory });
+                let (r, _) = rec(&sha, &rep.header.map_name, &family, Some(view), Outcome::Written { steps: n, dedupe: coverage.dedupe.clone(), coverage, result, result_source: result_source.to_string(), repeats_dropped, memory });
                 out.push((r, Some(Built::Whole(game))));
                 continue;
             }
@@ -345,7 +355,7 @@ mod tests {
 
     fn written_record(n: u32) -> Record {
         let coverage = Coverage::default();
-        Record { index: n as usize, replay_sha256: format!("{n:064x}"), src: "t".into(), map_family: "other".into(), map_name: String::new(), map_hash: String::new(), recorded_winner: None, view: None, labeler_version: crate::label::LABELER_VERSION, until_frame: None, time_limit: None, relabel: None, same_frame_obs: None, outcome: Outcome::Written { steps: 3, coverage, result: 0, result_source: "none".into(), repeats_dropped: None, memory: None } }
+        Record { index: n as usize, replay_sha256: format!("{n:064x}"), src: "t".into(), map_family: "other".into(), map_name: String::new(), map_hash: String::new(), recorded_winner: None, view: None, labeler_version: crate::label::LABELER_VERSION, until_frame: None, time_limit: None, relabel: None, same_frame_obs: None, iron_dedupe: None, outcome: Outcome::Written { steps: 3, coverage, result: 0, result_source: "none".into(), repeats_dropped: None, memory: None, dedupe: None } }
     }
 
     #[test]
@@ -453,7 +463,7 @@ mod tests {
         let excludes = MapExcludes::load(&families).unwrap();
         let labeler = Labeler::new().unwrap();
         let cfg = PlayConfig { launcher: dir.join("none"), bridge_lib: dir.join("none"), data_dir: dir.join("none"), work_dir: dir.join("w") };
-        let opt = BuildOptions { src: "t".into(), shards_dir: dir.join("s"), staging_dir: dir.join("l"), recorded_winners: HashMap::new(), jobs: 1, shard_target_bytes: 1, budget_bytes: 1 << 30, first_shard_index: 0, skip_sha256: Default::default(), done: ResumeDone::default(), duplicates: part1, until_frame: None, time_limit: None, relabel: None, memory_log: None, games: None };
+        let opt = BuildOptions { src: "t".into(), shards_dir: dir.join("s"), staging_dir: dir.join("l"), recorded_winners: HashMap::new(), jobs: 1, shard_target_bytes: 1, budget_bytes: 1 << 30, first_shard_index: 0, skip_sha256: Default::default(), done: ResumeDone::default(), duplicates: part1, until_frame: None, time_limit: None, relabel: None, memory_log: None, games: None, iron_dedupe: Default::default() };
         let out = process(1, &files[3], &opt, &cfg, &families, &excludes, &labeler, &Mutex::new(0));
         assert_eq!(out.len(), 1);
         let (r, game) = &out[0];
@@ -502,7 +512,7 @@ mod tests {
         let labeler = Labeler::new().unwrap();
         let cfg = PlayConfig { launcher: dir.join("none"), bridge_lib: dir.join("none"), data_dir: dir.join("none"), work_dir: dir.join("w") };
         let run = |path: &Path, src: &str, games: Option<crate::lobby::GamesLog>| {
-            let opt = BuildOptions { src: src.into(), shards_dir: dir.join("s"), staging_dir: dir.join("l"), recorded_winners: HashMap::new(), jobs: 1, shard_target_bytes: 1, budget_bytes: 1 << 30, first_shard_index: 0, skip_sha256: Default::default(), done: ResumeDone::default(), duplicates: Duplicates::find(&[path.to_path_buf()], &[0], 1), until_frame: None, time_limit: Some(86_400), relabel: None, memory_log: None, games };
+            let opt = BuildOptions { src: src.into(), shards_dir: dir.join("s"), staging_dir: dir.join("l"), recorded_winners: HashMap::new(), jobs: 1, shard_target_bytes: 1, budget_bytes: 1 << 30, first_shard_index: 0, skip_sha256: Default::default(), done: ResumeDone::default(), duplicates: Duplicates::find(&[path.to_path_buf()], &[0], 1), until_frame: None, time_limit: Some(86_400), relabel: None, memory_log: None, games, iron_dedupe: Default::default() };
             process(0, path, &opt, &cfg, &families, &excludes, &labeler, &Mutex::new(0)).into_iter().map(|(r, g)| {
                 assert!(g.is_none());
                 let line: serde_json::Value = serde_json::to_value(&r).unwrap();
@@ -548,7 +558,7 @@ mod tests {
         let rep = tp_replay(&dir, 1, [(0, T, "p1-steamhammer"), (1, T, "p0-iron")]);
         let over = super::super::filter::OVER_TIME_LIMIT;
         let run = |limit: u32, done: ResumeDone| {
-            let opt = BuildOptions { src: "iron".into(), shards_dir: dir.join("s"), staging_dir: dir.join("l"), recorded_winners: HashMap::new(), jobs: 1, shard_target_bytes: 1, budget_bytes: 1 << 30, first_shard_index: 0, skip_sha256: Default::default(), done, duplicates: Duplicates::find(&[rep.clone()], &[0], 1), until_frame: None, time_limit: Some(limit), relabel: None, memory_log: None, games: Some(games.clone()) };
+            let opt = BuildOptions { src: "iron".into(), shards_dir: dir.join("s"), staging_dir: dir.join("l"), recorded_winners: HashMap::new(), jobs: 1, shard_target_bytes: 1, budget_bytes: 1 << 30, first_shard_index: 0, skip_sha256: Default::default(), done, duplicates: Duplicates::find(&[rep.clone()], &[0], 1), until_frame: None, time_limit: Some(limit), relabel: None, memory_log: None, games: Some(games.clone()), iron_dedupe: Default::default() };
             process(0, &rep, &opt, &cfg, &families, &excludes, &labeler, &Mutex::new(0)).into_iter().map(|(r, _)| r).collect::<Vec<_>>()
         };
         let is_over = |r: &Record| matches!(&r.outcome, Outcome::Filtered { reason } if reason.starts_with(over));
@@ -565,6 +575,42 @@ mod tests {
     }
 
     #[test]
+    fn iron_dedupe_records_and_resume_keep_rules_apart_047_ac20() {
+        use crate::dedupe::IronDedupe;
+        use crate::header::RACE_TERRAN as T;
+        let dir = std::env::temp_dir().join(format!("uranium-iron-dedupe-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let games = crate::lobby::GamesLog::parse_iron("{\"game_id\":1,\"matchup\":0,\"races\":[\"Terran\",\"Terran\"],\"outcome\":\"Finished\"}\n").unwrap();
+        let families = MapFamilies::load().unwrap();
+        let excludes = MapExcludes::load(&families).unwrap();
+        let labeler = Labeler::new().unwrap();
+        let cfg = PlayConfig { launcher: dir.join("none"), bridge_lib: dir.join("none"), data_dir: dir.join("none"), work_dir: dir.join("w") };
+        let rep = tp_replay(&dir, 1, [(0, T, "p1-steamhammer"), (1, T, "p0-iron")]);
+        let run = |rule: IronDedupe, done: ResumeDone| {
+            let opt = BuildOptions { src: "iron".into(), shards_dir: dir.join("s"), staging_dir: dir.join("l"), recorded_winners: HashMap::new(), jobs: 1, shard_target_bytes: 1, budget_bytes: 1 << 30, first_shard_index: 0, skip_sha256: Default::default(), done, duplicates: Duplicates::find(&[rep.clone()], &[0], 1), until_frame: None, time_limit: Some(7_999), relabel: None, memory_log: None, games: Some(games.clone()), iron_dedupe: rule };
+            process(0, &rep, &opt, &cfg, &families, &excludes, &labeler, &Mutex::new(0)).into_iter().map(|(r, _)| serde_json::to_string(&r).unwrap()).collect::<Vec<_>>()
+        };
+        let off = run(IronDedupe::Off, ResumeDone::for_iron_dedupe(IronDedupe::Off));
+        let d1 = run(IronDedupe::D1, ResumeDone::for_iron_dedupe(IronDedupe::D1));
+        assert_eq!(off.len(), 1);
+        assert_eq!(d1.len(), 1);
+        assert!(!off[0].contains("iron_dedupe"), "the old rule writes the same record as before: {}", off[0]);
+        assert!(d1[0].contains("\"iron_dedupe\":\"d1\""), "{}", d1[0]);
+        let mut both_off = ResumeDone::for_iron_dedupe(IronDedupe::Off);
+        let mut both_d1 = ResumeDone::for_iron_dedupe(IronDedupe::D1);
+        for l in [&off[0], &d1[0]] {
+            both_off.add_line(l);
+            both_d1.add_line(l);
+        }
+        assert_eq!((both_off.len(), both_d1.len()), (1, 1), "each rule counts only its own records");
+        assert!(run(IronDedupe::D1, both_d1).is_empty(), "a d1 resume skips its own record");
+        let mut only_old = ResumeDone::for_iron_dedupe(IronDedupe::D1);
+        only_old.add_line(&off[0]);
+        assert_eq!(run(IronDedupe::D1, only_old).len(), 1, "old-rule records do not make a d1 build skip the replay");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
     fn iron_crashed_games_are_filtered_047_ac9_040_r26() {
         use crate::header::{RACE_PROTOSS as P, RACE_TERRAN as T, RACE_ZERG as Z};
         let dir = std::env::temp_dir().join(format!("uranium-iron-crash-{}", std::process::id()));
@@ -575,7 +621,7 @@ mod tests {
         let labeler = Labeler::new().unwrap();
         let cfg = PlayConfig { launcher: dir.join("none"), bridge_lib: dir.join("none"), data_dir: dir.join("none"), work_dir: dir.join("w") };
         let run = |path: &Path, src: &str, games: &crate::lobby::GamesLog, limit: u32, done: ResumeDone| {
-            let opt = BuildOptions { src: src.into(), shards_dir: dir.join("s"), staging_dir: dir.join("l"), recorded_winners: HashMap::new(), jobs: 1, shard_target_bytes: 1, budget_bytes: 1 << 30, first_shard_index: 0, skip_sha256: Default::default(), done, duplicates: Duplicates::find(&[path.to_path_buf()], &[0], 1), until_frame: None, time_limit: Some(limit), relabel: None, memory_log: None, games: Some(games.clone()) };
+            let opt = BuildOptions { src: src.into(), shards_dir: dir.join("s"), staging_dir: dir.join("l"), recorded_winners: HashMap::new(), jobs: 1, shard_target_bytes: 1, budget_bytes: 1 << 30, first_shard_index: 0, skip_sha256: Default::default(), done, duplicates: Duplicates::find(&[path.to_path_buf()], &[0], 1), until_frame: None, time_limit: Some(limit), relabel: None, memory_log: None, games: Some(games.clone()), iron_dedupe: Default::default() };
             process(0, path, &opt, &cfg, &families, &excludes, &labeler, &Mutex::new(0)).into_iter().map(|(r, g)| {
                 assert!(g.is_none());
                 r
@@ -637,7 +683,7 @@ mod tests {
         let labeler = Labeler::new().unwrap();
         let cfg = PlayConfig { launcher: dir.join("none"), bridge_lib: dir.join("none"), data_dir: dir.join("none"), work_dir: dir.join("w") };
         let run = |path: &Path, src: &str, relabel: Option<T0Build>, games: Option<crate::lobby::GamesLog>| {
-            let opt = BuildOptions { src: src.into(), shards_dir: dir.join("s"), staging_dir: dir.join("l"), recorded_winners: HashMap::new(), jobs: 1, shard_target_bytes: 1, budget_bytes: 1 << 30, first_shard_index: 0, skip_sha256: Default::default(), done: ResumeDone::default(), duplicates: Duplicates::find(&[path.to_path_buf()], &[0], 1), until_frame: Some(14_400), time_limit: Some(14_400), relabel, memory_log: None, games };
+            let opt = BuildOptions { src: src.into(), shards_dir: dir.join("s"), staging_dir: dir.join("l"), recorded_winners: HashMap::new(), jobs: 1, shard_target_bytes: 1, budget_bytes: 1 << 30, first_shard_index: 0, skip_sha256: Default::default(), done: ResumeDone::default(), duplicates: Duplicates::find(&[path.to_path_buf()], &[0], 1), until_frame: Some(14_400), time_limit: Some(14_400), relabel, memory_log: None, games, iron_dedupe: Default::default() };
             process(0, path, &opt, &cfg, &families, &excludes, &labeler, &Mutex::new(0)).into_iter().map(|(r, g)| {
                 assert!(g.is_none());
                 assert_eq!(r.relabel, relabel.map(|b| b.name()));

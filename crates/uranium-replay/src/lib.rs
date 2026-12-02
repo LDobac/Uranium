@@ -2,6 +2,7 @@ pub mod act_log;
 pub mod chk;
 pub mod cmd;
 pub mod container;
+pub mod dedupe;
 pub mod granularity;
 pub mod header;
 pub mod label;

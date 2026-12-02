@@ -10,9 +10,9 @@ description = "model 2 lineage (BC retrained with the fixes, the same points and
 run_prefix = "m2-"
 
 [lineage.m2b]
-description = "scale-up B lineage (045: candidate B sizes with the patch spatial path, the m2 lineage retrained); points s2e2b / t1b / t2b only, plus the 046 context-length points t2b-ctx / t2b-ctx64 and the 047 Iron points t2b-iron / t2b-irononly / t2b-ironp01 / t2b-iron1k / t2b-iron3k / t2b-iron6k (T1 300 only); cue diagnostics without the sp_pool stage, no dead-channel statistics (045-R6 5)"
+description = "scale-up B lineage (045: candidate B sizes with the patch spatial path, the m2 lineage retrained); points s2e2b / t1b / t2b only, plus the 046 context-length points t2b-ctx / t2b-ctx64 and the 047 Iron points t2b-iron / t2b-irononly / t2b-ironp01 / t2b-iron1k / t2b-iron3k / t2b-iron6k / t2b-irond1 (T1 300 only); cue diagnostics without the sp_pool stage, no dead-channel statistics (045-R6 5)"
 run_prefix = "m2b-"
-points = ["s2e2b", "t1b", "t2b", "t2b-ctx", "t2b-ctx64", "t2b-iron", "t2b-irononly", "t2b-ironp01", "t2b-iron1k", "t2b-iron3k", "t2b-iron6k"]
+points = ["s2e2b", "t1b", "t2b", "t2b-ctx", "t2b-ctx64", "t2b-iron", "t2b-irononly", "t2b-ironp01", "t2b-iron1k", "t2b-iron3k", "t2b-iron6k", "t2b-irond1"]
 cue_drop_stages = ["sp_pool"]
 
 [metric.val500]
@@ -735,6 +735,17 @@ family = "bc"
 lineages = ["m2b"]
 note = "Iron mass part training at the end, about 6,000 new games (047-R16 7: the final checkpoint of the last run, m2b-ironp10-t2 or, with top-up games, the last m2b-ironx<n>-t2), T1 300 only with the plan, seeds and T1 platforms of t2b; compared with t2b (its T1 value reused), the report also sets it beside t2b-iron3k / t2b-iron / t2b-ctx; the 050-R10 gate is not applied, record only, no verdict threshold (047-R16 7)"
 run_pattern = "ironp10-t2|ironx[1-9][0-9]*-t2"
+compare = ["m2b:t2b"]
+t1_platforms = ["windows", "linux"]
+metrics = ["t1"]
+optional = ["ops", "rush_combat"]
+
+[[point]]
+id = "t2b-irond1"
+family = "bc"
+lineages = ["m2b"]
+note = "Iron-only training on the 440 Iron games converted again with the repeat-command rule d1 (047-R18, user decision 2026-12-02: the final checkpoint of m2b-irond1-t2, weights from m2b-iron-t2 ckpt-9330 and one epoch of the d1 Iron train games only, the conditions of t2b-irononly but for the labels), T1 300 only with the plan, seeds and T1 platforms of t2b; compared with t2b (its T1 value reused), the report also sets it beside t2b-irononly / t2b-iron / t2b-ctx; the 050-R10 gate is not applied, record only, no verdict threshold (047-R18)"
+run_pattern = "irond1-t2"
 compare = ["m2b:t2b"]
 t1_platforms = ["windows", "linux"]
 metrics = ["t1"]

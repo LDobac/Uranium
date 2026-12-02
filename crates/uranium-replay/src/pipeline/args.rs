@@ -51,6 +51,32 @@ pub fn check_isolated_build(src: &str, records: &Path, time_limit: Option<u32>) 
     Ok(())
 }
 
+pub fn check_iron_dedupe(src: &str, rule: Option<&str>, out: Option<&Path>, records: &Path, bc_shards_root: Option<&Path>) -> Result<crate::dedupe::IronDedupe> {
+    use crate::dedupe::IronDedupe;
+    let Some(rule) = rule else {
+        anyhow::ensure!(src != IRON_SRC, "--src {IRON_SRC} needs --iron-dedupe off|{} (040-R26 6: off = every command, the 2026-11-29 rule; {} = repeats dropped)", crate::dedupe::IRON_DEDUPE_D1, crate::dedupe::IRON_DEDUPE_D1);
+        return Ok(IronDedupe::Off);
+    };
+    anyhow::ensure!(src == IRON_SRC, "--iron-dedupe goes with --src {IRON_SRC} only (040-R26 6)");
+    let rule = IronDedupe::parse(rule)?;
+    let Some(tag) = rule.record_tag() else { return Ok(rule) };
+    let prefix = format!("{IRON_SRC}_{tag}");
+    let name = records.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    anyhow::ensure!(name.starts_with(&prefix) && name.ends_with(".jsonl"), "--records {}: with --iron-dedupe {tag} the file name starts with `{prefix}` (047-R18 2: kept apart from the old-rule records)", records.display());
+    let Some(out) = out else { anyhow::bail!("--iron-dedupe {tag} needs an explicit --out <shared>/datasets/replays/shards/{prefix}…/<date> (047-R18 2: not the old-rule tree shards/{IRON_SRC})") };
+    if let Some(root) = bc_shards_root {
+        for old in [IRON_SRC.to_string()].into_iter().chain((1..=10).map(|k| format!("{IRON_SRC}_p{k:02}"))) {
+            anyhow::ensure!(!path_within(out, &root.join(&old)), "--out {}: inside the old-rule tree shards/{old} (047-R18 2)", out.display());
+        }
+    }
+    let leaf = out.components().rev().find_map(|c| {
+        let s = c.as_os_str().to_string_lossy();
+        s.starts_with(IRON_SRC).then(|| s.into_owned())
+    });
+    anyhow::ensure!(leaf.as_deref().is_some_and(|l| l.starts_with(&prefix)), "--out {}: the shard folder under shards/ starts with `{prefix}` (047-R18 2)", out.display());
+    Ok(rule)
+}
+
 pub fn unique_stems(files: &[PathBuf]) -> Result<()> {
     let mut seen: HashMap<String, &PathBuf> = HashMap::new();
     for f in files {
@@ -154,5 +180,26 @@ mod tests {
         assert!(check_isolated_build(IRON_SRC, &rec, Some(2_000)).is_ok(), "the value is not fixed");
         assert!(check_isolated_build(IRON_SRC, &rec, None).unwrap_err().to_string().contains("--time-limit"));
         assert!(check_isolated_build("botgen", &rec, None).is_ok(), "other sources unchanged");
+    }
+
+    #[test]
+    fn iron_dedupe_arg_and_folders_040_r26_6_047_r18() {
+        use crate::dedupe::IronDedupe;
+        let root = std::env::temp_dir().join("shared").join("datasets").join("replays").join("shards");
+        let recs = std::env::temp_dir().join("shared").join("datasets").join("replays").join("records");
+        let new_out = root.join("iron_d1").join("20261130");
+        let new_rec = recs.join("iron_d1_20261130.jsonl");
+        let check = |src: &str, rule: Option<&str>, out: Option<&Path>, rec: &Path| check_iron_dedupe(src, rule, out, rec, Some(&root));
+        assert!(check(IRON_SRC, None, Some(&new_out), &new_rec).unwrap_err().to_string().contains("--iron-dedupe"), "required with --src iron");
+        assert_eq!(check(IRON_SRC, Some("off"), None, &recs.join("iron_20261130.jsonl")).unwrap(), IronDedupe::Off);
+        assert_eq!(check(IRON_SRC, Some("d1"), Some(&new_out), &new_rec).unwrap(), IronDedupe::D1);
+        assert_eq!(check(IRON_SRC, Some("d1"), Some(&root.join("iron_d1p01").join("20261202")), &recs.join("iron_d1p01_20261202.jsonl")).unwrap(), IronDedupe::D1);
+        assert!(check(IRON_SRC, Some("d1"), None, &new_rec).is_err(), "no default tree");
+        assert!(check(IRON_SRC, Some("d1"), Some(&root.join("iron").join("20261130")), &new_rec).is_err(), "not the old 440-game tree");
+        assert!(check(IRON_SRC, Some("d1"), Some(&root.join("iron_p01").join("20261202")), &new_rec).is_err(), "not an old part tree");
+        assert!(check(IRON_SRC, Some("d1"), Some(&new_out), &recs.join("iron_20261130.jsonl")).is_err(), "records named apart");
+        assert!(check(IRON_SRC, Some("d2"), Some(&new_out), &new_rec).is_err());
+        assert!(check("botgen", Some("off"), None, &recs.join("botgen.jsonl")).is_err(), "iron only");
+        assert_eq!(check("botgen", None, None, &recs.join("botgen.jsonl")).unwrap(), IronDedupe::Off, "other sources unchanged");
     }
 }
