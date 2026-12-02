@@ -930,3 +930,6 @@
 - 14:55~17:55 — `d1` Iron 판만 학습 `m2b-irond1-t2` 2,763 update 끝 (근거 `local/work/iron_d1_train/`, [iron_teacher](report/experiment/2026_11_30_14_07_iron_teacher.md) 23절)
 - 20:24 — 끝: 300판 `t2b-irond1` 4/300 = 1.3%(무승부 13), 사전 학습 5/299와 차이가 보이지 않음; 분당 결정 260, 일꾼 대상 84%, `stop` 32.2%, 8분 SCV 중앙값 2 ([iron_teacher](report/experiment/2026_11_30_14_07_iron_teacher.md) 23절)
 - 21:3x — 사용자 결정 "Iron 갈래를 멈춤" → 21:34 대량 생성·변환 멈춤(부분 1~5 유효 2,827, 원본·변환물 보관), spec 047 중단 ([iron_teacher](report/experiment/2026_11_30_14_07_iron_teacher.md) 25절, [iron_mass](report/experiment/2026_12_02_00_49_iron_mass.md) 8절, [047](spec/2026_11_29_15_10_047-iron-teacher-data.md))
+
+## 2026-12-03
+- 00:07 — 모델 기반 학습 조사: RTS 성과는 결정 시 탐색·예측기 보조 정도, 모델 기반 자체는 교사를 넘는 신호를 만들지 않음 → 지는 상황에서 효과 차이가 확인될 때만 후보로, 비교 대안 2개와 사용자 질문 정리 ([근거](report/survey/2026_12_03_00_07_model_based_survey.md))
