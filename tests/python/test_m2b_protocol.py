@@ -11,7 +11,7 @@ from uranium.measure import diag_table, protocol, spatial_logs
 M2B = ("s2e2b", "t1b", "t2b")
 CTX = {"t2b-ctx": "m2b-ctx-t2", "t2b-ctx64": "m2b-ctx64-t2"}
 IRON = {"t2b-iron": "m2b-iron-t2", "t2b-irononly": "m2b-irononly-t2"}
-IRON_PARTS = {"t2b-iron1k": "m2b-ironp02-t2", "t2b-iron3k": "m2b-ironp05-t2", "t2b-iron6k": "m2b-ironp10-t2"}
+IRON_PARTS = {"t2b-ironp01": "m2b-ironp01-t2", "t2b-iron1k": "m2b-ironp02-t2", "t2b-iron3k": "m2b-ironp05-t2", "t2b-iron6k": "m2b-ironp10-t2"}
 IRON.update(IRON_PARTS)
 T1_ONLY = {**CTX, **IRON}
 
@@ -91,7 +91,7 @@ def test_m2b_lineage_points_045_r6():
             assert not ref_pt.get("lineages")
     assert s2e2b["compare"] == ["m2:s2e2", "ck1:r1"] and t1b["compare"] == ["m2:t1", "m2:D", "ck1:r1"] and t2b["compare"] == ["m2:t2", "ck1:r1"]
     for pid in ("s2e2", "t2", "r1"):
-        with pytest.raises(protocol.Refused, match="lineage m2b has the points s2e2b, t1b, t2b, t2b-ctx, t2b-ctx64, t2b-iron, t2b-irononly, t2b-iron1k, t2b-iron3k, t2b-iron6k only"):
+        with pytest.raises(protocol.Refused, match="lineage m2b has the points s2e2b, t1b, t2b, t2b-ctx, t2b-ctx64, t2b-iron, t2b-irononly, t2b-ironp01, t2b-iron1k, t2b-iron3k, t2b-iron6k only"):
             protocol.check_new_measurement(LIN, "m2b", "val500", protocol.point(LIN, pid))
 
 
@@ -226,7 +226,7 @@ def test_ctx_t1_job_is_t2b_plan_046_r5_ac6_047_ac10_ac14(tmp_path, monkeypatch):
 
 
 def test_iron_part_point_runs_047_r16_ac17():
-    takes = {"t2b-iron1k": ["m2b-ironp02-t2"], "t2b-iron3k": ["m2b-ironp05-t2"],
+    takes = {"t2b-ironp01": ["m2b-ironp01-t2"], "t2b-iron1k": ["m2b-ironp02-t2"], "t2b-iron3k": ["m2b-ironp05-t2"],
              "t2b-iron6k": ["m2b-ironp10-t2", "m2b-ironx1-t2", "m2b-ironx2-t2", "m2b-ironx12-t2"]}
     parts = [f"m2b-ironp{k:02d}-t2" for k in range(1, 11)] + [f"m2b-ironx{n}-t2" for n in (1, 2, 12)]
     for pid, ok in takes.items():

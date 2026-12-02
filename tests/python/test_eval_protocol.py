@@ -599,7 +599,7 @@ def test_diag_settings_are_the_tools_050_r9():
     for pt in LIN["point"]:
         if pt.get("lineages") == ["m2b"]:
             menu = set(pt["metrics"]) | set(pt["optional"])
-            assert ("cue_diag" in menu) == (pt["id"] not in ("t2b-ctx", "t2b-ctx64", "t2b-iron", "t2b-irononly", "t2b-iron1k", "t2b-iron3k", "t2b-iron6k")) and "dead_channels" not in menu, pt["id"]
+            assert ("cue_diag" in menu) == (pt["id"] not in ("t2b-ctx", "t2b-ctx64", "t2b-iron", "t2b-irononly", "t2b-ironp01", "t2b-iron1k", "t2b-iron3k", "t2b-iron6k")) and "dead_channels" not in menu, pt["id"]
         else:
             assert {"cue_diag", "dead_channels"} <= set(pt["metrics"]), pt["id"]
         for s in CUE["sets"]:
