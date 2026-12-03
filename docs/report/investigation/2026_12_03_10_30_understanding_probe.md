@@ -1,5 +1,6 @@
 # 이해도 측정(probe) (2026-12-03)
 
+- 해석(첨언)은 [이해도 측정 해석](2026_12_03_12_26_understanding_probe_interpretation.md)에 따로 있다.
 - 작성: 2026-12-03 10:30. 개정: 11:37(리뷰 지적 반영, 재계산 v2 숫자로 교체), 11:56(재검토 반영, 재계산 v3 숫자로 교체).
 - 코드·spec·config 변경 없음. 일회성 스크립트와 원자료는 `local/work/understand_probe/`(git 밖), 사본은 `<shared>/eval/understand-probe-20261203/`(9절).
 - 표기: 숫자는 점 추정 [판 bootstrap 95% 구간]. 판정 문구 없이 숫자만 적는다(3절 사용자 결정).
