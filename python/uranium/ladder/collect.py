@@ -8,6 +8,7 @@ from pathlib import Path
 
 from uranium.ladder import schema
 from uranium.ladder.api import Api, FetchError, Http, LadderError
+from uranium.ladder.lock import LOCK_NAME, CollectorLock
 
 SRC = "scr_ladder"
 MAX_CONSECUTIVE_FAILURES = 20
@@ -261,7 +262,7 @@ def raw_index(raw_root: Path, cache: Path) -> set[str]:
     print(f"raw index: {total} replays under raw/", flush=True)
     for f in files:
         st = f.stat()
-        mtime = int(st.st_mtime)
+        mtime = st.st_mtime_ns // 10**9
         key = f.relative_to(raw_root).as_posix()
         e = old.pop(key, None)
         if not (isinstance(e, dict) and e.get("len") == st.st_size and e.get("mtime") == mtime and isinstance(e.get("sha256"), str)):
@@ -271,7 +272,7 @@ def raw_index(raw_root: Path, cache: Path) -> set[str]:
             e = {"len": st.st_size, "mtime": mtime, "sha256": sha256_hex(f.read_bytes())}
         new[key] = e
     cache.parent.mkdir(parents=True, exist_ok=True)
-    write_atomic(cache, json.dumps(dict(sorted(new.items())), separators=(",", ":")).encode("utf-8"))
+    write_atomic(cache, json.dumps(dict(sorted(new.items())), ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
     print(f"raw index: {total} replays, {hashed} newly hashed", flush=True)
     return {e["sha256"] for e in new.values()}
 
@@ -295,11 +296,12 @@ def _fetch_and_record(api, http, paths, raw_shas, rec, failures, link, create_ti
 def run(http: Http, api_port: int | None, paths: Paths, plan: Plan, opt: Opts) -> Summary:
     if plan.min_bucket is None:
         raise LadderError("plan has no min_bucket: rank letter to bucket mapping not confirmed (043-R5)")
-    rec = Recorder(paths.records)
-    try:
-        return _run(http, api_port, paths, plan, opt, rec)
-    finally:
-        rec.close()
+    with CollectorLock(paths.ladder / LOCK_NAME):
+        rec = Recorder(paths.records)
+        try:
+            return _run(http, api_port, paths, plan, opt, rec)
+        finally:
+            rec.close()
 
 
 def _run(http: Http, api_port: int | None, paths: Paths, plan: Plan, opt: Opts, rec: Recorder) -> Summary:

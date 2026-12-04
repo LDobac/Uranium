@@ -3,6 +3,7 @@ import json
 import math
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass
 
@@ -12,6 +13,7 @@ MAX_BODY = 64 << 20
 RETRIES = 2
 RETRY_PAUSE = 5.0
 TIMEOUT = 30.0
+LOOPBACK = ("127.0.0.1", "localhost", "::1")
 
 
 class LadderError(RuntimeError):
@@ -112,6 +114,11 @@ class Http:
         self.rps = rps
         self.limiter = Limiter(rps)
         self.opener = urllib.request.build_opener(_PacedRedirect(self.limiter))
+        self.local_opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _PacedRedirect(self.limiter))
+
+    def _opener_for(self, url: str):
+        host = urllib.parse.urlsplit(url).hostname or ""
+        return self.local_opener if host in LOOPBACK else self.opener
 
     def rate_stats(self) -> RateStats:
         return self.limiter.stats()
@@ -125,7 +132,7 @@ class Http:
         self.limiter.wait()
         req = urllib.request.Request(url, headers={"Accept-Encoding": "identity"})
         try:
-            with self.opener.open(req, timeout=TIMEOUT) as resp:
+            with self._opener_for(url).open(req, timeout=TIMEOUT) as resp:
                 return Reply(resp.status, list(resp.headers.keys()), _read(resp))
         except urllib.error.HTTPError as e:
             with e:

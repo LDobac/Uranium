@@ -13,6 +13,7 @@ import pytest
 from uranium.ladder import api as ladder_api
 from uranium.ladder import cli, collect, port, redact, schema
 from uranium.ladder.api import Api, Http, LadderError, Limiter, RateStats, fix_lone_surrogates, parse_json
+from uranium.ladder.lock import CollectorLock
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -42,6 +43,9 @@ class FakeServer:
                     srv.release.wait(30)
                 status, body = srv.routes.get(self.path, (404, b"not found"))
                 self.send_response(status)
+                if 300 <= status < 400:
+                    self.send_header("Location", body.decode())
+                    body = b""
                 self.send_header("Content-Length", str(len(body)))
                 self.send_header("Connection", "close")
                 self.end_headers()
@@ -231,11 +235,95 @@ def test_043_ac2_kill_and_resume_equals_uninterrupted(server, tmp_path):
         server.release.set()
     partial = _final(collect.Paths.from_shared(cut))
     assert partial and partial != expect
+    lock_file = collect.Paths.from_shared(cut).ladder / "collect.lock"
+    blocked = subprocess.run(_cli(cut, server.port, plan), env=_env(cut, server.port), capture_output=True, text=True, timeout=120)
+    assert blocked.returncode == 1 and "another collector holds collect.lock" in blocked.stderr
+    held = json.loads(lock_file.read_bytes())
+    lock_file.write_text(json.dumps({**held, "heartbeat": held["heartbeat"] - 3600}), encoding="utf-8")
     again = subprocess.run(_cli(cut, server.port, plan), env=_env(cut, server.port), capture_output=True, text=True, timeout=120)
     assert again.returncode == 0, again.stderr
     assert _final(collect.Paths.from_shared(cut)) == expect
     recs = read_records(collect.Paths.from_shared(cut))
     assert len(recs) == len({r["match"] for r in recs})
+    assert "stale collect.lock" in again.stdout
+    assert not lock_file.exists()
+
+
+def test_043_r6_collector_lock_excludes_second_run(tmp_path):
+    path = tmp_path / "ladder" / "collect.lock"
+    first = CollectorLock(path, heartbeat=0)
+    first.acquire()
+    held = json.loads(path.read_bytes())
+    assert held["pid"] == os.getpid() and held["token"] == first.token
+    with pytest.raises(LadderError, match="another collector"):
+        CollectorLock(path, heartbeat=0).acquire()
+    paths = collect.Paths(tmp_path / "ladder", tmp_path / "raw")
+    with pytest.raises(LadderError, match="another collector"):
+        collect.run(Http(1000.0), 1, paths, collect.Plan([30], 1, 6), collect.Opts())
+    assert not paths.records.exists()
+    first.release()
+    assert not path.exists()
+    with CollectorLock(path, heartbeat=0):
+        assert path.exists()
+    assert not path.exists()
+
+
+def test_043_r6_collector_lock_dead_holder_taken_over(tmp_path):
+    path = tmp_path / "collect.lock"
+    now = [1_800_000_000.0]
+    dead = CollectorLock(path, heartbeat=0, stale=300, clock=lambda: now[0])
+    dead.acquire()
+    now[0] += 299
+    with pytest.raises(LadderError):
+        CollectorLock(path, heartbeat=0, stale=300, clock=lambda: now[0]).acquire()
+    now[0] += 2
+    live = CollectorLock(path, heartbeat=0, stale=300, clock=lambda: now[0])
+    live.acquire()
+    assert json.loads(path.read_bytes())["token"] == live.token
+    dead.release()
+    assert path.exists()
+    live.release()
+    assert not path.exists()
+    path.write_text("not json", encoding="utf-8")
+    old = path.stat().st_mtime
+    os.utime(path, (old - 3600, old - 3600))
+    with CollectorLock(path, heartbeat=0, stale=300):
+        pass
+
+
+def test_043_r6_collector_lock_heartbeat_refreshes(tmp_path):
+    path = tmp_path / "collect.lock"
+    lk = CollectorLock(path, heartbeat=0.05)
+    lk.acquire()
+    first = json.loads(path.read_bytes())["heartbeat"]
+    deadline = time.monotonic() + 5
+    while json.loads(path.read_bytes())["heartbeat"] == first and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert json.loads(path.read_bytes())["heartbeat"] > first
+    lk.release()
+    assert not path.exists()
+
+
+def test_043_r4_redirects_are_paced(server):
+    server.routes["/a"] = (302, f"http://127.0.0.1:{server.port}/b".encode())
+    server.routes["/b"] = (200, b"x")
+    http = Http(10.0)
+    assert http.get(f"http://127.0.0.1:{server.port}/a").body == b"x"
+    assert http.get(f"http://127.0.0.1:{server.port}/a").body == b"x"
+    assert server.paths == ["/a", "/b", "/a", "/b"]
+    st = http.rate_stats()
+    assert st.requests == 4 and st.within(10.0)
+    t = server.arrivals
+    assert min(b - a for a, b in zip(t, t[1:])) >= 0.06
+
+
+def test_043_r2_local_api_ignores_proxy_env(server, monkeypatch):
+    monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:9")
+    monkeypatch.setenv("http_proxy", "http://127.0.0.1:9")
+    monkeypatch.delenv("NO_PROXY", raising=False)
+    monkeypatch.delenv("no_proxy", raising=False)
+    server.routes["/p"] = (200, b"ok")
+    assert Http(1000.0).get(f"http://127.0.0.1:{server.port}/p").body == b"ok"
 
 
 def test_043_r9_consecutive_failures_stop(server, tmp_path, monkeypatch):
