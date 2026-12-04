@@ -1,14 +1,17 @@
 """BWAPI 4.2 source -> unit / tech / upgrade / weapon / order TOML tables (013-R1).
 
-Usage: python tools/bwapi-tables/bwapi_tables.py <bwapi source root> <out dir>
+Usage: python tools/bwapi-tables/bwapi_tables.py <out dir> [--bwapi <BWAPI source root>]
+Source root default: URANIUM_BWAPI_SRC (process env or .env).
 """
 
 import argparse
+import os
 import re
 import sys
 from pathlib import Path
 
 SOURCE = "BWAPI 4.2 BWAPILIB/Source"
+ENV_KEY = "URANIUM_BWAPI_SRC"
 INT_RE = re.compile(r"[+-]?[0-9]+")
 FLOAT_RE = re.compile(r"[+-]?(inf|infinity|nan|([0-9]+\.?[0-9]*|\.[0-9]+)([eE][+-]?[0-9]+)?)", re.IGNORECASE)
 I32 = (-(1 << 31), (1 << 31) - 1)
@@ -25,7 +28,10 @@ def strip_comments(src: str) -> str:
         i += 1
         if in_str:
             out.append(c)
-            if c == '"':
+            if c == "\\" and i < n:
+                out.append(src[i])
+                i += 1
+            elif c == '"':
                 in_str = False
             continue
         nxt = src[i] if i < n else None
@@ -420,9 +426,20 @@ def generate(bwapi: Path) -> dict[str, str]:
 
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("bwapi", type=Path, help="BWAPI source root (include/BWAPI, BWAPILIB/Source)")
     p.add_argument("out", type=Path, help="output folder for the TOML tables")
+    p.add_argument("--bwapi", type=Path, help="BWAPI source root (include/BWAPI, BWAPILIB/Source), default URANIUM_BWAPI_SRC")
     a = p.parse_args(argv)
+    try:
+        from uranium import env
+
+        env.load()
+    except ImportError:
+        pass
+    if a.bwapi is None:
+        if not os.environ.get(ENV_KEY):
+            print(f"Error: no --bwapi and no {ENV_KEY}", file=sys.stderr)
+            return 2
+        a.bwapi = Path(os.environ[ENV_KEY])
     try:
         tables = generate(a.bwapi)
     except (TableError, OSError) as e:
