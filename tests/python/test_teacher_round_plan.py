@@ -125,27 +125,6 @@ def test_teacher_round_cli_044_r8(tmp_path):
 
 
 GN = "checkpoints/m2-gn-t1e2/ckpt-2844"
-Z_FULL = {
-    ("t0", "zerg_rush", "zerg"): 40,
-    ("oss", "ualbertabot12poollings", "zerg"): 40,
-    ("oss", "ualbertabot9pool10lings", "zerg"): 40,
-    ("oss", "ualbertabot9poolhydra", "zerg"): 40,
-    ("oss", "ualbertabot2hatchhydra", "zerg"): 28,
-    ("oss", "ualbertabot3hatchmuta", "zerg"): 28,
-    ("oss", "steamhammer2hatchmuta", "zerg"): 28,
-    ("t0", "zerg_muta", "zerg"): 28,
-    ("t0", "standard", "zerg"): 28,
-}
-
-
-def _games(plan: dict, ckpt: str) -> Counter:
-    games = Counter()
-    for m in plan["matchup"]:
-        assert m["map"] in MAPS
-        assert m["p0"] == {"kind": "model", "checkpoint": ckpt, "sample": "stochastic"}
-        assert m.get("p1_random_ratio", 0) == 0 and m["p1"]["race"] != "random", "no Random"
-        games[(opponent(m["p1"]), m["map"])] += m["games"]
-    return games
 
 
 def _same_text(a: Path, b: Path) -> bool:

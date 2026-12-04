@@ -3,16 +3,12 @@ import hashlib
 import json
 import os
 import shutil
-import subprocess
 import tomllib
 from pathlib import Path
 
 import pytest
 
 from eval_helpers import (
-    CLEAN_GIT,
-    CUE,
-    DEAD,
     HUMAN,
     HUMAN_DS,
     LIN,
@@ -71,12 +67,6 @@ SHARED_PLANS = [
     ("ac1_argmax_real", "eval/ac1-20261101/ac1-vtrace-s1-3m/plans/02-ac1-vtrace-s1-3m-argmax.toml"),
     ("t0_tp", "eval/jepa-diag-tp-20261109/plans/02-t0.toml"),
 ]
-
-CK1_POINTS = [p for p in LIN["point"] if p.get("ck1_checkpoint")]
-
-
-def plan_file(name: str) -> dict:
-    return tomllib.loads((ROOT / "config" / "plans" / name).read_text(encoding="utf-8"))
 
 
 def test_conditions_frozen_050_ac5():
@@ -156,29 +146,6 @@ def test_val500_race_needs_per_race_output_050_r9(tmp_path):
     protocol.main(["check-bc-eval", str(f), "--metric", "val500_race"])
     v, r = LIN["metric"]["val500"], LIN["metric"]["val500_race"]
     assert {k: v[k] for k in ("datasets", "split", "games", "seed", "backend", "config")} == {k: r[k] for k in ("datasets", "split", "games", "seed", "backend", "config")}
-
-
-def fake_checkpoint(tmp_path: Path, run: str = "m2-s2e2") -> Path:
-    d = tmp_path / "checkpoints" / run / "ckpt-1"
-    d.mkdir(parents=True)
-    (d / "model.safetensors").write_bytes(b"weights")
-    return d
-
-
-def accepted(bot: str) -> str:
-    return tomllib.loads(protocol.BOTS.read_text(encoding="utf-8"))["bot"][bot]["sha256"][0]
-
-
-def job_args(tmp_path, ck, metrics, hosts_text='[[host]]\naddr = "h:7700"\nmax_games = 3\n', point="s2e2", bot_lines=None):
-    hosts = tmp_path / "hosts.toml"
-    hosts.write_text(hosts_text, encoding="utf-8")
-    args = ["job", "--lineage", "m2", "--point", point, "--checkpoint", str(ck), "--metrics", metrics, "--job", "j",
-            "--hosts", str(hosts), "--out-root", str(tmp_path / "eval")]
-    if bot_lines is not None:
-        f = tmp_path / "bots.txt"
-        f.write_text("".join(f"{line}\n" for line in bot_lines), encoding="utf-8")
-        args += ["--bot-hashes", str(f)]
-    return args
 
 
 def test_git_state_outside_a_checkout_refused_050_ac5(tmp_path, monkeypatch):
