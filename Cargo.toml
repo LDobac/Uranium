@@ -16,9 +16,7 @@ members = [
     "crates/uranium-py",
     "crates/uranium-train",
     "crates/uranium-ladder",
-    "tools/casc-extract",
 ]
-exclude = ["bridge/scr"]
 
 [workspace.package]
 edition = "2024"
