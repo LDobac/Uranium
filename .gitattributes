@@ -2,6 +2,3 @@
 *.patch -text
 # Shell scripts
 *.sh text eol=lf
-# Releases
-releases/** -text
-releases/**/model.safetensors filter=lfs diff=lfs merge=lfs -text

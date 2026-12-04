@@ -1001,33 +1001,6 @@ fn config_fingerprint_fields_are_classified_b3() {
 }
 
 #[test]
-fn checkpoint1_fingerprint_unchanged_041_ac6() {
-    use uranium_data::bc::BcStage;
-    let root = std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../releases/checkpoint-1"));
-    let cfg = BcConfig::load(&root.join("config/bc_dagger_r1.toml")).unwrap().for_stage(BcStage::S2);
-    let state: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(root.join("train_state.json")).unwrap()).unwrap();
-    let want = state["extra"]["run"]["config"].as_str().expect("train_state.json extra.run.config");
-    assert_eq!(cfg.fingerprint(), want);
-    assert!(cfg.aux.is_none() && cfg.monitor.is_none());
-    let text = std::fs::read_to_string(root.join("config/bc_dagger_r1.toml")).unwrap();
-    let with = |extra: &str| -> BcConfig {
-        let path = std::env::temp_dir().join(format!("uranium-041-ac6-{}-{}.toml", std::process::id(), extra.len()));
-        std::fs::write(&path, format!("{text}\n{extra}\n")).unwrap();
-        let c = BcConfig::load(&path).unwrap().for_stage(BcStage::S2);
-        std::fs::remove_file(&path).ok();
-        c
-    };
-    let mon = with("[monitor]\nspatial_every = 100");
-    assert_eq!(mon.monitor, Some(MonitorConfig { spatial_every: 100 }));
-    assert_eq!(mon.fingerprint(), want, "041-R25: [monitor] is not in the fingerprint");
-    let aux = with("[aux]\npriv = 0.2\njepa = 0.1");
-    assert_eq!(aux.aux, Some(AuxWeights { privileged: Some(0.2), jepa: Some(0.1), adam_eps: None }));
-    assert_ne!(aux.fingerprint(), want, "041-R23: [aux] is in the fingerprint");
-    let json = serde_json::to_value(&aux).unwrap();
-    assert_eq!(json["aux"], serde_json::json!({ "priv": 0.2f32, "jepa": 0.1f32 }), "the Python trainer reads [aux] priv / jepa");
-}
-
-#[test]
 fn aux_and_monitor_tables_are_checked_041_r23() {
     assert!(AuxWeights { privileged: Some(-0.1), jepa: None, adam_eps: None }.check().is_err());
     assert!(AuxWeights { privileged: None, jepa: Some(f32::NAN), adam_eps: None }.check().is_err());
@@ -1044,40 +1017,6 @@ fn aux_and_monitor_tables_are_checked_041_r23() {
 
 fn repo_root() -> std::path::PathBuf {
     std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../..")).to_path_buf()
-}
-
-#[test]
-fn aux_adam_eps_absent_keeps_fingerprint_041_r23() {
-    use uranium_data::bc::BcStage;
-    let root = repo_root();
-    let ck2 = root.join("releases/checkpoint-2");
-    let cfg = BcConfig::load(&ck2.join("config/bc_m2_teacher_t1.toml")).unwrap().for_stage(BcStage::S2);
-    let state: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(ck2.join("train_state.json")).unwrap()).unwrap();
-    assert!(cfg.aux.is_some());
-    assert_eq!(cfg.fingerprint(), state["extra"]["run"]["config"].as_str().unwrap(), "041-AC8 ①: an [aux] table without adam_eps keeps the Checkpoint 2 fingerprint");
-    let mut seen = 0;
-    for e in std::fs::read_dir(root.join("config")).unwrap().flatten() {
-        let p = e.path();
-        let name = p.file_name().unwrap().to_string_lossy().into_owned();
-        if !name.starts_with("bc") || p.extension().is_none_or(|x| x != "toml") || name == "bc_m2_aux_eps_b.toml" {
-            continue;
-        }
-        let c = match BcConfig::load(&p) {
-            Ok(c) => c,
-            Err(err) => {
-                assert!(std::fs::read_to_string(&p).unwrap().contains("PLACEHOLDER"), "{}: {err:#}", p.display());
-                continue;
-            }
-        };
-        assert!(c.aux.as_ref().is_none_or(|a| a.adam_eps.is_none()), "{}", p.display());
-        for json in [serde_json::to_value(&c).unwrap(), serde_json::to_value(c.results_view()).unwrap()] {
-            if let Some(a) = json.get("aux") {
-                assert!(a.as_object().unwrap().keys().all(|k| k == "priv" || k == "jepa"), "{}: {a}", p.display());
-            }
-        }
-        seen += 1;
-    }
-    assert!(seen > 10);
 }
 
 #[test]
@@ -1109,7 +1048,7 @@ fn aux_adam_eps_rejects_bad_values_041_r23() {
     assert!(toml::from_str::<AuxWeights>("priv = 0.2\nadam_eps = \"1e-8\"").is_err());
     let root = repo_root();
     let t2 = std::fs::read_to_string(root.join("config/bc_m2_teacher_t2.toml")).unwrap().replace("\r\n", "\n");
-    let plain = std::fs::read_to_string(root.join("releases/checkpoint-1/config/bc_dagger_r1.toml")).unwrap().replace("\r\n", "\n");
+    let plain = std::fs::read_to_string(root.join("config/bc_dagger_r1.toml")).unwrap().replace("\r\n", "\n");
     assert!(t2.trim_end().ends_with("jepa = 0.1") && !plain.contains("[aux]"));
     let load = |text: String, tag: usize| {
         let path = std::env::temp_dir().join(format!("uranium-041-r23-eps-{}-{tag}.toml", std::process::id()));
@@ -1279,7 +1218,7 @@ fn subsample_by_source_044_r5() {
     assert!(serde_json::to_value(&by).unwrap().get("fraction_by_source").is_none(), "absent: the 041-R26 fingerprint JSON");
     assert!(toml::from_str::<Subsample>("fraction = 0.25\n[fraction_by_sources]\ndistill = 0.7\n").is_err());
     assert!(toml::from_str::<Subsample>("fraction = 0.25\nkeep_source = [\"botgen\"]\n").is_err());
-    for dir in ["config", "releases/checkpoint-1/config"] {
+    for dir in ["config"] {
         let dir = std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../..")).join(dir);
         for e in std::fs::read_dir(&dir).unwrap().flatten() {
             let p = e.path();

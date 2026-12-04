@@ -131,10 +131,6 @@ fn aux_and_monitor_tables_042_r21() {
     assert!(c.aux.is_none() && c.monitor.is_none());
     let json = serde_json::to_value(&c).unwrap();
     assert!(json.get("aux").is_none() && json.get("monitor").is_none());
-    let ck: RlConfig = toml::from_str(include_str!("../../../releases/checkpoint-1-rl/config/rl.toml")).unwrap();
-    assert!(ck.aux.is_none() && ck.monitor.is_none());
-    let back: RlConfig = serde_json::from_str(&serde_json::to_string(&ck).unwrap()).unwrap();
-    assert_eq!(back, ck);
     let full = include_str!("../../../config/rl.toml").replace("\r\n", "\n");
     let on: RlConfig = toml::from_str(&format!("{full}\n[aux]\npriv = 0.2\njepa = 0.1\n\n[monitor]\nspatial_every = 100\n")).unwrap();
     on.validate().unwrap();
