@@ -1,6 +1,6 @@
 # 053 — Planning Predictor Data & Training (계획 예측기 데이터·학습)
 
-- **Status**: Approved (2026-11-18, 사용자 확인 2026-11-18. **2026-11-18 개정**: R5 ③ 결정 행 출처는 체인 행을 빼지 않음(사용자 결정 2026-11-18). R2 ① 교사 결과는 `scripted` 쪽 줄, R3 ③ 배율 max(5, min(20, 0.1% ÷ 몫)), R5 ④ 행동 기록의 거절 결정은 k에서 뺌, AC10은 단계 2 전체 덤프 때(메인 확인 2026-11-18). R2 ⑧ Aborted 판은 결과 정답 없음, R4 ④ 결과 망 검사 간격 100 step(세계 망 500)(사용자 결정 2026-11-18). R8 ① 탐색 판의 탐색 결정이 아닌 행은 가중치 1, 탐색 출처 몫은 모델 몫 안 행 수 비례, R4 검증 10%는 탐색 학습 80%에서(사용자 결정 2026-11-18). R8 ① 짝 손실의 σ(q̂_none) = Σ_c π(c|t)σ(q̂(c))(051-R13 ② M3u와 같음), 학습 줄기의 10%를 검증 줄기로 떼고 결과 망 검증 손실 = 결과 BCE + 검증 줄기 짝 손실(사용자 결정 2026-11-18). 내용은 사용자 결정 2026-11-18, 근거 [jepa_predictor_data](../report/investigation/2026_11_18_08_58_jepa_predictor_data.md). AMB-053-1 Resolved 2026-11-18: 기본안 확정)
+- **Status**: Superseded (사용자 결정 2026-12-04, 2026-12-05 개정: 옛 모델 계보 전용(옛 정책 위 계획 예측기(S0b 계열)), 세계 모델 개편으로 대체 — [032]·[041]·[042]·[050] 2026-12-05 개정. 요구사항은 기록으로만 남김, 이 spec에 기대는 새 실행·코드 없음). 이전 Status: Approved (2026-11-18, 사용자 확인 2026-11-18. **2026-11-18 개정**: R5 ③ 결정 행 출처는 체인 행을 빼지 않음(사용자 결정 2026-11-18). R2 ① 교사 결과는 `scripted` 쪽 줄, R3 ③ 배율 max(5, min(20, 0.1% ÷ 몫)), R5 ④ 행동 기록의 거절 결정은 k에서 뺌, AC10은 단계 2 전체 덤프 때(메인 확인 2026-11-18). R2 ⑧ Aborted 판은 결과 정답 없음, R4 ④ 결과 망 검사 간격 100 step(세계 망 500)(사용자 결정 2026-11-18). R8 ① 탐색 판의 탐색 결정이 아닌 행은 가중치 1, 탐색 출처 몫은 모델 몫 안 행 수 비례, R4 검증 10%는 탐색 학습 80%에서(사용자 결정 2026-11-18). R8 ① 짝 손실의 σ(q̂_none) = Σ_c π(c|t)σ(q̂(c))(051-R13 ② M3u와 같음), 학습 줄기의 10%를 검증 줄기로 떼고 결과 망 검증 손실 = 결과 BCE + 검증 줄기 짝 손실(사용자 결정 2026-11-18). 내용은 사용자 결정 2026-11-18, 근거 [jepa_predictor_data](../report/investigation/2026_11_18_08_58_jepa_predictor_data.md). AMB-053-1 Resolved 2026-11-18: 기본안 확정)
 - **Related**: [030](2026_10_15_22_24_030-observation.md)(§4 스칼라), [031](2026_10_15_22_24_031-action-space.md), [032](2026_10_15_22_24_032-model-architecture.md), [040](2026_10_15_22_24_040-replay-dataset.md), [041](2026_10_15_22_24_041-imitation-learning.md)(041-R28 기억 기록·결정 시점 스텝), [044](2026_11_14_08_18_044-self-game-distillation.md)(044-R13 ⑤ 최종 가중치 F), [050](2026_10_15_22_24_050-evaluation.md)(050-R6·R7 막음), [051](2026_11_12_12_39_051-branch-games.md)(분기 B1·B2), [054](2026_11_18_08_58_054-exploration-games.md)(탐색 판), [055](2026_11_18_20_30_055-plan-branch-games.md)(계획 분기 B3, 계획 단위 예측기 055-R8), [061](2026_10_15_22_24_061-shared-storage.md), 설계 [jepa_planning](../report/plan/2026_11_11_14_56_jepa_planning.md) 6·7절
 
 ## Purpose
@@ -93,3 +93,8 @@ S0b 예측기는 행동을 거의 무시하고 결과 머리는 판을 외웠다
 ## Related
 - 근거: [jepa_predictor_data](../report/investigation/2026_11_18_08_58_jepa_predictor_data.md), [branch_b1](../report/experiment/2026_11_18_01_10_branch_b1.md), [jepa_planning](../report/plan/2026_11_11_14_56_jepa_planning.md) 6.8·7절.
 - 코드: `python/uranium/diag/planning/dump.py`·`pred.py`·`s0.py`·`branch.py`, 명령 [commands.md](../guide/commands.md) 5·11절.
+
+[032]: 2026_10_15_22_24_032-model-architecture.md
+[041]: 2026_10_15_22_24_041-imitation-learning.md
+[042]: 2026_10_15_22_24_042-rl-training.md
+[050]: 2026_10_15_22_24_050-evaluation.md

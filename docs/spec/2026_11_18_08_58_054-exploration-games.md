@@ -1,6 +1,6 @@
 # 054 — Exploration Games (탐색 판)
 
-- **Status**: Approved (2026-11-18, 사용자 확인 2026-11-18. 2026-11-18 메모(사용자 결정): R1 `zero_last_failed = true`·`surrender = "shadow"`. 내용은 사용자 결정 2026-11-18, 근거 [jepa_predictor_data](../report/investigation/2026_11_18_08_58_jepa_predictor_data.md) 8·9절. AMB-054-1 Resolved 2026-11-18: 기본안 확정. 2026-11-18: 054-R4 끝 줄 사유 목록 명시(항복한 결정은 `surrendered`), 구현 리뷰 반영)
+- **Status**: Superseded (사용자 결정 2026-12-04, 2026-12-05 개정: 옛 모델 계보 전용(옛 계획 예측기 학습용 탐색 판), 세계 모델 개편으로 대체 — [032]·[041]·[042]·[050] 2026-12-05 개정. 요구사항은 기록으로만 남김, 이 spec에 기대는 새 실행·코드 없음). 이전 Status: Approved (2026-11-18, 사용자 확인 2026-11-18. 2026-11-18 메모(사용자 결정): R1 `zero_last_failed = true`·`surrender = "shadow"`. 내용은 사용자 결정 2026-11-18, 근거 [jepa_predictor_data](../report/investigation/2026_11_18_08_58_jepa_predictor_data.md) 8·9절. AMB-054-1 Resolved 2026-11-18: 기본안 확정. 2026-11-18: 054-R4 끝 줄 사유 목록 명시(항복한 결정은 `surrendered`), 구현 리뷰 반영)
 - **Related**: [020](2026_10_15_22_24_020-env-orchestration.md)(plan·평가 작업 R15·R22), [021](2026_10_15_22_24_021-opponent-pool.md)(T0·T1), [031](2026_10_15_22_24_031-action-space.md)(031-R4 마스크), [032](2026_10_15_22_24_032-model-architecture.md)(032-R16 상태), [034](2026_10_15_22_24_034-action-table.md)(`type_mask`), [041](2026_10_15_22_24_041-imitation-learning.md)(041-R28 기억 기록), [044](2026_11_14_08_18_044-self-game-distillation.md)(044-R13 ⑤ F), [050](2026_10_15_22_24_050-evaluation.md), [051](2026_11_12_12_39_051-branch-games.md)(051-R2 행동 기록, R4 상태 되살리기, R7 강제, R14 장비), [053](2026_11_18_08_58_053-planning-predictor-data.md)(053-R8 학습)
 
 ## Purpose
@@ -92,3 +92,8 @@ p1 = { kind = "t0", race = "zerg", build = "zerg_rush" }
 ## Related
 - 근거: [jepa_predictor_data](../report/investigation/2026_11_18_08_58_jepa_predictor_data.md), [branch_b1](../report/experiment/2026_11_18_01_10_branch_b1.md).
 - 학습: [053](2026_11_18_08_58_053-planning-predictor-data.md) R8. 분기 B2: [051](2026_11_12_12_39_051-branch-games.md) R16.
+
+[032]: 2026_10_15_22_24_032-model-architecture.md
+[041]: 2026_10_15_22_24_041-imitation-learning.md
+[042]: 2026_10_15_22_24_042-rl-training.md
+[050]: 2026_10_15_22_24_050-evaluation.md
