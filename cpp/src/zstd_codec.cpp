@@ -10,7 +10,7 @@ UR_API uint64_t ur_zstd_bound(uint64_t src_size) { return ZSTD_compressBound(sta
 
 UR_API int64_t ur_zstd_compress(void* dst, uint64_t dst_cap, const void* src, uint64_t src_size, int32_t level) {
     ZSTD_CCtx* cctx = ZSTD_createCCtx();
-    if (cctx == nullptr) return -1;
+    if (cctx == nullptr) return UR_ZSTD_ERR_ALLOC;
     size_t r = ZSTD_CCtx_setParameter(cctx, ZSTD_c_compressionLevel, level);
     if (!ZSTD_isError(r)) r = ZSTD_CCtx_setParameter(cctx, ZSTD_c_checksumFlag, 1);
     if (!ZSTD_isError(r)) r = ZSTD_CCtx_setParameter(cctx, ZSTD_c_contentSizeFlag, 1);

@@ -7,6 +7,8 @@ from pathlib import Path
 import numpy as np
 
 LIB_DIR_KEY = "URANIUM_CPP_LIB_DIR"
+REQUIRED_KEY = "URANIUM_CPP_REQUIRED"
+ZSTD_ERR_ALLOC = -(1 << 32)
 ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_LIB_DIR = ROOT / "build" / "cpp" / "lib"
 ABI_VERSION = 1
@@ -30,16 +32,12 @@ class NativeError(RuntimeError):
 
 
 def lib_file_name() -> str:
-    if sys.platform == "win32":
-        return "uranium_cpp.dll"
-    if sys.platform == "darwin":
-        return "liburanium_cpp.dylib"
-    return "liburanium_cpp.so"
+    return "uranium_cpp.dll" if sys.platform == "win32" else "liburanium_cpp.so"
 
 
 def lib_path() -> Path:
     d = os.environ.get(LIB_DIR_KEY, "")
-    return (Path(d) if d else DEFAULT_LIB_DIR) / lib_file_name()
+    return (ROOT / d if d else DEFAULT_LIB_DIR).resolve() / lib_file_name()
 
 
 def _ptr(a: np.ndarray) -> ctypes.c_void_p:
@@ -129,6 +127,8 @@ def layout_mismatches(dtypes: dict[str, np.dtype] | None = None) -> list[str]:
 
 
 def _check(r: int, what: str) -> int:
+    if r == ZSTD_ERR_ALLOC:
+        raise NativeError(f"{what}: zstd context allocation failed")
     if r < 0:
         raise NativeError(f"{what}: zstd error {-r - 1}")
     return r
@@ -142,18 +142,6 @@ def zstd_compress(data: bytes, level: int) -> bytes:
     return dst[:n].tobytes()
 
 
-PKWARE_ERRORS = {-1: "input ended", -2: "bad header", -3: "distance too far back", -4: "output full", -5: "bad code"}
-
-
-def pkware_explode(data: bytes, size: int) -> bytes:
-    src = np.frombuffer(data, np.uint8)
-    dst = np.empty(size, np.uint8)
-    n = load().ur_pkware_explode(_ptr(dst), dst.size, _ptr(src), src.size)
-    if n < 0:
-        raise NativeError(f"PKWare explode: {PKWARE_ERRORS.get(n, n)}")
-    return dst[:n].tobytes()
-
-
 def zstd_decompress(data: bytes, size: int) -> bytes:
     src = np.frombuffer(data, np.uint8)
     dst = np.empty(size, np.uint8)
@@ -161,3 +149,17 @@ def zstd_decompress(data: bytes, size: int) -> bytes:
     if n != size:
         raise NativeError(f"zstd decompress: {n} bytes, expected {size}")
     return dst.tobytes()
+
+
+PKWARE_ERRORS = {-1: "input ended", -2: "bad header", -3: "distance too far back", -4: "output full", -5: "bad code"}
+
+
+def pkware_explode(data: bytes, cap: int, expect: int | None = None) -> bytes:
+    src = np.frombuffer(data, np.uint8)
+    dst = np.empty(cap, np.uint8)
+    n = load().ur_pkware_explode(_ptr(dst), dst.size, _ptr(src), src.size)
+    if n < 0:
+        raise NativeError(f"PKWare explode: {PKWARE_ERRORS.get(n, n)}")
+    if expect is not None and n != expect:
+        raise NativeError(f"PKWare explode: {n} bytes, expected {expect}")
+    return dst[:n].tobytes()

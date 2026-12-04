@@ -3,6 +3,19 @@ import os
 import pytest
 
 
+def pytest_runtest_setup(item):
+    if item.get_closest_marker("cpp") is None:
+        return
+    from uranium import cpp
+
+    p = cpp.lib_path()
+    if p.is_file():
+        return
+    if os.environ.get(cpp.REQUIRED_KEY, "") == "1":
+        pytest.fail(f"C++ library not built: {p} ({cpp.REQUIRED_KEY}=1)", pytrace=False)
+    pytest.skip(f"C++ library not built: {p}")
+
+
 @pytest.fixture(autouse=True)
 def environ_restored():
     before = dict(os.environ)

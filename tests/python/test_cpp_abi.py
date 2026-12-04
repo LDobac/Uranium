@@ -6,7 +6,7 @@ import pytest
 
 from uranium import cpp
 
-pytestmark = pytest.mark.skipif(not cpp.lib_path().is_file(), reason=f"C++ library not built: {cpp.lib_path()}")
+pytestmark = pytest.mark.cpp
 
 ZSTD9_DIGEST = "af645bcdaf3c963d13893f25c266ec58de49110dbabbfcf3470d32111ea89372"
 
@@ -47,6 +47,7 @@ def test_layout_check_reports_mismatch_062_ac1():
     )
     bad = cpp.layout_mismatches(shifted)
     assert "UrBuildInfo.zstd_version: C++ offset 4 size 4, Python offset 4 size 2" in bad
+
 
 def test_zstd_roundtrip_checksum_062_r6():
     data = _sample()
