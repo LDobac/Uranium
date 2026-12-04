@@ -10,6 +10,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import socket
 import subprocess
 import sys
@@ -17,7 +18,7 @@ import tomllib
 from pathlib import Path
 
 from uranium.measure import eval_common as ec
-from uranium.measure import per_action, tables
+from uranium.measure import tables
 from uranium.measure.lineage import RECORD, Refused, identify, load_lineage, model_sides, read_record, render
 
 ROOT = ec.ROOT
@@ -26,6 +27,40 @@ HOSTS = ROOT / "tools" / "eval" / "hosts.toml"
 WEIGHTS = "model.safetensors"
 PROTOCOL_PATHS = ("python/uranium/measure", "tools/eval", "config/plans/protocol", "config/protocol")
 PLATFORMS = ("windows", "linux")
+
+
+SHARD_GLOB = "shard_*.bin.zst"
+
+
+def _link(f: Path, t: Path) -> None:
+    try:
+        os.link(f, t)
+    except FileExistsError:
+        pass
+    except OSError:
+        try:
+            os.symlink(f, t)
+        except FileExistsError:
+            pass
+        except OSError:
+            shutil.copyfile(f, t)
+
+
+def link_tree(src_root: Path, parts: list[str], dst_root: Path) -> Path:
+    for part in parts:
+        d = dst_root / part
+        d.mkdir(parents=True, exist_ok=True)
+        for f in sorted((src_root / part).glob(SHARD_GLOB)):
+            t = d / f.name
+            try:
+                if t.exists():
+                    if t.stat().st_size == f.stat().st_size:
+                        continue
+                    t.unlink()
+            except FileNotFoundError:
+                pass
+            _link(f, t)
+    return dst_root
 
 
 def point(lin: dict, pid: str) -> dict:
@@ -307,7 +342,7 @@ def set_data(lin: dict, name: str, shared: Path | None = None, work: Path | None
         _check_files(h["name"], files_fingerprint(src, h["parts"]), (h["files"], h["files_sha256"]), src)
         dst = work / "by_name" / h["name"]
         if create:
-            per_action.link_tree(src, h["parts"], dst)
+            link_tree(src, h["parts"], dst)
             _check_files(h["name"], files_fingerprint(dst, h["parts"]), (h["files"], h["files_sha256"]), f"link tree {dst}")
         out += ["--shards", str(dst)]
     return out

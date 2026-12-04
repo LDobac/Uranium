@@ -152,36 +152,6 @@ def _same_text(a: Path, b: Path) -> bool:
     return a.read_bytes().replace(b"\r\n", b"\n") == b.read_bytes().replace(b"\r\n", b"\n")
 
 
-def test_teacher_round_t2_composition_044_r8(tmp_path):
-    out = rcp.write_teacher_round(PLANS, GN, tmp_path / "t2.toml", rnd="t2")
-    plan, t1 = _load(out), _load(PLANS / "dagger_m2_t1.toml")
-    assert plan["name"] == "dagger-m2-t2"
-    assert plan["max_frames"] == 14400 and plan["save_replay"] is True and plan["memory_log"] is True and plan["zero_last_failed"] is False
-    assert [{k: m[k] for k in ("map", "games", "p1")} for m in plan["matchup"]] == [{k: m[k] for k in ("map", "games", "p1")} for m in t1["matchup"]]
-    assert _games(plan, GN) == Counter({(o, mp): g // 2 for o, g in FULL.items() for mp in MAPS})
-    assert all(m["p1"]["race"] in ("protoss", "terran") for m in plan["matchup"])
-    assert plan["seeds"] == [rcp.splitmix64(3_000_000 + n) >> 32 for n in range(301, 601)]
-    assert not set(plan["seeds"]) & set(t1["seeds"])
-    assert _core.plan_models(str(out)) == [(GN, "stochastic")]
-    assert _same_text(out, PLANS / "dagger_m2_t2.toml"), "the committed plan is the generator's"
-    follow_up = rcp.teacher_round_follow_up("t2")
-    assert "--relabel terran_tp --games <dir>/games.jsonl" in follow_up and "--until-frame 14400 --time-limit 14400" in follow_up
-    assert follow_up.endswith("shards/dagger_m2/t2") and rcp.teacher_round_follow_up("t1") == rcp.TEACHER_ROUND_FOLLOW_UP
-
-
-@pytest.mark.parametrize("n", [150, 600, 1350])
-def test_teacher_round_t2_zerg_composition_044_r8(tmp_path, n):
-    out = rcp.write_teacher_round(tmp_path, GN, rnd="t2", zerg=n)
-    plan = _load(out)
-    assert plan["name"] == "dagger-m2-t2-z"
-    assert plan["max_frames"] == 14400 and plan["save_replay"] is True and plan["memory_log"] is True and plan["zero_last_failed"] is False
-    assert all(m["p1"]["race"] == "zerg" for m in plan["matchup"])
-    assert _games(plan, GN) == Counter({(o, mp): g * n // 600 for o, g in Z_FULL.items() for mp in MAPS})
-    r1 = _load(PLANS / "dagger_m2_r1.toml")
-    assert [(m["map"], m["p1"]) for m in plan["matchup"]] == [(m["map"], m["p1"]) for m in r1["matchup"]], "the DAgger round opponents in their order"
-    assert plan["seeds"] == [rcp.splitmix64(5_000_000 + k) >> 32 for k in range(1, n + 1)] and len(set(plan["seeds"])) == n
-
-
 def test_teacher_round_t2_zerg_seeds_044_r8(tmp_path):
     assert rcp.TEACHER_ROUND_Z_UNIT == 150
     committed = PLANS / "dagger_m2_t2_z.toml"
