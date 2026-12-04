@@ -34,6 +34,7 @@ endif()
 
 add_library(uranium_cpp SHARED
   src/abi.cpp
+  src/pkware.cpp
   src/zstd_codec.cpp)
 target_include_directories(uranium_cpp PUBLIC include)
 target_compile_definitions(uranium_cpp PRIVATE URANIUM_CPP_BUILD URANIUM_ZSTD_VERSION=${URANIUM_ZSTD_VERSION})

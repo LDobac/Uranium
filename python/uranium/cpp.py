@@ -56,6 +56,7 @@ def _bind(lib: ctypes.CDLL) -> ctypes.CDLL:
         "ur_zstd_bound": (u64, [u64]),
         "ur_zstd_compress": (i64, [vp, u64, vp, u64, i32]),
         "ur_zstd_decompress": (i64, [vp, u64, vp, u64]),
+        "ur_pkware_explode": (i64, [vp, u64, vp, u64]),
     }
     for name, (res, args) in sigs.items():
         f = getattr(lib, name)
@@ -138,6 +139,18 @@ def zstd_compress(data: bytes, level: int) -> bytes:
     src = np.frombuffer(data, np.uint8)
     dst = np.empty(lib.ur_zstd_bound(len(data)), np.uint8)
     n = _check(lib.ur_zstd_compress(_ptr(dst), dst.size, _ptr(src), src.size, level), "zstd compress")
+    return dst[:n].tobytes()
+
+
+PKWARE_ERRORS = {-1: "input ended", -2: "bad header", -3: "distance too far back", -4: "output full", -5: "bad code"}
+
+
+def pkware_explode(data: bytes, size: int) -> bytes:
+    src = np.frombuffer(data, np.uint8)
+    dst = np.empty(size, np.uint8)
+    n = load().ur_pkware_explode(_ptr(dst), dst.size, _ptr(src), src.size)
+    if n < 0:
+        raise NativeError(f"PKWare explode: {PKWARE_ERRORS.get(n, n)}")
     return dst[:n].tobytes()
 
 
