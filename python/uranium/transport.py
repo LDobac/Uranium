@@ -2,14 +2,12 @@ import ctypes
 
 import numpy as np
 
-from uranium import cpp
+from uranium import cpp, proto
+from uranium.proto import MSG_HELLO, MSG_MAGIC, PROTOCOL_VERSION
 
-PROTOCOL_VERSION = 6
-MSG_MAGIC = 0x4D52555A
-MSG_HELLO, MSG_GAME_INFO, MSG_PRIVILEGED, MSG_RAW_FRAME, MSG_ACT, MSG_GAME_END = 1, 2, 3, 4, 5, 6
 BACKEND_OPENBW, BACKEND_REMASTERED = 0, 1
 MODE_LOCKSTEP, MODE_REALTIME = 0, 1
-MSG_ERRORS = {-1: "short", -2: "magic", -3: "protocol version", -4: "size", -5: "kind", -6: "field"}
+MSG_ERRORS = {-1: "short", -2: "magic", -3: "protocol version", -4: "size", -5: "kind", -6: "field", -7: "array"}
 
 OK, TIMEOUT, PEER_GONE, TOO_BIG, IO, ADDR, IN_USE, ARG = 0, -1, -2, -3, -4, -5, -6, -7
 ERRORS = {TIMEOUT: "timeout", PEER_GONE: "peer gone", TOO_BIG: "too big", IO: "I/O error", ADDR: "bad address", IN_USE: "name in use", ARG: "bad argument"}
@@ -29,7 +27,7 @@ class ProtocolError(RuntimeError):
 
 def hello(game_id: int, slot: int, backend: int = BACKEND_OPENBW, mode: int = MODE_LOCKSTEP, game_version: str = "1.16.1",
           protocol_version: int = PROTOCOL_VERSION) -> bytes:
-    a = np.zeros(1, cpp.DTYPES["UrHello"])
+    a = np.zeros(1, proto.HELLO)
     a[0]["header"] = (MSG_MAGIC, protocol_version, MSG_HELLO, a.dtype.itemsize)
     a[0]["game_id"], a[0]["backend"], a[0]["mode"], a[0]["slot"] = game_id, backend, mode, slot
     a[0]["game_version"] = game_version.encode()
@@ -41,7 +39,7 @@ def check_hello(msg: bytes) -> dict:
     r = cpp.load().ur_hello_check(cpp._ptr(src), src.size)
     if r != 0:
         raise ProtocolError(r)
-    a = np.frombuffer(msg, cpp.DTYPES["UrHello"])[0]
+    a = np.frombuffer(msg, proto.HELLO)[0]
     return {"game_id": int(a["game_id"]), "slot": int(a["slot"]), "backend": int(a["backend"]), "mode": int(a["mode"]),
             "game_version": a["game_version"].decode()}
 

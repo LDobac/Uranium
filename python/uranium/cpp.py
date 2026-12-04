@@ -25,12 +25,6 @@ DTYPES = {
         align=True,
     ),
 }
-DTYPES["UrMsgHeader"] = np.dtype([("magic", "<u4"), ("protocol_version", "<u4"), ("kind", "<u4"), ("size", "<u4")], align=True)
-DTYPES["UrHello"] = np.dtype(
-    [("header", DTYPES["UrMsgHeader"]), ("game_id", "<u8"), ("backend", "u1"), ("mode", "u1"), ("slot", "u1"), ("reserved", "u1"),
-     ("game_version", "S32")],
-    align=True,
-)
 
 
 class NativeError(RuntimeError):
@@ -64,6 +58,7 @@ def _bind(lib: ctypes.CDLL) -> ctypes.CDLL:
         "ur_msg_header_init": (None, [vp, u32, u32]),
         "ur_msg_check": (i32, [vp, u64]),
         "ur_hello_check": (i32, [vp, u64]),
+        "ur_msg_reencode": (i64, [vp, u64, vp, u64]),
         "ur_listen": (i32, [ctypes.c_char_p, u64, ctypes.POINTER(vp)]),
         "ur_listener_addr": (i32, [vp, ctypes.c_char_p, u64]),
         "ur_accept": (i32, [vp, i32, ctypes.POINTER(vp)]),
@@ -119,7 +114,10 @@ def layouts() -> list[dict]:
 
 
 def layout_mismatches(dtypes: dict[str, np.dtype] | None = None) -> list[str]:
-    dtypes = DTYPES if dtypes is None else dtypes
+    if dtypes is None:
+        from uranium import proto
+
+        dtypes = {**DTYPES, **proto.DTYPES}
     bad = []
     seen: dict[str, set] = {}
     for e in layouts():

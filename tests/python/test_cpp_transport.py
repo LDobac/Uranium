@@ -9,7 +9,7 @@ import time
 import numpy as np
 import pytest
 
-from uranium import cpp
+from uranium import cpp, proto
 from uranium import transport as tr
 
 pytestmark = pytest.mark.cpp
@@ -32,11 +32,11 @@ def _pair(kind: str, ring_bytes: int = 0):
 
 
 def test_header_constants_match_cpp_010_r1():
-    a = np.zeros(1, cpp.DTYPES["UrMsgHeader"])
-    cpp.load().ur_msg_header_init(cpp._ptr(a), tr.MSG_HELLO, cpp.DTYPES["UrHello"].itemsize)
-    h = np.frombuffer(tr.hello(1, 0), cpp.DTYPES["UrHello"])[0]["header"]
+    a = np.zeros(1, proto.HEADER)
+    cpp.load().ur_msg_header_init(cpp._ptr(a), tr.MSG_HELLO, proto.HELLO.itemsize)
+    h = np.frombuffer(tr.hello(1, 0), proto.HELLO)[0]["header"]
     assert a[0].tobytes() == h.tobytes()
-    assert tuple(a[0]) == (tr.MSG_MAGIC, tr.PROTOCOL_VERSION, tr.MSG_HELLO, cpp.DTYPES["UrHello"].itemsize)
+    assert tuple(a[0]) == (tr.MSG_MAGIC, tr.PROTOCOL_VERSION, tr.MSG_HELLO, proto.HELLO.itemsize)
 
 
 def test_hello_check_and_version_reject_010_ac2():

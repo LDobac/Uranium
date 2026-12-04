@@ -4,7 +4,7 @@ import sys
 import numpy as np
 import pytest
 
-from uranium import cpp
+from uranium import cpp, proto
 
 pytestmark = pytest.mark.cpp
 
@@ -31,11 +31,11 @@ def test_ctypes_call_062_ac1():
 
 def test_layout_table_matches_dtypes_062_ac1():
     assert cpp.layout_mismatches() == []
-    assert {e["type"] for e in cpp.layouts()} == set(cpp.DTYPES)
+    assert {e["type"] for e in cpp.layouts()} == set(cpp.DTYPES) | set(proto.DTYPES)
 
 
 def test_layout_check_reports_mismatch_062_ac1():
-    shifted = dict(cpp.DTYPES)
+    shifted = {**cpp.DTYPES, **proto.DTYPES}
     shifted["UrBuildInfo"] = np.dtype(
         [("abi_version", "<u4"), ("zstd_version", "<u4"), ("compiler", "<u4"), ("pointer_size", "<u8")], align=True
     )
