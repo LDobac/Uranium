@@ -13,7 +13,7 @@ from pathlib import Path
 from uranium import env
 
 ROOT = Path(__file__).resolve().parents[3]
-ACTIONS_TOML = ROOT / "crates" / "uranium-env" / "tables" / "actions.toml"
+ACTIONS_TOML = ROOT / "tables" / "actions.toml"
 PRECISION = {"cuda": "bf16-mixed", "rocm": "f32", "cpu": "f32"}
 
 FPS = 24

@@ -4,7 +4,7 @@ from pathlib import Path
 
 import numpy as np
 
-TABLES = Path(__file__).resolve().parents[2] / "crates" / "uranium-env" / "tables"
+TABLES = Path(__file__).resolve().parents[2] / "tables"
 
 HP_RATIO, HP_SQRT, SH_RATIO, SH_SQRT = 0, 1, 2, 3
 COMPLETED = 48

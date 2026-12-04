@@ -3,7 +3,7 @@ use std::collections::HashSet;
 use anyhow::{Result, bail, ensure};
 use serde::Deserialize;
 
-pub const ACTIONS_TOML: &str = include_str!("../tables/actions.toml");
+pub const ACTIONS_TOML: &str = include_str!("../../../tables/actions.toml");
 
 pub const ACTION_SCHEMA_VERSION: u32 = 2;
 

@@ -11,7 +11,7 @@ pub const MAX_SELECT: usize = 12;
 const GROUPS: usize = 10;
 pub const GAME_START_FRAME: u32 = 1;
 
-pub const ORDERS_TOML: &str = include_str!("../tables/replay_orders.toml");
+pub const ORDERS_TOML: &str = include_str!("../../../tables/replay_orders.toml");
 
 pub use uranium_env::features::label::{LABELER_VERSION, UNKNOWN_ACTION};
 

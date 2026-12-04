@@ -3,11 +3,11 @@ use std::sync::OnceLock;
 use anyhow::Result;
 use serde::Deserialize;
 
-pub const UNIT_TYPES_TOML: &str = include_str!("../tables/unit_types.toml");
-pub const TECH_TYPES_TOML: &str = include_str!("../tables/tech_types.toml");
-pub const UPGRADE_TYPES_TOML: &str = include_str!("../tables/upgrade_types.toml");
-pub const WEAPON_TYPES_TOML: &str = include_str!("../tables/weapon_types.toml");
-pub const ORDER_TYPES_TOML: &str = include_str!("../tables/order_types.toml");
+pub const UNIT_TYPES_TOML: &str = include_str!("../../../tables/unit_types.toml");
+pub const TECH_TYPES_TOML: &str = include_str!("../../../tables/tech_types.toml");
+pub const UPGRADE_TYPES_TOML: &str = include_str!("../../../tables/upgrade_types.toml");
+pub const WEAPON_TYPES_TOML: &str = include_str!("../../../tables/weapon_types.toml");
+pub const ORDER_TYPES_TOML: &str = include_str!("../../../tables/order_types.toml");
 
 #[derive(Deserialize)]
 struct OrderRow {
