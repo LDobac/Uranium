@@ -1,6 +1,6 @@
 [build-system]
-requires = ["maturin>=1.15,<2"]
-build-backend = "maturin"
+requires = ["setuptools>=78"]
+build-backend = "setuptools.build_meta"
 
 [project]
 name = "uranium"
@@ -13,11 +13,11 @@ dependencies = ["numpy>=2", "safetensors>=0.6"]
 test = ["pytest>=8"]
 compile = ["triton-windows>=3.8; sys_platform == 'win32'"]
 
-[tool.maturin]
-python-source = "python"
-module-name = "uranium._core"
-manifest-path = "crates/uranium-py/Cargo.toml"
-features = ["extension-module"]
+[tool.setuptools.packages.find]
+where = ["python"]
+
+[tool.setuptools.package-data]
+"uranium.kernels" = ["*.cu"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests/python"]
