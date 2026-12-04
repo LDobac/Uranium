@@ -1,0 +1,150 @@
+import ctypes
+import os
+import sys
+from functools import cache
+from pathlib import Path
+
+import numpy as np
+
+LIB_DIR_KEY = "URANIUM_CPP_LIB_DIR"
+ROOT = Path(__file__).resolve().parents[2]
+DEFAULT_LIB_DIR = ROOT / "build" / "cpp" / "lib"
+ABI_VERSION = 1
+ZSTD_VERSION = 10507
+COMPILERS = {0: "unknown", 1: "msvc", 2: "gcc", 3: "clang"}
+
+DTYPES = {
+    "UrBuildInfo": np.dtype(
+        [("abi_version", "<u4"), ("zstd_version", "<u4"), ("compiler", "<u4"), ("compiler_version", "<u4"), ("pointer_size", "<u8")],
+        align=True,
+    ),
+    "UrLayoutEntry": np.dtype(
+        [("type_name", "<u8"), ("field_name", "<u8"), ("type_size", "<u8"), ("offset", "<u8"), ("size", "<u8")],
+        align=True,
+    ),
+}
+
+
+class NativeError(RuntimeError):
+    pass
+
+
+def lib_file_name() -> str:
+    if sys.platform == "win32":
+        return "uranium_cpp.dll"
+    if sys.platform == "darwin":
+        return "liburanium_cpp.dylib"
+    return "liburanium_cpp.so"
+
+
+def lib_path() -> Path:
+    d = os.environ.get(LIB_DIR_KEY, "")
+    return (Path(d) if d else DEFAULT_LIB_DIR) / lib_file_name()
+
+
+def _ptr(a: np.ndarray) -> ctypes.c_void_p:
+    return ctypes.c_void_p(a.ctypes.data)
+
+
+def _bind(lib: ctypes.CDLL) -> ctypes.CDLL:
+    u32, i32, u64, i64, vp = ctypes.c_uint32, ctypes.c_int32, ctypes.c_uint64, ctypes.c_int64, ctypes.c_void_p
+    sigs = {
+        "ur_abi_version": (u32, []),
+        "ur_build_info": (None, [vp]),
+        "ur_layout_count": (u32, []),
+        "ur_layout_get": (i32, [u32, vp]),
+        "ur_zstd_bound": (u64, [u64]),
+        "ur_zstd_compress": (i64, [vp, u64, vp, u64, i32]),
+        "ur_zstd_decompress": (i64, [vp, u64, vp, u64]),
+    }
+    for name, (res, args) in sigs.items():
+        f = getattr(lib, name)
+        f.restype = res
+        f.argtypes = args
+    return lib
+
+
+@cache
+def load() -> ctypes.CDLL:
+    p = lib_path()
+    if not p.is_file():
+        raise NativeError(f"C++ library not found: {p} (build: tools/cpp/build.sh or build.ps1, or set {LIB_DIR_KEY})")
+    lib = _bind(ctypes.CDLL(str(p)))
+    v = lib.ur_abi_version()
+    if v != ABI_VERSION:
+        raise NativeError(f"{p}: ABI version {v}, expected {ABI_VERSION}")
+    return lib
+
+
+def build_info() -> dict:
+    a = np.zeros(1, DTYPES["UrBuildInfo"])
+    load().ur_build_info(_ptr(a))
+    r = {k: int(a[0][k]) for k in a.dtype.names}
+    r["compiler"] = COMPILERS.get(r["compiler"], "unknown")
+    return r
+
+
+def layouts() -> list[dict]:
+    lib = load()
+    out = []
+    e = np.zeros(1, DTYPES["UrLayoutEntry"])
+    for i in range(lib.ur_layout_count()):
+        if lib.ur_layout_get(i, _ptr(e)) != 0:
+            raise NativeError(f"ur_layout_get({i}) failed")
+        out.append({
+            "type": ctypes.string_at(int(e[0]["type_name"])).decode(),
+            "field": ctypes.string_at(int(e[0]["field_name"])).decode(),
+            "type_size": int(e[0]["type_size"]),
+            "offset": int(e[0]["offset"]),
+            "size": int(e[0]["size"]),
+        })
+    return out
+
+
+def layout_mismatches(dtypes: dict[str, np.dtype] | None = None) -> list[str]:
+    dtypes = DTYPES if dtypes is None else dtypes
+    bad = []
+    seen: dict[str, set] = {}
+    for e in layouts():
+        t, f = e["type"], e["field"]
+        dt = dtypes.get(t)
+        if dt is None:
+            bad.append(f"{t}: no Python dtype")
+            continue
+        seen.setdefault(t, set()).add(f)
+        if dt.itemsize != e["type_size"]:
+            bad.append(f"{t}: size C++ {e['type_size']} Python {dt.itemsize}")
+        if dt.fields is None or f not in dt.fields:
+            bad.append(f"{t}.{f}: missing in Python dtype")
+            continue
+        fdt, off = dt.fields[f][0], dt.fields[f][1]
+        if off != e["offset"] or fdt.itemsize != e["size"]:
+            bad.append(f"{t}.{f}: C++ offset {e['offset']} size {e['size']}, Python offset {off} size {fdt.itemsize}")
+    for t, dt in dtypes.items():
+        missing = set(dt.names or ()) - seen.get(t, set())
+        if missing:
+            bad.append(f"{t}: fields missing in C++ table: {sorted(missing)}")
+    return sorted(set(bad))
+
+
+def _check(r: int, what: str) -> int:
+    if r < 0:
+        raise NativeError(f"{what}: zstd error {-r - 1}")
+    return r
+
+
+def zstd_compress(data: bytes, level: int) -> bytes:
+    lib = load()
+    src = np.frombuffer(data, np.uint8)
+    dst = np.empty(lib.ur_zstd_bound(len(data)), np.uint8)
+    n = _check(lib.ur_zstd_compress(_ptr(dst), dst.size, _ptr(src), src.size, level), "zstd compress")
+    return dst[:n].tobytes()
+
+
+def zstd_decompress(data: bytes, size: int) -> bytes:
+    src = np.frombuffer(data, np.uint8)
+    dst = np.empty(size, np.uint8)
+    n = _check(load().ur_zstd_decompress(_ptr(dst), dst.size, _ptr(src), src.size), "zstd decompress")
+    if n != size:
+        raise NativeError(f"zstd decompress: {n} bytes, expected {size}")
+    return dst.tobytes()

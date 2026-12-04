@@ -1,0 +1,50 @@
+cmake_minimum_required(VERSION 3.20)
+project(uranium_cpp C CXX)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+set(CMAKE_C_STANDARD 11)
+set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+
+set(URANIUM_ZSTD_VERSION 10507)
+set(URANIUM_CPP_OUT "${CMAKE_CURRENT_LIST_DIR}/../build/cpp/lib" CACHE PATH "C++ library output folder")
+
+function(uranium_fixed_options target)
+  if(MSVC)
+    target_compile_options(${target} PRIVATE /O2 /fp:precise /utf-8 /W3 /EHsc)
+    target_compile_definitions(${target} PRIVATE _CRT_SECURE_NO_WARNINGS)
+  else()
+    target_compile_options(${target} PRIVATE -O2 -ffp-contract=off -fno-fast-math -fexcess-precision=standard
+      -msse2 -mfpmath=sse -fno-strict-aliasing -Wall)
+  endif()
+endfunction()
+
+file(GLOB ZSTD_SOURCES CONFIGURE_DEPENDS
+  "${CMAKE_CURRENT_LIST_DIR}/extern/zstd/lib/common/*.c"
+  "${CMAKE_CURRENT_LIST_DIR}/extern/zstd/lib/compress/*.c"
+  "${CMAKE_CURRENT_LIST_DIR}/extern/zstd/lib/decompress/*.c")
+add_library(uranium_zstd STATIC ${ZSTD_SOURCES})
+target_include_directories(uranium_zstd PUBLIC "${CMAKE_CURRENT_LIST_DIR}/extern/zstd/lib")
+target_compile_definitions(uranium_zstd PUBLIC ZSTD_DISABLE_ASM=1 ZSTD_LEGACY_SUPPORT=0)
+uranium_fixed_options(uranium_zstd)
+if(NOT MSVC)
+  target_compile_options(uranium_zstd PRIVATE -Wno-all)
+endif()
+
+add_library(uranium_cpp SHARED
+  src/abi.cpp
+  src/zstd_codec.cpp)
+target_include_directories(uranium_cpp PUBLIC include)
+target_compile_definitions(uranium_cpp PRIVATE URANIUM_CPP_BUILD URANIUM_ZSTD_VERSION=${URANIUM_ZSTD_VERSION})
+target_link_libraries(uranium_cpp PRIVATE uranium_zstd)
+uranium_fixed_options(uranium_cpp)
+set_target_properties(uranium_cpp PROPERTIES
+  RUNTIME_OUTPUT_DIRECTORY "${URANIUM_CPP_OUT}/$<0:>"
+  LIBRARY_OUTPUT_DIRECTORY "${URANIUM_CPP_OUT}/$<0:>"
+  ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/archive/$<0:>"
+  CXX_VISIBILITY_PRESET hidden
+  VISIBILITY_INLINES_HIDDEN ON)
+if(NOT MSVC)
+  target_link_options(uranium_cpp PRIVATE "-Wl,--exclude-libs,ALL")
+endif()
