@@ -17,8 +17,10 @@
 - `releases/**/model.safetensors`는 Git LFS. 장비마다 한 번 `git lfs install`, 받은 뒤 포인터만 있으면 `git lfs pull`. 가중치를 안 쓰는 장비는 포인터로 둬도 됨.
 
 ### Python·PyTorch ([AMB-000-4](../spec/README.md), [001-R8](../spec/2026_10_15_22_24_001-system-architecture.md))
-- 학습·추론은 Python 3.14 + PyTorch 2.14(`python/uranium`). `uranium` 패키지 = Python + Rust 확장 `uranium._core`(crate `uranium-py`, maturin). Rust를 고치면 같은 설치 명령으로 다시 설치.
-- 호스트마다 venv → torch(Linux ROCm은 그 GPU용 빌드) → 저장소 루트에서 `-e .` 설치. 명령은 아래 블록.
+- 학습·추론은 Python 3.14 + PyTorch 2.14(`python/uranium`). `uranium` 패키지 = 순수 Python(setuptools, [062-R6](../spec/2026_12_05_08_06_062-rust-migration-cpp.md)) + C++ 라이브러리(`cpp/`, ctypes `uranium.cpp`).
+- C++ 라이브러리: `tools/cpp/build.sh`(Linux GCC) / `tools\cpp\build.ps1`(Windows MSVC, Visual Studio 생성기) → `build/cpp/lib/liburanium_cpp.so` / `uranium_cpp.dll`. 다른 폴더면 `.env` `URANIUM_CPP_LIB_DIR`. C++를 고치면 다시 빌드. zstd는 `cpp/extern/zstd`(버전 `tools/pins.txt`), 호스트 설치 없음.
+- 이관 중: Rust 확장 `uranium._core`는 `-e .`로 더는 빌드되지 않음. 기존 `_core` pyd·Rust 실행 파일은 대체될 때까지 그대로 씀([062-R10](../spec/2026_12_05_08_06_062-rust-migration-cpp.md)).
+- 호스트마다 venv → torch(Linux ROCm은 그 GPU용 빌드) → 저장소 루트에서 `-e .` 설치 → C++ 라이브러리 빌드. 명령은 아래 블록.
 
 ```powershell
 # CUDA 호스트 (Windows PowerShell, uv는 scoop)
@@ -26,13 +28,15 @@ git pull --ff-only
 uv venv --python 3.14 .venv                                   # 처음 한 번
 uv pip install --python .venv\Scripts\python.exe "torch==2.14.*" --index-url https://download.pytorch.org/whl/cu130   # 처음 한 번
 uv pip install --python .venv\Scripts\python.exe numpy safetensors pytest   # 처음 한 번
-uv pip install --python .venv\Scripts\python.exe -e ".[compile]"   # 코드가 바뀔 때마다 (Rust 확장 빌드 포함, [compile] = triton-windows: CUDA 기본 torch.compile에 필요)
-cargo build --release -p uranium-train                         # 작업자·감시 바이너리
+uv pip install --python .venv\Scripts\python.exe -e ".[compile]"   # 의존성이 바뀔 때 ([compile] = triton-windows: CUDA 기본 torch.compile에 필요)
+tools\cpp\build.ps1                                            # C++ 라이브러리
+cargo build --release -p uranium-train                         # 작업자·감시 바이너리 (이관 전까지)
 ```
 ```bash
 # Linux ROCm 호스트: 그 GPU용으로 빌드한 PyTorch가 든 venv에 설치
 git pull --ff-only
 uv pip install --python <venv>/bin/python -e .
+tools/cpp/build.sh
 cargo build --release -p uranium-train
 ```
 - 작업자가 도는 중에는 재설치·빌드 금지. 먼저 멈추고(Ctrl+C / `kill -INT <pid>`) 갱신 → 다시 띄움([8 감시·작업자](#8-감시작업자) "코드 교체").

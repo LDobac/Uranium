@@ -58,10 +58,11 @@ docs/
   report/<목적>/          milestone, investigation, bench, experiment, review, advice, plan, survey, release
   guide/                 commands.md, scr.md, measurement_protocol.md
   timeline.md
-crates/                  uranium-* (역할: spec 001, ladder는 043)
-python/uranium           ladder/(래더 수집기, 043), diag/(probe·통계), measure/(측정 프로토콜·표, 실행 파일 tools/eval), kernels/, clip.py, device.py, env.py, provenance.py, tables.py. 진입점 `python -m uranium`
+cpp/                     에이전트 쪽 C++ 라이브러리(CMake, C 함수 → ctypes, 범위 062), extern/(zstd 소스 고정)
+crates/                  uranium-* (역할: spec 001, ladder는 043, 이관 중 단위별 삭제)
+python/uranium           ladder/(래더 수집기, 043), diag/(probe·통계), measure/(측정 프로토콜·표, 실행 파일 tools/eval), kernels/, replay/(.rep 파서), cpp.py(C++ 라이브러리 ctypes 로더), proto.py·transport.py(메시지·전송), clip.py, device.py, env.py, provenance.py, tables.py. 진입점 `python -m uranium`
 bridge/openbw            BWAPI shim(C++) → liburanium_bridge
-tools/                   openbw/, oss/, eval/(측정 명령 실행 파일 → `uranium.measure`, 호스트 목록), archive/(공용 드라이브 압축 보관), worker/, bwapi-tables/(BWAPI 표 생성, Python), env.sh·env.ps1, build_common.sh·build_common.ps1, pins.txt
+tools/                   cpp/(C++ 라이브러리 빌드), openbw/, oss/, eval/(측정 명령 실행 파일 → `uranium.measure`, 호스트 목록), archive/(공용 드라이브 압축 보관), worker/, bwapi-tables/(BWAPI 표 생성, Python), env.sh·env.ps1, build_common.sh·build_common.ps1, pins.txt
 tables/                  버전별 표([013][s013]: BWAPI 타입·행동·리플레이 명령·SC:R 표)
 tests/                   python/(pytest, CPU 기준, `-m gpu` 장치 비교), fixtures/
 config/                  평가·게임 설정(`*.toml`), plans/, protocol/, ladder/, hosts.example.toml
@@ -103,8 +104,8 @@ local/                   장비별 (git 제외)
 
 ## 명령어
 상세: [commands.md](docs/guide/commands.md), SC:R [scr.md](docs/guide/scr.md).
-- 테스트: `cargo test --workspace`, `<venv python> -m pytest tests/python`(GPU 호스트 `-m gpu`도)
-- 빌드: `tools/openbw/build.sh` → `build_bridge.sh`(Windows `.ps1`), `cargo build --release`, `uv pip install --python <venv python> -e .`
+- 테스트: `cargo test --workspace`, `<venv python> -m pytest tests/python`(GPU 호스트 `-m gpu`도, C++ 시험은 라이브러리 없으면 skip, `URANIUM_CPP_REQUIRED=1`이면 실패)
+- 빌드: `tools/openbw/build.sh` → `build_bridge.sh`(Windows `.ps1`), `tools/cpp/build.sh`(Windows `.ps1`), `cargo build --release`(이관 전까지), `uv pip install --python <venv python> -e .`
 - 게임: `uranium-hostd serve`(OpenBW 인스턴스 데몬), `python -m uranium run --plan config/plans/<plan>.toml`(스크립트 플레이어만이면 `uranium-env run`), `uranium-env calibrate`
 - 리플레이: `uranium-replay build`
 - 작업자 `uranium-train worker`, 감시 `uranium-train supervise`
