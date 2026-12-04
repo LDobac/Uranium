@@ -632,34 +632,16 @@ p1={kind='oss',name='iron',race='terran'}";
     }
 
     #[test]
-    fn rush5_check_plan_050_r6() {
-        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config/plans/rush5_check.toml");
-        let plan = load_plan(&path).unwrap();
-        assert_eq!(plan.seeds.as_deref(), Some(&crate::start_slots::check_seeds(4, crate::start_slots::CHECK_FIRST_SEED)[..]));
-        let blocks: Vec<(MapSel, Side)> = plan.matchups.iter().map(|m| (m.map, m.p1.clone())).collect();
-        let t0 = Side::T0 { race: RaceSel::Zerg, build: T0Build::ZergRush, name: None };
-        let uab = Side::Oss { name: "ualbertabot12poollings".into(), race: RaceSel::Zerg };
-        assert_eq!(blocks, [(MapSel::FightingSpirit, t0.clone()), (MapSel::CircuitBreaker, t0), (MapSel::FightingSpirit, uab.clone()), (MapSel::CircuitBreaker, uab)]);
-        for m in &plan.matchups {
-            assert_eq!((m.games, m.p1_random_ratio), (32, 0.0));
-            assert!(matches!(&m.p0, Side::Model { sample: SampleMode::Stochastic, .. }), "{:?}", m.p0);
-        }
-        assert!(plan.save_replay && !plan.zero_last_failed && !plan.privileged);
-        assert_eq!((plan.max_frames, plan.surrender), (86_400, SurrenderMode::Shadow));
-        let jobs = expand(&plan, "a");
-        assert_eq!(jobs.len(), 128);
-        assert!(jobs.iter().zip(plan.seeds.as_ref().unwrap()).all(|(j, s)| j.spec.seed == Some(*s) && j.spec.players[1].race == Race::Zerg));
-    }
-
-    #[test]
     fn teacher_check_plans_050_r8() {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config/plans");
-        let rush = load_plan(&dir.join("rush5_check.toml")).unwrap();
         let plan = load_plan(&dir.join("teacher_check.toml")).unwrap();
-        assert_eq!(plan.seeds, rush.seeds);
+        assert_eq!(plan.seeds.as_deref(), Some(&crate::start_slots::check_seeds(4, crate::start_slots::CHECK_FIRST_SEED)[..]));
         let teacher = Side::T0 { race: RaceSel::Terran, build: T0Build::TerranReact, name: None };
-        for (m, r) in plan.matchups.iter().zip(&rush.matchups) {
-            assert_eq!((m.map, &m.p1, m.games, m.p0.clone()), (r.map, &r.p1, 32, teacher.clone()));
+        let rush_t0 = Side::T0 { race: RaceSel::Zerg, build: T0Build::ZergRush, name: None };
+        let uab = Side::Oss { name: "ualbertabot12poollings".into(), race: RaceSel::Zerg };
+        let want = [(MapSel::FightingSpirit, rush_t0.clone()), (MapSel::CircuitBreaker, rush_t0), (MapSel::FightingSpirit, uab.clone()), (MapSel::CircuitBreaker, uab)];
+        for (m, (map, p1)) in plan.matchups.iter().zip(&want) {
+            assert_eq!((m.map, &m.p1, m.games, m.p0.clone()), (*map, p1, 32, teacher.clone()));
         }
         assert_eq!(plan.matchups.len(), 4);
         assert!(plan.save_replay && plan.matchups.iter().all(|m| m.p0.model().is_none() && m.p1.model().is_none()));
@@ -789,7 +771,7 @@ p1={kind='oss',name='iron',race='terran'}";
     #[test]
     fn plan_without_branch_keys_unchanged_020_r22() {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config/plans");
-        for p in ["rush5_check.toml", "teacher_check.toml", "dagger_r1.toml"] {
+        for p in ["teacher_check.toml", "iron_botgen.toml"] {
             let plan = load_plan(&dir.join(p)).unwrap();
             assert!(!plan.uses_branch_keys() && plan.branch_lines.is_empty(), "{p}");
             assert!(plan.game_branch(1, Path::new("out"), None).unwrap().is_none(), "{p}");
