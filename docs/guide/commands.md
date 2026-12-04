@@ -56,7 +56,7 @@ cargo build --release -p uranium-train
 
 ### 게임 데이터·표
 - 추출([011-R13](../spec/2026_10_15_22_24_011-bridge-openbw.md)): `cargo install casc --version 0.1.6 --locked` 후 `cargo run -p casc-extract -- <SC:R Data> local/sc_data/openbw` → `.env` `URANIUM_DATA_DIR`.
-- BWAPI 타입 표([013-R1](../spec/2026_10_15_22_24_013-version-mapping.md)): `cargo run -p bwapi-tables -- third_party/bwapi/bwapi crates/uranium-env/tables`.
+- BWAPI 타입 표([013-R1](../spec/2026_10_15_22_24_013-version-mapping.md)): `python tools/bwapi-tables/bwapi_tables.py crates/uranium-env/tables [--bwapi third_party/bwapi/bwapi]`(기본 소스 `URANIUM_BWAPI_SRC`).
 - 맵 사전계산(v2): 학습 호스트는 build 산출물을 `URANIUM_MAPS_DIR`에 복사. 없으면 `bc` 시작 검사에서 "map hash(es) ... have no map precompute v2"로 끝나고 작업자가 재시작 반복.
 ```bash
 cp -n <shared>/datasets/replays/build/maps/*.toml <URANIUM_MAPS_DIR>/     # Windows: Copy-Item

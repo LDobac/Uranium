@@ -59,7 +59,7 @@ docs/
   guide/                 commands.md, scr.md, measurement_protocol.md
   timeline.md
 crates/                  uranium-* (역할: spec 001, ladder는 043)
-python/uranium           model/, bc/, rl/, agent/, distill/, diag/(cue/ 단서 진단, planning/ JEPA 계획 측정), bench/, measure/(측정 프로토콜·표, 실행 파일 tools/eval), kernels/, ckpt.py, clip.py, device.py, env.py, passes.py, provenance.py, tables.py. 진입점 `python -m uranium`
+python/uranium           model/, bc/, rl/, agent/, distill/, ladder/(래더 수집기, 043), diag/(cue/ 단서 진단, planning/ JEPA 계획 측정), bench/, measure/(측정 프로토콜·표, 실행 파일 tools/eval), kernels/, ckpt.py, clip.py, device.py, env.py, passes.py, provenance.py, tables.py. 진입점 `python -m uranium`
 bridge/openbw            BWAPI shim(C++) → liburanium_bridge
 bridge/scr               samase 플러그인 (자체 Cargo workspace, 표 tables/)
 tools/                   openbw/, oss/, scr/, eval/(측정 명령 실행 파일 → `uranium.measure`, 호스트 목록), archive/(공용 드라이브 압축 보관), ablation/, worker/, casc-extract/, bwapi-tables/, env.sh·env.ps1, build_common.sh·build_common.ps1, pins.txt
