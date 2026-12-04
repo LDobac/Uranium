@@ -22,13 +22,14 @@ def _iso(t: float) -> str:
 
 
 class CollectorLock:
-    def __init__(self, path: Path, heartbeat: float = HEARTBEAT_SECONDS, stale: float = STALE_SECONDS, clock=_now):
+    def __init__(self, path: Path, heartbeat: float | None = None, stale: float | None = None, clock=_now):
         self.path = Path(path)
-        self.heartbeat = heartbeat
-        self.stale = stale
+        self.heartbeat = HEARTBEAT_SECONDS if heartbeat is None else heartbeat
+        self.stale = STALE_SECONDS if stale is None else stale
         self.clock = clock
         self.token = uuid.uuid4().hex
         self.started = 0.0
+        self.lost = False
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
 
@@ -81,6 +82,20 @@ class CollectorLock:
                 os.replace(self.path, aside)
             except FileNotFoundError:
                 continue
+            try:
+                moved = json.loads(aside.read_bytes())
+            except (OSError, ValueError):
+                moved = {}
+            if not isinstance(moved, dict):
+                moved = {}
+            if moved != held:
+                if not self.path.exists():
+                    try:
+                        os.replace(aside, self.path)
+                    except OSError:
+                        pass
+                aside.unlink(missing_ok=True)
+                raise LadderError(f"{self.path.name} changed while taking over a stale lock")
             aside.unlink(missing_ok=True)
             print(f"lock: stale {self.path.name} (heartbeat {age:.0f} s ago) removed", flush=True)
         raise LadderError(f"could not take {self.path.name}")
@@ -89,9 +104,16 @@ class CollectorLock:
         while not self._stop.wait(self.heartbeat):
             self.refresh()
 
+    def check(self) -> None:
+        if self.lost:
+            raise LadderError(f"lost {self.path.name} (another collector took it); stopping")
+
     def refresh(self) -> None:
         held = self._read()
-        if not held or held.get("token") != self.token:
+        if held is None or held.get("token") != self.token:
+            if held != {}:
+                self.lost = True
+                self._stop.set()
             return
         tmp = self.path.with_name(f"{self.path.name}.{self.token}.tmp")
         try:

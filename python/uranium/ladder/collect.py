@@ -104,7 +104,8 @@ def finish(r: dict) -> dict:
 
 
 class Recorder:
-    def __init__(self, path: Path):
+    def __init__(self, path: Path, guard=lambda: None):
+        self.guard = guard
         self.seen: set[str] = set()
         self.summary = Summary()
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -125,6 +126,7 @@ class Recorder:
             self.file.flush()
 
     def write(self, r: dict) -> None:
+        self.guard()
         r = finish(r)
         if r["status"] == "ok":
             self.summary.ok += 1
@@ -283,6 +285,7 @@ def _line(tag: str, r: dict) -> str:
 
 
 def _fetch_and_record(api, http, paths, raw_shas, rec, failures, link, create_time, tag) -> bool:
+    rec.guard()
     r, downloaded = fetch_match(api, http, paths, raw_shas, link, create_time)
     print(_line(tag, r), flush=True)
     rec.write(r)
@@ -296,8 +299,8 @@ def _fetch_and_record(api, http, paths, raw_shas, rec, failures, link, create_ti
 def run(http: Http, api_port: int | None, paths: Paths, plan: Plan, opt: Opts) -> Summary:
     if plan.min_bucket is None:
         raise LadderError("plan has no min_bucket: rank letter to bucket mapping not confirmed (043-R5)")
-    with CollectorLock(paths.ladder / LOCK_NAME):
-        rec = Recorder(paths.records)
+    with CollectorLock(paths.ladder / LOCK_NAME) as lock:
+        rec = Recorder(paths.records, lock.check)
         try:
             return _run(http, api_port, paths, plan, opt, rec)
         finally:
@@ -353,6 +356,7 @@ def _run(http: Http, api_port: int | None, paths: Paths, plan: Plan, opt: Opts, 
     n = len(ordered)
     for i, p in enumerate(ordered):
         tag = f"[{i + 1}/{n} gw{p.gateway_id}]"
+        rec.guard()
         try:
             prof = api.json(http, schema.profile(p.toon, p.gateway_id), schema.Profile.parse)
         except FetchError as e:

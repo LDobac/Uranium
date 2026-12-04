@@ -11,6 +11,7 @@ from pathlib import Path
 import pytest
 
 from uranium.ladder import api as ladder_api
+from uranium.ladder import lock as ladder_lock
 from uranium.ladder import cli, collect, port, redact, schema
 from uranium.ladder.api import Api, Http, LadderError, Limiter, RateStats, fix_lone_surrogates, parse_json
 from uranium.ladder.lock import CollectorLock
@@ -545,3 +546,62 @@ def test_043_r1_cli_status_and_errors(tmp_path):
     assert r.returncode == 0 and "| TvP | 1 |" in r.stdout
     r = subprocess.run([sys.executable, "-m", "uranium", "ladder", "collect", "--plan", str(tmp_path / "missing.toml")], env=e, capture_output=True, text=True, timeout=120)
     assert r.returncode == 1 and r.stderr.startswith("Error:")
+
+
+def test_043_r6_stale_takeover_backs_off_when_lock_changed(tmp_path, monkeypatch):
+    path = tmp_path / "collect.lock"
+    fresh = CollectorLock(path, heartbeat=0)
+    fresh.acquire()
+    stale_view = {"pid": 1, "token": "old", "started": "t", "heartbeat": 0}
+    contender = CollectorLock(path, heartbeat=0, stale=300)
+    monkeypatch.setattr(contender, "_read", lambda: dict(stale_view))
+    with pytest.raises(LadderError, match="changed while taking over"):
+        contender.acquire()
+    assert json.loads(path.read_bytes())["token"] == fresh.token
+    assert list(tmp_path.iterdir()) == [path]
+    fresh.release()
+
+
+def test_043_r6_lost_lock_stops_before_next_record(tmp_path):
+    path = tmp_path / "collect.lock"
+    lk = CollectorLock(path, heartbeat=0)
+    lk.acquire()
+    lk.refresh()
+    lk.check()
+    path.write_text(json.dumps({"pid": 1, "token": "other", "heartbeat": time.time()}), encoding="utf-8")
+    lk.refresh()
+    assert lk.lost
+    with pytest.raises(LadderError, match="lost collect.lock"):
+        lk.check()
+    lk.release()
+    assert json.loads(path.read_bytes())["token"] == "other"
+    gone = CollectorLock(tmp_path / "b.lock", heartbeat=0)
+    gone.acquire()
+    (tmp_path / "b.lock").unlink()
+    gone.refresh()
+    assert gone.lost
+
+
+def test_043_r6_collect_ends_when_lock_taken(server, tmp_path, monkeypatch):
+    monkeypatch.setattr(ladder_lock, "HEARTBEAT_SECONDS", 0.05)
+    flow_server(server, b"seRS dup", b"seRS fake ladder replay 1")
+    paths = collect.Paths(tmp_path / "ladder", tmp_path / "raw")
+    server.hold = api_path(schema.match_info("MM-4"))
+    out = {}
+
+    def go():
+        try:
+            out["summary"] = collect.run(Http(1000.0), server.port, paths, PLAN, collect.Opts())
+        except LadderError as e:
+            out["error"] = str(e)
+
+    th = threading.Thread(target=go)
+    th.start()
+    assert server.held.wait(60)
+    (paths.ladder / "collect.lock").write_text(json.dumps({"pid": 1, "token": "other", "heartbeat": time.time()}), encoding="utf-8")
+    time.sleep(0.3)
+    server.release.set()
+    th.join(60)
+    assert "lost collect.lock" in out.get("error", "")
+    assert {r["match"] for r in read_records(paths)} == {"MM-1"}
+    assert json.loads((paths.ladder / "collect.lock").read_bytes())["token"] == "other"
