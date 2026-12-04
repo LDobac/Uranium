@@ -940,3 +940,4 @@
 
 ## 2026-12-05
 - 01:44 — 관문 지표 정의서 확정본 커밋: 세계 모델 개편 단계 ①~⑤ 관문 지표 식·데이터·잡음 폭·보고 표 ([근거](report/plan/2026_12_05_01_44_gate_metrics.md))
+- 08:15 — spec·AGENTS 개정 반영(세계 모델 개편 영역 ① 첫 단계): Rust 제거·Python + C++, 새 spec [048](spec/2026_12_05_08_06_048-six-frame-shard.md)·[062](spec/2026_12_05_08_06_062-rust-migration-cpp.md), 옛 계보 044~046·053~055 Superseded, 마일스톤 M8~M10 ([근거](spec/README.md))
