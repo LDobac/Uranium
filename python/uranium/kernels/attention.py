@@ -52,6 +52,8 @@ def _setup(ctx, inputs, output):
 
 
 def _backward(ctx, dout, _dstats):
+    if torch.version.hip:
+        raise KernelError("[kernels] attn_bias: the ROCm (HIP) backward path was removed; ROCm runs inference only (060-R1)")
     q, k, v, bucket, table, key_ok, out, stats = ctx.saved_tensors
     dout = dout.contiguous()
     delta = (dout.float() * out.float()).sum(3).contiguous()

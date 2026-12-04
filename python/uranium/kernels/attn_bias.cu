@@ -74,6 +74,7 @@ __global__ void __launch_bounds__(BQ) fwd_kernel(const scalar_t* __restrict__ q,
   }
 }
 
+#ifndef __HIP_PLATFORM_AMD__
 template <typename scalar_t>
 __global__ void __launch_bounds__(BQ) bwd_q_kernel(const scalar_t* __restrict__ q, const scalar_t* __restrict__ k, const scalar_t* __restrict__ v,
                              const uint8_t* __restrict__ bucket, const float* __restrict__ table, const bool* __restrict__ key_ok,
@@ -87,18 +88,10 @@ __global__ void __launch_bounds__(BQ) bwd_q_kernel(const scalar_t* __restrict__ 
   __shared__ float tab[NB_MAX];
   __shared__ bool ok[BK];
   __shared__ uint8_t bk[BQ * BS];
-#ifdef __HIP_PLATFORM_AMD__
-  __shared__ float hist[NB_MAX];
-  for (int t = threadIdx.x; t < NB; t += BQ) {
-    tab[t] = table[t * H + h];
-    hist[t] = 0.f;
-  }
-#else
   __shared__ float slots[(BQ / 32) * NB_MAX * 32];
   for (int t = threadIdx.x; t < NB; t += BQ) tab[t] = table[t * H + h];
   for (int t = threadIdx.x; t < (BQ / 32) * NB_MAX * 32; t += BQ) slots[t] = 0.f;
   float* mine = slots + (threadIdx.x / 32) * NB_MAX * 32 + threadIdx.x % 32;
-#endif
   const size_t base = (size_t)bh * N * DH;
   float qr[DH], dor[DH], dqa[DH];
 #pragma unroll
@@ -137,11 +130,7 @@ __global__ void __launch_bounds__(BQ) bwd_q_kernel(const scalar_t* __restrict__ 
       const float ds = p * (dp - D);
 #pragma unroll
       for (int d = 0; d < DH; ++d) dqa[d] += ds * ks[jj][d];
-#ifdef __HIP_PLATFORM_AMD__
-      atomicAdd(&hist[bu], ds);
-#else
       mine[bu * 32] += ds;
-#endif
     }
   }
   if (row) {
@@ -149,9 +138,6 @@ __global__ void __launch_bounds__(BQ) bwd_q_kernel(const scalar_t* __restrict__ 
     for (int d = 0; d < DH; ++d) dq[base + (size_t)i * DH + d] = static_cast<scalar_t>(dqa[d] * scale);
   }
   __syncthreads();
-#ifdef __HIP_PLATFORM_AMD__
-  for (int t = threadIdx.x; t < NB; t += BQ) dtab_part[((size_t)blockIdx.x * gridDim.y + bh) * NB + t] = hist[t];
-#else
   for (int t = threadIdx.x; t < NB; t += BQ) {
     float s = 0.f;
     for (int w = 0; w < BQ / 32; ++w)
@@ -159,7 +145,6 @@ __global__ void __launch_bounds__(BQ) bwd_q_kernel(const scalar_t* __restrict__ 
       for (int l = 0; l < 32; ++l) s += slots[(w * NB_MAX + t) * 32 + l];
     dtab_part[((size_t)blockIdx.x * gridDim.y + bh) * NB + t] = s;
   }
-#endif
 }
 
 template <typename scalar_t>
@@ -237,6 +222,7 @@ __global__ void __launch_bounds__(BQ) bwd_kv_kernel(const scalar_t* __restrict__
     }
   }
 }
+#endif
 
 void check(const torch::Tensor& q, const torch::Tensor& bucket, const torch::Tensor& table, const torch::Tensor& key_ok) {
   TORCH_CHECK(q.is_cuda() && q.is_contiguous() && q.dim() == 4 && q.size(3) == DH, "q: contiguous [B, H, N, 32] on the GPU");
@@ -263,6 +249,7 @@ std::vector<torch::Tensor> attn_bias_fwd(torch::Tensor q, torch::Tensor k, torch
   return {out, stats};
 }
 
+#ifndef __HIP_PLATFORM_AMD__
 std::vector<torch::Tensor> attn_bias_bwd(torch::Tensor q, torch::Tensor k, torch::Tensor v, torch::Tensor bucket, torch::Tensor table, torch::Tensor key_ok,
                                          torch::Tensor dout, torch::Tensor stats, torch::Tensor delta, double scale) {
   check(q, bucket, table, key_ok);
@@ -285,8 +272,11 @@ std::vector<torch::Tensor> attn_bias_bwd(torch::Tensor q, torch::Tensor k, torch
   auto dtable = part.view({(long)grid.x, B, H, NB}).sum({0, 1}).t().contiguous();
   return {dq, dk, dv, dtable};
 }
+#endif
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("fwd", &attn_bias_fwd, "fused attention with the gathered distance bias, forward");
+#ifndef __HIP_PLATFORM_AMD__
   m.def("bwd", &attn_bias_bwd, "fused attention with the gathered distance bias, backward");
+#endif
 }
