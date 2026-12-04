@@ -1,0 +1,198 @@
+import itertools
+import os
+import random
+import subprocess
+import sys
+import threading
+import time
+
+import numpy as np
+import pytest
+
+from uranium import cpp
+from uranium import transport as tr
+
+pytestmark = pytest.mark.cpp
+
+_names = itertools.count()
+
+
+def _addr(kind: str) -> str:
+    return "127.0.0.1:0" if kind == "tcp" else f"t{os.getpid()}_{next(_names)}"
+
+
+def _pair(kind: str, ring_bytes: int = 0):
+    lst = tr.Listener(_addr(kind), ring_bytes)
+    box = {}
+    t = threading.Thread(target=lambda: box.setdefault("c", lst.accept(5000)))
+    t.start()
+    client = tr.connect(lst.addr, 5000)
+    t.join()
+    return lst, client, box["c"]
+
+
+def test_header_constants_match_cpp_010_r1():
+    a = np.zeros(1, cpp.DTYPES["UrMsgHeader"])
+    cpp.load().ur_msg_header_init(cpp._ptr(a), tr.MSG_HELLO, cpp.DTYPES["UrHello"].itemsize)
+    h = np.frombuffer(tr.hello(1, 0), cpp.DTYPES["UrHello"])[0]["header"]
+    assert a[0].tobytes() == h.tobytes()
+    assert tuple(a[0]) == (tr.MSG_MAGIC, tr.PROTOCOL_VERSION, tr.MSG_HELLO, cpp.DTYPES["UrHello"].itemsize)
+
+
+def test_hello_check_and_version_reject_010_ac2():
+    assert tr.check_hello(tr.hello(77, 1, game_version="1.16.1")) == {
+        "game_id": 77, "slot": 1, "backend": tr.BACKEND_OPENBW, "mode": tr.MODE_LOCKSTEP, "game_version": "1.16.1"}
+    with pytest.raises(tr.ProtocolError, match="protocol version"):
+        tr.check_hello(tr.hello(1, 0, protocol_version=5))
+    with pytest.raises(tr.ProtocolError, match="size"):
+        tr.check_hello(tr.hello(1, 0) + b"\0")
+    bad = bytearray(tr.hello(1, 0))
+    bad[0] ^= 1
+    with pytest.raises(tr.ProtocolError, match="magic"):
+        tr.check_hello(bytes(bad))
+    with pytest.raises(tr.ProtocolError, match="field"):
+        tr.check_hello(tr.hello(1, 0, mode=2))
+    with pytest.raises(tr.ProtocolError, match="field"):
+        tr.check_hello(tr.hello(1, 0, game_version="x" * 32))
+    with pytest.raises(tr.ProtocolError, match="short"):
+        tr.check_hello(b"\0" * 8)
+
+
+@pytest.mark.parametrize("kind", ["tcp", "shm"])
+def test_round_trip_both_directions_010_r1(kind):
+    lst, a, b = _pair(kind)
+    with lst, a, b:
+        assert a.is_shm == (kind == "shm") and b.is_shm == (kind == "shm")
+        rng = random.Random(1)
+        msgs = [b"", b"x", rng.randbytes(65537), rng.randbytes(3 << 20)] + [rng.randbytes(rng.randrange(0, 5000)) for _ in range(200)]
+        t = threading.Thread(target=lambda: [a.send(m, 5000) for m in msgs])
+        t.start()
+        got = [b.recv(5000) for _ in msgs]
+        t.join()
+        assert got == msgs
+        b.send(b"reply", 1000)
+        assert a.recv(1000) == b"reply"
+
+
+def test_same_bytes_tcp_and_shm_010_ac10():
+    msg = tr.hello(5, 1) + bytes(range(256)) * 10
+    out = []
+    for kind in ("tcp", "shm"):
+        lst, a, b = _pair(kind)
+        with lst, a, b:
+            a.send(msg, 1000)
+            out.append(b.recv(1000))
+    assert out[0] == out[1] == msg
+
+
+def test_shm_ring_wraps_many_times_062_r11():
+    lst, a, b = _pair("shm", ring_bytes=64 << 10)
+    with lst, a, b:
+        rng = random.Random(7)
+        msgs = [rng.randbytes(rng.randrange(0, 30000)) for _ in range(3000)]
+        t = threading.Thread(target=lambda: [a.send(m, 5000) for m in msgs])
+        t.start()
+        for m in msgs:
+            assert b.recv(5000) == m
+        t.join()
+        with pytest.raises(tr.TransportError, match="too big"):
+            a.send(b"\0" * (64 << 10), 100)
+
+
+@pytest.mark.parametrize("kind", ["tcp", "shm"])
+def test_timeout_and_peer_close_062_r11(kind):
+    lst, a, b = _pair(kind)
+    with lst:
+        t0 = time.monotonic()
+        with pytest.raises(tr.TransportError) as e:
+            b.recv(120)
+        assert e.value.code == tr.TIMEOUT and time.monotonic() - t0 >= 0.1
+        a.send(b"last", 1000)
+        a.close()
+        assert b.recv(2000) == b"last"
+        with pytest.raises(tr.TransportError) as e:
+            b.recv(2000)
+        assert e.value.code == tr.PEER_GONE
+        b.close()
+
+
+CHILD = """
+import sys, time
+from uranium import transport as tr
+c = tr.connect(sys.argv[1], 5000)
+c.send(b"hi", 1000)
+time.sleep(60)
+"""
+
+
+@pytest.mark.parametrize("kind", ["tcp", "shm"])
+def test_dead_peer_detected_062_r11(kind):
+    lst = tr.Listener(_addr(kind))
+    env = dict(os.environ, PYTHONPATH=os.pathsep.join(sys.path))
+    p = subprocess.Popen([sys.executable, "-c", CHILD, lst.addr], env=env)
+    try:
+        c = lst.accept(20000)
+        assert c.recv(5000) == b"hi"
+        p.kill()
+        p.wait()
+        t0 = time.monotonic()
+        with pytest.raises(tr.TransportError) as e:
+            c.recv(5000)
+        assert e.value.code == tr.PEER_GONE and time.monotonic() - t0 < 2
+        c.close()
+    finally:
+        if p.poll() is None:
+            p.kill()
+        lst.close()
+
+
+def test_shm_name_in_use_and_stale_listener_062_r11():
+    name = _addr("shm")
+    lst = tr.Listener(name)
+    with pytest.raises(tr.TransportError, match="name in use"):
+        tr.Listener(name)
+    lst.close()
+    tr.Listener(name).close()
+    env = dict(os.environ, PYTHONPATH=os.pathsep.join(sys.path))
+    code = "import sys,time; from uranium import transport as tr; l = tr.Listener(sys.argv[1]); print('up', flush=True); time.sleep(60)"
+    p = subprocess.Popen([sys.executable, "-c", code, name], env=env, stdout=subprocess.PIPE, text=True)
+    try:
+        assert p.stdout.readline().strip() == "up"
+        p.kill()
+        p.wait()
+        end = time.monotonic() + 5
+        while True:
+            try:
+                tr.Listener(name).close()
+                break
+            except tr.TransportError as e:
+                if e.code != tr.IN_USE or time.monotonic() > end:
+                    raise
+                time.sleep(0.05)
+    finally:
+        if p.poll() is None:
+            p.kill()
+    with pytest.raises(tr.TransportError, match="bad address"):
+        tr.Listener("bad.name")
+
+
+def test_shm_two_clients_one_listener_001_r6():
+    lst = tr.Listener(_addr("shm"))
+    with lst:
+        c1, c2 = tr.connect(lst.addr, 2000), tr.connect(lst.addr, 2000)
+        s1, s2 = lst.accept(2000), lst.accept(2000)
+        c1.send(b"one", 1000)
+        c2.send(b"two", 1000)
+        got = {s1.recv(1000), s2.recv(1000)}
+        assert got == {b"one", b"two"}
+        for c in (c1, c2, s1, s2):
+            c.close()
+        with pytest.raises(tr.TransportError) as e:
+            lst.accept(100)
+        assert e.value.code == tr.TIMEOUT
+
+
+def test_connect_without_listener_times_out_062_r11():
+    with pytest.raises(tr.TransportError) as e:
+        tr.connect(_addr("shm"), 150)
+    assert e.value.code == tr.TIMEOUT

@@ -1,5 +1,6 @@
 #include "uranium/abi.h"
 #include "layout.hpp"
+#include "uranium/proto.h"
 
 namespace {
 
@@ -14,6 +15,17 @@ constexpr UrLayoutEntry kLayouts[] = {
     UR_LAYOUT(UrLayoutEntry, type_size),
     UR_LAYOUT(UrLayoutEntry, offset),
     UR_LAYOUT(UrLayoutEntry, size),
+    UR_LAYOUT(UrMsgHeader, magic),
+    UR_LAYOUT(UrMsgHeader, protocol_version),
+    UR_LAYOUT(UrMsgHeader, kind),
+    UR_LAYOUT(UrMsgHeader, size),
+    UR_LAYOUT(UrHello, header),
+    UR_LAYOUT(UrHello, game_id),
+    UR_LAYOUT(UrHello, backend),
+    UR_LAYOUT(UrHello, mode),
+    UR_LAYOUT(UrHello, slot),
+    UR_LAYOUT(UrHello, reserved),
+    UR_LAYOUT(UrHello, game_version),
 };
 
 constexpr uint32_t compiler_id() {

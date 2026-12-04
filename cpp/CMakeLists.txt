@@ -35,6 +35,10 @@ endif()
 add_library(uranium_cpp SHARED
   src/abi.cpp
   src/pkware.cpp
+  src/proto.cpp
+  src/transport.cpp
+  src/transport_shm.cpp
+  src/transport_tcp.cpp
   src/zstd_codec.cpp)
 target_include_directories(uranium_cpp PUBLIC include)
 target_compile_definitions(uranium_cpp PRIVATE URANIUM_CPP_BUILD URANIUM_ZSTD_VERSION=${URANIUM_ZSTD_VERSION})
@@ -46,6 +50,9 @@ set_target_properties(uranium_cpp PROPERTIES
   ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/archive/$<0:>"
   CXX_VISIBILITY_PRESET hidden
   VISIBILITY_INLINES_HIDDEN ON)
+if(WIN32)
+  target_link_libraries(uranium_cpp PRIVATE ws2_32)
+endif()
 if(NOT MSVC)
   target_link_options(uranium_cpp PRIVATE "-Wl,--exclude-libs,ALL")
 endif()
