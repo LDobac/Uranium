@@ -232,6 +232,26 @@ def test_validity_threshold_040_r19(fx):
     assert (v2.labeled, v2.unknown) == (1, 1)
 
 
+def test_view_raw_from_shard_cmd_column_048_r4(fx, tmp_path):
+    from test_shard_format import _perspective
+    from uranium import shard as sh
+    from uranium.replay.select import Raw
+    from uranium.shard.build import cmd_blob
+    raws = [Raw(7, 0x14, MOVE, False, [3, 4], -1, 640, 320, bytes(3)), Raw(7, 0x14, MOVE, False, [5], -1, 640, 320, b""),
+            Raw(9, 0x0C, BUILD, False, [], -1, 20, 30, bytes([1, 2])), Raw(13, 0x2F, U, False, [], -1, 0xFFFF, 0xFFFF, b"")]
+    d = _perspective(3, 6)[0]
+    d.cmd = cmd_blob(raws)
+    with sh.BundleFolder(tmp_path) as bf:
+        bf.append(d)
+    r = sh.Reader(tmp_path)
+    v = label.view_raw(fx, r, r.entries[0])
+    assert v.commands.n == 4 and v.counts["groups"] == 2 and v.counts["unknown"] == 1
+    assert emitted(v.labels) == [(1, MOVE, 1, 0), (2, BUILD, 1, 1)]
+    assert v.labels[1]["target_tile"] == (10 << 16) | 20 and v.labels[2]["target_tile"] == (30 << 16) | 20
+    assert v.labels[2]["cmd_frame"] == 9 and list(v.labels[1]["sel"][:3]) == [3, 4, 5]
+    assert "e.frame" in v.events
+
+
 def random_rows(rng, n, frames):
     acts = [MOVE, SMART_P, RALLY_P, STOP, TRAIN, BUILD, ATTACK_U, SMART_U, U]
     rows, f = [], 0
