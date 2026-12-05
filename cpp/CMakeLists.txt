@@ -50,16 +50,23 @@ endif()
 file(GLOB URANIUM_T0_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_LIST_DIR}/src/t0/*.cpp")
 file(GLOB URANIUM_AGENT_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_LIST_DIR}/src/agent/*.cpp")
 file(GLOB URANIUM_FEAT_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_LIST_DIR}/src/feat/*.cpp")
+add_library(uranium_shard STATIC src/shard.cpp)
+target_include_directories(uranium_shard PUBLIC include)
+target_link_libraries(uranium_shard PUBLIC uranium_zstd)
+set_target_properties(uranium_shard PROPERTIES CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON)
+uranium_fixed_options(uranium_shard)
+
 add_library(uranium_cpp SHARED
   src/abi.cpp
   src/pkware.cpp
+  src/shard_abi.cpp
   src/zstd_codec.cpp
   ${URANIUM_T0_SOURCES}
   ${URANIUM_AGENT_SOURCES}
   ${URANIUM_FEAT_SOURCES})
 target_include_directories(uranium_cpp PUBLIC include)
 target_compile_definitions(uranium_cpp PRIVATE URANIUM_CPP_BUILD URANIUM_ZSTD_VERSION=${URANIUM_ZSTD_VERSION})
-target_link_libraries(uranium_cpp PRIVATE uranium_zstd "$<LINK_LIBRARY:WHOLE_ARCHIVE,uranium_proto>")
+target_link_libraries(uranium_cpp PRIVATE uranium_zstd uranium_shard "$<LINK_LIBRARY:WHOLE_ARCHIVE,uranium_proto>")
 uranium_fixed_options(uranium_cpp)
 set_target_properties(uranium_cpp PROPERTIES
   RUNTIME_OUTPUT_DIRECTORY "${URANIUM_CPP_OUT}/$<0:>"

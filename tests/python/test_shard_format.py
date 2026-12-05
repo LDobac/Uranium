@@ -1,0 +1,178 @@
+import numpy as np
+import pytest
+
+from uranium import cpp, proto
+from uranium import shard as sh
+
+pytestmark = pytest.mark.cpp
+
+TILE_BYTES = 64 * 64 // 8
+
+
+def _obs(rng, frame: int, ids: list[int], view: int) -> sh.Obs:
+    units = np.zeros(len(ids), proto.UNIT)
+    units["id"] = sorted(ids)
+    for f in ("x", "y", "hp", "order", "type"):
+        units[f] = rng.integers(0, 4000, len(ids))
+    units["vx"] = rng.integers(-500, 500, len(ids))
+    units["order_target"] = rng.integers(-1, 300, len(ids))
+    units["flags"] = rng.integers(0, 1 << 19, len(ids))
+    units["build_queue"] = 228
+    units["timers"] = rng.integers(0, 10, (len(ids), 8))
+    units["power_up"] = -1
+    effects = np.zeros(rng.integers(0, 4), proto.EFFECT)
+    effects["bullet_type"] = rng.integers(0, 200, len(effects))
+    effects["remaining"] = rng.integers(-1, 50, len(effects))
+    state = np.zeros(1, proto.PLAYER_STATE)
+    state["minerals"] = 50 + frame + view
+    state["upgrades"] = rng.integers(0, 3, (1, 63))
+    state["tech"] = int(rng.integers(0, 1 << 40))
+    score = np.zeros(1, proto.PLAYER_SCORE)
+    score["gathered_minerals"] = frame * 3
+    priv = np.zeros(1, proto.PLAYER_STATE)
+    priv["gas"] = frame // 2
+    comp = np.zeros(rng.integers(0, 3), proto.TYPE_COUNT)
+    comp["type"] = np.arange(len(comp))
+    comp["count"] = rng.integers(1, 9, len(comp))
+    prod = np.zeros(rng.integers(0, 2), proto.TYPE_COUNT)
+    killed = rng.integers(0, 3, sh.UNIT_TYPES).astype("<u2")
+    grid = lambda: rng.integers(0, 256, TILE_BYTES, dtype=np.uint8).tobytes()
+    return sh.Obs(frame, state, score, killed, killed[::-1].copy(), units, effects, grid(), grid(), grid(), priv, comp, prod)
+
+
+def _game(seed: int, steps: int, tail_mid: int = 2):
+    rng = np.random.default_rng(seed)
+    last = 1 + 6 * (steps - 1) + 2 * tail_mid
+    alive = set(range(1, 30))
+    out = []
+    for f in range(1, last + 1, 2):
+        if len(alive) > 2 and rng.random() < 0.3:
+            alive.discard(int(rng.choice(sorted(alive))))
+        if rng.random() < 0.3:
+            alive.add(int(rng.integers(1, 400)))
+        out.append((_obs(rng, f, sorted(alive), 0).to_bytes(), _obs(rng, f, sorted(alive)[::2], 1).to_bytes()))
+    return out
+
+
+def _encode(obs):
+    enc = cpp.ShardEncoder(9)
+    for s, o in obs:
+        enc.push(s, o)
+    bundles = enc.finish()
+    enc.close()
+    return bundles
+
+
+@pytest.mark.parametrize("steps,tail", [(1, 0), (255, 1), (256, 0), (256, 2), (257, 1), (513, 2)])
+def test_round_trip_bundle_bounds_048_ac1(steps, tail):
+    obs = _game(steps, steps, tail)
+    bundles = _encode(obs)
+    assert [b[1] for b in bundles] == [min(256, steps - 256 * i) for i in range((steps + 255) // 256)]
+    assert [b[0] for b in bundles] == [256 * i for i in range(len(bundles))]
+    for v in (0, 1):
+        got = b"".join(cpp.shard_decode(g, m, v)[0] for _, _, g, m in bundles)
+        assert got == b"".join(o[v] for o in obs)
+        grid = b"".join(cpp.shard_decode(g, None, v)[0] for _, _, g, _ in bundles)
+        want = [o[v] for o in obs if sh.is_grid_frame(sh.parse_obs(o[v])[0].frame)]
+        assert grid == b"".join(want)
+
+
+def test_frames_odd_and_grid_048_ac2():
+    assert [sh.step_of_frame(f) for f in (0, 1, 6, 7, 12, 13)] == [0, 0, 0, 1, 1, 2]
+    assert [f for f in range(1, 40, 2) if sh.is_grid_frame(f)] == [1, 7, 13, 19, 25, 31, 37]
+    obs = _game(1, 3)
+    enc = cpp.ShardEncoder(9)
+    with pytest.raises(cpp.NativeError, match="frame"):
+        enc.push(obs[1][0], obs[1][1])
+    enc.push(*obs[0])
+    with pytest.raises(cpp.NativeError, match="frame"):
+        enc.push(*obs[2])
+    rng = np.random.default_rng(0)
+    even = _obs(rng, 2, [1], 0).to_bytes()
+    with pytest.raises(cpp.NativeError, match="even"):
+        enc.push(even, even)
+    enc.close()
+
+
+def test_pack_unpack_and_checksum_048_r8():
+    cols = {"a": bytes(range(200)) * 10, "empty": b"", "b": b"\x01\x02"}
+    blob = cpp.shard_pack(cols, 9)
+    assert cpp.shard_unpack(blob) == cols
+    bad = bytearray(blob)
+    bad[-3] ^= 0xFF
+    with pytest.raises(cpp.NativeError):
+        cpp.shard_unpack(bytes(bad))
+    with pytest.raises(cpp.NativeError, match="magic"):
+        cpp.shard_unpack(b"XXXX" + blob[4:])
+
+
+def _perspective(seed: int, steps: int) -> sh.PerspectiveData:
+    obs = _game(seed, steps)
+    meta = {"src": "test", "end_reason": "natural", "bc_apm_low": True, "bc_short": False, "automation_suspect": seed % 2 == 0}
+    cmd = cpp.shard_pack({"c.frame": np.arange(seed, seed + 5, dtype="<u4").tobytes()}, 9)
+    ev = cpp.shard_pack({"e.frame": np.arange(3, dtype="<u4").tobytes()}, 9)
+    return sh.PerspectiveData(bytes([seed]) * 32, seed % 8, 1, steps, _encode(obs), cmd, ev, meta), obs
+
+
+def test_folder_write_read_random_step_048_ac1(tmp_path):
+    f = sh.BundleFolder(tmp_path)
+    data = [_perspective(s, n) for s, n in ((1, 300), (2, 40), (3, 520))]
+    for d, _ in data:
+        f.append(d)
+    r = sh.Reader(tmp_path)
+    assert [e.key for e in r.entries] == [((bytes([s]) * 32).hex(), s % 8) for s in (1, 2, 3)]
+    for e, (d, obs) in zip(r.entries, data):
+        assert r.meta(e) == d.meta and r.cmd(e) == d.cmd and r.event(e) == d.event and e.n_steps == d.n_steps
+        for v in (0, 1):
+            got = b"".join(cpp.shard_decode(*r.bundle(e, i), v)[0] for i in range(len(e.bundles)))
+            assert got == b"".join(o[v] for o in obs)
+        step = e.n_steps - 1
+        i = r.bundle_of_step(e, step)
+        g, _ = r.bundle(e, i, mid=False)
+        dec = sh.parse_obs_stream(cpp.shard_decode(g, None, 0)[0])
+        assert dec[step - e.bundles[i].first_step].frame == 1 + 6 * step
+
+
+def _snapshot(p):
+    return {n: (p / n).read_bytes() for n in (sh.INDEX, *sh.DATA_FILES)}
+
+
+def test_resume_after_kill_048_ac7(tmp_path):
+    data = [_perspective(s, n)[0] for s, n in ((1, 260), (2, 30), (3, 100))]
+    ref = tmp_path / "ref"
+    f = sh.BundleFolder(ref)
+    for d in data:
+        f.append(d)
+    cut = tmp_path / "cut"
+    f = sh.BundleFolder(cut)
+    f.append(data[0])
+
+    def die():
+        raise KeyboardInterrupt
+
+    with pytest.raises(KeyboardInterrupt):
+        f.append(data[1], after_data=die)
+    with open(cut / sh.INDEX, "ab") as x:
+        x.write(b"\x10\x00\x00\x00partial")
+    f = sh.BundleFolder(cut)
+    assert f.done() == {(data[0].rep_sha256.hex(), data[0].perspective)}
+    for d in data[1:]:
+        if (d.rep_sha256.hex(), d.perspective) not in f.done():
+            f.append(d)
+    assert _snapshot(cut) == _snapshot(ref)
+
+
+def test_publish_verified_copy_040_r17(tmp_path):
+    from uranium.shard import publish
+
+    local, shared = tmp_path / "local", tmp_path / "shared"
+    f = sh.BundleFolder(local)
+    f.append(_perspective(5, 20)[0])
+    want = _snapshot(local)
+    (shared).mkdir()
+    (shared / sh.GRID).write_bytes(b"\0" * 10)
+    (shared / (sh.MID + ".tmp")).write_bytes(b"stale")
+    hashes = publish.publish(local, shared)
+    assert not local.exists()
+    assert _snapshot(shared) == want and set(hashes) == {sh.INDEX, *sh.DATA_FILES}
+    assert not (shared / (sh.MID + ".tmp")).exists()

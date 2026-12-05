@@ -1,0 +1,303 @@
+import json
+import os
+import struct
+import zlib
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import numpy as np
+
+from uranium import proto
+
+STEP_FRAMES = 6
+BUNDLE_STEPS = 256
+LEVEL = 9
+UNIT_TYPES = 234
+INDEX = "index.bin"
+GRID = "grid.zst"
+MID = "mid.zst"
+CMD = "cmd.zst"
+EVENT = "event.zst"
+META = "meta.jsonl"
+DATA_FILES = (GRID, MID, CMD, EVENT, META)
+INDEX_MAGIC = b"URIX"
+INDEX_VERSION = 1
+UNKNOWN_ACTION = 65535
+FORMAT_TAG = "048-v1"
+
+
+class ShardError(RuntimeError):
+    pass
+
+
+def step_of_frame(frame: int) -> int:
+    return max(0, (frame - 1) // STEP_FRAMES)
+
+
+def is_grid_frame(frame: int) -> bool:
+    return frame % STEP_FRAMES == 1
+
+
+OBS_HEAD = np.dtype([("frame", "<u4"), ("n_units", "<u4"), ("n_effects", "<u4"), ("n_completed", "<u4"), ("n_producing", "<u4"),
+                     ("grid_bytes", "<u4")])
+
+
+@dataclass
+class Obs:
+    frame: int
+    state: np.ndarray
+    score: np.ndarray
+    killed: np.ndarray
+    dead: np.ndarray
+    units: np.ndarray
+    effects: np.ndarray
+    vis: bytes
+    explored: bytes
+    creep: bytes
+    priv: np.ndarray
+    completed: np.ndarray
+    producing: np.ndarray
+
+    def to_bytes(self) -> bytes:
+        head = np.array([(self.frame, len(self.units), len(self.effects), len(self.completed), len(self.producing), len(self.vis))],
+                        OBS_HEAD)
+        return b"".join([head.tobytes(), self.state.tobytes(), self.score.tobytes(), self.killed.astype("<u2").tobytes(),
+                         self.dead.astype("<u2").tobytes(), self.units.tobytes(), self.effects.tobytes(), self.vis, self.explored,
+                         self.creep, self.priv.tobytes(), self.completed.tobytes(), self.producing.tobytes()])
+
+
+def parse_obs(b: bytes, at: int = 0) -> tuple[Obs, int]:
+    h = np.frombuffer(b, OBS_HEAD, 1, at)[0]
+    at += OBS_HEAD.itemsize
+
+    def take(dt, n):
+        nonlocal at
+        a = np.frombuffer(b, dt, n, at)
+        at += a.nbytes
+        return a
+
+    def raw(n):
+        nonlocal at
+        v = b[at:at + n]
+        at += n
+        return v
+
+    state = take(proto.PLAYER_STATE, 1)
+    score = take(proto.PLAYER_SCORE, 1)
+    killed = take("<u2", UNIT_TYPES)
+    dead = take("<u2", UNIT_TYPES)
+    units = take(proto.UNIT, int(h["n_units"]))
+    effects = take(proto.EFFECT, int(h["n_effects"]))
+    g = int(h["grid_bytes"])
+    vis, explored, creep = raw(g), raw(g), raw(g)
+    priv = take(proto.PLAYER_STATE, 1)
+    completed = take(proto.TYPE_COUNT, int(h["n_completed"]))
+    producing = take(proto.TYPE_COUNT, int(h["n_producing"]))
+    return Obs(int(h["frame"]), state, score, killed, dead, units, effects, vis, explored, creep, priv, completed, producing), at
+
+
+def parse_obs_stream(b: bytes) -> list[Obs]:
+    out, at = [], 0
+    while at < len(b):
+        o, at = parse_obs(b, at)
+        out.append(o)
+    return out
+
+
+@dataclass
+class BundleRef:
+    first_step: int
+    n_steps: int
+    grid_off: int
+    grid_len: int
+    mid_off: int
+    mid_len: int
+
+
+@dataclass
+class Entry:
+    rep_sha256: bytes
+    perspective: int
+    enemy: int
+    n_steps: int
+    bundles: list[BundleRef]
+    cmd: tuple[int, int]
+    event: tuple[int, int]
+    meta: tuple[int, int]
+
+    @property
+    def key(self) -> tuple[str, int]:
+        return self.rep_sha256.hex(), self.perspective
+
+    def ends(self) -> dict[str, int]:
+        e = {GRID: 0, MID: 0, CMD: sum(self.cmd), EVENT: sum(self.event), META: sum(self.meta)}
+        for b in self.bundles:
+            e[GRID] = max(e[GRID], b.grid_off + b.grid_len)
+            e[MID] = max(e[MID], b.mid_off + b.mid_len)
+        return e
+
+    def encode(self) -> bytes:
+        p = struct.pack("<32sBBHII", self.rep_sha256, self.perspective, self.enemy, 0, self.n_steps, len(self.bundles))
+        for b in self.bundles:
+            p += struct.pack("<IIQQQQ", b.first_step, b.n_steps, b.grid_off, b.grid_len, b.mid_off, b.mid_len)
+        p += struct.pack("<QQQQQQ", *self.cmd, *self.event, *self.meta)
+        return struct.pack("<I", len(p)) + p + struct.pack("<I", zlib.crc32(p))
+
+    @staticmethod
+    def decode(p: bytes) -> "Entry":
+        sha, persp, enemy, _, n_steps, nb = struct.unpack_from("<32sBBHII", p)
+        at = struct.calcsize("<32sBBHII")
+        bundles = []
+        for _ in range(nb):
+            bundles.append(BundleRef(*struct.unpack_from("<IIQQQQ", p, at)))
+            at += struct.calcsize("<IIQQQQ")
+        c0, c1, e0, e1, m0, m1 = struct.unpack_from("<QQQQQQ", p, at)
+        if at + 48 != len(p):
+            raise ShardError("index record size")
+        return Entry(sha, persp, enemy, n_steps, bundles, (c0, c1), (e0, e1), (m0, m1))
+
+
+def read_index(folder: Path) -> tuple[list[Entry], int]:
+    p = Path(folder) / INDEX
+    if not p.is_file():
+        return [], 0
+    b = p.read_bytes()
+    head = len(INDEX_MAGIC) + 4
+    if len(b) < head:
+        return [], 0
+    if b[:4] != INDEX_MAGIC:
+        raise ShardError(f"{p}: bad magic")
+    (ver,) = struct.unpack_from("<H", b, 4)
+    if ver != INDEX_VERSION:
+        raise ShardError(f"{p}: index version {ver}")
+    out, at = [], head
+    while at + 4 <= len(b):
+        (n,) = struct.unpack_from("<I", b, at)
+        end = at + 4 + n + 4
+        if end > len(b):
+            break
+        payload = b[at + 4:at + 4 + n]
+        (crc,) = struct.unpack_from("<I", b, at + 4 + n)
+        if zlib.crc32(payload) != crc:
+            break
+        out.append(Entry.decode(payload))
+        at = end
+    return out, at
+
+
+def _fsync(f) -> None:
+    f.flush()
+    os.fsync(f.fileno())
+
+
+@dataclass
+class PerspectiveData:
+    rep_sha256: bytes
+    perspective: int
+    enemy: int
+    n_steps: int
+    bundles: list[tuple[int, int, bytes, bytes]]
+    cmd: bytes
+    event: bytes
+    meta: dict = field(default_factory=dict)
+
+
+class BundleFolder:
+    def __init__(self, folder: Path):
+        self.folder = Path(folder)
+        self.folder.mkdir(parents=True, exist_ok=True)
+        self.entries, valid = read_index(self.folder)
+        ends = {k: 0 for k in DATA_FILES}
+        for e in self.entries:
+            for k, v in e.ends().items():
+                ends[k] = max(ends[k], v)
+        idx = self.folder / INDEX
+        if not idx.is_file() or idx.stat().st_size < len(INDEX_MAGIC) + 4:
+            with open(idx, "wb") as f:
+                f.write(INDEX_MAGIC + struct.pack("<HH", INDEX_VERSION, 0))
+                _fsync(f)
+        elif idx.stat().st_size != valid:
+            with open(idx, "r+b") as f:
+                f.truncate(valid)
+                _fsync(f)
+        for k, end in ends.items():
+            p = self.folder / k
+            if not p.exists():
+                p.touch()
+            if p.stat().st_size != end:
+                with open(p, "r+b") as f:
+                    f.truncate(end)
+                    _fsync(f)
+        self.ends = ends
+
+    def done(self) -> set[tuple[str, int]]:
+        return {e.key for e in self.entries}
+
+    def append(self, d: PerspectiveData, after_data=None) -> Entry:
+        files = {k: open(self.folder / k, "r+b") for k in DATA_FILES}
+        try:
+            for f in files.values():
+                f.seek(0, os.SEEK_END)
+
+            def put(k: str, b: bytes) -> tuple[int, int]:
+                off = files[k].tell()
+                if off != self.ends[k]:
+                    raise ShardError(f"{k}: size {off}, expected {self.ends[k]}")
+                files[k].write(b)
+                self.ends[k] = off + len(b)
+                return off, len(b)
+
+            refs = []
+            for first, n, g, m in d.bundles:
+                go, gl = put(GRID, g)
+                mo, ml = put(MID, m)
+                refs.append(BundleRef(first, n, go, gl, mo, ml))
+            cmd = put(CMD, d.cmd)
+            event = put(EVENT, d.event)
+            meta = put(META, (json.dumps(d.meta, sort_keys=True, separators=(",", ":")) + "\n").encode())
+            for f in files.values():
+                _fsync(f)
+        finally:
+            for f in files.values():
+                f.close()
+        if after_data:
+            after_data()
+        e = Entry(d.rep_sha256, d.perspective, d.enemy, d.n_steps, refs, cmd, event, meta)
+        with open(self.folder / INDEX, "ab") as f:
+            f.write(e.encode())
+            _fsync(f)
+        self.entries.append(e)
+        return e
+
+
+class Reader:
+    def __init__(self, folder: Path):
+        self.folder = Path(folder)
+        self.entries, _ = read_index(self.folder)
+
+    def _read(self, name: str, off: int, n: int) -> bytes:
+        with open(self.folder / name, "rb") as f:
+            f.seek(off)
+            b = f.read(n)
+        if len(b) != n:
+            raise ShardError(f"{name}: short read")
+        return b
+
+    def bundle(self, e: Entry, i: int, mid: bool = True) -> tuple[bytes, bytes | None]:
+        b = e.bundles[i]
+        return self._read(GRID, b.grid_off, b.grid_len), self._read(MID, b.mid_off, b.mid_len) if mid else None
+
+    def bundle_of_step(self, e: Entry, step: int) -> int:
+        for i, b in enumerate(e.bundles):
+            if b.first_step <= step < b.first_step + b.n_steps:
+                return i
+        raise IndexError(step)
+
+    def cmd(self, e: Entry) -> bytes:
+        return self._read(CMD, *e.cmd)
+
+    def event(self, e: Entry) -> bytes:
+        return self._read(EVENT, *e.event)
+
+    def meta(self, e: Entry) -> dict:
+        return json.loads(self._read(META, *e.meta))

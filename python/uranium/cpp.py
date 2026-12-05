@@ -79,6 +79,18 @@ def _bind(lib: ctypes.CDLL) -> ctypes.CDLL:
         "ur_recv": (i32, [vp, vp, u32, ctypes.POINTER(u32), i32]),
         "ur_conn_is_shm": (i32, [vp]),
         "ur_conn_close": (None, [vp]),
+        "ur_shard_last_error": (i32, [ctypes.c_char_p, u64]),
+        "ur_shard_pack": (i64, [vp, vp, vp, u32, i32, vp, u64]),
+        "ur_shard_unpack_count": (i32, [vp, u64]),
+        "ur_shard_unpack_col": (i64, [vp, u64, u32, ctypes.c_char_p, u64, vp, u64]),
+        "ur_shard_enc_new": (vp, [i32]),
+        "ur_shard_enc_push": (i32, [vp, vp, u64, vp, u64]),
+        "ur_shard_enc_finish": (i32, [vp]),
+        "ur_shard_enc_bundles": (u32, [vp]),
+        "ur_shard_enc_bundle_steps": (i32, [vp, u32, ctypes.POINTER(u32), ctypes.POINTER(u32)]),
+        "ur_shard_enc_bundle": (i64, [vp, u32, u32, vp, u64]),
+        "ur_shard_enc_free": (None, [vp]),
+        "ur_shard_decode": (i64, [vp, u64, vp, u64, u32, vp, u64, ctypes.POINTER(u32)]),
     }
     for name, (res, args) in sigs.items():
         f = getattr(lib, name)
@@ -190,3 +202,91 @@ def pkware_explode(data: bytes, cap: int, expect: int | None = None) -> bytes:
     if expect is not None and n != expect:
         raise NativeError(f"PKWare explode: {n} bytes, expected {expect}")
     return dst[:n].tobytes()
+
+
+def _shard_check(r: int, what: str) -> int:
+    if r < 0:
+        b = ctypes.create_string_buffer(512)
+        load().ur_shard_last_error(b, len(b))
+        raise NativeError(f"{what}: {b.value.decode(errors='replace')}")
+    return r
+
+
+def _buf(data: bytes) -> np.ndarray:
+    return np.frombuffer(data, np.uint8) if data else np.zeros(1, np.uint8)
+
+
+def shard_pack(cols: dict[str, bytes], level: int = 9) -> bytes:
+    lib = load()
+    names = [k.encode() for k in cols]
+    bufs = [_buf(v) for v in cols.values()]
+    n = len(names)
+    name_arr = (ctypes.c_char_p * max(n, 1))(*names)
+    data_arr = (ctypes.c_void_p * max(n, 1))(*[b.ctypes.data for b in bufs])
+    size_arr = (ctypes.c_uint64 * max(n, 1))(*[len(v) for v in cols.values()])
+    cap = 64 + sum(len(k) + 17 + lib.ur_zstd_bound(len(v)) for k, v in zip(names, cols.values()))
+    out = np.empty(cap, np.uint8)
+    r = _shard_check(lib.ur_shard_pack(ctypes.cast(name_arr, ctypes.c_void_p), ctypes.cast(data_arr, ctypes.c_void_p),
+                                       ctypes.cast(size_arr, ctypes.c_void_p), n, level, _ptr(out), out.size), "shard pack")
+    return out[:r].tobytes()
+
+
+def shard_unpack(blob: bytes) -> dict[str, bytes]:
+    lib = load()
+    src = _buf(blob)
+    n = _shard_check(lib.ur_shard_unpack_count(_ptr(src), len(blob)), "shard unpack")
+    out = {}
+    name = ctypes.create_string_buffer(256)
+    for i in range(n):
+        size = _shard_check(lib.ur_shard_unpack_col(_ptr(src), len(blob), i, name, 256, None, 0), "shard unpack")
+        dst = np.empty(max(size, 1), np.uint8)
+        _shard_check(lib.ur_shard_unpack_col(_ptr(src), len(blob), i, name, 256, _ptr(dst), dst.size), "shard unpack")
+        out[name.value.decode()] = dst[:size].tobytes()
+    return out
+
+
+class ShardEncoder:
+    def __init__(self, level: int = 9):
+        self._lib = load()
+        self._h = self._lib.ur_shard_enc_new(level)
+
+    def push(self, self_obs: bytes, opp_obs: bytes) -> None:
+        a, b = _buf(self_obs), _buf(opp_obs)
+        _shard_check(self._lib.ur_shard_enc_push(self._h, _ptr(a), len(self_obs), _ptr(b), len(opp_obs)), "shard push")
+
+    def finish(self) -> list[tuple[int, int, bytes, bytes]]:
+        lib = self._lib
+        _shard_check(lib.ur_shard_enc_finish(self._h), "shard finish")
+        out = []
+        for i in range(lib.ur_shard_enc_bundles(self._h)):
+            first, n = ctypes.c_uint32(), ctypes.c_uint32()
+            _shard_check(lib.ur_shard_enc_bundle_steps(self._h, i, ctypes.byref(first), ctypes.byref(n)), "shard bundle")
+            blobs = []
+            for kind in (0, 1):
+                size = _shard_check(lib.ur_shard_enc_bundle(self._h, i, kind, None, 0), "shard bundle")
+                dst = np.empty(max(size, 1), np.uint8)
+                _shard_check(lib.ur_shard_enc_bundle(self._h, i, kind, _ptr(dst), dst.size), "shard bundle")
+                blobs.append(dst[:size].tobytes())
+            out.append((first.value, n.value, blobs[0], blobs[1]))
+        return out
+
+    def close(self) -> None:
+        if self._h:
+            self._lib.ur_shard_enc_free(self._h)
+            self._h = None
+
+    def __del__(self):
+        self.close()
+
+
+def shard_decode(grid: bytes, mid: bytes | None, view: int) -> tuple[bytes, int]:
+    lib = load()
+    g = _buf(grid)
+    m = _buf(mid) if mid is not None else None
+    mp = _ptr(m) if m is not None else None
+    ml = len(mid) if mid is not None else 0
+    n = ctypes.c_uint32()
+    size = _shard_check(lib.ur_shard_decode(_ptr(g), len(grid), mp, ml, view, None, 0, ctypes.byref(n)), "shard decode")
+    dst = np.empty(max(size, 1), np.uint8)
+    _shard_check(lib.ur_shard_decode(_ptr(g), len(grid), mp, ml, view, _ptr(dst), dst.size, ctypes.byref(n)), "shard decode")
+    return dst[:size].tobytes(), n.value
