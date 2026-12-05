@@ -13,6 +13,7 @@ ORDERS = (0, 1, 3, 4)
 ORD_HOLD, ORD_STOP = 3, 4
 RACE_TERRAN = 1
 FPS = 24
+OPS_WINDOW_END = 14_400
 
 
 def act_msg(advance_frames: int, cmds: np.ndarray | None = None, pool: np.ndarray | None = None) -> bytes:
@@ -114,11 +115,20 @@ def map_hints(game: Game) -> tuple[list, list] | None:
     return None if m.pre is None else (m.pre.base_locs, m.pre.chokes)
 
 
+def map_pre(game: Game):
+    try:
+        return maps.for_session(game.info).pre
+    except Exception:
+        return None
+
+
 class T0Policy:
-    def __init__(self, build: str = "standard", hints: Callable[[Game], tuple[list, list] | None] | None = map_hints):
+    def __init__(self, build: str = "standard", hints: Callable[[Game], tuple[list, list] | None] | None = map_hints, ops: bool = True):
         self.build = build
         self.hints = hints
+        self.ops = ops
         self.bots: dict[int, t0.T0Bot] = {}
+        self.trackers: dict = {}
         self.warned: set[str] = set()
 
     def start(self, game: Game) -> None:
@@ -134,8 +144,18 @@ class T0Policy:
             else:
                 base_locs, chokes = h
         self.bots[game.session] = t0.T0Bot(game.info, build, base_locs, chokes)
+        if self.ops and self_race(game.info) == RACE_TERRAN:
+            from uranium.measure.ops import OpsTracker
+
+            self.trackers[game.session] = OpsTracker.for_game(game.info, map_pre(game))
 
     def act(self, batch: list[Frame]) -> list[bytes]:
+        for f in batch:
+            tr = self.trackers.get(f.game.session)
+            if tr is not None and (tr.last is None or tr.last < tr.play_until(OPS_WINDOW_END)):
+                from uranium.measure.ops import obs_from_msg
+
+                tr.step(obs_from_msg(f.msg))
         return [self.bots[f.game.session].act(f.msg) for f in batch]
 
     def end(self, game: Game, result: Result) -> dict:
@@ -148,6 +168,9 @@ class T0Policy:
             out["react"] = r
         if tp is not None:
             out["tp"] = tp
+        tr = self.trackers.pop(game.session, None)
+        if tr is not None:
+            out["scripted"] = tr.record()
         bot.close()
         return out
 
