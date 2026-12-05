@@ -26,6 +26,10 @@ def main(argv: list[str] | None = None) -> int:
         return ladder_cli.main(args[1:])
     if args[:1] == ["hostd"]:
         return hostd_server.main(args[1:])
+    if args[:1] == ["run"]:
+        from uranium.runner import run as runner
+
+        return runner.main(args[1:])
     if args[:1] == ["plan-check"]:
         from uranium.runner import seeds
 
@@ -35,6 +39,7 @@ def main(argv: list[str] | None = None) -> int:
     ladder_cli.add_parser(sub)
     hostd_server.add_parser(sub)
     sub.add_parser("plan-check", help="plan seed range check (050-R19)", add_help=False)
+    sub.add_parser("run", help="run a matchup plan on hostd hosts (020)", add_help=False)
     a = p.parse_args(args)
     return a.fn(a)
 

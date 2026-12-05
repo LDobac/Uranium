@@ -1,0 +1,348 @@
+"""Run a matchup plan on hostd hosts (020): `python -m uranium run --plan <plan.toml>`, resumable per game (020-R23)."""
+
+import argparse
+import hashlib
+import json
+import os
+import shutil
+import signal
+import socket
+import sys
+import threading
+import time
+from dataclasses import dataclass
+from pathlib import Path
+
+from uranium.hostd import control
+from uranium.hostd.control import Message
+from uranium.runner import report
+from uranium.runner.plan import HostEntry, Job, Plan, PlanError, expand, hosts_file, load_hosts, load_plan
+
+RETRY_OUTCOMES = ("Stopped",)
+HOSTD_LOST = "hostd lost"
+BRIDGE_NEVER_CONNECTED = "bridge never connected"
+CAPACITY_PAUSE_S = 2.0
+CONNECT_TIMEOUT_S = 10.0
+
+
+class RunError(RuntimeError):
+    pass
+
+
+def log(msg: str) -> None:
+    print(msg, file=sys.stderr, flush=True)
+
+
+def is_final(rec: dict) -> bool:
+    if rec.get("outcome") in RETRY_OUTCOMES:
+        return False
+    detail = rec.get("detail") or ""
+    return not (rec.get("outcome") == "Aborted" and (detail.startswith(HOSTD_LOST) or detail.startswith(BRIDGE_NEVER_CONNECTED)))
+
+
+def read_records(path: Path) -> list[dict]:
+    if not path.is_file():
+        return []
+    out = []
+    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        try:
+            r = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(r, dict) and isinstance(r.get("game_id"), int):
+            out.append(r)
+    return out
+
+
+def latest(records: list[dict]) -> dict[int, dict]:
+    last: dict[int, dict] = {}
+    for r in records:
+        last[r["game_id"]] = r
+    return last
+
+
+def done_games(records: list[dict]) -> set[int]:
+    return {g for g, r in latest(records).items() if is_final(r)}
+
+
+class Recorder:
+    def __init__(self, path: Path):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tail = b""
+        if path.exists() and path.stat().st_size:
+            with open(path, "rb") as f:
+                f.seek(-1, os.SEEK_END)
+                tail = f.read(1)
+        self.f = open(path, "ab")
+        if tail not in (b"", b"\n"):
+            self.f.write(b"\n")
+        self.lock = threading.Lock()
+
+    def write(self, rec: dict) -> None:
+        line = (json.dumps(rec, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+        with self.lock:
+            self.f.write(line)
+            self.f.flush()
+            os.fsync(self.f.fileno())
+
+    def close(self) -> None:
+        self.f.close()
+
+
+class Queue:
+    def __init__(self, jobs: list[Job]):
+        self.jobs = list(jobs)
+        self.lock = threading.Lock()
+        self.stopping = threading.Event()
+
+    def next(self) -> Job | None:
+        with self.lock:
+            if self.stopping.is_set() or not self.jobs:
+                return None
+            return self.jobs.pop(0)
+
+    def requeue(self, job: Job) -> None:
+        with self.lock:
+            self.jobs.insert(0, job)
+
+    def left(self) -> int:
+        with self.lock:
+            return len(self.jobs)
+
+
+class HostConn:
+    def __init__(self, addr: str):
+        host, _, port = addr.rpartition(":")
+        self.sock = socket.create_connection((host.strip("[]"), int(port)), timeout=CONNECT_TIMEOUT_S)
+        self.sock.settimeout(None)
+        self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        self.rfile = self.sock.makefile("rb")
+        self.wlock = threading.Lock()
+        self.send(Message("hello", {"control_version": control.CONTROL_VERSION}))
+        m = self.recv()
+        if m.kind != "hello":
+            raise RunError(f"hostd {addr}: {m.kind} {m.body}")
+
+    def send(self, m: Message) -> None:
+        data = control.encode(m)
+        with self.wlock:
+            self.sock.sendall(data)
+
+    def recv(self) -> Message:
+        return control.read_message(self.rfile.read)
+
+    def close(self) -> None:
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+
+
+def capabilities(addr: str) -> dict:
+    c = HostConn(addr)
+    try:
+        c.send(Message("list_capabilities"))
+        m = c.recv()
+        if m.kind != "capabilities":
+            raise RunError(f"hostd {addr}: {m.kind}")
+        return m.body
+    finally:
+        c.close()
+
+
+def opponent_id(job: Job, oss_ids: dict[str, str]) -> str:
+    p = job.spec.players[1]
+    if p.kind == "oss":
+        return oss_ids.get(p.bot, f"{p.bot}@unknown")
+    if job.models[1] is not None:
+        return f"model:{job.models[1][0]}"
+    race = p.race.lower()
+    return f"t0-{race}" if job.t0_builds[1] == "standard" else f"t0-{race}-{job.t0_builds[1]}"
+
+
+def game_record(job: Job, host: str, outcome: str, detail: str | None, wall_s: int, oss_ids: dict[str, str]) -> dict:
+    p1 = job.spec.players[1]
+    p1_kind = f"oss:{p1.bot}" if p1.kind == "oss" else ("model" if job.models[1] is not None else "t0")
+    rec = {"game_id": job.spec.game_id, "matchup": job.matchup, "seed": job.spec.seed, "host": host, "map": job.spec.map,
+           "races": [p.race for p in job.spec.players], "p1_kind": p1_kind, "opponent": opponent_id(job, oss_ids)}
+    if job.t0_builds[1] != "standard":
+        rec["t0_build"] = job.t0_builds[1]
+    rec.update({"outcome": outcome, "detail": detail, "wall_s": wall_s})
+    return rec
+
+
+@dataclass
+class Shared:
+    queue: Queue
+    recorder: Recorder
+    replays: Path
+    inflight: dict
+    lock: threading.Lock
+    hard_stop: threading.Event
+    done: list
+
+
+def save_replay(dir_: Path, game_id: int, data: bytes) -> None:
+    dir_.mkdir(parents=True, exist_ok=True)
+    tmp = dir_ / f"g{game_id}.rep.part"
+    tmp.write_bytes(data)
+    os.replace(tmp, dir_ / f"g{game_id}.rep")
+
+
+def worker(addr: str, oss_ids: dict[str, str], sh: Shared) -> None:
+    try:
+        conn = HostConn(addr)
+    except (OSError, RunError, EOFError, control.ControlError) as e:
+        log(f"[run] hostd {addr} unreachable: {e}")
+        return
+    try:
+        while True:
+            job = sh.queue.next()
+            if job is None:
+                return
+            try:
+                conn.send(Message("start_game", {"spec": job.spec.to_json()}))
+                m = conn.recv()
+            except (OSError, EOFError, control.ControlError) as e:
+                sh.queue.requeue(job)
+                log(f"[run] hostd {addr} lost: {e}")
+                return
+            if m.kind == "rejected":
+                reason = m.body.get("reason", "")
+                if "capacity" in reason or "already running" in reason:
+                    sh.queue.requeue(job)
+                    time.sleep(CAPACITY_PAUSE_S)
+                    continue
+                sh.recorder.write(game_record(job, addr, "Rejected", reason, 0, oss_ids))
+                continue
+            if m.kind != "started":
+                sh.queue.requeue(job)
+                log(f"[run] hostd {addr}: unexpected {m.kind}")
+                return
+            gid = job.spec.game_id
+            with sh.lock:
+                sh.inflight[gid] = conn
+            if sh.hard_stop.is_set():
+                conn.send(Message("stop_game", {"game_id": gid}))
+            while True:
+                try:
+                    m = conn.recv()
+                except (OSError, EOFError, control.ControlError) as e:
+                    with sh.lock:
+                        sh.inflight.pop(gid, None)
+                    sh.recorder.write(game_record(job, addr, "Aborted", f"{HOSTD_LOST}: {e}", 0, oss_ids))
+                    log(f"[run] game {gid} Aborted: hostd {addr} lost")
+                    return
+                if m.kind == "finished" and m.body.get("game_id") == gid:
+                    break
+            with sh.lock:
+                sh.inflight.pop(gid, None)
+            outcome = m.body.get("outcome", "Aborted")
+            detail = m.body.get("reason") or None
+            if m.blob and outcome == "Finished":
+                save_replay(sh.replays, gid, m.blob)
+            sh.recorder.write(game_record(job, addr, outcome, detail, int(m.body.get("wall_s", 0)), oss_ids))
+            with sh.lock:
+                sh.done[0] += 1
+                n = sh.done[0]
+            log(f"[run] {n} game {gid} {outcome} ({m.body.get('wall_s', 0)}s)")
+    finally:
+        conn.close()
+
+
+def plan_digest(path: Path) -> str:
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+def prepare_out(plan_path: Path, out: Path) -> None:
+    out.mkdir(parents=True, exist_ok=True)
+    kept = out / "plan.toml"
+    if kept.exists():
+        if plan_digest(kept) != plan_digest(plan_path):
+            raise RunError(f"{out} holds another plan; use a new --out (020-R23)")
+    else:
+        tmp = out / "plan.toml.part"
+        shutil.copyfile(plan_path, tmp)
+        os.replace(tmp, kept)
+
+
+def run_plan(plan_path: Path, out: Path, hosts: list[HostEntry], agent_addr: str | None = None, install_signals: bool = True) -> int:
+    plan = load_plan(plan_path)
+    prepare_out(plan_path, out)
+    jobs = expand(plan, agent_addr or "")
+    if agent_addr is None and any(p.kind == "bridge" for j in jobs for p in j.spec.players):
+        raise RunError("plan has t0/model players: agent server not available yet (P6.2, P6.3); only oss-vs-oss plans run now")
+    games_path = out / "games.jsonl"
+    finished = done_games(read_records(games_path))
+    todo = [j for j in jobs if j.spec.game_id not in finished]
+    log(f"[run] plan `{plan.name}`: {len(jobs)} games, {len(finished)} already recorded, {len(todo)} to run")
+    sh = Shared(Queue(todo), Recorder(games_path), out / "replays", {}, threading.Lock(), threading.Event(), [0])
+    presses = [0]
+
+    def on_sigint(*_):
+        presses[0] += 1
+        if presses[0] == 1:
+            log("[run] Ctrl+C: no new games, finishing running ones (again: stop them)")
+            sh.queue.stopping.set()
+        elif presses[0] == 2:
+            log("[run] Ctrl+C again: stopping running games")
+            sh.hard_stop.set()
+            with sh.lock:
+                for gid, c in list(sh.inflight.items()):
+                    try:
+                        c.send(Message("stop_game", {"game_id": gid}))
+                    except OSError:
+                        pass
+        else:
+            os._exit(130)
+
+    old = signal.signal(signal.SIGINT, on_sigint) if install_signals else None
+    threads = []
+    try:
+        for h in hosts:
+            try:
+                caps = capabilities(h.addr)
+            except (OSError, RunError, EOFError, control.ControlError) as e:
+                log(f"[run] WARNING: hostd {h.addr} unreachable, skipping it: {e}")
+                continue
+            slots = caps["max_concurrent_games"] if h.max_games is None else min(h.max_games, caps["max_concurrent_games"])
+            ids = {i.split("@")[0]: i for i in caps.get("oss_bots", [])}
+            log(f"[run] host {h.addr}: {caps.get('os')}, {slots} slots, oss bots {caps.get('oss_bots')}")
+            for _ in range(slots):
+                t = threading.Thread(target=worker, args=(h.addr, ids, sh), daemon=True)
+                t.start()
+                threads.append(t)
+        if not threads and todo:
+            raise RunError(f"no reachable hostd among {len(hosts)} configured host(s)")
+        for t in threads:
+            while t.is_alive():
+                t.join(0.5)
+    finally:
+        if install_signals:
+            signal.signal(signal.SIGINT, old)
+        sh.recorder.close()
+    report.write(out, plan)
+    left = len(jobs) - len(done_games(read_records(games_path)))
+    log(f"[run] {left} games without a final record" if left else "[run] all games recorded")
+    return 1 if left else 0
+
+
+def main(argv: list[str]) -> int:
+    p = argparse.ArgumentParser(prog="python -m uranium run", description=__doc__)
+    p.add_argument("--plan", required=True, type=Path)
+    p.add_argument("--out", type=Path, help="output folder (default runs/<plan name>); rerun with the same folder resumes")
+    p.add_argument("--hosts", type=Path, help="hosts file (default URANIUM_HOSTS_FILE)")
+    p.add_argument("--host", action="append", default=[], help="hostd address, instead of a hosts file")
+    a = p.parse_args(argv)
+    try:
+        hosts = [HostEntry(h) for h in a.host]
+        if not hosts:
+            f = a.hosts or hosts_file()
+            if f is None:
+                raise RunError("no hosts: --host, --hosts or URANIUM_HOSTS_FILE (020-R6)")
+            hosts = load_hosts(f)
+        out = a.out or Path("runs") / load_plan(a.plan).name
+        return run_plan(a.plan, out, hosts)
+    except (RunError, PlanError, OSError) as e:
+        print(f"Error: {e}", file=sys.stderr)
+        return 2

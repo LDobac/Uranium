@@ -237,7 +237,13 @@ def test_020_r1_server_start_stop_status_replay(tmp_path):
     assert m.kind == "finished" and m.body["game_id"] == 11 and m.body["outcome"] == "Finished" and m.blob == b"REP"
     send(Message("start_replay", {}))
     assert recv().kind == "unsupported"
+    fake.release.clear()
+    send(Message("start_game", {"spec": spec(game_id=14).to_json()}))
+    assert recv().kind == "started"
+    c.shutdown(socket.SHUT_RDWR)
     c.close()
+    assert _wait(lambda: h.status()["running"] == [], 10)
+    assert 14 in fake.seen
     srv.close()
 
 

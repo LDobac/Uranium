@@ -1,0 +1,166 @@
+import json
+import os
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+
+import pytest
+
+from uranium.hostd import game, server
+from uranium.hostd.config import Config
+from uranium.runner import plan as P
+from uranium.runner import report, run
+
+ROOT = Path(__file__).resolve().parents[2]
+
+PLAN = """name = "oss-t"
+seed_base = 500
+save_replay = true
+
+[[matchup]]
+map = "both"
+games = 6
+p0 = { kind = "oss", name = "ub", race = "protoss" }
+p1 = { kind = "oss", name = "zz", race = "zerg" }
+
+[[matchup]]
+map = "circuit_breaker"
+games = 4
+p0 = { kind = "oss", name = "zz", race = "zerg" }
+p1 = { kind = "oss", name = "ub", race = "protoss" }
+"""
+
+
+def fake_game(delay: float):
+    def play(cfg, platform, spec, stop):
+        end = time.monotonic() + delay
+        while time.monotonic() < end:
+            if stop():
+                return game.Result(spec.game_id, "Stopped")
+            time.sleep(0.01)
+        outcome = "Timeout" if spec.seed % 5 == 0 else "Finished"
+        return game.Result(spec.game_id, outcome, "", [0, 0], 1, f"rep{spec.seed}".encode() if spec.save_replay and outcome == "Finished" else None)
+
+    return play
+
+
+def start_hostd(tmp_path: Path, delay: float, max_games: int = 2):
+    cfg = Config(listen="127.0.0.1:0", bwapi_dir=tmp_path, bridge_lib=tmp_path, data_dir=tmp_path, maps_dir=tmp_path, max_games=max_games,
+                 work_dir=tmp_path / "w", oss_bots_dir=None)
+    h = server.Host(cfg, None, fake_game(delay))
+    srv = server.listen("127.0.0.1:0")
+
+    def accept():
+        while True:
+            try:
+                sock, _ = srv.accept()
+            except OSError:
+                return
+            threading.Thread(target=server.Connection(h, sock).serve, daemon=True).start()
+
+    threading.Thread(target=accept, daemon=True).start()
+    return srv, f"127.0.0.1:{srv.getsockname()[1]}"
+
+
+def final(out: Path) -> dict[int, dict]:
+    recs = run.read_records(out / "games.jsonl")
+    return {g: r for g, r in run.latest(recs).items() if run.is_final(r)}
+
+
+def test_020_r23_plan_runs_records_and_summary(tmp_path):
+    srv, addr = start_hostd(tmp_path, 0.02)
+    pf = tmp_path / "p.toml"
+    pf.write_text(PLAN, encoding="utf-8")
+    out = tmp_path / "out"
+    assert run.run_plan(pf, out, [P.HostEntry(addr)], install_signals=False) == 0
+    f = final(out)
+    assert sorted(f) == list(range(1, 11))
+    assert {r["seed"] for r in f.values()} == set(range(501, 511))
+    assert f[5]["outcome"] == "Timeout" and f[1]["outcome"] == "Finished" and f[1]["p1_kind"] == "oss:zz" and f[1]["opponent"] == "zz@unknown"
+    assert (out / "replays" / "g1.rep").read_bytes() == b"rep501" and not (out / "replays" / "g5.rep").exists()
+    md = (out / "summary.md").read_text(encoding="utf-8")
+    assert "| 0 | ub (protoss) | zz (zerg) `zz@unknown` | FightingSpirit | 3 |" in md and "no session" in md
+    assert run.run_plan(pf, out, [P.HostEntry(addr)], install_signals=False) == 0
+    assert len(run.read_records(out / "games.jsonl")) == 10
+    other = tmp_path / "q.toml"
+    other.write_text(PLAN.replace("seed_base = 500", "seed_base = 7"), encoding="utf-8")
+    with pytest.raises(run.RunError, match="another plan"):
+        run.run_plan(other, out, [P.HostEntry(addr)], install_signals=False)
+    srv.close()
+
+
+def test_020_r4_t0_plans_wait_for_agent_server(tmp_path):
+    pf = tmp_path / "p.toml"
+    pf.write_text(PLAN.replace('p0 = { kind = "oss", name = "ub", race = "protoss" }', 'p0 = { kind = "t0", race = "terran" }'), encoding="utf-8")
+    with pytest.raises(run.RunError, match="agent server"):
+        run.run_plan(pf, tmp_path / "o", [], install_signals=False)
+
+
+def test_020_r23_retry_outcomes_rerun():
+    assert run.is_final({"outcome": "Finished"}) and run.is_final({"outcome": "Timeout"}) and run.is_final({"outcome": "Aborted", "detail": "crash"})
+    assert not run.is_final({"outcome": "Stopped"})
+    assert not run.is_final({"outcome": "Aborted", "detail": "hostd lost: eof"})
+    assert not run.is_final({"outcome": "Aborted", "detail": "bridge never connected (1 of 2 sessions)"})
+
+
+def test_020_ac9_kill_and_resume_equals_uninterrupted(tmp_path):
+    srv, addr = start_hostd(tmp_path, 0.4)
+    pf = tmp_path / "p.toml"
+    pf.write_text(PLAN, encoding="utf-8")
+    full, cut = tmp_path / "full", tmp_path / "cut"
+    assert run.run_plan(pf, full, [P.HostEntry(addr)], install_signals=False) == 0
+    env = {**os.environ, "URANIUM_ENV_FILE": os.devnull, "PYTHONPATH": str(ROOT / "python")}
+    cmd = [sys.executable, "-m", "uranium", "run", "--plan", str(pf), "--out", str(cut), "--host", addr]
+    proc = subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    end = time.monotonic() + 60
+    while time.monotonic() < end and len(run.read_records(cut / "games.jsonl")) < 3:
+        time.sleep(0.05)
+    proc.kill()
+    proc.wait(30)
+    partial = final(cut)
+    assert 0 < len(partial) < 10
+    time.sleep(1.0)
+    r = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=120)
+    assert r.returncode == 0, r.stderr
+    a, b = final(full), final(cut)
+    assert sorted(a) == sorted(b) == list(range(1, 11))
+    assert {g: (x["seed"], x["outcome"]) for g, x in a.items()} == {g: (x["seed"], x["outcome"]) for g, x in b.items()}
+    for g, x in partial.items():
+        assert b[g] == x
+    recs = run.read_records(cut / "games.jsonl")
+    assert len([x for x in recs if run.is_final(x)]) == 10
+    pl = P.load_plan(pf)
+    assert report.markdown(pl, report.summarize(pl, run.read_records(full / "games.jsonl"), [])) == \
+        report.markdown(pl, report.summarize(pl, run.read_records(cut / "games.jsonl"), []))
+    srv.close()
+
+
+def test_020_r13_judge():
+    win = lambda slot, w, f, reason="Elimination", idx=None: {"slot": slot, "winner": w, "end_frame": f, "reason": reason, "player_index": idx}
+    assert report.judge([]).kind == "no_session"
+    v = report.judge([win(0, 0, 9000), win(1, 1, 9100)])
+    assert (v.kind, v.winner, v.disagree) == ("win", 1, True)
+    v = report.judge([win(0, 0, 9000), win(1, 1, 9000)])
+    assert v.winner == 0
+    assert report.judge([win(0, 0, 9000, "Surrender"), win(1, 1, 9100, "Surrender")]).kind == "dropped"
+    assert report.judge([win(0, 1, 9000, "Surrender"), win(1, 1, 9100, "Surrender")]).kind == "win"
+    assert report.judge([win(0, None, 86400), win(1, None, 86400)]).kind == "draw"
+    assert report.judge([win(0, 0, 100)]).kind == "suspect"
+    assert report.wilson(0, 0) == (0.0, 100.0)
+    lo, hi = report.wilson(50, 100)
+    assert 40 < lo < 41 and 59 < hi < 60
+
+
+def test_020_r13_summary_counts_sessions(tmp_path):
+    pl = P.parse_plan({"name": "s", "matchup": [{"map": "fighting_spirit", "games": 3, "p0": {"kind": "oss", "name": "a", "race": "zerg"},
+                                                  "p1": {"kind": "oss", "name": "b", "race": "zerg"}}]})
+    games = [{"game_id": g, "matchup": 0, "map": "FightingSpirit", "outcome": "Finished", "opponent": "b@1"} for g in (1, 2, 3)]
+    s = lambda g, slot, w, f, idx, reason="Elimination": {"game_id": g, "slot": slot, "winner": w, "end_frame": f, "reason": reason, "player_index": idx}
+    sessions = [s(1, 0, 0, 5000, 0), s(1, 1, 0, 5000, 1), s(2, 0, 1, 6000, 0), s(2, 1, 0, 6100, 1), s(3, 0, 0, 7000, 0, "Surrender"),
+                s(3, 1, 1, 7000, 1, "Surrender")]
+    rows = report.summarize(pl, games, sessions)
+    r = rows[(0, "FightingSpirit")]
+    assert (r.p0, r.p1, r.dropped, r.disagree) == (2, 0, 1, 2)
+    assert "| 0 | a (zerg) | b (zerg) `b@1` | FightingSpirit | 3 |" in report.markdown(pl, rows)

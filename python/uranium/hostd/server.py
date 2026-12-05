@@ -91,6 +91,7 @@ class Connection:
         self.sock = sock
         self.rfile = sock.makefile("rb")
         self.wlock = threading.Lock()
+        self.owned: set[int] = set()
 
     def send(self, msg: Message) -> None:
         data = control.encode(msg)
@@ -105,6 +106,9 @@ class Connection:
         except (EOFError, OSError, ControlError) as e:
             log(f"[hostd] connection closed: {e}")
         finally:
+            for gid in list(self.owned):
+                log(f"[hostd] stopping game {gid}: its controller is gone")
+                self.host.stop(gid)
             try:
                 self.sock.close()
             except OSError:
@@ -136,6 +140,7 @@ class Connection:
             if why is not None:
                 self.send(Message("rejected", {"reason": why, "game_id": spec.game_id}))
                 return True
+            self.owned.add(spec.game_id)
             self.send(Message("started", {"game_id": spec.game_id}))
             threading.Thread(target=self._game, args=(spec,), daemon=True).start()
         elif m.kind == "start_replay":
@@ -146,6 +151,7 @@ class Connection:
 
     def _game(self, spec: GameSpec) -> None:
         r = self.host.play(spec)
+        self.owned.discard(spec.game_id)
         try:
             self.send(control.finished(r.game_id, r.outcome, r.exit_codes, r.wall_s, r.reason, r.replay))
         except OSError as e:
