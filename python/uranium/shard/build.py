@@ -38,7 +38,7 @@ BRANCH_SOURCES = ("branch",)
 AUTOMATION_MIN_FRAMES = 3
 
 
-def _is(src: str, names: tuple) -> bool:
+def is_source(src: str, names: tuple) -> bool:
     return any(src == n or src.startswith(n + "_") or src.startswith(n + "-") for n in names)
 
 
@@ -357,7 +357,7 @@ class Row:
 def build_perspective(rep_bytes: bytes, src: str, player_id: int, folder: BundleFolder, cfg: PlayConfig, work: Path,
                       check: bool, time_limit: int | None = None, recorded_winner_id: int | None = None, after_data=None,
                       teacher: str = "", plan: dict | None = None, trunk: str = "") -> dict:
-    if _is(src, BRANCH_SOURCES) and not trunk:
+    if is_source(src, BRANCH_SOURCES) and not trunk:
         raise ShardError("branch game without trunk id column (040-R5, 048-R13)")
     sha = hashlib.sha256(rep_bytes).digest()
     rep = rp.parse(rep_bytes)
@@ -408,9 +408,9 @@ def build_perspective(rep_bytes: bytes, src: str, player_id: int, folder: Bundle
     family = maps.classify(rep.header.map_name, chk_sha)
     apm, enemy_apm = stats[player_id].apm, stats[enemy.id].apm
     minutes = rep.header.frames / FRAMES_PER_MINUTE
-    bot = _is(src, BOT_SOURCES)
+    bot = is_source(src, BOT_SOURCES)
     stage = "B" if bot else ("S2" if family in maps.TARGET_FAMILIES and apm >= 150 else "S1")
-    human = _is(src, HUMAN_SOURCES)
+    human = is_source(src, HUMAN_SOURCES)
     auto = automation_frames(cmds) if human else 0
     enemy_auto = automation_frames(own_cmds(rep, enemy.id)) if human else 0
     single = single_select_ratio(cmds) if human else 0.0
@@ -429,7 +429,7 @@ def build_perspective(rep_bytes: bytes, src: str, player_id: int, folder: Bundle
         "enemy_race": RACES.get(enemy.race, "?"), "perspective": slot, "perspective_player_id": player_id, "enemy": enemy_slot,
         "apm": apm, "enemy_apm": enemy_apm, "frames": rep.header.frames, "game_end_frame": r["game_end_frame"],
         "last_frame": r["end_frame"], "steps": r["steps"], "observations": r["observations"], "stage": stage,
-        "bc_apm_low": (not bot) and apm < 80, "bc_short": (not _is(src, LENGTH_EXEMPT)) and minutes < 5.0,
+        "bc_apm_low": (not bot) and apm < 80, "bc_short": (not is_source(src, LENGTH_EXEMPT)) and minutes < 5.0,
         "automation_frames": auto, "automation_suspect": auto >= AUTOMATION_MIN_FRAMES, "enemy_automation_frames": enemy_auto,
         "enemy_automation_suspect": enemy_auto >= AUTOMATION_MIN_FRAMES, "single_select_ratio": round(single, 4),
         "automation_review": human and single >= 0.9, "teacher": teacher, "plan": plan or {}, "trunk": trunk or None,

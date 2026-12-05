@@ -42,7 +42,7 @@ def _spam_frame(frame, n):
 
 
 def test_automation_definition_a_040_ac13():
-    from uranium.shard.build import BOT_SOURCES, HUMAN_SOURCES, _is, automation_frames, single_select_ratio
+    from uranium.shard.build import BOT_SOURCES, HUMAN_SOURCES, is_source, automation_frames, single_select_ratio
 
     two = _spam_frame(10, 13) + _spam_frame(20, 13) + _spam_frame(30, 12)
     three = _spam_frame(10, 13) + _spam_frame(20, 13) + _spam_frame(30, 13)
@@ -50,8 +50,8 @@ def test_automation_definition_a_040_ac13():
     assert automation_frames(_spam_frame(5, 13)[:-2] + [_c(5, 0x14, [96, 0, 64, 0, 0, 0, 0xE4, 0, 0])]) == 0
     assert single_select_ratio(three) == 1.0
     assert single_select_ratio([_c(1, 0x09, [2, 1, 0, 2, 0]), _c(1, 0x14, [0] * 9)]) == 0.0
-    assert all(_is(s, BOT_SOURCES) for s in ("bot", "botgen", "dagger_m2b", "distill", "iron", "branch", "probe", "self_m2b"))
-    assert all(_is(s, HUMAN_SOURCES) and not _is(s, BOT_SOURCES) for s in ("stardata", "scr_ladder", "user", "personal"))
+    assert all(is_source(s, BOT_SOURCES) for s in ("bot", "botgen", "dagger_m2b", "distill", "iron", "branch", "probe", "self_m2b"))
+    assert all(is_source(s, HUMAN_SOURCES) and not is_source(s, BOT_SOURCES) for s in ("stardata", "scr_ladder", "user", "personal"))
 
 
 def test_trunk_column_and_branch_needs_it_048_r13():
