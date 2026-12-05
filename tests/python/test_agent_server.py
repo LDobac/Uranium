@@ -1,6 +1,7 @@
 import itertools
 import os
 import threading
+import time
 
 import numpy as np
 import pytest
@@ -325,6 +326,12 @@ def test_frame_then_gone_in_one_batch_skips_act_062_r2(kind):
         t = threading.Thread(target=_frame_then_gone, args=(addr,))
         t.start()
         t.join()
+        end = time.monotonic() + 10
+        while time.monotonic() < end:
+            st = s.stats()
+            if st["frames"] == 1 and st["accepted"] == 1 and st["live_sessions"] == 0:
+                break
+            time.sleep(0.01)
         serve = sv.Serve(s, pol, min_frames=8, wait_ms=3000)
         results = serve.run(games=1)
     assert len(results) == 1 and results[0].ended is False and results[0].frames == 0
