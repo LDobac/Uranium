@@ -59,17 +59,16 @@ docs/
   guide/                 commands.md, scr.md, measurement_protocol.md
   timeline.md
 crates/                  uranium-* (역할: spec 001, ladder는 043)
-python/uranium           model/, bc/, rl/, agent/, distill/, ladder/(래더 수집기, 043), diag/(cue/ 단서 진단, planning/ JEPA 계획 측정), bench/, measure/(측정 프로토콜·표, 실행 파일 tools/eval), kernels/, ckpt.py, clip.py, device.py, env.py, passes.py, provenance.py, tables.py. 진입점 `python -m uranium`
+python/uranium           ladder/(래더 수집기, 043), diag/(probe·통계), measure/(측정 프로토콜·표, 실행 파일 tools/eval), kernels/, clip.py, device.py, env.py, provenance.py, tables.py. 진입점 `python -m uranium`
 bridge/openbw            BWAPI shim(C++) → liburanium_bridge
-bridge/scr               samase 플러그인 (자체 Cargo workspace, 표 tables/)
-tools/                   openbw/, oss/, scr/, eval/(측정 명령 실행 파일 → `uranium.measure`, 호스트 목록), archive/(공용 드라이브 압축 보관), ablation/, worker/, casc-extract/, bwapi-tables/, env.sh·env.ps1, build_common.sh·build_common.ps1, pins.txt
+tools/                   openbw/, oss/, eval/(측정 명령 실행 파일 → `uranium.measure`, 호스트 목록), archive/(공용 드라이브 압축 보관), worker/, bwapi-tables/(BWAPI 표 생성, Python), env.sh·env.ps1, build_common.sh·build_common.ps1, pins.txt
+tables/                  버전별 표([013][s013]: BWAPI 타입·행동·리플레이 명령·SC:R 표)
 tests/                   python/(pytest, CPU 기준, `-m gpu` 장치 비교), fixtures/
-config/                  학습·평가 설정(`*.toml`), plans/, protocol/, plan_s0/, ladder/, hosts.example.toml
-releases/                checkpoint-1/, checkpoint-1-rl/, checkpoint-2/, checkpoint-2-rl/, checkpoint-3/, checkpoint-4/
+config/                  평가·게임 설정(`*.toml`), plans/, protocol/, ladder/, hosts.example.toml
 third_party/             OpenBW·BWAPI·T1 봇 소스(git 제외) + patches/
 runs/                    코드 기본 출력 (git 제외)
 local/                   장비별 (git 제외)
-  work/<작업>/ scripts/ sc_data/(맵·OpenBW 데이터·캐시) raw/(옛 벤치 로그)
+  work/<작업>/ scripts/ sc_data/(맵·OpenBW 데이터·캐시)
 ```
 - crate 역할은 [001][s001], `uranium-ladder`는 [043][s043].
 
@@ -108,8 +107,8 @@ local/                   장비별 (git 제외)
 - 빌드: `tools/openbw/build.sh` → `build_bridge.sh`(Windows `.ps1`), `cargo build --release`, `uv pip install --python <venv python> -e .`
 - 게임: `uranium-hostd serve`(OpenBW 인스턴스 데몬), `python -m uranium run --plan config/plans/<plan>.toml`(스크립트 플레이어만이면 `uranium-env run`), `uranium-env calibrate`
 - 리플레이: `uranium-replay build`
-- 학습: `python -m uranium bc | rl`, 작업자 `uranium-train worker`, 감시 `uranium-train supervise`
-- SC:R 실전: `tools\scr\build.ps1` → `python -m uranium scr --checkpoint <ckpt>` → `tools\scr\run.ps1` → 게임 시작은 사람이
+- 작업자 `uranium-train worker`, 감시 `uranium-train supervise`
+- 래더 리플레이 수집: `python -m uranium ladder` ([043][s043])
 - 평가·측정: [measurement_protocol.md](docs/guide/measurement_protocol.md), `tools/eval/`
 
 [s001]: docs/spec/2026_10_15_22_24_001-system-architecture.md
