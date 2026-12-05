@@ -17,4 +17,4 @@
 - 설치·`.env`·빌드: [commands.md 1절](docs/guide/commands.md#1-설치설정)
 - BC 학습 큐·작업자: [commands.md 7절 큐 운영](docs/guide/commands.md#큐-운영-060-r8), [8절](docs/guide/commands.md#8-감시작업자)
 - RL: [commands.md 9절](docs/guide/commands.md#9-rl)
-- 테스트: `cargo test --workspace`, `<venv python> -m pytest tests/python`
+- 테스트: `<venv python> -m pytest tests/python`
