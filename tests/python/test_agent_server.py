@@ -219,3 +219,33 @@ def test_digest_same_messages_same_hash_011_ac4():
 
     a, b = run(), run()
     assert a == b and len(a) == 64
+
+
+@pytest.mark.parametrize("name,slot,want", [("uranium-p1", 0, 1), ("p0-T0-Terran", 1, 0), ("p12-core", 0, 12), ("Player", 1, 1), ("", 0, 0)])
+def test_player_index_from_name_020_r11_020_r16(name, slot, want):
+    body = np.zeros(1, proto.GAME_INFO)
+    players = np.zeros(2, proto.PLAYER)
+    players["id"] = [0, 1]
+    players["is_self"] = [slot == 0, slot == 1]
+    players["name"][slot] = name.encode()
+    assert sv.player_index(proto.encode(proto.MSG_GAME_INFO, body, {"players": players}), slot) == want
+
+
+def test_results_jsonl_fields_020_r11(tmp_path):
+    import json
+
+    path = tmp_path / "results.jsonl"
+    with sv.Server() as s:
+        addr = s.listen(_addr("shm"))
+        out = {}
+        ts = [threading.Thread(target=_bridge, args=(addr, 11, i, 3, out), kwargs={"end": i == 0}) for i in range(2)]
+        for t in ts:
+            t.start()
+        sv.Serve(s, RandomPolicy(), results=str(path)).run(games=2)
+        for t in ts:
+            t.join()
+    rows = sorted((json.loads(l) for l in path.read_text().splitlines()), key=lambda r: r["slot"])
+    assert [r["slot"] for r in rows] == [0, 1]
+    assert rows[0] | {"frame_digest": ""} == {"game_id": 11, "slot": 0, "player_index": 0, "winner": 0, "reason": "Elimination",
+                                             "end_frame": 24, "observations": 3, "error": 0, "frame_digest": ""}
+    assert rows[1]["reason"] == "Disconnected" and rows[1]["winner"] is None and rows[1]["end_frame"] is None

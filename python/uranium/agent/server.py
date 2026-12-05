@@ -1,5 +1,6 @@
 import ctypes
 import hashlib
+import json
 from dataclasses import dataclass, field
 from functools import cache
 from typing import Callable, Protocol
@@ -13,6 +14,7 @@ EV_START, EV_FRAME, EV_END, EV_GONE = 1, 2, 3, 4
 MSG_INFO, MSG_FRAME, MSG_PRIV, MSG_END, MSG_HELLO = 0, 1, 2, 3, 4
 ERR_SESSION, ERR_STATE, ERR_EMPTY, ERR_CLOSED = -20, -21, -22, -23
 AGENT_ERRORS = {ERR_SESSION: "no such session", ERR_STATE: "wrong session state", ERR_EMPTY: "no message", ERR_CLOSED: "connection closed"}
+END_REASONS = {0: "Elimination", 1: "Surrender", 2: "TimeLimitDraw", 3: "AgentTimeout", 4: "Aborted"}
 EVENT = cpp.DTYPES["UrAgentEvent"]
 STATS = cpp.DTYPES["UrAgentStats"]
 
@@ -108,6 +110,25 @@ class Server:
         self.close()
 
 
+def name_index(name: str) -> int | None:
+    if name.startswith("uranium-p"):
+        rest = name[len("uranium-p"):]
+        return int(rest) if rest.isdigit() else None
+    if name.startswith("p") and "-" in name:
+        i = name[1:].split("-", 1)[0]
+        return int(i) if i.isdigit() else None
+    return None
+
+
+def player_index(info: bytes, slot: int) -> int:
+    from uranium import proto
+
+    _, _, a = proto.decode(info)
+    me = [p for p in a["players"] if p["is_self"]]
+    i = name_index(bytes(me[0]["name"]).split(b"\0", 1)[0].decode("utf-8", "replace")) if me else None
+    return slot if i is None else i
+
+
 @dataclass
 class Game:
     session: int
@@ -115,6 +136,7 @@ class Game:
     slot: int
     mode: int
     info: bytes
+    player_index: int = 0
 
 
 @dataclass
@@ -134,6 +156,21 @@ class Result:
     error: int = 0
     frames: int = 0
     digest: str = ""
+    player_index: int | None = None
+
+    def record(self) -> dict:
+        from uranium import proto
+
+        winner, reason, end_frame = None, "Disconnected", None
+        if self.end is not None:
+            _, b, _ = proto.decode(self.end)
+            w = int(b["winner"])
+            winner = w if w >= 0 else None
+            reason = END_REASONS.get(int(b["reason"]), str(int(b["reason"])))
+            end_frame = int(b["frame"])
+        return {"game_id": self.game_id, "slot": self.slot, "player_index": self.slot if self.player_index is None else self.player_index,
+                "winner": winner, "reason": reason, "end_frame": end_frame, "observations": self.frames, "error": self.error,
+                "frame_digest": self.digest}
 
 
 class Policy(Protocol):
@@ -152,6 +189,7 @@ class Serve:
     min_frames: int = 1
     wait_ms: int = 0
     digest: bool = False
+    results: str | None = None
     games: dict = field(default_factory=dict)
     counts: dict = field(default_factory=dict)
     hashes: dict = field(default_factory=dict)
@@ -162,7 +200,8 @@ class Serve:
         for e in self.server.poll(self.batch, self.min_frames, self.wait_ms, timeout_ms):
             s, kind = int(e["session"]), int(e["kind"])
             if kind == EV_START:
-                g = Game(s, int(e["game_id"]), int(e["slot"]), int(e["mode"]), self.server.msg(s, MSG_INFO))
+                info = self.server.msg(s, MSG_INFO)
+                g = Game(s, int(e["game_id"]), int(e["slot"]), int(e["mode"]), info, player_index(info, int(e["slot"])))
                 self.games[s] = g
                 self.counts[s] = 0
                 if self.digest:
@@ -179,7 +218,10 @@ class Serve:
                 end = self.server.msg(s, MSG_END) if kind == EV_END else None
                 h = self.hashes.pop(s, None)
                 r = Result(int(e["game_id"]), int(e["slot"]), kind == EV_END, end, int(e["error"]), self.counts.pop(s, 0),
-                           h.hexdigest() if h is not None else "")
+                           h.hexdigest() if h is not None else "", g.player_index if g is not None else None)
+                if self.results is not None:
+                    with open(self.results, "a", encoding="utf-8") as fh:
+                        fh.write(json.dumps(r.record()) + "\n")
                 if g is not None:
                     self.policy.end(g, r)
                 self.server.release(s)
