@@ -9,12 +9,16 @@ def is_sha_hex(s: str) -> bool:
 
 
 def read_hash_list(path: Path) -> frozenset[str]:
+    return parse_hash_list(Path(path).read_bytes(), path)
+
+
+def parse_hash_list(data: bytes, name) -> frozenset[str]:
     out = set()
-    for n, line in enumerate(Path(path).read_text(encoding="utf-8").splitlines(), 1):
+    for n, line in enumerate(data.decode("utf-8").splitlines(), 1):
         s = line.strip().lower()
         if s:
             if not is_sha_hex(s):
-                raise ValueError(f"{path}:{n}: not a sha256 hex line")
+                raise ValueError(f"{name}:{n}: not a sha256 hex line")
             out.add(s)
     return frozenset(out)
 

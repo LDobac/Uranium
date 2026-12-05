@@ -27,7 +27,6 @@ from uranium.replay.select import UNKNOWN_ACTION, Tracker, own_of
 
 from . import FORMAT_TAG, INDEX, INDEX_MAGIC, BundleFolder, PerspectiveData, ShardError
 from . import automation
-from .hashlist import read_hash_list
 
 ROOT = Path(__file__).resolve().parents[3]
 MAX_INVALID_SELECT = 0.15
@@ -674,16 +673,31 @@ def on_shared(p: Path) -> bool:
 PER_ROW_ERRORS = (ShardError, rp.ReplayError, OSError, ValueError, KeyError, IndexError, struct.error, cpp.NativeError)
 
 
-def lists_cutover(lists: dict, out: Path, work: Path) -> None:
-    started = {out: (out / INDEX).is_file() and (out / INDEX).stat().st_size > len(INDEX_MAGIC) + 4,
-               work: (work / "build_log.jsonl").is_file() and (work / "build_log.jsonl").stat().st_size > 0}
-    for d, used in started.items():
+def folder_stamps(out: Path, work: Path) -> tuple[bool, dict[Path, dict | None]]:
+    out, work = out.resolve(), work.resolve()
+    started = ((out / INDEX).is_file() and (out / INDEX).stat().st_size > len(INDEX_MAGIC) + 4) or (
+        (work / "build_log.jsonl").is_file() and (work / "build_log.jsonl").stat().st_size > 0)
+    stamps = {}
+    for d in dict.fromkeys((out, work)):
         f = d / automation.STAMP_NAME
-        have = json.loads(f.read_text(encoding="utf-8")) if f.is_file() else None
-        if (have is None and used) or (have is not None and have != lists):
+        stamps[d] = json.loads(f.read_text(encoding="utf-8")) if f.is_file() else None
+    return started, stamps
+
+
+def human_entries(out: Path) -> int:
+    from . import Reader
+
+    r = Reader(out)
+    return sum(1 for e in r.entries if is_source(str(r.meta(e).get("src", "")), HUMAN_SOURCES))
+
+
+def lists_cutover(lists: dict, out: Path, work: Path) -> None:
+    started, stamps = folder_stamps(out, work)
+    for d, have in stamps.items():
+        if (have is None and started) or (have is not None and have != lists):
             raise ShardError(f"{d} was built with {'another' if have else 'no recorded'} automation account list: "
                              "start a new --out and --work (040-R28)")
-    for d in started:
+    for d in stamps:
         d.mkdir(parents=True, exist_ok=True)
         (d / automation.STAMP_NAME).write_text(json.dumps(lists, sort_keys=True) + "\n", encoding="utf-8", newline="\n")
 
@@ -725,16 +739,19 @@ def main(argv: list[str] | None = None) -> int:
     log = a.work / "build_log.jsonl"
     rows = [Row.parse(ln) for ln in a.manifest.read_text(encoding="utf-8").splitlines() if ln.strip()]
     accounts = scanned = lists = None
-    if any(is_source(r.src, HUMAN_SOURCES) for r in rows):
+    started, stamps = folder_stamps(a.out, a.work)
+    if any(is_source(r.src, HUMAN_SOURCES) for r in rows) or any(s is not None for s in stamps.values()):
         for lst in (automation.ACCOUNT_LIST, automation.SCANNED_LIST):
             if not (root / lst).is_file():
                 p.error(f"{root / lst} not found: human sources need the automation lists, run python -m uranium.shard.automation (040-R28)")
         try:
-            lists = automation.check_lists(root / automation.ACCOUNT_LIST, root / automation.SCANNED_LIST, root / automation.LISTS_STAMP)
+            accounts, scanned, lists = automation.load_lists(root / automation.ACCOUNT_LIST, root / automation.SCANNED_LIST,
+                                                             root / automation.LISTS_STAMP)
             lists_cutover(lists, a.out, a.work)
         except ShardError as e:
             p.error(str(e))
-        accounts, scanned = read_hash_list(root / automation.ACCOUNT_LIST), read_hash_list(root / automation.SCANNED_LIST)
+    elif started and a.out.is_dir() and human_entries(a.out):
+        p.error(f"{a.out} holds human-source games built with no recorded automation account list: start a new --out and --work (040-R28)")
     dup = duplicates(rows)
     try:
         keys = content_keys(rows, root, a.content_keys or a.work / CONTENT_KEYS_FILE)
@@ -780,6 +797,9 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps({k: out[k] for k in ("i", "src", "status", "total_s") if k in out}), flush=True)
     if a.publish is None:
         return 0
+    if lists is None and human_entries(a.out):
+        print(json.dumps({"publish": "refused", "why": "human-source games without an automation account list stamp (040-R28)"}), flush=True)
+        return 1
     if (errors and not a.allow_errors) or a.limit is not None:
         print(json.dumps({"publish": "skipped", "errors": errors, "limited": a.limit is not None}, ensure_ascii=False), flush=True)
         return 1

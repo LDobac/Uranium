@@ -290,6 +290,105 @@ def _lists(root, accounts=(), scanned=()):
     (root / au.LISTS_STAMP).write_text(json.dumps(au.lists_stamp(root / au.ACCOUNT_LIST, root / au.SCANNED_LIST)), encoding="utf-8")
 
 
+def _cutover(tmp_path, monkeypatch):
+    from uranium import cpp, env
+    from uranium import shard as sh
+
+    data = _rep_bytes([b"human", b"bot"], _human(0) + [_c(1, cmd.TRAIN, [0x07, 0], 1)] + _bot(1), frames=_LONG)
+    (tmp_path / "x.rep").write_bytes(data)
+    sha = hashlib.sha256(data).hexdigest()
+    monkeypatch.setattr(B, "content_keys", lambda rows, *a, **k: {r.sha256: None for r in rows})
+    monkeypatch.setattr(env, "load", lambda *a: None)
+    monkeypatch.setattr(B.PlayConfig, "from_env", staticmethod(lambda: None))
+    seen = []
+
+    def fake(data, src, pid, folder, *a, accounts=None, **k):
+        seen.append(None if accounts is None else au.account_key(b"bot") in accounts)
+        if (hashlib.sha256(data).hexdigest(), pid) in folder.done():
+            return {"status": "done"}
+        blob = cpp.shard_pack({"c.frame": b"\0\0\0\0"}, 9)
+        folder.append(sh.PerspectiveData(hashlib.sha256(data).digest(), pid, 1, 0, [], blob, blob, {"src": src}))
+        return {"status": "written"}
+
+    monkeypatch.setattr(B, "build_perspective", fake)
+
+    def run(src, out, work, *extra):
+        man = tmp_path / "m.tsv"
+        man.write_text("\t".join([src, "x.rep", sha, "0"]) + "\n", encoding="utf-8")
+        return B.main(["--manifest", str(man), "--root", str(tmp_path), "--out", str(tmp_path / out), "--work", str(tmp_path / work),
+                       "--retry-skipped", *extra])
+
+    return sha, seen, run
+
+
+def test_cutover_same_out_and_work_path_k414_040_r28(tmp_path, monkeypatch):
+    sha, seen, run = _cutover(tmp_path, monkeypatch)
+    _lists(tmp_path, scanned=[sha])
+    run("scr_ladder", "same", "same")
+    run("scr_ladder", "same", "same")
+    _lists(tmp_path, accounts=[au.account_key(b"bot")], scanned=[sha])
+    with pytest.raises(SystemExit):
+        run("scr_ladder", "same", "same")
+    (tmp_path / "same" / au.STAMP_NAME).unlink()
+    with pytest.raises(SystemExit):
+        run("scr_ladder", "same", "same")
+    (tmp_path / "same" / "build_log.jsonl").unlink()
+    with pytest.raises(SystemExit):
+        run("scr_ladder", "same", "same")
+    assert seen == [False, False]
+
+
+def test_cutover_bot_manifest_on_human_folder_k414_040_r28(tmp_path, monkeypatch):
+    sha, seen, run = _cutover(tmp_path, monkeypatch)
+    _lists(tmp_path, scanned=[sha])
+    run("scr_ladder", "o", "w")
+    _lists(tmp_path, accounts=[au.account_key(b"bot")], scanned=[sha])
+    with pytest.raises(SystemExit):
+        run("botgen", "o", "w")
+    for d in ("o", "w"):
+        (tmp_path / d / au.STAMP_NAME).unlink()
+    with pytest.raises(SystemExit):
+        run("botgen", "o", "w")
+    shutil.rmtree(tmp_path / "w")
+    (tmp_path / "w").mkdir()
+    with pytest.raises(SystemExit):
+        run("botgen", "o", "w")
+    assert B.human_entries(tmp_path / "o") == 1
+    assert run("botgen", "o2", "w2") == 0 and B.human_entries(tmp_path / "o2") == 0
+    assert run("botgen", "o2", "w2", "--publish", str(tmp_path / "pub")) == 0
+    assert json.loads((tmp_path / "pub" / "publish.json").read_text(encoding="utf-8"))["automation_lists"] is None
+    assert seen == [False, None, None]
+
+
+def test_lists_read_once_for_check_and_use_k414_040_r28(tmp_path, monkeypatch):
+    import pathlib
+
+    sha, seen, run = _cutover(tmp_path, monkeypatch)
+    _lists(tmp_path, scanned=[sha])
+    target = (tmp_path / au.ACCOUNT_LIST).resolve()
+    swapped = (au.account_key(b"bot") + "\n").encode()
+    real = pathlib.Path.read_bytes
+    reads = []
+
+    def read_bytes(self):
+        if self.resolve() == target:
+            reads.append(1)
+            return real(self) if len(reads) == 1 else swapped
+        return real(self)
+
+    def read_text(self, *a, **k):
+        assert self.resolve() != target
+        return real(self).decode(k.get("encoding") or (a[0] if a else "utf-8"))
+
+    monkeypatch.setattr(pathlib.Path, "read_bytes", read_bytes)
+    monkeypatch.setattr(pathlib.Path, "read_text", read_text)
+    run("scr_ladder", "o", "w")
+    assert reads == [1] and seen == [False]
+    with pytest.raises(au.ShardError, match="accounts_sha256"):
+        au.load_lists(tmp_path / au.ACCOUNT_LIST, tmp_path / au.SCANNED_LIST, tmp_path / au.LISTS_STAMP)
+    assert len(reads) == 2
+
+
 def test_build_refuses_resume_with_other_lists_k414_040_r28(tmp_path, monkeypatch):
     from uranium import cpp, env
     from uranium import shard as sh

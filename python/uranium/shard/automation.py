@@ -15,7 +15,7 @@ from uranium.replay import cmd as rcmd
 from uranium.replay import header as rheader
 
 from . import ShardError
-from .hashlist import HASHES, write_hash_list
+from .hashlist import HASHES, parse_hash_list, write_hash_list
 
 SELECT_STRIDE = {rcmd.SELECT: 2, rcmd.SELECT_121: 4}
 RESET_OPS = (rcmd.SELECT_ADD, rcmd.SELECT_REMOVE, rcmd.SELECT_ADD_121, rcmd.SELECT_REMOVE_121, rcmd.HOTKEY)
@@ -282,21 +282,30 @@ def finish(files: list[str], done: dict[str, dict], work: Path, out_list: Path, 
     return out
 
 
-def lists_stamp(account_list: Path, scanned_list: Path) -> dict:
+def stamp_of(account_bytes: bytes, scanned_bytes: bytes) -> dict:
     return {"definition": DEFINITION, "account": ACCOUNT_RULE, "record": RECORD_VERSION,
-            "accounts_sha256": hashlib.sha256(Path(account_list).read_bytes()).hexdigest(),
-            "scanned_sha256": hashlib.sha256(Path(scanned_list).read_bytes()).hexdigest()}
+            "accounts_sha256": hashlib.sha256(account_bytes).hexdigest(), "scanned_sha256": hashlib.sha256(scanned_bytes).hexdigest()}
 
 
-def check_lists(account_list: Path, scanned_list: Path, stamp: Path) -> dict:
-    if not Path(stamp).is_file():
-        raise ShardError(f"{stamp} not found: lists not made by this definition, run python -m uranium.shard.automation (040-R28)")
-    have = json.loads(Path(stamp).read_text(encoding="utf-8"))
-    want = lists_stamp(account_list, scanned_list)
+def lists_stamp(account_list: Path, scanned_list: Path) -> dict:
+    return stamp_of(Path(account_list).read_bytes(), Path(scanned_list).read_bytes())
+
+
+def load_lists(account_list: Path, scanned_list: Path, stamp: Path) -> tuple[frozenset[str], frozenset[str], dict]:
+    for p in (account_list, scanned_list, stamp):
+        if not Path(p).is_file():
+            raise ShardError(f"{p} not found: run python -m uranium.shard.automation (040-R28)")
+    have = json.loads(Path(stamp).read_bytes().decode("utf-8"))
+    acc_b, scan_b = Path(account_list).read_bytes(), Path(scanned_list).read_bytes()
+    want = stamp_of(acc_b, scan_b)
     if have != want:
         bad = sorted(k for k in want if have.get(k) != want[k])
         raise ShardError(f"automation lists do not match {stamp} ({', '.join(bad)}): run python -m uranium.shard.automation (040-R28)")
-    return want
+    return parse_hash_list(acc_b, account_list), parse_hash_list(scan_b, scanned_list), want
+
+
+def check_lists(account_list: Path, scanned_list: Path, stamp: Path) -> dict:
+    return load_lists(account_list, scanned_list, stamp)[2]
 
 
 def scan(raw: Path, work: Path, out_list: Path, scanned_list: Path, jobs: int, only: list[str] | None = None,
