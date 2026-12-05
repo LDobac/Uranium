@@ -1,6 +1,7 @@
 import datetime
 import json
 import os
+import uuid
 from pathlib import Path
 
 DAILY_CSV = "daily_counts.csv"
@@ -64,8 +65,11 @@ def write(ladder_dir: Path, since: str | None = None) -> dict[str, dict]:
     with open(ladder_dir / "collect.jsonl", encoding="utf-8", errors="replace") as f:
         rows = counts(f, since)
     out = ladder_dir / DAILY_CSV
-    tmp = out.with_name(out.name + ".tmp")
+    tmp = out.with_name(f"{out.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp")
     now = datetime.datetime.now().astimezone().isoformat(timespec="seconds")
-    tmp.write_bytes(csv_text(rows, now).encode("utf-8"))
-    os.replace(tmp, out)
+    try:
+        tmp.write_bytes(csv_text(rows, now).encode("utf-8"))
+        os.replace(tmp, out)
+    finally:
+        tmp.unlink(missing_ok=True)
     return rows

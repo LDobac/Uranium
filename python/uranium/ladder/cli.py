@@ -145,13 +145,17 @@ def cmd_status(s: Settings, a) -> int:
     return 0
 
 
+def since_day(text: str | None) -> str | None:
+    if text is None:
+        return None
+    try:
+        return datetime.date.fromisoformat(text).isoformat()
+    except ValueError:
+        raise LadderError("--since must be YYYY-MM-DD") from None
+
+
 def cmd_daily(s: Settings, a) -> int:
-    if a.since is not None:
-        try:
-            datetime.date.fromisoformat(a.since)
-        except ValueError:
-            raise LadderError("--since must be YYYY-MM-DD") from None
-    rows = daily.write(s.paths().ladder, a.since)
+    rows = daily.write(s.paths().ladder, since_day(a.since))
     for day in sorted(rows):
         d = rows[day]
         print(f"{day} ok {d['ok']} terran_views {d['terran_views']} skipped {d['skipped']} failed {d['failed']} other {d['other']}", flush=True)

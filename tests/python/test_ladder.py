@@ -629,7 +629,7 @@ def test_043_daily_counts_per_collection_day(tmp_path):
     (tmp_path / "collect.jsonl").write_text("\n".join(lines) + "\n", encoding="utf-8")
     daily.write(tmp_path, "2026-12-05")
     assert (tmp_path / "daily_counts.csv").read_text(encoding="utf-8").count("\n") == 3
-    assert not (tmp_path / "daily_counts.csv.tmp").exists()
+    assert sorted(f.name for f in tmp_path.iterdir()) == ["collect.jsonl", "daily_counts.csv"]
 
 
 def test_043_r1_cli_daily(tmp_path):
@@ -642,3 +642,15 @@ def test_043_r1_cli_daily(tmp_path):
     assert (paths.ladder / "daily_counts.csv").read_text(encoding="utf-8").splitlines()[1].startswith("2026-12-05,1,1,1,0,0,0,0,")
     r = subprocess.run([sys.executable, "-m", "uranium", "ladder", "daily", "--since", "12/05"], env=e, capture_output=True, text=True, timeout=120)
     assert r.returncode == 1 and r.stderr.startswith("Error:")
+
+
+def test_043_daily_since_is_normalized():
+    assert cli.since_day("2026-12-05") == "2026-12-05"
+    assert cli.since_day("20261205") == "2026-12-05"
+    assert cli.since_day(None) is None
+    for bad in ("12/05", "2026-13-01", ""):
+        with pytest.raises(LadderError):
+            cli.since_day(bad)
+    lines = ['{"match":"MM-1","status":"ok","sha256":"a","players":[],"collected_at":"2026-12-04T23:00:00+09:00"}',
+             '{"match":"MM-2","status":"ok","sha256":"b","players":[],"collected_at":"2026-12-05T01:00:00+09:00"}']
+    assert sorted(daily.counts(lines, cli.since_day("20261205"))) == ["2026-12-05"]
