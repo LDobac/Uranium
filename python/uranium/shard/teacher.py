@@ -9,6 +9,7 @@ import sys
 import tomllib
 from pathlib import Path
 
+from uranium import cpp
 from uranium import replay as rp
 from uranium.replay import container
 from uranium.replay import header as rheader
@@ -18,6 +19,7 @@ from .automation import current, read_scan
 RAW = Path("datasets/replays/raw")
 SOURCES = ("botgen", "iron")
 TP_NAME = b"p0-T0-terran-terran_tp"
+IRON_NAME = b"p0-iron"
 P0 = b"p0-"
 RACES = {"Zerg": rheader.RACE_ZERG, "Terran": rheader.RACE_TERRAN, "Protoss": rheader.RACE_PROTOSS, "Random": rheader.RACE_RANDOM}
 IRON_P0 = {"kind": "oss", "name": "iron", "race": "terran"}
@@ -39,6 +41,10 @@ def scan_bytes(data: bytes) -> dict:
     try:
         h = rheader.parse(container.read(data).header)
     except PARSE_ERRORS as e:
+        try:
+            cpp.load()
+        except cpp.NativeError as n:
+            raise TeacherListError(f"environment: {n}") from None
         return {**out, "error": f"{type(e).__name__}: {e}"}
     out["frames"] = h.frames
     out["players"] = [{"id": p.id, "race": p.race, "name": p.name.hex()} for p in h.humans()]
@@ -50,7 +56,7 @@ def _scan_file(job: tuple[str, str, int, int]) -> dict:
     return {"rel": rel, "size": size, "mtime_ns": mtime, **scan_bytes((Path(root) / rel).read_bytes())}
 
 
-def last_lines(path: Path) -> dict[int, dict]:
+def last_lines(path: Path, skip_cut_last: bool) -> dict[int, dict]:
     lines = path.read_text(encoding="utf-8").splitlines()
     out: dict[int, dict] = {}
     for n, ln in enumerate(lines, 1):
@@ -59,10 +65,15 @@ def last_lines(path: Path) -> dict[int, dict]:
         try:
             d = json.loads(ln)
         except ValueError:
-            if n == len(lines):
+            if skip_cut_last and n == len(lines):
                 continue
             raise TeacherListError(f"{path}:{n}: not JSON") from None
-        out[int(d["game_id"])] = d
+        if not isinstance(d, dict) or not isinstance(d.get("game_id"), int):
+            raise TeacherListError(f"{path}:{n}: no integer game_id")
+        g = d["game_id"]
+        if g in out and out[g].get("races") != d.get("races"):
+            raise TeacherListError(f"{path}:{n}: game {g} races {d.get('races')} differ from an earlier line {out[g].get('races')}")
+        out[g] = d
     return out
 
 
@@ -104,11 +115,13 @@ def judge(kind: str, line: dict | None, scan: dict | None, max_frames: int | Non
         return None, "no replay file"
     if "error" in scan:
         return None, f"unreadable replay header (040-R30): {scan['error']}"
-    if kind == "iron" and max_frames is not None and scan["frames"] > max_frames:
+    if kind == "iron" and scan["frames"] > max_frames:
         return None, f"replay frames {scan['frames']} > max_frames {max_frames} (047-R6 ③)"
     p0 = p0_player(scan)
     if p0 is None:
         return None, "not exactly one players[0] (p0-) name in the header (040 botgen row, 047-R1 ③)"
+    if kind == "iron" and bytes.fromhex(p0["name"]) != IRON_NAME:
+        return None, f"players[0] is not {IRON_NAME.decode()} (047-R1 ③)"
     if kind == "terran_tp":
         if bytes.fromhex(p0["name"]) != TP_NAME:
             return None, f"players[0] is not the 022 teacher {TP_NAME.decode()} (040 botgen row)"
@@ -190,7 +203,9 @@ def decide(root: Path, runs: list[Path], loose: list[str], skip: dict[str, str],
         plan_path = run / "plan.toml"
         plan = tomllib.loads(plan_path.read_text(encoding="utf-8")) if plan_path.is_file() else {}
         kind = run_kind(plan, src)
-        lines = last_lines(run / "games.jsonl")
+        lines = last_lines(run / "games.jsonl", src == "iron")
+        if kind is not None and run_rel not in skip and not isinstance(plan.get("max_frames"), int):
+            raise TeacherListError(f"{plan_path}: no integer max_frames (040-R21 ②, 047-R6 ③)")
         reps: dict[int, str] = {}
         base = {"src": src, "run": run_rel}
         for rel, _, _ in run_files(root, run):

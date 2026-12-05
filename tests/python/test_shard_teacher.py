@@ -121,3 +121,60 @@ def test_teacher_list_resume_same_output(root, tmp_path):
     assert out.read_bytes() == full_out.read_bytes()
     assert (work / T.DECISIONS).read_bytes() == (full_work / T.DECISIONS).read_bytes()
     assert (work / T.SUMMARY).read_bytes() == (full_work / T.SUMMARY).read_bytes()
+
+
+def test_teacher_list_environment_error_stops_and_rereads(root, tmp_path, monkeypatch):
+    from uranium import cpp
+
+    bad = root / "datasets/replays/raw/iron/d/a/run/replays/g7.rep"
+    bad.write_bytes(b"\0" * 10)
+    work = tmp_path / "w"
+
+    def missing():
+        raise cpp.NativeError("C++ library not found")
+
+    monkeypatch.setattr(cpp, "load", missing)
+    with pytest.raises(T.TeacherListError, match="environment"):
+        T.build_list(root, tmp_path / "l.tsv", work, {})
+    assert not (tmp_path / "l.tsv").exists()
+    assert all(json.loads(ln)["rel"] != bad.relative_to(root).as_posix() for ln in (work / T.SCAN).read_text(encoding="utf-8").splitlines())
+    monkeypatch.setattr(cpp, "load", lambda: None)
+    T.build_list(root, tmp_path / "l.tsv", work, {})
+    why = {x["rel"]: x["why"] for x in _items(work) if x["rel"]}
+    assert why[bad.relative_to(root).as_posix()] == "no games.jsonl line (047-R6 ④)"
+    scans = T.read_scan(work / T.SCAN)
+    assert "error" in scans[bad.relative_to(root).as_posix()]
+
+
+def test_teacher_list_frames_at_limit_kept_and_iron_name(root, tmp_path):
+    run = root / "datasets/replays/raw/iron/d/a/run"
+    (run / "replays" / "g5.rep").write_bytes(_rep([(b"p0-iron", RACE["Terran"]), (b"p1-x", RACE["Protoss"])], 86400))
+    (run / "replays" / "g10.rep").write_bytes(_rep([(b"p0-ironx", RACE["Terran"]), (b"p1-x", RACE["Protoss"])]))
+    g = run / "games.jsonl"
+    g.write_text(g.read_text(encoding="utf-8").replace('{"game_id": 9, "outc', json.dumps(_g(10)) + "\n"), encoding="utf-8")
+    T.build_list(root, tmp_path / "l.tsv", tmp_path / "w", {})
+    why = {x["game_id"]: x for x in _items(tmp_path / "w") if x["src"] == "iron"}
+    assert why[5]["keep"]
+    assert not why[10]["keep"] and "p0-iron" in why[10]["why"]
+
+
+def test_teacher_list_missing_max_frames_stops(root, tmp_path):
+    p = root / "datasets/replays/raw/iron/d/a/run/plan.toml"
+    p.write_text(p.read_text(encoding="utf-8").replace("max_frames = 86400\n", ""), encoding="utf-8")
+    with pytest.raises(T.TeacherListError, match="max_frames"):
+        T.build_list(root, tmp_path / "l.tsv", tmp_path / "w", {})
+
+
+@pytest.mark.parametrize("extra", ['{"game_id": 9, "outc', json.dumps(_g(1, ("Terran", "Terran"))) + "\n", '{"outcome": "Finished"}\n'])
+def test_teacher_list_botgen_lines_strict(root, tmp_path, extra):
+    with open(root / "datasets/replays/raw/botgen/tp/run/games.jsonl", "a", encoding="utf-8") as f:
+        f.write(extra)
+    with pytest.raises(T.TeacherListError):
+        T.build_list(root, tmp_path / "l.tsv", tmp_path / "w", {})
+
+
+def test_teacher_list_jobs_same_output(root, tmp_path):
+    T.build_list(root, tmp_path / "a.tsv", tmp_path / "a", {})
+    T.build_list(root, tmp_path / "b.tsv", tmp_path / "b", {}, jobs=2)
+    assert (tmp_path / "a.tsv").read_bytes() == (tmp_path / "b.tsv").read_bytes()
+    assert (tmp_path / "a" / T.DECISIONS).read_bytes() == (tmp_path / "b" / T.DECISIONS).read_bytes()
