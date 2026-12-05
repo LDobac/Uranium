@@ -135,3 +135,26 @@ def test_020_r18_concede_key():
     assert P.parse_plan({**BASE, "concede": True}).concede is True
     with pytest.raises(P.PlanError):
         P.parse_plan({**BASE, "concede": 1})
+
+
+
+PICK_PLAN = 'name = "{name}"\n{extra}\n[[matchup]]\nmap = "both"\ngames = {games}\np0 = {{ kind = "t0", race = "terran" }}\np1 = {{ kind = "oss", name = "ub", race = "zerg" }}\n'
+
+
+def test_050_r19_pick_seeds_skips_taken(tmp_path):
+    r = S.parse_ranges(RANGES)
+    (tmp_path / "a").mkdir()
+    (tmp_path / "a" / "e1.toml").write_text(PICK_PLAN.format(name="e1", extra="seed_base = 99", games=3), encoding="utf-8")
+    (tmp_path / "a" / "e2.toml").write_text(PICK_PLAN.format(name="e2", extra="seeds = [105, 150]\nzero_last_failed = true", games=2), encoding="utf-8")
+    taken = S.taken_seeds([tmp_path / "a"])
+    assert taken == {100, 101, 102, 105, 150}
+    assert S.pick_seeds("eval", 5, r, taken) == [103, 104, 106, 107, 108]
+    assert S.taken_seeds([tmp_path / "a"], skip=[tmp_path / "a" / "e2.toml"]) == {100, 101, 102}
+    assert S.pick_seeds("ab", 2, r, set()) == [200, 201]
+    with pytest.raises(S.SeedRangeError):
+        S.pick_seeds("eval", 100, r, taken)
+    with pytest.raises(S.SeedRangeError):
+        S.pick_seeds("league", 1, r, taken)
+    table = S.load_ranges(ROOT / "config" / "seed_ranges.toml")
+    picked = S.pick_seeds("g1", 10, table, S.taken_seeds([ROOT / "config" / "plans"]))
+    assert picked[0] == 30_000_000 and S.check_seeds(picked, "g1", table) == []

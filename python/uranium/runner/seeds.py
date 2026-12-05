@@ -81,6 +81,43 @@ def check_seeds(seeds: list[int], purpose: str, ranges: list[SeedRange]) -> list
     return errors
 
 
+def raw_plan_seeds(d: dict) -> list[int]:
+    games = sum(m.get("games", 0) for m in d.get("matchup", []) if isinstance(m, dict))
+    if isinstance(d.get("seeds"), list):
+        return [s for s in d["seeds"] if isinstance(s, int)]
+    base = d.get("seed_base", 1000)
+    return [base] * games if d.get("same_seed") else [(base + n) & U32 for n in range(1, games + 1)]
+
+
+def taken_seeds(dirs, skip=()) -> set[int]:
+    skip = {Path(s).resolve() for s in skip}
+    taken: set[int] = set()
+    for d in dirs:
+        for f in sorted(Path(d).rglob("*.toml")):
+            if f.resolve() in skip:
+                continue
+            try:
+                taken.update(raw_plan_seeds(tomllib.loads(f.read_text(encoding="utf-8"))))
+            except (OSError, tomllib.TOMLDecodeError):
+                continue
+    return taken
+
+
+def pick_seeds(purpose: str, n: int, ranges: list[SeedRange], taken: set[int]) -> list[int]:
+    if purpose not in RESERVED_PURPOSES:
+        raise SeedRangeError(f"purpose {purpose!r} has no reserved range")
+    out = []
+    for r in sorted((x for x in ranges if x.purpose == purpose), key=lambda x: x.first):
+        s = r.first
+        while s <= r.last and len(out) < n:
+            if s not in taken:
+                out.append(s)
+            s += 1
+    if len(out) < n:
+        raise SeedRangeError(f"only {len(out)} free {purpose} seeds for {n} games")
+    return out
+
+
 def generator_seed(key: int, ranges: list[SeedRange]) -> int:
     i = key
     while True:
