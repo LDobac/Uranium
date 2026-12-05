@@ -174,7 +174,7 @@ def test_020_r15_050_r9_job_runs_records_host_and_merges(tmp_path):
 
 
 def test_020_r15_stop_and_resume_equals_uninterrupted(tmp_path):
-    srv, addr = start_hostd(tmp_path, 0.15, max_games=2)
+    srv, addr = start_hostd(tmp_path, 0.3, max_games=2)
     whole = make_job(tmp_path, addr, (6, 4), ("", ""), name="whole")
     cut = make_job(tmp_path, addr, (6, 4), ("", ""), name="cut")
     w = worker(tmp_path, whole, "h1")
@@ -183,10 +183,15 @@ def test_020_r15_stop_and_resume_equals_uninterrupted(tmp_path):
     stop = StopState()
     w = worker(tmp_path, cut, "h1", stop=stop)
     assert w.wait_lease() == "lease"
-    timer = threading.Timer(0.5, stop.press)
-    timer.start()
-    timer2 = threading.Timer(0.55, stop.press)
-    timer2.start()
+    def press_after_first_record():
+        f = cut / "games" / "h1.jsonl"
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline and not (f.exists() and f.read_text(encoding="utf-8").strip()):
+            time.sleep(0.01)
+        stop.press()
+        stop.press()
+
+    threading.Thread(target=press_after_first_record, daemon=True).start()
     assert w.dispatch() == "stopped"
     w.close()
     st = J.ledger_state(J.read_records(J.EvalJob.load(cut)), 3)
