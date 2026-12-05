@@ -951,3 +951,6 @@
 - 22:30 — D 운영(P6.1 T0 라우팅·calibrate·붕괴 항복, P6.4 OpsTracker·opsdump·cmddump, zero_last_failed 삭제) master 반영 ([근거](spec/2026_10_15_22_24_020-env-orchestration.md))
 - 23:41 — P5.7 행동 정답 C++ master 반영: Z1 표본 1,931관점 옛 계산과 일치, Windows·Linux 결과 일치; Unknown만 있던 step은 대기 명령이 있으면 그 명령(사용자 결정) ([근거](spec/2026_12_05_08_06_048-six-frame-shard.md))
 - 23:54 — P6.6 평가 작업자(eval-worker) Python 이관 master 반영: 판 배정 권한·우선순위 양보·재개, 호스트별 동시 판 수 plan 키 `host_games`, 측정 프로토콜 새 계보 `world_model`(run `wm`) 자리 ([020-R15](spec/2026_10_15_22_24_020-env-orchestration.md))
+
+## 2026-12-06
+- 00:40 — 교사 판 build 목록 도구(`python -m uranium.shard.teacher`, botgen 교사 6,304·iron 3,267관점) master 반영, 022 교사 v1 800판은 BC 제외 표시로 세계 모델 전용(사용자 결정) ([근거](spec/2026_12_05_08_06_048-six-frame-shard.md))

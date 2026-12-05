@@ -165,3 +165,13 @@ def test_row_bc_excluded_column_040_r30():
     r = Row.parse("\t".join(["botgen", "r/a.rep", "ab", "0", "14400", "", "terran_tp", "p/plan.toml", "", "teacher_v1_below_022_ac3"]) + "\n")
     assert r.bc_excluded == "teacher_v1_below_022_ac3" and r.teacher == "terran_tp" and r.trunk == ""
     assert Row.parse("\t".join(["botgen", "r/a.rep", "ab", "0", "14400", "", "terran_tp", "p/plan.toml"])).bc_excluded == ""
+
+
+def test_row_bc_excluded_one_word_048():
+    import pytest
+
+    from uranium.shard.build import Row
+    from uranium.shard import ShardError
+
+    with pytest.raises(ShardError):
+        Row.parse("\t".join(["botgen", "r/a.rep", "ab", "0", "", "", "", "", "", "two words"]))

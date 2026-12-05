@@ -334,7 +334,10 @@ class Row:
         def opt(x):
             return int(x) if x.strip() else None
 
-        return Row(c[0], c[1], c[2], int(c[3]), opt(c[4]), opt(c[5]), c[6].strip(), c[7].strip(), c[8].strip(), c[9].strip())
+        bc = c[9].strip()
+        if any(ch.isspace() for ch in bc):
+            raise ShardError(f"BC exclusion reason must be one word (048 Interfaces): {bc!r}")
+        return Row(c[0], c[1], c[2], int(c[3]), opt(c[4]), opt(c[5]), c[6].strip(), c[7].strip(), c[8].strip(), bc)
 
 
 def build_perspective(rep_bytes: bytes, src: str, player_id: int, folder: BundleFolder, cfg: PlayConfig, work: Path,
