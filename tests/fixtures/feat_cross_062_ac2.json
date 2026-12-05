@@ -1,0 +1,23 @@
+{
+ "digests": {
+  "augment/rich/0/1": "db13cd573219c752",
+  "augment/rich/0/2": "8610157fe6f2d7d7",
+  "augment/rich/0/3": "4c0dee75c85d7b9a",
+  "augment/rich/1/1": "2fad5d95423c95ea",
+  "augment/rich/1/2": "2b09e082c3bd7099",
+  "augment/rich/1/3": "ba2153551a3a3f20",
+  "chk_resources": "19d1896a67a68c03",
+  "execute/rich/0": "3656c4e0a3b2d856",
+  "execute/rich/1": "992b2b553423c1c4",
+  "mapgen/two_rooms": "38233c5a4bc2f0d2",
+  "obs/big/1": "6d3ba89954e98bbd",
+  "obs/big/13": "c964db5b38e8aeef",
+  "obs/big/7": "fa92238539af51a6",
+  "obs/remembered_resources/0": "f5860babde0ecde7",
+  "obs/remembered_resources/1": "ef3cf6ac6a1ba5c4",
+  "obs/rich/0": "3e10a4d66dc06ed5",
+  "obs/rich/1": "8625c1d59efad18d",
+  "privileged": "ddc671e4dd961269"
+ },
+ "regenerate": "python tests/python/test_feat.py --write"
+}
