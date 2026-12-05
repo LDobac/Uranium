@@ -255,6 +255,36 @@ def test_020_r13_summary_counts_sessions(tmp_path):
     assert "| 0 | a (zerg) | b (zerg) `b@1` | FightingSpirit | 3 |" in report.markdown(pl, rows)
 
 
+@pytest.mark.parametrize("bridge_index", [0, 1])
+def test_020_r13_summary_counts_oss_wins(tmp_path, bridge_index):
+    bridge = {"kind": "t0", "race": "terran"}
+    oss = {"kind": "oss", "name": "zz", "race": "zerg"}
+    sides = (bridge, oss) if bridge_index == 0 else (oss, bridge)
+    pl = P.parse_plan({"name": "s", "matchup": [{"map": "fighting_spirit", "games": 4,
+                                                "p0": sides[0], "p1": sides[1]}]})
+    games = [
+        {"game_id": gid, "matchup": 0, "map": "FightingSpirit", "outcome": outcome}
+        for gid, outcome in enumerate(("Finished", "Finished", "Finished", "Timeout"), 1)
+    ]
+    sessions = [
+        {"game_id": gid, "slot": slot, "winner": winner, "end_frame": 5000,
+         "reason": reason, "player_index": bridge_index}
+        for gid, (slot, winner, reason) in enumerate((
+            (1, 0, "Surrender"), (0, 0, "Elimination"),
+            (1, None, "TimeLimitDraw"), (0, 1, "Elimination"),
+        ), 1)
+    ]
+    for name, records in (("games", games), ("results", sessions)):
+        (tmp_path / f"{name}.jsonl").write_text(
+            "".join(json.dumps(row) + "\n" for row in records), encoding="utf-8",
+        )
+    for g, session, winner in zip(games[:2], sessions[:2], (1 - bridge_index, bridge_index), strict=True):
+        row, = report.summarize(pl, [g], [session]).values()
+        assert (row.p0, row.p1, row.undecided) == (int(winner == 0), int(winner == 1), 0)
+    md = report.write(tmp_path, pl)
+    assert "| 4 | Finished 3, Timeout 1 | 1 | 1 | 1 | 33% [6, 79] | 0 |" in md
+
+
 def test_020_r4_quarantine_rejection_runs_again_bad_spec_is_final():
     assert not run.is_final({"outcome": "Rejected", "detail": "configuration quarantined after 3 aborts: x"})
     assert run.is_final({"outcome": "Rejected", "detail": "bad game spec: map"})

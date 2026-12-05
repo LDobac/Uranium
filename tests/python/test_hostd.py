@@ -6,6 +6,7 @@ import sys
 import threading
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -140,6 +141,80 @@ def test_020_r16_player_names(tmp_path):
 def test_020_r4_config_key_ignores_seed_and_id():
     a, b = spec(1, game_id=99), spec(2)
     assert game.config_key(a) == game.config_key(b) and "oss:ub" in game.config_key(a)
+
+
+@pytest.mark.parametrize(
+    "bridge_slot,bridge_exit,oss_exit,wall_timeout,stop_at,expected,killed_at",
+    [
+        (0, (10, 0), None, 7200, None, "Aborted", 190),
+        (1, (10, 0), None, 7200, None, "Aborted", 190),
+        (0, (10, 0), (189, 0), 7200, None, "Finished", None),
+        (1, (10, 0), (190, 0), 7200, None, "Finished", None),
+        (0, (10, 0), None, 7200, 190, "Stopped", 190),
+        (0, (10, 0), None, 90, None, "Timeout", 91),
+        (0, (10, 1), None, 240, None, "Aborted", 10),
+        (1, (10, 1), None, 240, None, "Aborted", 10),
+        (0, None, (10, 1), 240, None, "Aborted", 10),
+        (0, None, (10, 0), 240, None, "Timeout", 241),
+    ],
+)
+def test_020_r4_oss_launcher_exit_grace(
+    tmp_path, monkeypatch, bridge_slot, bridge_exit, oss_exit, wall_timeout, stop_at, expected, killed_at,
+):
+    s = spec()
+    if bridge_slot == 1:
+        s.players.reverse()
+    s.wall_timeout_s = wall_timeout
+    now = 0
+    killed = []
+    reaped = []
+
+    def sleep(seconds):
+        nonlocal now
+        now += seconds
+
+    class Child:
+        def __init__(self, slot):
+            self.slot = slot
+            self.returncode = None
+
+        def poll(self):
+            exit_info = bridge_exit if self.slot == bridge_slot else oss_exit
+            if exit_info is not None and now >= exit_info[0]:
+                self.returncode = exit_info[1]
+            return self.returncode
+
+    platform = SimpleNamespace(
+        lan_setup=lambda _: SimpleNamespace(env=[{}, {}]),
+        wait_first_ready=lambda *_: True,
+        spawn=lambda _cmd, cwd, _env, _log: Child(int(cwd.name[1:])),
+        reap=lambda child: reaped.append(child.slot),
+        kill_tree=lambda child: killed.append((child.slot, now)),
+        release=lambda _: None,
+    )
+    monkeypatch.setattr(game, "time", SimpleNamespace(monotonic=lambda: now, sleep=sleep))
+    monkeypatch.setattr(game, "POLL_S", 1)
+    monkeypatch.setattr(game, "module_for", lambda *_: (tmp_path / "bot", None))
+    result = game.run(cfg(tmp_path), platform, s, lambda: stop_at is not None and now >= stop_at)
+    assert result.outcome == expected
+    if killed_at is None:
+        assert sorted(reaped) == [0, 1]
+        assert killed == []
+    else:
+        survivor = bridge_slot if bridge_exit is None else 1 - bridge_slot
+        assert reaped == [1 - survivor] and killed == [(survivor, killed_at)]
+    if expected == "Aborted":
+        exit_codes = [
+            exit_info[1] if exit_info is not None else None
+            for exit_info in (bridge_exit, oss_exit)
+        ]
+        if bridge_slot == 1:
+            exit_codes.reverse()
+        assert result.exit_codes == exit_codes
+        if 1 in exit_codes:
+            assert f"launcher exit codes {exit_codes}" in result.reason
+        else:
+            assert "did not exit within 180 s" in result.reason
 
 
 def test_020_r8_port_pool():
@@ -280,11 +355,20 @@ def test_020_r8_kill_tree_kills_grandchildren(tmp_path):
     with open(tmp_path / "log", "wb") as f:
         mark = tmp_path / "grand"
         p = plat.spawn([sys.executable, "-c", CHILD, str(mark)], tmp_path, dict(os.environ), f)
-        assert _wait(lambda: mark.exists() and mark.read_text().strip() != "")
-        grand = int(mark.read_text())
-        assert _alive(grand)
-        plat.kill_tree(p)
-    assert _wait(lambda: not _alive(grand))
+        try:
+            other = plat.spawn([sys.executable, "-c", "import time; time.sleep(120)"], tmp_path, dict(os.environ), f)
+            try:
+                assert _wait(lambda: mark.exists() and mark.read_text().strip() != "")
+                grand = int(mark.read_text())
+                assert _alive(grand)
+                plat.kill_tree(p)
+                assert _wait(lambda: not _alive(grand))
+                assert other.poll() is None
+            finally:
+                plat.kill_tree(other)
+        finally:
+            if p.poll() is None:
+                plat.kill_tree(p)
 
 
 HOSTD = """

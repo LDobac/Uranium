@@ -13,6 +13,7 @@ MAX_PLAYER_NAME = 24
 BRIDGE_EXT_VAR = "URANIUM_BRIDGE_EXT"
 MAX_FRAMES_VAR = "URANIUM_MAX_FRAMES"
 FIRST_READY_S = 20.0
+OSS_EXIT_GRACE_S = 180
 POLL_S = 0.1
 
 
@@ -162,19 +163,24 @@ def run(cfg: Config, platform, spec: GameSpec, stop, base_env=None) -> Result:
         outcome, reason = "Aborted", f"{type(e).__name__}: {e}"
     codes = [None, None]
     done = [False, False]
+    oss_exit_deadline = None
     while outcome is None:
         for i, c in enumerate(children):
             if not done[i] and c.poll() is not None:
                 done[i], codes[i] = True, c.returncode
-        if len(children) == 2 and all(done):
-            if all(c == 0 for c in codes):
-                outcome = "Finished"
-            else:
-                outcome, reason = "Aborted", f"launcher exit codes {codes}; p0: {tail(logs[0], 3)} ; p1: {tail(logs[1], 3)}"
+                if codes[i] == 0 and is_bridge(spec, i) and spec.players[1 - i].kind == "oss":
+                    oss_exit_deadline = time.monotonic() + OSS_EXIT_GRACE_S
+        if any(code not in (None, 0) for code in codes):
+            outcome, reason = "Aborted", f"launcher exit codes {codes}; p0: {tail(logs[0], 3)} ; p1: {tail(logs[1], 3)}"
+        elif all(done):
+            outcome = "Finished"
         elif time.monotonic() - started > spec.wall_timeout_s:
             outcome = "Timeout"
         elif stop():
             outcome = "Stopped"
+        elif oss_exit_deadline is not None and time.monotonic() >= oss_exit_deadline:
+            outcome = "Aborted"
+            reason = f"OSS launcher p{done.index(False)} did not exit within {OSS_EXIT_GRACE_S} s after bridge launcher exited"
         else:
             time.sleep(POLL_S)
     for i, c in enumerate(children):

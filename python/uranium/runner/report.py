@@ -5,7 +5,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from uranium.fsutil import write_durable
-from uranium.runner.plan import Plan, Side
+from uranium.runner.plan import Matchup, Plan, Side
 
 SUSPECT_FRAMES = 300
 MS_PER_FRAME = 42.0
@@ -84,12 +84,18 @@ class Row:
     opponents: set = field(default_factory=set)
 
 
-def p0_won(sessions: list[dict], v: Verdict) -> bool | None:
+def p0_won(sessions: list[dict], v: Verdict, matchup: Matchup | None = None) -> bool | None:
     s = next((x for x in sessions if x.get("slot") == v.winner), None)
-    if s is None:
-        return None
-    idx = s.get("player_index")
-    return idx == 0 if isinstance(idx, int) else None
+    if s is not None:
+        idx = s.get("player_index")
+        return idx == 0 if idx in (0, 1) else None
+    if matchup is not None and len(sessions) == 1 and isinstance(sessions[0].get("slot"), int):
+        idx = sessions[0].get("player_index")
+        if idx == 0 and matchup.p0.kind != "oss" and matchup.p1.kind == "oss":
+            return False
+        if idx == 1 and matchup.p1.kind != "oss" and matchup.p0.kind == "oss":
+            return True
+    return None
 
 
 def summarize(plan: Plan, games: list[dict], sessions: list[dict]) -> dict:
@@ -103,7 +109,8 @@ def summarize(plan: Plan, games: list[dict], sessions: list[dict]) -> dict:
     rows: dict[tuple[int, str], Row] = {}
     for gid in sorted(last):
         g = last[gid]
-        row = rows.setdefault((g.get("matchup", 0), g.get("map", "?")), Row())
+        matchup = g.get("matchup", 0)
+        row = rows.setdefault((matchup, g.get("map", "?")), Row())
         row.games += 1
         outcome = g.get("outcome", "?")
         if outcome == "Rejected" and (g.get("detail") or "").startswith("configuration quarantined"):
@@ -129,7 +136,7 @@ def summarize(plan: Plan, games: list[dict], sessions: list[dict]) -> dict:
         elif v.kind == "draw":
             row.draws += 1
         else:
-            who = p0_won(ss, v)
+            who = p0_won(ss, v, plan.matchups[matchup])
             if who is None:
                 row.undecided += 1
             elif who:
