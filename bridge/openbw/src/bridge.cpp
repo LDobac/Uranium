@@ -7,6 +7,7 @@
 #include <unordered_set>
 #include <vector>
 
+#include "ext0018.hpp"
 #include "session.hpp"
 
 using namespace BWAPI;
@@ -17,6 +18,7 @@ namespace {
 
 int32_t uid(Unit u) { return u->getReplayID(); }
 Player g_me = nullptr, g_enemy = nullptr;
+urb::Vision0018 g_vis;
 
 std::unordered_map<int32_t, Unit> g_units;
 std::unordered_set<Unit> g_observed;
@@ -351,6 +353,9 @@ class UraniumModule : public AIModule {
     g_resource_pos.clear();
     g_enemy_building_seen.clear();
     privileged_ = urb::env("URANIUM_PRIVILEGED") == "1";
+    g_vis = urb::resolve_vision_0018();
+    check_0018_ = urb::env("URANIUM_BRIDGE_CHECK_0018") == "1";
+    if (check_0018_ && !g_vis.ok()) urb::log("0018 check: BWAPI without patch 0018");
     if (Broodwar->isReplay()) {
       urb::log("011-R10: replay build mode runs in the replay build tool (048), not in the game session");
       fail_ = true;
@@ -452,6 +457,9 @@ class UraniumModule : public AIModule {
       winner = g_enemy ? g_enemy->getID() : UR_NONE;
     }
     int frame = Broodwar->getFrameCount();
+    if (check_0018_)
+      urb::log("0018 check: units " + std::to_string(chk_units_) + " mismatch " + std::to_string(chk_unit_bad_) + ", tiles " +
+               std::to_string(chk_tiles_) + " mismatch " + std::to_string(chk_tile_bad_));
     if (fail_) {
       session_.end(winner, reason, (uint32_t)frame, nullptr);
       return;
@@ -546,6 +554,7 @@ class UraniumModule : public AIModule {
       obs_.effects.push_back(e);
     }
     obs_.frame = (uint32_t)frame;
+    if (check_0018_ && g_vis.ok()) check_0018(w, h);
     fill_player_state(g_me, obs_.self_state);
     fill_score(g_me, obs_.self_score, obs_.killed_counts, obs_.dead_counts);
   }
@@ -572,6 +581,21 @@ class UraniumModule : public AIModule {
     }
   }
 
+  void check_0018(int w, int h) {
+    const void* me = g_me;
+    for (Unit u : Broodwar->getAllUnits()) {
+      if (!u->exists() || u->getPlayer() == g_me || !u->isVisible(g_me)) continue;
+      ++chk_units_;
+      if (u->isDetected() != g_vis.detected_by(u, me)) ++chk_unit_bad_;
+    }
+    for (int y = 0; y < h; ++y)
+      for (int x = 0; x < w; ++x) {
+        ++chk_tiles_;
+        if (Broodwar->isVisible(x, y) != g_vis.tile_visible(x, y, me) || Broodwar->isExplored(x, y) != g_vis.tile_explored(x, y, me))
+          ++chk_tile_bad_;
+      }
+  }
+
   void fill_privileged() {
     fill_player_state(g_enemy, priv_.enemy);
     completed_.assign(UnitTypes::allUnitTypes().size() + 1, 0);
@@ -591,6 +615,8 @@ class UraniumModule : public AIModule {
     }
   }
 
+  bool check_0018_ = false;
+  uint64_t chk_units_ = 0, chk_unit_bad_ = 0, chk_tiles_ = 0, chk_tile_bad_ = 0;
   urb::Session session_;
   urb::Observation obs_;
   urb::PrivilegedObs priv_;

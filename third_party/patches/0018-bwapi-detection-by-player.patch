@@ -1,0 +1,44 @@
+diff --git a/bwapi/BWAPI/Source/BWAPI/UnitImpl.cpp b/bwapi/BWAPI/Source/BWAPI/UnitImpl.cpp
+index feadeb51..db5978f0 100755
+--- a/bwapi/BWAPI/Source/BWAPI/UnitImpl.cpp
++++ b/bwapi/BWAPI/Source/BWAPI/UnitImpl.cpp
+@@ -232,3 +232,39 @@ namespace BWAPI
+     bwunit.setEnergy(value);
+   }
+ };
++
++#include <BW/UnitStatusFlags.h>
++#include "PlayerImpl.h"
++
++namespace
++{
++  int uraniumPlayerIndex(const BWAPI::PlayerInterface* p)
++  {
++    int i = p ? static_cast<const BWAPI::PlayerImpl*>(p)->getIndex() : -1;
++    return i >= 0 && i < 8 ? i : -1;
++  }
++}
++
++extern "C" int uranium_unit_detected_by(const BWAPI::UnitInterface* u, const BWAPI::PlayerInterface* p)
++{
++  const BWAPI::UnitImpl* impl = static_cast<const BWAPI::UnitImpl*>(u);
++  int i = uraniumPlayerIndex(p);
++  if (i < 0 || !impl || !impl->bwunit || !impl->bwunit.hasSprite())
++    return 0;
++  BW::Unit o = impl->bwunit;
++  unsigned int status = o.visibilityStatus();
++  bool seen = (o.visibilityFlags() & (1u << i)) != 0 || o.playerID() == i;
++  bool needs = o.statusFlag(BW::StatusFlags::RequiresDetection);
++  return seen && (!needs || status == 0xffffffffu || (status & (1u << i)) != 0) ? 1 : 0;
++}
++
++extern "C" int uranium_tile_vision(int x, int y, const BWAPI::PlayerInterface* p)
++{
++  BWAPI::GameImpl& g = BWAPI::BroodwarImpl;
++  int i = uraniumPlayerIndex(p);
++  if (i < 0 || (unsigned)x >= (unsigned)g.mapWidth() || (unsigned)y >= (unsigned)g.mapHeight())
++    return 0;
++  int visible = (g.bwgame.bVisibilityFlags(x, y) & (1 << i)) ? 0 : 1;
++  int explored = (g.bwgame.bExploredFlags(x, y) & (1 << i)) ? 0 : 2;
++  return visible | explored;
++}
