@@ -948,4 +948,4 @@
 - 19:10 — G(P5.6 학습 데이터 로더) master 반영: 학습·검증·시험 몫, 분기 판 줄기 단위, 시험 전용 450판 목록, 두 OS 일치 ([근거](spec/2026_10_15_22_24_040-replay-dataset.md))
 - 21:14 — 자동화 의심 계정 판 build 전 제외 master 반영: 넓은 기준(선택 크기 무관)·3프레임, 사람 출처 원본 명령만 훑는 명단 하나(10만 판 약 9분), 래더 31.3% 제외, 로더 거르기 삭제 ([근거](spec/2026_10_15_22_24_040-replay-dataset.md))
 - 22:00 — Rust 래더 crate 삭제 master 반영(Python 수집기 첫 바퀴 진행 중 정상, 사용자 결정으로 종료 전 반영) ([043-R1](spec/2026_10_16_22_48_043-ladder-replay-collector.md))
-- 22:30 — D 운영(P6.1 T0 라우팅·calibrate·붕괴 항복, P6.4 OpsTracker·opsdump·cmddump, zero_last_failed 삭제) master 반영 ([근거](spec/2026_10_15_22_24_020-execution-environment.md))
+- 22:30 — D 운영(P6.1 T0 라우팅·calibrate·붕괴 항복, P6.4 OpsTracker·opsdump·cmddump, zero_last_failed 삭제) master 반영 ([근거](spec/2026_10_15_22_24_020-env-orchestration.md))
