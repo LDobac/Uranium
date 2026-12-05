@@ -132,12 +132,12 @@ URANIUM_BC_FEED_THREADS=2                # 공급 스레드 (이 호스트는 3�
 ## 3. 게임 실행
 
 ### hostd·스케줄러 ([spec 020](../spec/2026_10_15_22_24_020-env-orchestration.md))
-- hostd: `uranium-hostd serve`. 설정 키 `.env.example` hostd 절.
-- 동시 게임 수([020-R10](../spec/2026_10_15_22_24_020-env-orchestration.md)): 게임 호스트에서 `uranium-env calibrate` → `<URANIUM_CACHE_DIR>/hostd_calibration.toml`(`URANIUM_HOSTD_MAX_GAMES` 없을 때 사용).
-- 스케줄러(crate `uranium-runner`, 바이너리 `uranium-env`):
-  - 스크립트 플레이어만: `uranium-env run --plan config/plans/<plan>.toml [--out runs/<dir>]`
-  - 모델 플레이어 포함(추론은 Python, [AMB-000-4](../spec/README.md)): `python -m uranium run --plan <plan> [--out runs/<dir>] [--backend cuda|rocm|cpu] [--max-batch 32] [--max-wait-ms 5]`(백엔드 기본은 그 PC의 GPU).
-  - 출력: `games.jsonl`, `results.jsonl`, `summary.md`(Wilson 95%, 정책별 합산), `sessions.md`. 호스트 목록 `URANIUM_HOSTS_FILE`(예시 `config/hosts.example.toml`).
+- hostd: `python -m uranium hostd serve`. 설정 키 `.env.example` hostd 절.
+- 동시 게임 수([020-R10](../spec/2026_10_15_22_24_020-env-orchestration.md)): 게임 호스트에서 `python -m uranium calibrate [--max N] [--frames 8000] [--fresh]` → `<URANIUM_CACHE_DIR>/hostd_calibration.toml`(`URANIUM_HOSTD_MAX_GAMES` 없을 때 사용). 단계 결과 `<cache>/calibrate/n<N>/step.json`, 다시 실행하면 이어 감.
+- 스케줄러: `python -m uranium run --plan <plan> [--out runs/<dir>] [--hosts <file> | --host <addr>]`
+  - T0 플레이어: 내장 에이전트 서버(`--agent-listen`, 기본 `URANIUM_AGENT_LISTEN`; 다른 호스트 판이면 `URANIUM_AGENT_PUBLIC_ADDR` 또는 `--agent-public`을 LAN 주소로), 판마다 라우팅 등록([020-R11](../spec/2026_10_15_22_24_020-env-orchestration.md)).
+  - 모델 플레이어: 원격 추론 서버 `--agent <bridge 주소> --agent-control <제어 주소>`(내장 모델 추론은 아직 없음).
+  - 출력: `games.jsonl`(`hostd_id` = 시도 × 10,000,000 + 판 번호), `results.jsonl`, `summary.md`(Wilson 95%, 브리지 미접속 판 따로). 같은 `--out`으로 다시 실행하면 이어 감. 호스트 목록 `URANIUM_HOSTS_FILE`(예시 `config/hosts.example.toml`).
 - hostd·스케줄러는 같은 커밋으로 빌드(제어 프로토콜 v3).
 - 멈춘 Python 프로세스(Linux): `kill -USR1 <pid>` → 모든 스레드 스택을 그 프로세스 stderr(작업자·학습 로그)에 쓰고 계속 돔(root 불필요).
 

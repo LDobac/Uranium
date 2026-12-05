@@ -27,8 +27,8 @@
 | `tools/eval/eval_worker.ps1` | Windows CUDA 호스트의 `eval-worker` 실행([commands]) |
 | `tools/eval/hosts.toml` | 게임 호스트 목록(git 미추적, 예시 `hosts.example.toml`) |
 
-- 명령 스트림: `uranium-replay cmddump`(`cargo build --release -p uranium-replay`, 다른 위치면 `.env`의 `URANIUM_REPLAY_BIN`).
-- 052 운영 지표(`ops`·`rush_combat`, [052-R7·R8][s052]): 같은 바이너리 `uranium-replay opsdump`.
+- 명령 스트림: `python -m uranium cmddump <rep>...`(`tables.py`는 같은 함수를 직접 부름).
+- 052 운영 지표(`ops`·`rush_combat`, [052-R7·R8][s052]): `python -m uranium opsdump <rep>... --shards <048 shard 폴더> --cache <폴더> [--perspective <slot>] [--field-check]`. `tables.py` ops 표는 아직 옛 `uranium-replay opsdump` 바이너리(옛 job 리플레이의 shard build 뒤 전환).
   - 리플레이를 우리 슬롯 시점에서 8프레임마다 멈춰 다시 센다(OpenBW 재생, `.env`의 `URANIUM_BWAPI_DIR`·`URANIUM_BRIDGE_LIB`·`URANIUM_DATA_DIR`·`URANIUM_MAPS_DIR`).
   - 결과 `<cache>/<job>/<stage>/g<n>.ops.json`, 다음 집계가 다시 씀. 경로 비교는 양쪽 모두 재생 값.
   - `tables.py --ops live` = 세션 행 라이브 값(run 감시용), `--ops off` = 표 뺌.
