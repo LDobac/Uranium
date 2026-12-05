@@ -1,3 +1,9 @@
+"""T0 feedback simulator for 062-AC2 digests. Rebuild the fixture after an intended T0 change: --write."""
+
+import argparse
+import json
+from pathlib import Path
+
 import numpy as np
 
 from uranium import proto
@@ -283,3 +289,45 @@ RACES = ("terran", "protoss", "zerg")
 SCENARIOS = {f"{b}/{m}/{e}": (b, m, e, {}) for b in BUILDS for m in RACES for e in RACES}
 SCENARIOS["tank/terran_tp/terran/protoss"] = ("terran_tp", "terran", "protoss", {"addon_tiles": (2, 2)})
 SCENARIOS["rushdef/terran_react/terran/zerg"] = ("terran_react", "terran", "zerg", {"income": (0, 3)})
+
+FIXTURE = Path(__file__).resolve().parents[1] / "fixtures" / "t0_sim_062_ac2.json"
+REGENERATE = "PYTHONPATH=python:tests/python python tests/python/t0_sim.py --write"
+
+
+def digest(key: str) -> tuple[str, int]:
+    from uranium import t0
+    import test_t0 as tt
+
+    build, me, enemy, kw = SCENARIOS[key]
+    lines = []
+    surrenders = 0
+
+    def on(n, sim, units, act):
+        nonlocal surrenders
+        _, body, _ = proto.decode(act)
+        surrenders += int(body["surrender"])
+        lines.append(f"{n} {tt.act_debug(act)}")
+
+    with t0.T0Bot(tt.game_info(enemy, me), build, **tt.HINTS) as bot:
+        run(bot, Sim(me, enemy, **kw), on)
+    return f"{tt.fnv1a64(chr(10).join(lines).encode()):016x}", surrenders
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--write", action="store_true", help=f"write {FIXTURE.name}")
+    a = p.parse_args()
+    out = {}
+    for key in SCENARIOS:
+        h, surrenders = digest(key)
+        if surrenders:
+            raise SystemExit(f"{key}: T0 surrendered")
+        out[key] = h
+    doc = {"regenerate": REGENERATE, "digests": dict(sorted(out.items()))}
+    if a.write:
+        FIXTURE.write_text(json.dumps(doc, indent=1) + "\n", encoding="utf-8", newline="\n")
+    print(json.dumps({"scenarios": len(out), "distinct": len(set(out.values()))}))
+
+
+if __name__ == "__main__":
+    main()

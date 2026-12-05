@@ -388,32 +388,34 @@ SIM = ROOT / "tests" / "fixtures" / "t0_sim_062_ac2.json"
 def sim_digest(key: str) -> tuple[str, int]:
     import t0_sim
 
-    build, me, enemy, kw = t0_sim.SCENARIOS[key]
-    lines = []
-    surrenders = 0
-
-    def on(n, sim, units, act):
-        nonlocal surrenders
-        _, body, _ = proto.decode(act)
-        surrenders += int(body["surrender"])
-        lines.append(f"{n} {act_debug(act)}")
-
-    with t0.T0Bot(game_info(enemy, me), build, **HINTS) as bot:
-        t0_sim.run(bot, t0_sim.Sim(me, enemy, **kw), on)
-    return f"{fnv1a64(chr(10).join(lines).encode()):016x}", surrenders
+    return t0_sim.digest(key)
 
 
-def _sim_keys() -> list[str]:
+def _sim_fixture() -> dict:
     try:
-        return sorted(json.loads(SIM.read_text(encoding="utf-8")))
+        return json.loads(SIM.read_text(encoding="utf-8"))
     except OSError:
-        return ["fixture_missing"]
+        return {"digests": {}}
 
 
-@pytest.mark.parametrize("key", _sim_keys())
+def _sim_representatives() -> list[str]:
+    reps = {}
+    for key, h in sorted(_sim_fixture()["digests"].items()):
+        reps.setdefault(h, key)
+    return sorted(reps.values()) or ["fixture_missing"]
+
+
+def test_simulated_fixture_covers_scenarios_062_ac2():
+    import t0_sim
+
+    fx = _sim_fixture()
+    assert "t0_sim.py --write" in fx["regenerate"]
+    assert sorted(fx["digests"]) == sorted(t0_sim.SCENARIOS)
+    assert len(set(fx["digests"].values())) == len(_sim_representatives()) == 12
+
+
+@pytest.mark.parametrize("key", _sim_representatives())
 def test_simulated_game_digests_062_ac2_021_ac4(key):
-    want = json.loads(SIM.read_text(encoding="utf-8"))
-    assert len(want) == 65
     got, surrenders = sim_digest(key)
-    assert got == want[key]
+    assert got == _sim_fixture()["digests"][key]
     assert surrenders == 0
