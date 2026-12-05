@@ -1,0 +1,415 @@
+"""Replay build (048): .rep -> two-view 2-frame shard bundle folder."""
+
+import argparse
+import base64
+import functools
+import hashlib
+import json
+import os
+import shutil
+import struct
+import subprocess
+import sys
+import time
+import tomllib
+from dataclasses import dataclass
+from pathlib import Path
+
+import numpy as np
+
+from uranium import cpp, proto
+from uranium import replay as rp
+from uranium.replay import cmd as rcmd
+from uranium.replay import header as rheader
+from uranium.replay.select import UNKNOWN_ACTION, Tracker, own_of
+
+from . import FORMAT_TAG, BundleFolder, PerspectiveData, ShardError
+
+ROOT = Path(__file__).resolve().parents[3]
+MAX_INVALID_SELECT = 0.15
+LEAVER_AHEAD_RATIO = 1.5
+FRAMES_PER_MINUTE = 60000.0 / rp.MS_PER_FRAME
+BOT_SOURCES = ("bot", "botgen", "dagger", "distill", "iron", "self")
+LENGTH_EXEMPT = ("dagger", "distill", "iron")
+HUMAN_SOURCES = ("stardata", "community", "personal", "scr_ladder", "scr_public")
+RACES = {rheader.RACE_ZERG: "Z", rheader.RACE_TERRAN: "T", rheader.RACE_PROTOSS: "P"}
+CHECK_RATE_FULL = 0.05
+
+
+def _is(src: str, names: tuple) -> bool:
+    return any(src == n or src.startswith(n + "_") or src.startswith(n + "-") for n in names)
+
+
+@dataclass
+class PlayConfig:
+    launcher: Path
+    bridge_lib: Path
+    data_dir: Path
+    timeout_s: float = 3600.0
+
+    @staticmethod
+    def from_env() -> "PlayConfig":
+        def var(k):
+            v = os.environ.get(k, "")
+            if not v:
+                raise ShardError(f"{k} is not set (.env)")
+            return v
+
+        bwapi = Path(var("URANIUM_BWAPI_DIR"))
+        launcher = bwapi / ("bin/Release/BWAPILauncher.exe" if sys.platform == "win32" else "bin/BWAPILauncher")
+        return PlayConfig(launcher, Path(var("URANIUM_BRIDGE_LIB")), Path(var("URANIUM_DATA_DIR")))
+
+    def versions(self) -> dict:
+        bwapi = self.launcher.parent
+        lib = next((bwapi / n for n in ("BWAPI.dll", "libBWAPILIB.so", "../lib/libBWAPILIB.so") if (bwapi / n).is_file()), self.launcher)
+        return {"bridge": file_tag(self.bridge_lib), "openbw": file_tag(lib), "tool": FORMAT_TAG}
+
+
+@functools.cache
+def file_tag(p: Path) -> str:
+    return hashlib.sha256(Path(p).read_bytes()).hexdigest()[:16] if Path(p).is_file() else ""
+
+
+def slot_of(rep: rp.Replay, player_id: int) -> int:
+    for i, p in enumerate(rep.header.players):
+        if p.id == player_id:
+            return i
+    raise ShardError(f"no player with id {player_id}")
+
+
+def play(rep_file: Path, slot: int, enemy_slot: int, frames: int, work: Path, cfg: PlayConfig, views: str = "both", encode: bool = True,
+         dump: bool = False, unit_frames=(), max_frames: int | None = None) -> dict:
+    if work.exists():
+        shutil.rmtree(work)
+    work.mkdir(parents=True)
+    uf = work / "unit_frames.bin"
+    uf.write_bytes(np.asarray(sorted(set(unit_frames)), "<u4").tobytes())
+    env = dict(os.environ)
+    for k in ("URANIUM_AGENT_ADDR", "URANIUM_PRIVILEGED", "URANIUM_BRIDGE_EXT"):
+        env.pop(k, None)
+    env.update({
+        "URANIUM_DATA_DIR": str(cfg.data_dir), "OPENBW_ENABLE_UI": "0", "BWAPI_CONFIG_AI__AI": str(cfg.bridge_lib),
+        "BWAPI_CONFIG_AUTO_MENU__AUTO_MENU": "SINGLE_PLAYER", "BWAPI_CONFIG_AUTO_MENU__MAP": str(rep_file),
+        "BWAPI_CONFIG_AUTO_MENU__AUTO_RESTART": "OFF", "BWAPI_CONFIG_AUTO_MENU__SAVE_REPLAY": "",
+        "URANIUM_REPLAY_PERSPECTIVE": str(slot), "URANIUM_REPLAY_ENEMY": str(enemy_slot),
+        "URANIUM_MAX_FRAMES": str(max_frames if max_frames is not None else frames + 240), "URANIUM_BUILD_OUT": str(work),
+        "URANIUM_BUILD_VIEWS": views, "URANIUM_BUILD_ENCODE": "1" if encode else "0", "URANIUM_BUILD_DUMP": "1" if dump else "0",
+        "URANIUM_BUILD_UNIT_FRAMES": str(uf),
+    })
+    result = work / "result.json"
+    t0 = time.monotonic()
+    with open(work / "launcher.log", "wb") as log:
+        child = subprocess.Popen([str(cfg.launcher)], cwd=work, env=env, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
+        try:
+            while child.poll() is None and not result.exists():
+                if time.monotonic() - t0 > cfg.timeout_s:
+                    raise ShardError(f"replay play timed out after {cfg.timeout_s:.0f} s")
+                time.sleep(0.02)
+            end = time.monotonic() + 10
+            while child.poll() is None and time.monotonic() < end:
+                time.sleep(0.02)
+        finally:
+            if child.poll() is None:
+                child.kill()
+            child.wait()
+    if not result.exists():
+        raise ShardError(f"launcher exited {child.returncode} without result (log {work / 'launcher.log'})")
+    r = json.loads(result.read_text())
+    r["wall_s"] = time.monotonic() - t0
+    if not r["ok"]:
+        raise ShardError(f"bridge: {r['error']}")
+    return r
+
+
+def read_units(path: Path) -> dict[int, tuple[np.ndarray, int, int]]:
+    b = path.read_bytes()
+    out, at = {}, 0
+    while at < len(b):
+        frame, me, enemy, n = struct.unpack_from("<IIII", b, at)
+        at += 16
+        units = np.frombuffer(b, proto.UNIT, n, at)
+        at += units.nbytes
+        out[frame] = (units, me, enemy)
+    return out
+
+
+def read_gameinfo(path: Path) -> dict:
+    b = path.read_bytes()
+    w, h, n = struct.unpack_from("<HHI", b, 0)
+    at = 8
+    name = b[at:at + n].decode("utf-8", errors="replace")
+    at += n
+    walk = b[at:at + w * h * 16]
+    at += w * h * 16
+    build = b[at:at + w * h]
+    at += w * h
+    height = b[at:at + w * h]
+    at += w * h
+    (ns,) = struct.unpack_from("<I", b, at)
+    at += 4
+    starts = np.frombuffer(b, "<u2", 2 * ns, at).reshape(-1, 2).tolist()
+    at += 4 * ns
+    (n_players,) = struct.unpack_from("<I", b, at)
+    at += 4
+    players = np.frombuffer(b, proto.PLAYER, n_players, at)
+
+    def z(v):
+        return base64.b64encode(cpp.zstd_compress(v, 19)).decode()
+
+    return {"map_name": name, "width": w, "height": h, "walkable_zstd_b64": z(walk), "buildable_zstd_b64": z(build),
+            "ground_height_zstd_b64": z(height), "start_locations": starts,
+            "players": [{"id": int(p["id"]), "race": int(p["race"]), "is_self": bool(p["is_self"]), "is_enemy": bool(p["is_enemy"]),
+                         "start": [int(p["start_x"]), int(p["start_y"])], "name": p["name"].decode("utf-8", errors="replace")}
+                        for p in players]}
+
+
+def own_cmds(rep: rp.Replay, player_id: int) -> list:
+    out = []
+    for c in rep.cmds():
+        if c.player != player_id:
+            continue
+        c = rcmd.to_legacy(c, rep.unit_limit)
+        if rcmd.openbw(c.op) == rcmd.OpenBw.SUPPORTED:
+            out.append(c)
+    return out
+
+
+def track(cmds: list, units_at: dict, owner: int) -> Tracker:
+    t = Tracker()
+    cache: dict[int, tuple[dict, set]] = {}
+    for c in cmds:
+        if c.frame not in cache:
+            u = units_at.get(c.frame)
+            if u is None:
+                cache[c.frame] = ({}, set())
+            else:
+                units = u[0]
+                cache[c.frame] = ({int(x["id"]): own_of(x) for x in units if int(x["owner"]) == owner}, {int(x["id"]) for x in units})
+        own, seen = cache[c.frame]
+        t.feed(c, own, seen)
+    return t
+
+
+def cmd_blob(raws: list) -> bytes:
+    names = ("c.frame", "c.op", "c.action", "c.n_sel", "c.sel", "c.target", "c.x", "c.y", "c.queued", "c.unknown", "c.raw_len", "c.raw")
+    cols = {k: bytearray() for k in names}
+    for r in raws:
+        cols["c.frame"] += struct.pack("<I", r.frame)
+        cols["c.op"] += struct.pack("<B", r.op)
+        cols["c.action"] += struct.pack("<H", r.action)
+        cols["c.n_sel"] += struct.pack("<H", len(r.selected))
+        cols["c.sel"] += struct.pack(f"<{len(r.selected)}i", *r.selected)
+        cols["c.target"] += struct.pack("<i", r.target)
+        cols["c.x"] += struct.pack("<H", r.x & 0xFFFF)
+        cols["c.y"] += struct.pack("<H", r.y & 0xFFFF)
+        cols["c.queued"] += struct.pack("<B", int(r.queued))
+        cols["c.unknown"] += struct.pack("<B", int(r.action == UNKNOWN_ACTION))
+        cols["c.raw_len"] += struct.pack("<H", len(r.data))
+        cols["c.raw"] += r.data
+    return cpp.shard_pack({k: bytes(v) for k, v in cols.items()}, 9)
+
+
+def automation_frames(cmds: list) -> int:
+    by_frame: dict[int, list] = {}
+    for c in cmds:
+        by_frame.setdefault(c.frame, []).append(c)
+    hits = 0
+    for cs in by_frame.values():
+        count: dict[tuple, set] = {}
+        single = None
+        for c in cs:
+            if c.op == rcmd.SELECT:
+                single = struct.unpack_from("<H", c.data, 1)[0] if c.data[0] == 1 else None
+            elif c.op in (rcmd.SELECT_ADD, rcmd.SELECT_REMOVE, rcmd.HOTKEY):
+                single = None
+            elif single is not None:
+                count.setdefault((c.op, c.data), set()).add(single)
+        if any(len(v) > 12 for v in count.values()):
+            hits += 1
+    return hits
+
+
+@functools.cache
+def _families() -> list:
+    return tomllib.loads((ROOT / "config" / "map_families.toml").read_text(encoding="utf-8"))["family"]
+
+
+def map_family(chk_sha: str, title: str) -> str:
+    t = title.lower()
+    for fam in _families():
+        if chk_sha in fam.get("chk_sha256", []) or any(p in t for p in fam.get("name_patterns", [])):
+            return fam["name"]
+    return "other"
+
+
+def _leave(rep: rp.Replay, players: list[int]) -> tuple[int, int] | None:
+    for c in rep.cmds():
+        if c.op == rcmd.LEAVE_GAME and c.player in players:
+            return c.player, c.frame
+    return None
+
+
+def judge(rep: rp.Replay, r: dict, me_id: int, enemy_id: int, slot: int, enemy_slot: int, units_at: dict, leave, cov,
+          time_limit: int | None, recorded_winner: int | None) -> tuple[dict, list[str]]:
+    frames = rep.header.frames
+    timed = time_limit is not None and frames >= time_limit
+    winner = None if timed or r["winner"] < 0 else r["winner"]
+    leaver = None if timed or leave is None else leave[0]
+    why = []
+    if cov.select_cmds and cov.invalid_select_cmds / cov.select_cmds > MAX_INVALID_SELECT:
+        why.append(f"invalid selections {cov.invalid_select_cmds}/{cov.select_cmds}")
+    if r.get("game_end_frame", -1) < frames:
+        why.append(f"ended at {r.get('game_end_frame')} before recorded frame {frames}")
+    if leaver is not None and leave[1] >= 2 and (leave[1] - 1) in units_at:
+        _, me_sup, en_sup = units_at[leave[1] - 1]
+        lv, ot = (me_sup, en_sup) if leaver == me_id else (en_sup, me_sup)
+        if ot > 0 and lv >= ot * LEAVER_AHEAD_RATIO:
+            why.append(f"leaver ahead before leaving ({lv} vs {ot})")
+    decided = None
+    if winner is not None:
+        decided = (winner, "bridge")
+    elif leaver is not None:
+        decided = (enemy_slot if leaver == me_id else slot, "leave")
+    if recorded_winner is not None and decided is not None and recorded_winner != decided[0]:
+        why.append(f"recorded winner {recorded_winner} != replayed winner {decided[0]} ({decided[1]})")
+    if decided is None and recorded_winner is not None and not timed:
+        decided = (recorded_winner, "recorded")
+    result, source = (0, "none") if decided is None else (1 if decided[0] == slot else -1, decided[1])
+    if timed:
+        end = "time_limit"
+    elif winner is not None:
+        end = "natural"
+    elif leaver is not None:
+        end = "surrender"
+    else:
+        end = "unknown"
+    return {"result": result, "result_source": source, "end_reason": end, "time_limit": time_limit}, why
+
+
+def build_perspective(rep_bytes: bytes, src: str, player_id: int, folder: BundleFolder, cfg: PlayConfig, work: Path,
+                      check: bool, time_limit: int | None = None, recorded_winner: int | None = None, after_data=None) -> dict:
+    sha = hashlib.sha256(rep_bytes).digest()
+    rep = rp.parse(rep_bytes)
+    slot = slot_of(rep, player_id)
+    if (sha.hex(), slot) in folder.done():
+        return {"status": "done"}
+    active = [p for p, _ in rep.active_players()]
+    stats = {s.id: s for s in rep.player_stats()}
+    if len(active) != 2 or player_id not in [p.id for p in active]:
+        return {"status": "filtered", "why": "not 1v1 with the perspective player active (040-R30)"}
+    me = next(p for p in active if p.id == player_id)
+    enemy = next(p for p in active if p.id != player_id)
+    if me.race != rheader.RACE_TERRAN:
+        return {"status": "filtered", "why": "perspective is not Terran (040-R30)"}
+    if max(rep.header.map_width, rep.header.map_height) > 128:
+        return {"status": "filtered", "why": "map axis > 128 tiles (030-R6)"}
+    enemy_slot = slot_of(rep, enemy.id)
+    work.mkdir(parents=True, exist_ok=True)
+    rep_file = work / "game.rep"
+    rep_file.write_bytes(rep.to_legacy_file())
+    cmds = own_cmds(rep, player_id)
+    leave = _leave(rep, [p.id for p in active])
+    frames_needed = {c.frame for c in cmds}
+    if leave and leave[1] >= 2:
+        frames_needed.add(leave[1] - 1)
+    run = work / "run"
+    r = play(rep_file, slot, enemy_slot, rep.header.frames, run, cfg, unit_frames=frames_needed)
+    gi = read_gameinfo(run / "gameinfo.bin")
+    names = {p["id"]: p["name"].encode() for p in gi["players"]}
+    if names.get(slot, b"")[:24] != me.name[:24] or names.get(enemy_slot, b"")[:24] != enemy.name[:24]:
+        raise ShardError(f"player slots do not match the header: {names} vs {me.name!r}/{enemy.name!r}")
+    units_at = read_units(run / "units.bin")
+    tracker = track(cmds, units_at, slot)
+    res, why = judge(rep, r, player_id, enemy.id, slot, enemy_slot, units_at, leave, tracker.cov, time_limit, recorded_winner)
+    det = {"checked": check, "equal": None}
+    if check:
+        r2 = play(rep_file, slot, enemy_slot, rep.header.frames, work / "check", cfg, encode=False)
+        keys = ("digest_s", "digest_o", "events_digest_s", "events_digest_o", "observations", "game_end_frame")
+        det["equal"] = all(r[k] == r2[k] for k in keys)
+        if not det["equal"]:
+            why.append("nondeterministic replay (040-R8, K359)")
+    if why:
+        return {"status": "desync", "why": why, "wall_s": r["wall_s"]}
+    chk_sha = hashlib.sha256(rep.map).hexdigest()
+    family = map_family(chk_sha, rep.header.map_name)
+    apm, enemy_apm = stats[player_id].apm, stats[enemy.id].apm
+    minutes = rep.header.frames / FRAMES_PER_MINUTE
+    bot = _is(src, BOT_SOURCES)
+    stage = "B" if bot else ("S2" if family in ("fighting_spirit", "circuit_breaker") and apm >= 150 else "S1")
+    auto = automation_frames(cmds) if _is(src, HUMAN_SOURCES) else 0
+    grid_all = (run / "grid.bin").read_bytes()
+    mid_all = (run / "mid.bin").read_bytes()
+    bundles, g, m = [], 0, 0
+    for first, n, gl, ml in r["bundles"]:
+        bundles.append((first, n, grid_all[g:g + gl], mid_all[m:m + ml]))
+        g += gl
+        m += ml
+    if g != len(grid_all) or m != len(mid_all):
+        raise ShardError("bundle sizes do not add up")
+    meta = {
+        "rep_sha256": sha.hex(), "src": src, "map_hash": chk_sha, "map_title": rep.header.map_name, "map_family": family,
+        "matchup": RACES.get(me.race, "?") + "v" + RACES.get(enemy.race, "?"), "race": RACES.get(me.race, "?"),
+        "enemy_race": RACES.get(enemy.race, "?"), "perspective": slot, "perspective_player_id": player_id, "enemy": enemy_slot,
+        "apm": apm, "enemy_apm": enemy_apm, "frames": rep.header.frames, "game_end_frame": r["game_end_frame"],
+        "last_frame": r["end_frame"], "steps": r["steps"], "observations": r["observations"], "stage": stage,
+        "bc_apm_low": (not bot) and apm < 80, "bc_short": (not _is(src, LENGTH_EXEMPT)) and minutes < 5.0,
+        "automation_frames": auto, "automation_suspect": auto >= 3, "game_info": gi, "versions": cfg.versions(), "determinism": det,
+        "commands": {"total": tracker.cov.commands, "unknown": tracker.cov.unknown, "select_cmds": tracker.cov.select_cmds,
+                     "invalid_select_cmds": tracker.cov.invalid_select_cmds,
+                     "unknown_ops": {str(k): v for k, v in sorted(tracker.cov.unknown_ops.items())},
+                     "unknown_orders": {str(k): v for k, v in sorted(tracker.cov.unknown_orders.items())}},
+        "events": {"self": r.get("events_s", 0), "opp": r.get("events_o", 0)}, **res,
+    }
+    d = PerspectiveData(sha, slot, enemy_slot, r["steps"], bundles, cmd_blob(tracker.raws), (run / "event.bin").read_bytes(), meta)
+    e = folder.append(d, after_data)
+    size = sum(len(b[2]) + len(b[3]) for b in bundles)
+    return {"status": "written", "steps": r["steps"], "bytes_obs": size, "bytes_grid": sum(len(b[2]) for b in bundles),
+            "bytes_cmd": e.cmd[1], "bytes_event": e.event[1], "bytes_meta": e.meta[1], "wall_s": r["wall_s"],
+            "check_wall_s": None}
+
+
+def check_selected(sha_hex: str, rate: float) -> bool:
+    if rate >= 1.0:
+        return True
+    return int(sha_hex[:8], 16) / 0x100000000 < rate
+
+
+def main(argv: list[str] | None = None) -> int:
+    from uranium import env
+
+    env.load()
+    p = argparse.ArgumentParser(prog="python -m uranium.shard.build", description=__doc__)
+    p.add_argument("--manifest", required=True, type=Path, help="TSV: src, path under --root, sha256, perspective player id")
+    p.add_argument("--root", type=Path, default=None, help="root of manifest paths (default URANIUM_SHARED_DIR)")
+    p.add_argument("--out", required=True, type=Path, help="bundle folder")
+    p.add_argument("--work", required=True, type=Path, help="local work folder")
+    p.add_argument("--check-rate", type=float, default=CHECK_RATE_FULL, help="share of perspectives replayed twice (040-R8: sample 1, full 0.05)")
+    p.add_argument("--time-limit", type=int, default=None, help="time limit frames (040-R21)")
+    p.add_argument("--limit", type=int, default=None)
+    a = p.parse_args(argv)
+    root = a.root or Path(os.environ.get("URANIUM_SHARED_DIR", ""))
+    cfg = PlayConfig.from_env()
+    folder = BundleFolder(a.out)
+    log = a.work / "build_log.jsonl"
+    a.work = a.work.resolve()
+    a.work.mkdir(parents=True, exist_ok=True)
+    rows = [ln.split("\t") for ln in a.manifest.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    for i, row in enumerate(rows[:a.limit]):
+        src, rel, sha_hex, pid = row[0], row[1], row[2], int(row[3])
+        t0 = time.monotonic()
+        try:
+            data = (root / rel).read_bytes()
+            if hashlib.sha256(data).hexdigest() != sha_hex:
+                raise ShardError("sha256 differs from manifest")
+            out = build_perspective(data, src, pid, folder, cfg, a.work / "p", check_selected(sha_hex, a.check_rate), a.time_limit)
+        except (ShardError, rp.ReplayError, OSError, ValueError) as e:
+            out = {"status": "error", "why": str(e)}
+        out.update({"i": i, "src": src, "rel": rel, "perspective_player_id": pid, "total_s": time.monotonic() - t0})
+        with open(log, "a", encoding="utf-8") as f:
+            f.write(json.dumps(out, ensure_ascii=False) + "\n")
+        print(json.dumps({k: out[k] for k in ("i", "src", "status", "total_s") if k in out}), flush=True)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
