@@ -949,3 +949,4 @@
 - 21:14 — 자동화 의심 계정 판 build 전 제외 master 반영: 넓은 기준(선택 크기 무관)·3프레임, 사람 출처 원본 명령만 훑는 명단 하나(10만 판 약 9분), 래더 31.3% 제외, 로더 거르기 삭제 ([근거](spec/2026_10_15_22_24_040-replay-dataset.md))
 - 22:00 — Rust 래더 crate 삭제 master 반영(Python 수집기 첫 바퀴 진행 중 정상, 사용자 결정으로 종료 전 반영) ([043-R1](spec/2026_10_16_22_48_043-ladder-replay-collector.md))
 - 22:30 — D 운영(P6.1 T0 라우팅·calibrate·붕괴 항복, P6.4 OpsTracker·opsdump·cmddump, zero_last_failed 삭제) master 반영 ([근거](spec/2026_10_15_22_24_020-env-orchestration.md))
+- 23:41 — P5.7 행동 정답 C++ master 반영: Z1 표본 1,931관점 옛 계산과 일치, Windows·Linux 결과 일치; Unknown만 있던 step은 대기 명령이 있으면 그 명령(사용자 결정) ([근거](spec/2026_12_05_08_06_048-six-frame-shard.md))
