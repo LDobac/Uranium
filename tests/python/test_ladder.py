@@ -12,7 +12,7 @@ import pytest
 
 from uranium.ladder import api as ladder_api
 from uranium.ladder import lock as ladder_lock
-from uranium.ladder import cli, collect, port, redact, schema
+from uranium.ladder import cli, collect, daily, port, redact, schema
 from uranium.ladder.api import Api, Http, LadderError, Limiter, RateStats, fix_lone_surrogates, parse_json
 from uranium.ladder.lock import CollectorLock
 
@@ -605,3 +605,40 @@ def test_043_r6_collect_ends_when_lock_taken(server, tmp_path, monkeypatch):
     assert "lost collect.lock" in out.get("error", "")
     assert {r["match"] for r in read_records(paths)} == {"MM-1"}
     assert json.loads((paths.ladder / "collect.lock").read_bytes())["token"] == "other"
+
+
+def test_043_daily_counts_per_collection_day(tmp_path):
+    def rec(match, status, day, races=(), sha=None):
+        r = {"match": match, "status": status, "players": [{"toon": "x", "gateway_id": 30, "race": race, "reports": {}} for race in races],
+             "collected_at": f"{day}T10:00:00.5+09:00"}
+        if sha:
+            r["sha256"] = sha
+        return json.dumps(r)
+
+    lines = [rec("MM-1", "ok", "2026-12-04", ("Terran", "Zerg"), "a"), rec("MM-2", "ok", "2026-12-05", ("Terran", "terran"), "b"),
+             rec("MM-3", "ok", "2026-12-05", ("Protoss", "Zerg"), "c"), rec("MM-4", "ok", "2026-12-05", ("Terran", "Zerg"), "b"),
+             rec("MM-5", "failed", "2026-12-05"), rec("MM-6", "skipped", "2026-12-06"), rec("MM-7", "weird", "2026-12-06"), "not json", ""]
+    rows = daily.counts(lines, "2026-12-05")
+    assert sorted(rows) == ["2026-12-05", "2026-12-06"]
+    assert rows["2026-12-05"] == {"ok": 2, "skipped": 0, "failed": 1, "other": 1, "terran_views": 2, "tvt": 1, "games_with_terran": 1}
+    assert rows["2026-12-06"]["skipped"] == 1 and rows["2026-12-06"]["other"] == 1
+    assert sorted(daily.counts(lines)) == ["2026-12-04", "2026-12-05", "2026-12-06"]
+    text = daily.csv_text(rows, "T")
+    assert text.splitlines()[0] == "date_kst,downloads_ok,terran_views,games_with_terran,tvt_games,skipped,failed,other,updated_at"
+    assert text.splitlines()[1] == "2026-12-05,2,2,1,1,0,1,1,T"
+    (tmp_path / "collect.jsonl").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    daily.write(tmp_path, "2026-12-05")
+    assert (tmp_path / "daily_counts.csv").read_text(encoding="utf-8").count("\n") == 3
+    assert not (tmp_path / "daily_counts.csv.tmp").exists()
+
+
+def test_043_r1_cli_daily(tmp_path):
+    e = {**os.environ, "URANIUM_ENV_FILE": os.devnull, "PYTHONPATH": str(ROOT / "python"), "URANIUM_SHARED_DIR": str(tmp_path)}
+    paths = collect.Paths.from_shared(tmp_path)
+    paths.ladder.mkdir(parents=True)
+    paths.records.write_text('{"match":"MM-1","status":"ok","sha256":"a","players":[{"race":"Terran"}],"collected_at":"2026-12-05T01:00:00+09:00"}\n', encoding="utf-8")
+    r = subprocess.run([sys.executable, "-m", "uranium", "ladder", "daily", "--since", "2026-12-05"], env=e, capture_output=True, text=True, timeout=120)
+    assert r.returncode == 0, r.stderr
+    assert (paths.ladder / "daily_counts.csv").read_text(encoding="utf-8").splitlines()[1].startswith("2026-12-05,1,1,1,0,0,0,0,")
+    r = subprocess.run([sys.executable, "-m", "uranium", "ladder", "daily", "--since", "12/05"], env=e, capture_output=True, text=True, timeout=120)
+    assert r.returncode == 1 and r.stderr.startswith("Error:")

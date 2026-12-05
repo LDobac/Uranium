@@ -1,6 +1,7 @@
 """SC:R ladder replay collector over the logged-in client's local web API (spec 043)."""
 
 import argparse
+import datetime
 import json
 import math
 import os
@@ -8,7 +9,7 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 
-from uranium.ladder import collect, redact, schema
+from uranium.ladder import collect, daily, redact, schema
 from uranium.ladder.api import Api, FetchError, Http, LadderError, parse_json
 
 DEFAULT_RPS = 0.5
@@ -144,6 +145,19 @@ def cmd_status(s: Settings, a) -> int:
     return 0
 
 
+def cmd_daily(s: Settings, a) -> int:
+    if a.since is not None:
+        try:
+            datetime.date.fromisoformat(a.since)
+        except ValueError:
+            raise LadderError("--since must be YYYY-MM-DD") from None
+    rows = daily.write(s.paths().ladder, a.since)
+    for day in sorted(rows):
+        d = rows[day]
+        print(f"{day} ok {d['ok']} terran_views {d['terran_views']} skipped {d['skipped']} failed {d['failed']} other {d['other']}", flush=True)
+    return 0
+
+
 def build(p: argparse.ArgumentParser) -> None:
     sub = p.add_subparsers(dest="ladder_cmd", required=True)
     q = sub.add_parser("probe", help="one leaderboard / profile / match / replay step: raw response saved, shape printed (043-AC1)")
@@ -169,6 +183,9 @@ def build(p: argparse.ArgumentParser) -> None:
     q = sub.add_parser("status", help="collect.jsonl counts per status, matchup and map (no player names)")
     q.add_argument("--out", help="markdown file instead of stdout")
     q.set_defaults(ladder_fn=cmd_status)
+    q = sub.add_parser("daily", help="collect.jsonl per collection day (local date) -> ladder/daily_counts.csv")
+    q.add_argument("--since", help="first day YYYY-MM-DD (default all days)")
+    q.set_defaults(ladder_fn=cmd_daily)
 
 
 def run(a) -> int:
