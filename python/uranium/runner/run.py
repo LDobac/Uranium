@@ -9,7 +9,7 @@ import socket
 import sys
 import threading
 import time
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from uranium.fsutil import write_durable
@@ -99,7 +99,7 @@ class Queue:
         self.lock = threading.Lock()
         self.stopping = threading.Event()
 
-    def next(self) -> Job | None:
+    def next(self, addr: str | None = None) -> Job | None:
         with self.lock:
             if self.stopping.is_set() or not self.jobs:
                 return None
@@ -193,7 +193,7 @@ def never_connected(got: int, want: int) -> str | None:
     return None if got >= want else f"{BRIDGE_NEVER_CONNECTED} ({got} of {want} sessions)"
 
 
-def game_record(job: Job, host: str, outcome: str, detail: str | None, wall_s: int, oss_ids: dict[str, str]) -> dict:
+def game_record(job: Job, host: str, outcome: str, detail: str | None, wall_s: int, oss_ids: dict[str, str], host_games: int | None = None) -> dict:
     p1 = job.spec.players[1]
     p1_kind = f"oss:{p1.bot}" if p1.kind == "oss" else ("model" if job.models[1] is not None else "t0")
     rec = {"game_id": job.spec.game_id, "hostd_id": hostd_id(job.spec.game_id, job.attempt), "matchup": job.matchup, "seed": job.spec.seed,
@@ -201,6 +201,8 @@ def game_record(job: Job, host: str, outcome: str, detail: str | None, wall_s: i
     if job.t0_builds[1] != "standard":
         rec["t0_build"] = job.t0_builds[1]
     rec.update({"outcome": outcome, "detail": detail, "wall_s": wall_s})
+    if host_games is not None:
+        rec["host_games"] = host_games
     return rec
 
 
@@ -215,6 +217,24 @@ class Shared:
     done: list
     agent: object = None
     concede: bool = False
+    slots: dict = field(default_factory=dict)
+    leaving: set = field(default_factory=set)
+    tag: object = None
+    finish: object = None
+
+    def record(self, job: Job, addr: str, outcome: str, detail: str | None, wall_s: int, oss_ids: dict[str, str]) -> dict:
+        rec = game_record(job, addr, outcome, detail, wall_s, oss_ids, self.slots.get(addr))
+        if self.tag is not None:
+            rec.update(self.tag(job, addr))
+        return rec
+
+    def end_game(self, job: Job, rec: dict, blob: bytes | None) -> None:
+        if self.finish is not None:
+            self.finish(job, rec, blob)
+            return
+        if blob and rec["outcome"] == "Finished":
+            save_replay(self.replays, job.spec.game_id, blob)
+        self.recorder.write(rec)
 
 
 def save_replay(dir_: Path, game_id: int, data: bytes) -> None:
@@ -230,8 +250,13 @@ def worker(addr: str, oss_ids: dict[str, str], sh: Shared) -> None:
         return
     try:
         while True:
-            job = sh.queue.next()
+            if addr in sh.leaving:
+                return
+            job = sh.queue.next(addr)
             if job is None:
+                return
+            if addr in sh.leaving:
+                sh.queue.requeue(job)
                 return
             hid = hostd_id(job.spec.game_id, job.attempt)
             want = bridge_players(job)
@@ -256,7 +281,7 @@ def worker(addr: str, oss_ids: dict[str, str], sh: Shared) -> None:
                     sh.queue.requeue(job)
                     time.sleep(CAPACITY_PAUSE_S)
                     continue
-                sh.recorder.write(game_record(job, addr, "Rejected", reason, 0, oss_ids))
+                sh.end_game(job, sh.record(job, addr, "Rejected", reason, 0, oss_ids), None)
                 continue
             if m.kind != "started":
                 sh.queue.requeue(job)
@@ -273,7 +298,7 @@ def worker(addr: str, oss_ids: dict[str, str], sh: Shared) -> None:
                 except (OSError, EOFError, control.ControlError) as e:
                     with sh.lock:
                         sh.inflight.pop(gid, None)
-                    sh.recorder.write(game_record(job, addr, "Aborted", f"{HOSTD_LOST}: {e}", 0, oss_ids))
+                    sh.end_game(job, sh.record(job, addr, "Aborted", f"{HOSTD_LOST}: {e}", 0, oss_ids), None)
                     log(f"[run] game {gid} Aborted: hostd {addr} lost")
                     return
                 if m.kind == "finished" and m.body.get("game_id") == hid:
@@ -291,15 +316,23 @@ def worker(addr: str, oss_ids: dict[str, str], sh: Shared) -> None:
                 lost = never_connected(got, len(want)) if got is not None and outcome == "Finished" else None
                 if lost is not None:
                     outcome, detail = "Aborted", lost
-            if m.blob and outcome == "Finished":
-                save_replay(sh.replays, gid, m.blob)
-            sh.recorder.write(game_record(job, addr, outcome, detail, int(m.body.get("wall_s", 0)), oss_ids))
+            sh.end_game(job, sh.record(job, addr, outcome, detail, int(m.body.get("wall_s", 0)), oss_ids), m.blob)
             with sh.lock:
                 sh.done[0] += 1
                 n = sh.done[0]
             log(f"[run] {n} game {gid} {outcome} ({m.body.get('wall_s', 0)}s)")
     finally:
         conn.close()
+
+
+def host_slots(h: HostEntry, caps: dict, host_games: int | None, tag: str = "run") -> int | None:
+    cap = caps["max_concurrent_games"] if h.max_games is None else min(h.max_games, caps["max_concurrent_games"])
+    if host_games is None:
+        return cap
+    if cap < host_games:
+        log(f"[{tag}] WARNING: host {h.addr} runs at most {cap} games at once, the plan fixes host_games = {host_games}; not used (050-R9)")
+        return None
+    return host_games
 
 
 def plan_digest(path: Path) -> str:
@@ -379,7 +412,10 @@ def run_plan(plan_path: Path, out: Path, hosts: list[HostEntry], agent: dict | N
             except (OSError, RunError, EOFError, control.ControlError) as e:
                 log(f"[run] WARNING: hostd {h.addr} unreachable, skipping it: {e}")
                 continue
-            slots = caps["max_concurrent_games"] if h.max_games is None else min(h.max_games, caps["max_concurrent_games"])
+            slots = host_slots(h, caps, plan.host_games)
+            if slots is None:
+                continue
+            sh.slots[h.addr] = slots
             ids = {i.split("@")[0]: i for i in caps.get("oss_bots", [])}
             log(f"[run] host {h.addr}: {caps.get('os')}, {slots} slots, oss bots {caps.get('oss_bots')}")
             for _ in range(slots):

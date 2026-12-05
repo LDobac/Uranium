@@ -12,7 +12,7 @@ SAMPLES = ("argmax", "stochastic")
 T0_BUILDS = {"standard": None, "zerg_rush": "zerg", "terran_drop": "terran", "protoss_dt": "protoss", "zerg_muta": "zerg",
              "terran_react": "terran", "terran_tp": "terran"}
 PLAN_KEYS = {"name", "seed_base", "same_seed", "seeds", "max_frames", "wall_timeout_s", "privileged", "save_replay", "concede", "act_log", "snapshots",
-             "branches", "verify_state", "matchup"}
+             "branches", "verify_state", "host_games", "matchup"}
 MATCHUP_KEYS = {"map", "games", "p0", "p1", "p1_random_ratio"}
 SIDE_KEYS = {"t0": {"kind", "race", "build", "name"}, "oss": {"kind", "name", "race"}, "model": {"kind", "checkpoint", "sample", "name"}}
 U32 = 0xFFFFFFFF
@@ -70,6 +70,7 @@ class Plan:
     snapshots: list = field(default_factory=list)
     branches: str | None = None
     verify_state: bool = False
+    host_games: int | None = None
 
     def games(self) -> int:
         return sum(m.games for m in self.matchups)
@@ -195,6 +196,11 @@ def parse_plan(d: dict) -> Plan:
             raise PlanError("plan has both `seeds` and `same_seed = true` (020-R20)")
         if len(plan.seeds) != plan.games():
             raise PlanError(f"plan `seeds` has {len(plan.seeds)} seeds for {plan.games()} games (020-R20)")
+    hg = d.get("host_games")
+    if hg is not None:
+        plan.host_games = _uint(hg, "host_games")
+        if plan.host_games < 1:
+            raise PlanError("host_games must be at least 1 (050-R9)")
     if plan.verify_state and plan.branches is None:
         raise PlanError("verify_state goes with branches (020-R22 ③)")
     if plan.snapshots and plan.branches is not None:

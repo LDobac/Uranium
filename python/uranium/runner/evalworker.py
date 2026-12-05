@@ -1,0 +1,665 @@
+"""Evaluation job worker (020-R15): `python -m uranium eval-worker --job <dir> --priority <n>`, `python -m uranium eval-status --job <dir>`."""
+
+import argparse
+import os
+import subprocess
+import sys
+import threading
+import time
+from collections import deque
+from dataclasses import replace
+from pathlib import Path
+
+from uranium.hostd import control
+from uranium.hostd.control import Message
+from uranium.runner import run as rn
+from uranium.runner.evaljob import (STAGE_BASE, EvalJob, Flights, JobError, LedgerState, clear_leaving, flights, hostd_id, is_failure, key_of,
+                                    ledger_state, mark_leaving, model_players, pending, read_leaving, read_records, retryable, status,
+                                    write_inflight, inflight_path)
+from uranium.runner.plan import PlanError, expand, load_hosts
+from uranium.storage.config import StorageConfig, check_name, elog
+from uranium.storage.lock import Held, Lease, LockBusy, Lost, TakeOver, NO_TAKE_OVER, peek_lock
+from uranium.storage.status import read_worker, write_worker
+from uranium.storage.watch import Absent, ContentObserver, Expired, Fresh, Unknown, attempt
+from uranium.storage.yields import YIELD_EXPIRY, clear_yield, read_yield, remove_yield_if, request_yield, yield_by_other
+
+WAIT_S = 2.0
+STATUS_SUFFIX = ".eval"
+
+
+class LedgerSource:
+    def __init__(self, job: EvalJob, host: str, agent_addr: str):
+        self.job = job
+        self.host = host
+        self.jobs = [expand(s.plan, agent_addr) for s in job.stages]
+        self.lock = threading.Lock()
+        self.wlock = threading.Lock()
+        self.stopping = threading.Event()
+        self.paused = False
+        self.queue: deque = deque()
+        self.mine: dict = {}
+        self.where: dict = {}
+        self.finished: set = set()
+        self.attempts: dict = {}
+        self.failures: dict = {}
+        self.busy_elsewhere: set = set()
+        self.known = False
+        self.caps: dict = {}
+        self.leaving: set = set()
+        self.warned: set = set()
+
+    def refresh(self, st: LedgerState, fl: Flights) -> None:
+        with self.lock:
+            busy = set(fl.busy) | set(self.mine) | self.finished
+            self.queue = deque(pending(self.job.keys(), st, busy))
+            for k, a in list(st.attempts.items()) + list(fl.attempts.items()):
+                self.attempts[k] = max(self.attempts.get(k, 0), a)
+            for k, n in st.failures.items():
+                self.failures[k] = max(self.failures.get(k, 0), n)
+            self.busy_elsewhere = set(fl.busy)
+            self.known = True
+
+    def close(self) -> None:
+        self.stopping.set()
+
+    def is_open(self) -> bool:
+        return not self.stopping.is_set()
+
+    def pause(self, paused: bool) -> None:
+        with self.lock:
+            self.paused = paused
+
+    def in_flight(self) -> list[int]:
+        with self.lock:
+            return sorted(self.mine.values())
+
+    def complete(self) -> bool:
+        with self.lock:
+            return self._complete()
+
+    def _complete(self) -> bool:
+        return self.known and not self.paused and not self.queue and not self.mine and not self.busy_elsewhere
+
+    def write_inflight(self) -> None:
+        with self.wlock:
+            try:
+                write_inflight(self.job, self.host, self.in_flight())
+            except OSError as e:
+                elog(f"[eval] could not write the in-flight file ({e}); retrying")
+
+    def _fits(self, k, addr: str) -> bool:
+        si = k[0]
+        limit = self.job.stages[si].plan.host_games
+        others = {m[0] for m in self.mine} | {b[0] for b in self.busy_elsewhere}
+        if any(o != si and (limit is not None or self.job.stages[o].plan.host_games is not None) for o in others):
+            return False
+        if limit is None:
+            return True
+        if self.caps.get(addr, 0) < limit:
+            if (addr, si) not in self.warned:
+                self.warned.add((addr, si))
+                elog(f"[eval] host {addr} runs fewer than host_games = {limit} games at once: no game of stage `{self.job.stages[si].name}` there (050-R9)")
+            return False
+        return sum(1 for a in self.where.values() if a == addr) < limit
+
+    def next(self, addr: str | None = None):
+        while True:
+            with self.lock:
+                if self.stopping.is_set() or addr in self.leaving:
+                    return None
+                if not self.paused and self.queue and self._fits(self.queue[0], addr):
+                    k = self.queue.popleft()
+                    a = self.attempts.get(k, 0)
+                    base = self.jobs[k[0]][k[1] - 1]
+                    job = replace(base, spec=replace(base.spec, game_id=(k[0] + 1) * STAGE_BASE + k[1]), attempt=a)
+                    self.attempts[k] = a + 1
+                    self.mine[k] = hostd_id(k[0], k[1], a)
+                    self.where[k] = addr
+                    break
+                if self._complete():
+                    return None
+            time.sleep(WAIT_S)
+        self.write_inflight()
+        return job
+
+    def requeue(self, job) -> None:
+        k = key_of(job.spec.game_id)
+        with self.lock:
+            self.mine.pop(k, None)
+            self.where.pop(k, None)
+            self.attempts[k] = job.attempt
+            self.queue.appendleft(k)
+        self.write_inflight()
+
+    def done(self, job, outcome: str, detail: str | None) -> None:
+        k = key_of(job.spec.game_id)
+        with self.lock:
+            self.mine.pop(k, None)
+            self.where.pop(k, None)
+            if not retryable(outcome, detail):
+                self.finished.add(k)
+            else:
+                if is_failure(outcome, detail):
+                    self.failures[k] = self.failures.get(k, 0) + 1
+                n = self.failures.get(k, 0)
+                if n >= self.job.max_attempts:
+                    elog(f"[eval] WARNING: game {k[1]} of stage `{self.job.stages[k[0]].name}` given up after {n} failed attempts (max_attempts, no result)")
+                    self.finished.add(k)
+                else:
+                    self.queue.appendleft(k)
+        self.write_inflight()
+
+
+class EvalWorker:
+    def __init__(self, job_dir: Path, cfg: StorageConfig, priority: int, backend: str, local_hostd: str | None, stop, agent: dict | None = None,
+                 tick: float = 5.0, every: float = 60.0):
+        self.job = EvalJob.load(job_dir)
+        check_name(cfg.host)
+        for s in self.job.stages:
+            ms = model_players(s.plan)
+            if ms:
+                raise JobError(f"stage `{s.name}` has model players ({', '.join(c for c, _ in ms)}): model inference is not ported yet (P6.2, area 2); "
+                               "this worker plays T0 and OSS stages only")
+        self.cfg = cfg
+        self.priority = priority
+        self.backend = backend
+        self.local_hostd = local_hostd
+        self.stop = stop
+        self.tick = tick
+        self.every = every
+        self.lease: Lease | None = None
+        self.lease_lock = threading.Lock()
+        self.lost = threading.Event()
+        self.lease_unknown = threading.Event()
+        self.closed = threading.Event()
+        self.marked = False
+        self.recorded: set = set()
+        self.agent = None
+        if any(m.p0.kind != "oss" or m.p1.kind != "oss" for s in self.job.stages for m in s.plan.matchups):
+            from uranium.runner import agent as ag
+
+            a = agent or {}
+            results = self.job.sub("results") / f"{cfg.host}.jsonl"
+            results.parent.mkdir(parents=True, exist_ok=True)
+            if a.get("listen"):
+                self.agent = ag.LocalAgent(a["listen"], results, a.get("public"))
+            else:
+                listen = ag.listen_addr()
+                self.agent = ag.LocalAgent(listen, results, a.get("public") or ag.public_addr(listen))
+        games = sum(s.games() for s in self.job.stages)
+        elog(f"[eval] job {self.job.dir} ({len(self.job.stages)} stages, {games} games), host {cfg.host} priority {priority} backend {backend}"
+             + (f", agent at {self.agent.addr}" if self.agent else ""))
+        if local_hostd:
+            clear_leaving(self.job, local_hostd)
+        try:
+            for h in load_hosts(self.job.hosts_file):
+                if h.addr.startswith("127.") or h.addr.startswith("localhost"):
+                    elog(f"[eval] WARNING: hosts file entry {h.addr} is a loopback address; with workers on several PCs give every host its LAN address (020-R15 ①)")
+        except (OSError, PlanError, ValueError):
+            pass
+        self.beat = threading.Thread(target=self._heartbeat, daemon=True)
+        self.beat.start()
+
+    def stop_level(self) -> int:
+        return self.stop.count
+
+    def _status(self, holding: bool) -> None:
+        try:
+            write_worker(self.cfg, self.priority, self.backend, self.job.lease_id if holding else None, STATUS_SUFFIX)
+        except OSError as e:
+            elog(f"[eval] could not write the worker status ({e})")
+
+    def _heartbeat(self) -> None:
+        last = time.monotonic()
+        while not self.closed.wait(0.5):
+            if time.monotonic() - last < self.cfg.heartbeat_every:
+                continue
+            last = time.monotonic()
+            with self.lease_lock:
+                if self.lease is None:
+                    continue
+                s = self.lease.heartbeat()
+                if isinstance(s, Lost):
+                    self.lease = None
+                    self.lost.set()
+                    self.lease_unknown.clear()
+                    elog(f"[eval] the lease went to {s.holder.host} (pid {s.holder.pid}): no new game here")
+                    continue
+                if not isinstance(s, Held):
+                    self.lease_unknown.set()
+                    elog(f"[eval] lease heartbeat failed ({s.error}); no new game until it works again")
+                    continue
+            self.lease_unknown.clear()
+            self._status(True)
+
+    def _mark_leaving(self) -> None:
+        if self.local_hostd and not self.marked:
+            try:
+                mark_leaving(self.job, self.local_hostd)
+                self.marked = True
+                elog(f"[eval] {self.local_hostd} marked as leaving: no new game goes there")
+            except OSError as e:
+                elog(f"[eval] could not mark {self.local_hostd} as leaving ({e}); retrying")
+
+    def snapshot(self, obs: ContentObserver) -> tuple[LedgerState, Flights]:
+        fl = flights(self.job, self.cfg.host, obs, self.cfg.stale_after)
+        return ledger_state(read_records(self.job), self.job.max_attempts), fl
+
+    def _sleep(self, s: float) -> None:
+        end = time.monotonic() + s
+        level = self.stop_level()
+        while time.monotonic() < end and self.stop_level() == level:
+            time.sleep(0.1)
+
+    def wait_lease(self) -> str:
+        locks, yields, obs = ContentObserver(), ContentObserver(), ContentObserver()
+        asked = False
+        said = [""]
+
+        def note(s: str) -> None:
+            if s != said[0]:
+                elog(f"[eval] {s}")
+                said[0] = s
+
+        lid = self.job.lease_id
+        while True:
+            if self.stop_level() > 0:
+                self._mark_leaving()
+                if asked:
+                    attempt(clear_yield, self.cfg, lid)
+                return "stopped"
+            self._status(False)
+            try:
+                st, fl = self.snapshot(obs)
+                if not pending(self.job.keys(), st, fl.busy) and not fl.busy:
+                    if asked:
+                        attempt(clear_yield, self.cfg, lid)
+                    return "done"
+            except (OSError, ValueError) as e:
+                note(f"ledger unreadable ({e}); waiting")
+            now = time.monotonic()
+            v = locks.watch(lid, attempt(peek_lock, self.cfg, lid), now, self.cfg.stale_after)
+            take = None
+            if isinstance(v, Absent):
+                y = yields.watch(lid, attempt(read_yield, self.cfg, lid), now, YIELD_EXPIRY)
+                if isinstance(y, Fresh) and y.value.host != self.cfg.host:
+                    note(f"lease free but reserved for {y.value.host} (yield request); waiting")
+                elif isinstance(y, Unknown):
+                    note(f"yield request unreadable ({y.error}); waiting")
+                else:
+                    if isinstance(y, Expired):
+                        attempt(remove_yield_if, self.cfg, lid, y.value)
+                    take = NO_TAKE_OVER
+            elif isinstance(v, Unknown):
+                note(f"lease unreadable ({v.error}); waiting")
+            elif v.value.host == self.cfg.host:
+                take = NO_TAKE_OVER
+            elif isinstance(v, Expired):
+                take = TakeOver.if_unchanged(v.value)
+            else:
+                w = read_worker(self.cfg, v.value.host, STATUS_SUFFIX)
+                theirs = w.priority if w is not None and w.run == lid else None
+                if theirs is not None and self.priority > theirs:
+                    mine = attempt(read_yield, self.cfg, lid)
+                    if not asked or not (mine is not None and not isinstance(mine, BaseException) and mine.host == self.cfg.host):
+                        try:
+                            request_yield(self.cfg, lid, self.priority)
+                            asked = True
+                            note(f"asked {v.value.host} (priority {theirs}) to yield the lease (061-R14)")
+                        except OSError as e:
+                            note(f"could not write a yield request ({e}); retrying")
+                else:
+                    note(f"lease held by {v.value.host}; waiting")
+            if take is not None:
+                try:
+                    lease = Lease(self.cfg, lid, take)
+                except (LockBusy, OSError, ValueError) as e:
+                    note(f"lease not taken: {e}")
+                else:
+                    attempt(clear_yield, self.cfg, lid)
+                    with self.lease_lock:
+                        self.lease = lease
+                    self.lost.clear()
+                    self.lease_unknown.clear()
+                    self._status(True)
+                    elog(f"[eval] holding the lease of {lid}")
+                    return "lease"
+            self._sleep(self.tick * 2)
+
+    def release(self, why: str) -> None:
+        with self.lease_lock:
+            lease, self.lease = self.lease, None
+        if lease is not None:
+            try:
+                lease.release()
+                elog(f"[eval] lease released ({why})")
+            except OSError as e:
+                elog(f"[eval] could not remove the lease file ({e}); it expires (061-R5)")
+        self._status(False)
+
+    def dispatch(self) -> str:
+        source = LedgerSource(self.job, self.cfg.host, self.agent.addr if self.agent else "")
+        source.finished |= self.recorded
+        obs = ContentObserver()
+        try:
+            source.refresh(*self.snapshot(obs))
+        except (OSError, ValueError) as e:
+            elog(f"[eval] ledger unreadable ({e}); no new game until it can be read")
+            source.pause(True)
+        source.write_inflight()
+        recorder = rn.Recorder(self.job.sub("games") / f"{self.cfg.host}.jsonl")
+        sh = rn.Shared(source, recorder, self.job.dir, {}, threading.Lock(), threading.Event(), [0], self.agent, False)
+        sh.tag = lambda job, addr: self._tag(source, job, addr)
+        sh.finish = lambda job, rec, blob: self._finish(source, recorder, job, rec, blob)
+        end: list = [None]
+        quit_ = threading.Event()
+        t = threading.Thread(target=self._watch, args=(source, sh, end, quit_, obs), daemon=True)
+        t.start()
+        try:
+            self._run_hosts(source, sh)
+        finally:
+            quit_.set()
+            t.join()
+            recorder.close()
+            source.write_inflight()
+            self.recorded |= source.finished
+        e = end[0] or ("stopped" if self.stop_level() > 0 else "done")
+        if e == "done":
+            self.release("job complete")
+        return e
+
+    def _tag(self, source: LedgerSource, job, addr: str) -> dict:
+        si = key_of(job.spec.game_id)[0]
+        hg = self.job.stages[si].plan.host_games
+        return {"stage": self.job.stages[si].name, "infer_host": self.cfg.host, "backend": self.backend,
+                "host_games": hg if hg is not None else source.caps.get(addr)}
+
+    def _finish(self, source: LedgerSource, recorder, job, rec: dict, blob: bytes | None) -> None:
+        si, g = key_of(job.spec.game_id)
+        if blob and rec["outcome"] == "Finished":
+            try:
+                rn.save_replay(self.job.sub(self.job.stages[si].name) / "replays", g, blob)
+            except OSError as e:
+                elog(f"[eval] could not write the replay of game {g}: {e}")
+        for i in range(5):
+            try:
+                recorder.write(rec)
+                break
+            except OSError as e:
+                elog(f"[eval] could not write the record of game {g} ({e}); retrying")
+                time.sleep(2.0 * (i + 1))
+        source.done(job, rec["outcome"], rec.get("detail"))
+
+    def _watch(self, source: LedgerSource, sh, end: list, quit_: threading.Event, obs: ContentObserver) -> None:
+        forced = False
+        last = time.monotonic()
+        unknown = False
+        gave_up = 0
+
+        def set_end(e: str) -> None:
+            if end[0] is None:
+                end[0] = e
+
+        while not quit_.is_set():
+            level = self.stop_level()
+            if level >= 1:
+                self._mark_leaving()
+            if level >= 1 and source.is_open():
+                source.close()
+                set_end("stopped")
+                self.release("Ctrl+C")
+                elog(f"[eval] finishing {len(source.in_flight())} games in flight, then stopping (020-R15 ⑤)")
+            if level >= 2 and not forced:
+                forced = True
+                sh.hard_stop.set()
+                with sh.lock:
+                    for c, hid in list(sh.inflight.values()):
+                        try:
+                            c.send(Message("stop_game", {"game_id": hid}))
+                        except OSError:
+                            pass
+            if source.is_open():
+                y = yield_by_other(self.cfg, self.job.lease_id)
+                if y is not None:
+                    source.close()
+                    set_end("yielded")
+                    self.release(f"yield to {y.host} (priority {y.priority})")
+                    elog(f"[eval] finishing {len(source.in_flight())} games in flight here; {y.host} plays the next games (061-R14)")
+                elif self.lost.is_set():
+                    source.close()
+                    set_end("lost")
+            if time.monotonic() - last >= self.tick * 6:
+                last = time.monotonic()
+                try:
+                    st, fl = self.snapshot(obs)
+                except (OSError, ValueError) as e:
+                    if not unknown:
+                        elog(f"[eval] ledger unreadable ({e}); keeping the last queue, no new game until it can be read")
+                    unknown = True
+                else:
+                    if unknown:
+                        elog("[eval] ledger readable again")
+                    unknown = False
+                    if len(st.gave_up) > gave_up:
+                        elog(f"[eval] WARNING: {len(st.gave_up)} games given up after max_attempts")
+                    gave_up = len(st.gave_up)
+                    source.refresh(st, fl)
+            source.pause(unknown or self.lease_unknown.is_set())
+            source.write_inflight()
+            stop_at = time.monotonic() + self.tick
+            while time.monotonic() < stop_at and not quit_.is_set() and self.stop_level() == level:
+                time.sleep(0.1)
+
+    def _leaving_now(self, source: LedgerSource, sh) -> None:
+        got = read_leaving(self.job)
+        if got is not None:
+            source.leaving = got
+            sh.leaving = got
+
+    def _run_hosts(self, source: LedgerSource, sh) -> None:
+        live: dict[str, list[threading.Thread]] = {}
+        said_down: set = set()
+        while True:
+            live = {a: [t for t in ts if t.is_alive()] for a, ts in live.items()}
+            live = {a: ts for a, ts in live.items() if ts}
+            self._leaving_now(source, sh)
+            active = source.is_open() and not source.complete()
+            if not active and not live:
+                return
+            if active:
+                try:
+                    hosts = load_hosts(self.job.hosts_file)
+                except (OSError, PlanError, ValueError) as e:
+                    elog(f"[eval] could not read the hosts file ({e}); keeping the hosts in use")
+                    hosts = []
+                for h in hosts:
+                    if h.addr in live or h.addr in source.leaving:
+                        continue
+                    try:
+                        caps = rn.capabilities(h.addr)
+                    except (OSError, rn.RunError, EOFError, control.ControlError) as e:
+                        if h.addr not in said_down:
+                            said_down.add(h.addr)
+                            elog(f"[eval] hostd {h.addr} unreachable, trying again every {int(self.every)}s: {e}")
+                        continue
+                    said_down.discard(h.addr)
+                    cap = rn.host_slots(h, caps, None)
+                    want = [s.plan.host_games or cap for s in self.job.stages]
+                    slots = max([w for w in want if w <= cap], default=0)
+                    if slots == 0:
+                        elog(f"[eval] WARNING: host {h.addr} runs at most {cap} games at once, below host_games of every stage; not used (050-R9)")
+                        continue
+                    source.caps[h.addr] = cap
+                    sh.slots[h.addr] = slots
+                    ids = {i.split("@")[0]: i for i in caps.get("oss_bots", [])}
+                    elog(f"[eval] host {h.addr}: {slots} slots")
+                    ts = [threading.Thread(target=rn.worker, args=(h.addr, ids, sh), daemon=True) for _ in range(slots)]
+                    for t in ts:
+                        t.start()
+                    live[h.addr] = ts
+            until = time.monotonic() + self.every
+            marks = time.monotonic()
+            while time.monotonic() < until:
+                if not (source.is_open() and not source.complete()) and not any(t.is_alive() for ts in live.values() for t in ts):
+                    break
+                time.sleep(0.2)
+                if time.monotonic() - marks >= 5.0:
+                    marks = time.monotonic()
+                    self._leaving_now(source, sh)
+
+    def wait_local_hostd_idle(self) -> None:
+        addr = self.local_hostd
+        if not addr:
+            return
+        self._mark_leaving()
+        said = None
+        while True:
+            try:
+                c = rn.HostConn(addr)
+                try:
+                    c.send(Message("status"))
+                    m = c.recv()
+                finally:
+                    c.close()
+                running = len(m.body.get("running", []))
+            except (OSError, rn.RunError, EOFError, control.ControlError) as e:
+                elog(f"[eval] hostd {addr} not reachable ({e}); not waiting for it")
+                return
+            if running == 0:
+                return
+            if self.stop_level() >= 2:
+                elog(f"[eval] Ctrl+C again: {running} games on {addr} end with its hostd (played again later)")
+                return
+            if running != said:
+                elog(f"[eval] waiting for {running} games on {addr} before stopping its hostd (Ctrl+C again: stop now)")
+                said = running
+            time.sleep(5)
+
+    def close(self) -> None:
+        self.closed.set()
+        if self.stop_level() > 0:
+            self._mark_leaving()
+        self.release("worker stops")
+        attempt(clear_yield, self.cfg, self.job.lease_id)
+        try:
+            inflight_path(self.job, self.cfg.host).unlink()
+        except FileNotFoundError:
+            pass
+        if self.agent is not None:
+            self.agent.close()
+
+
+def job_dir(job: str) -> Path:
+    p = Path(job)
+    if p.is_absolute() or p.exists():
+        return p
+    shared = os.environ.get("URANIUM_SHARED_DIR", "")
+    return Path(shared) / p if shared else p
+
+
+def start_hostd(listen: str, log: str | None):
+    env = dict(os.environ, URANIUM_HOSTD_LISTEN=listen)
+    cmd = [sys.executable, "-m", "uranium", "hostd", "serve"]
+    if sys.platform == "win32":
+        p = subprocess.Popen(cmd, creationflags=subprocess.CREATE_NEW_CONSOLE | subprocess.CREATE_NEW_PROCESS_GROUP, env=env)
+    else:
+        out = open(f"{log}.hostd" if log else os.devnull, "ab")
+        p = subprocess.Popen(cmd, start_new_session=True, env=env, stdout=out, stderr=out)
+    elog(f"[eval] hostd pid {p.pid}")
+    return p
+
+
+def tee_stderr(path: str) -> None:
+    import atexit
+
+    Path(path).parent.mkdir(parents=True, exist_ok=True)
+    log = open(path, "ab", buffering=0)
+    console = os.dup(2)
+    r, w = os.pipe()
+    os.dup2(w, 2)
+    os.close(w)
+    sys.stderr = open(2, "w", encoding="utf-8", errors="replace", buffering=1, closefd=False)
+
+    def pump() -> None:
+        while chunk := os.read(r, 65536):
+            for out in (lambda c: os.write(console, c), log.write):
+                try:
+                    out(chunk)
+                except OSError:
+                    pass
+
+    t = threading.Thread(target=pump, name="stderr-tee", daemon=True)
+    t.start()
+
+    def drain() -> None:
+        sys.stderr.flush()
+        os.close(2)
+        t.join(timeout=5)
+
+    atexit.register(drain)
+
+
+def worker_main(argv: list[str]) -> int:
+    from uranium.storage.stop import install_drain_handler
+
+    p = argparse.ArgumentParser(prog="python -m uranium eval-worker", description=__doc__)
+    p.add_argument("--job", required=True, help="job folder with job.toml; relative paths are under URANIUM_SHARED_DIR")
+    p.add_argument("--priority", type=int, required=True, help="the faster inference host gets the larger number (061-R14)")
+    p.add_argument("--backend", choices=["cuda", "rocm", "cpu"], default="cpu", help="inference backend recorded per game (020-R15 ⑧)")
+    p.add_argument("--local-hostd", help="this PC's hostd address in the hosts file: no new game goes there once this worker stops")
+    p.add_argument("--hostd", action="store_true", help="start this PC's hostd (`python -m uranium hostd serve` on --local-hostd) in its own console, stopped after its games")
+    p.add_argument("--agent-listen", help="built-in agent server listen address (default URANIUM_AGENT_LISTEN, then 127.0.0.1:7600)")
+    p.add_argument("--agent-public", help="address the bridges connect to (default: URANIUM_AGENT_PUBLIC_ADDR when the listen address comes from URANIUM_AGENT_LISTEN, else the bound address)")
+    p.add_argument("--log", help="also append everything written to stderr to this file")
+    a = p.parse_args(argv)
+    if a.hostd and not a.local_hostd:
+        print("Error: --hostd needs --local-hostd", file=sys.stderr)
+        return 2
+    if a.log:
+        tee_stderr(a.log)
+    try:
+        cfg = StorageConfig.from_env()
+        stop = install_drain_handler("eval")
+        w = EvalWorker(job_dir(a.job), cfg, a.priority, a.backend, a.local_hostd, stop, {"listen": a.agent_listen, "public": a.agent_public})
+    except (JobError, RuntimeError, OSError, ValueError) as e:
+        print(f"Error: {e}", file=sys.stderr)
+        return 2
+    hostd = start_hostd(a.local_hostd, a.log) if a.hostd else None
+    try:
+        while True:
+            end = w.wait_lease()
+            if end != "lease":
+                elog(f"[eval] {end}")
+                break
+            end = w.dispatch()
+            elog(f"[eval] lease period ended: {end}")
+            if end in ("done", "stopped"):
+                break
+    finally:
+        w.close()
+        if hostd is not None:
+            w.wait_local_hostd_idle()
+            hostd.terminate()
+            try:
+                hostd.wait(timeout=15)
+            except subprocess.TimeoutExpired:
+                hostd.kill()
+            elog("[eval] hostd stopped")
+    return 0
+
+
+def status_main(argv: list[str]) -> int:
+    p = argparse.ArgumentParser(prog="python -m uranium eval-status", description=__doc__)
+    p.add_argument("--job", required=True)
+    p.add_argument("--no-write", action="store_true", help="only print the progress")
+    a = p.parse_args(argv)
+    try:
+        cfg = StorageConfig.from_env()
+    except RuntimeError:
+        cfg = None
+    try:
+        print(status(job_dir(a.job), not a.no_write, cfg))
+    except (JobError, OSError, ValueError) as e:
+        print(f"Error: {e}", file=sys.stderr)
+        return 2
+    return 0

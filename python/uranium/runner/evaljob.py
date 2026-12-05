@@ -1,0 +1,419 @@
+import json
+import os
+import time
+import tomllib
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from uranium.fsutil import write_durable
+from uranium.runner import report
+from uranium.runner.plan import Plan, PlanError, load_plan
+from uranium.runner.run import BRIDGE_NEVER_CONNECTED, HOSTD_LOST
+from uranium.storage.config import check_name
+from uranium.storage.manifest import write_atomic
+from uranium.storage.watch import ContentObserver, Expired
+
+STAGE_BASE = 100_000
+ATTEMPT_BASE = 10_000_000
+JOB_KEYS = {"stages", "hosts", "max_attempts"}
+DEFAULT_MAX_ATTEMPTS = 3
+OLD_HOSTD_LOST = "hostd connection lost"
+
+
+class JobError(ValueError):
+    pass
+
+
+def hostd_id(stage: int, plan_game: int, attempt: int) -> int:
+    return attempt * ATTEMPT_BASE + (stage + 1) * STAGE_BASE + plan_game
+
+
+def split_id(i: int) -> tuple[int, int, int]:
+    return i // ATTEMPT_BASE, max((i % ATTEMPT_BASE) // STAGE_BASE - 1, 0), i % STAGE_BASE
+
+
+def key_of(i: int) -> tuple[int, int]:
+    _, s, g = split_id(i)
+    return s, g
+
+
+def retryable(outcome: str, detail: str | None) -> bool:
+    d = detail or ""
+    return outcome == "Stopped" or d.startswith((BRIDGE_NEVER_CONNECTED, HOSTD_LOST, OLD_HOSTD_LOST))
+
+
+def is_failure(outcome: str, detail: str | None) -> bool:
+    return retryable(outcome, detail) and outcome != "Stopped"
+
+
+def model_players(plan: Plan) -> list[tuple[str, str]]:
+    out = []
+    for m in plan.matchups:
+        for s in (m.p0, m.p1):
+            k = s.model()
+            if k is not None and k not in out:
+                out.append(k)
+    return out
+
+
+@dataclass
+class Stage:
+    name: str
+    plan: Plan
+
+    def games(self) -> int:
+        return self.plan.games()
+
+
+@dataclass
+class EvalJob:
+    dir: Path
+    lease_id: str
+    stages: list[Stage]
+    max_attempts: int
+    hosts_file: Path
+
+    @classmethod
+    def load(cls, d: Path) -> "EvalJob":
+        d = Path(d)
+        path = d / "job.toml"
+        try:
+            jf = tomllib.loads(path.read_text(encoding="utf-8-sig"))
+        except (OSError, tomllib.TOMLDecodeError) as e:
+            raise JobError(f"{path}: {e}") from None
+        extra = set(jf) - JOB_KEYS
+        if extra:
+            raise JobError(f"{path}: unknown keys {sorted(extra)}")
+        st, hosts = jf.get("stages"), jf.get("hosts")
+        if not isinstance(st, list) or not st or not all(isinstance(p, str) for p in st):
+            raise JobError(f"{path}: no stages")
+        if not isinstance(hosts, str):
+            raise JobError(f"{path}: hosts must be a file name (020-R15 ①)")
+        ma = jf.get("max_attempts", DEFAULT_MAX_ATTEMPTS)
+        if isinstance(ma, bool) or not isinstance(ma, int) or ma < 1:
+            raise JobError(f"{path}: max_attempts must be at least 1")
+        stages: list[Stage] = []
+        for p in st:
+            try:
+                plan = load_plan(d / p)
+            except PlanError as e:
+                raise JobError(str(e)) from None
+            if any(s.name == plan.name for s in stages):
+                raise JobError(f"{path}: two stages named `{plan.name}`")
+            try:
+                check_name(plan.name)
+            except ValueError as e:
+                raise JobError(str(e)) from None
+            if plan.games() >= STAGE_BASE:
+                raise JobError(f"stage `{plan.name}` has {plan.games()} games, at most {STAGE_BASE - 1} (020-R15 ⑦)")
+            mine = model_players(plan)
+            for s in stages:
+                if any(k in mine for k in model_players(s.plan)) and s.plan.concede != plan.concede:
+                    raise JobError(f"stages `{s.name}` and `{plan.name}` share a model but differ in concede")
+            stages.append(Stage(plan.name, plan))
+        if len(stages) >= ATTEMPT_BASE // STAGE_BASE:
+            raise JobError(f"too many stages ({len(stages)})")
+        lease_id = f"eval-{d.name}"
+        try:
+            check_name(lease_id)
+        except ValueError as e:
+            raise JobError(str(e)) from None
+        return cls(d, lease_id, stages, ma, d / hosts)
+
+    def keys(self) -> list[tuple[int, int]]:
+        return [(si, g) for si, s in enumerate(self.stages) for g in range(1, s.games() + 1)]
+
+    def sub(self, name: str) -> Path:
+        return self.dir / name
+
+
+@dataclass(frozen=True)
+class Rec:
+    id: int
+    outcome: str
+    detail: str | None
+    line: dict
+
+
+def _jsonl(path: Path) -> list[dict]:
+    out = []
+    for ln in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        try:
+            v = json.loads(ln)
+        except ValueError:
+            continue
+        if isinstance(v, dict):
+            out.append(v)
+    return out
+
+
+def read_dir_lines(d: Path) -> list[dict]:
+    try:
+        files = sorted(p for p in d.iterdir() if p.suffix == ".jsonl" and p.is_file())
+    except FileNotFoundError:
+        return []
+    out = []
+    for f in files:
+        out.extend(_jsonl(f))
+    return out
+
+
+def record_id(v: dict) -> int | None:
+    i = v.get("hostd_id", v.get("game_id"))
+    return i if isinstance(i, int) and not isinstance(i, bool) else None
+
+
+def read_records(job: EvalJob) -> list[Rec]:
+    out = []
+    for v in read_dir_lines(job.sub("games")):
+        i, outcome = record_id(v), v.get("outcome")
+        if i is None or not isinstance(outcome, str):
+            continue
+        stage = v.get("stage")
+        si = split_id(i)[1]
+        if isinstance(stage, str) and (si >= len(job.stages) or job.stages[si].name != stage):
+            raise JobError(f"the record of game {i} names stage `{stage}` but job.toml has another stage there: the stage list changed under the job")
+        d = v.get("detail")
+        out.append(Rec(i, outcome, d if isinstance(d, str) else None, v))
+    return out
+
+
+@dataclass
+class LedgerState:
+    done: dict = field(default_factory=dict)
+    attempts: dict = field(default_factory=dict)
+    retried: int = 0
+    failures: dict = field(default_factory=dict)
+    gave_up: list = field(default_factory=list)
+
+
+def _keep_latest(m: dict, k, i: int) -> None:
+    if k not in m or split_id(i)[0] >= split_id(m[k])[0]:
+        m[k] = i
+
+
+def ledger_state(recs: list[Rec], max_attempts: int | None) -> LedgerState:
+    st = LedgerState()
+    last_retry: dict = {}
+    for r in recs:
+        k = key_of(r.id)
+        st.attempts[k] = max(st.attempts.get(k, 0), split_id(r.id)[0] + 1)
+        if retryable(r.outcome, r.detail):
+            st.retried += 1
+            _keep_latest(last_retry, k, r.id)
+            if is_failure(r.outcome, r.detail):
+                st.failures[k] = st.failures.get(k, 0) + 1
+        else:
+            _keep_latest(st.done, k, r.id)
+    if max_attempts is not None:
+        for k, i in last_retry.items():
+            if k not in st.done and st.failures.get(k, 0) >= max_attempts:
+                st.done[k] = i
+                st.gave_up.append(k)
+        st.gave_up.sort()
+    return st
+
+
+def pending(keys: list, st: LedgerState, busy: set) -> list:
+    return [k for k in keys if k not in st.done and k not in busy]
+
+
+@dataclass(frozen=True)
+class Inflight:
+    host: str
+    pid: int
+    time: int
+    games: tuple
+
+    def to_json(self) -> dict:
+        return {"host": self.host, "pid": self.pid, "time": self.time, "games": list(self.games)}
+
+    @classmethod
+    def parse(cls, data: bytes) -> "Inflight":
+        v = json.loads(data)
+        if not isinstance(v, dict) or not isinstance(v.get("host"), str) or not isinstance(v.get("pid"), int) or not isinstance(v.get("time"), int):
+            raise ValueError(f"bad in-flight file {v!r}")
+        g = v.get("games")
+        if not isinstance(g, list) or not all(isinstance(x, int) and not isinstance(x, bool) for x in g):
+            raise ValueError(f"bad in-flight games {g!r}")
+        return cls(v["host"], v["pid"], v["time"], tuple(g))
+
+
+def inflight_path(job: EvalJob, host: str) -> Path:
+    return job.sub("inflight") / f"{host}.json"
+
+
+def write_inflight(job: EvalJob, host: str, games: list[int]) -> None:
+    job.sub("inflight").mkdir(parents=True, exist_ok=True)
+    f = Inflight(host, os.getpid(), int(time.time()), tuple(sorted(games)))
+    write_atomic(inflight_path(job, host), json.dumps(f.to_json(), indent=2).encode("utf-8"))
+
+
+def read_inflight(job: EvalJob) -> list[Inflight]:
+    try:
+        files = sorted(p for p in job.sub("inflight").iterdir() if p.suffix == ".json")
+    except FileNotFoundError:
+        return []
+    out = []
+    for p in files:
+        try:
+            data = p.read_bytes()
+        except FileNotFoundError:
+            continue
+        try:
+            out.append(Inflight.parse(data))
+        except ValueError as e:
+            raise JobError(f"parsing {p}: {e}") from None
+    return out
+
+
+@dataclass
+class Flights:
+    busy: set = field(default_factory=set)
+    attempts: dict = field(default_factory=dict)
+
+
+def flights(job: EvalJob, me: str, obs: ContentObserver, stale_after: float, now: float | None = None) -> Flights:
+    f = Flights()
+    now = time.monotonic() if now is None else now
+    for file in read_inflight(job):
+        if file.host == me and file.pid == os.getpid():
+            continue
+        for i in file.games:
+            k = key_of(i)
+            f.attempts[k] = max(f.attempts.get(k, 0), split_id(i)[0] + 1)
+        if file.host != me and not isinstance(obs.watch(file.host, file, now, stale_after), Expired):
+            f.busy.update(key_of(i) for i in file.games)
+    return f
+
+
+def leaving_file(addr: str) -> str:
+    return "".join("_" if c in ':/\\' else c for c in addr)
+
+
+def read_leaving(job: EvalJob) -> set[str] | None:
+    try:
+        files = list(job.sub("leaving").iterdir())
+    except FileNotFoundError:
+        return set()
+    except OSError:
+        return None
+    out = set()
+    for p in files:
+        try:
+            out.add(p.read_text(encoding="utf-8").strip())
+        except OSError:
+            return None
+    return out
+
+
+def mark_leaving(job: EvalJob, addr: str) -> None:
+    job.sub("leaving").mkdir(parents=True, exist_ok=True)
+    write_atomic(job.sub("leaving") / leaving_file(addr), addr.encode("utf-8"))
+
+
+def clear_leaving(job: EvalJob, addr: str) -> None:
+    try:
+        (job.sub("leaving") / leaving_file(addr)).unlink()
+    except FileNotFoundError:
+        pass
+
+
+def bridge_sessions(plan: Plan, record: dict) -> int:
+    mi = record.get("matchup")
+    if not isinstance(mi, int) or not 0 <= mi < len(plan.matchups):
+        return 2
+    m = plan.matchups[mi]
+    return (m.p0.kind != "oss") + (m.p1.kind != "oss")
+
+
+def session_lost(record: dict, ended_sessions: int, bridges: int) -> bool:
+    return record.get("outcome") == "Finished" and ended_sessions < bridges
+
+
+def merge_stage(job: EvalJob, si: int, recs: list[Rec], st: LedgerState) -> None:
+    s = job.stages[si]
+    d = job.sub(s.name)
+    d.mkdir(parents=True, exist_ok=True)
+    finals = {i: k[1] for k, i in st.done.items() if k[0] == si}
+    gave_up = {st.done[k] for k in st.gave_up if k[0] == si}
+    sessions = [v for v in read_dir_lines(job.sub("results")) if v.get("game_id") in finals]
+    ended: dict[int, int] = {}
+    for v in sessions:
+        if v.get("end_frame") is not None and not v.get("error"):
+            ended[v["game_id"]] = ended.get(v["game_id"], 0) + 1
+    lost: set[int] = set()
+    games: dict[int, dict] = {}
+    for r in recs:
+        if r.id not in finals or finals[r.id] in games:
+            continue
+        v = dict(r.line)
+        v["hostd_id"] = r.id
+        v["game_id"] = finals[r.id]
+        if r.id in gave_up:
+            v["gave_up"] = True
+        if session_lost(v, ended.get(r.id, 0), bridge_sessions(s.plan, v)):
+            v["hostd_outcome"] = v.get("outcome")
+            v["outcome"] = "Aborted"
+            v["no_result"] = "session lost"
+            lost.add(r.id)
+        games[finals[r.id]] = v
+    rows = [games[g] for g in sorted(games)]
+    text = "".join(json.dumps(v, ensure_ascii=False, separators=(",", ":")) + "\n" for v in rows)
+    write_durable(d / "games.jsonl", text.encode("utf-8"))
+    kept = [v for v in sessions if v["game_id"] not in gave_up and v["game_id"] not in lost]
+    out = [json.dumps(dict(v, hostd_id=v["game_id"], game_id=finals[v["game_id"]]), ensure_ascii=False, separators=(",", ":")) + "\n" for v in kept]
+    write_durable(d / "results.jsonl", "".join(out).encode("utf-8"))
+    md = report.markdown(s.plan, report.summarize(s.plan, rows, kept))
+    tail = []
+    if gave_up:
+        tail.append(f"\nGiven up after max_attempts failed attempts (no result, 020-R15 ④): {len(gave_up)} games\n")
+    if lost:
+        tail.append(f"\nA session lost mid-game (no result, 020-R15 ⑨): {len(lost)} games\n")
+    tail.append("\n## Inference backend (020-R15 ⑧)\n\n| backend (host) | games |\n|---|---|\n")
+    backends: dict[str, int] = {}
+    for v in rows:
+        b = f"{v.get('backend', '?')} ({v.get('infer_host', '?')})"
+        backends[b] = backends.get(b, 0) + 1
+    tail.extend(f"| {b} | {n} |\n" for b, n in sorted(backends.items()))
+    tail.append("\n## Game hosts (050-R9)\n\n| host | host_games | games |\n|---|---|---|\n")
+    hosts: dict[tuple[str, str], int] = {}
+    for v in rows:
+        h = (str(v.get("host", "?")), str(v.get("host_games", "?")))
+        hosts[h] = hosts.get(h, 0) + 1
+    tail.extend(f"| {h} | {n_} | {n} |\n" for (h, n_), n in sorted(hosts.items()))
+    write_durable(d / "summary.md", (md + "".join(tail)).encode("utf-8"))
+
+
+def status(job_dir: Path, write: bool, cfg=None) -> str:
+    from uranium.storage.lock import peek_lock
+
+    job = EvalJob.load(job_dir)
+    recs = read_records(job)
+    st = ledger_state(recs, job.max_attempts)
+    files = read_inflight(job)
+    busy = {key_of(i) for f in files for i in f.games}
+    out = [f"# Evaluation job `{job.dir}`\n"]
+    if cfg is not None:
+        try:
+            lk = peek_lock(cfg, job.lease_id)
+            out.append(f"lease `{job.lease_id}`: " + (f"{lk.host} (pid {lk.pid})" if lk else "free"))
+        except (OSError, ValueError) as e:
+            out.append(f"lease `{job.lease_id}`: unreadable ({e})")
+    for f in files:
+        out.append(f"in flight on {f.host}'s worker: {len(f.games)} games")
+    leaving = sorted(read_leaving(job) or ())
+    if leaving:
+        out.append("leaving hosts: " + ", ".join(leaving))
+    if st.gave_up:
+        out.append(f"given up after max_attempts: {len(st.gave_up)} games")
+    out.append("\n| stage | games | done | in flight | left | retried records |\n|---|---|---|---|---|---|")
+    for si, s in enumerate(job.stages):
+        n = s.games()
+        done = sum((si, g) in st.done for g in range(1, n + 1))
+        flying = sum((si, g) not in st.done and (si, g) in busy for g in range(1, n + 1))
+        retried = sum(key_of(r.id)[0] == si and retryable(r.outcome, r.detail) for r in recs)
+        out.append(f"| {s.name} | {n} | {done} | {flying} | {n - done - flying} | {retried} |")
+        if write and done:
+            merge_stage(job, si, recs, st)
+    return "\n".join(out) + "\n"

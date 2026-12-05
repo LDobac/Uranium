@@ -34,6 +34,14 @@ def main(argv: list[str] | None = None) -> int:
         from uranium.runner import run as runner
 
         return runner.main(args[1:])
+    if args[:1] == ["eval-worker"]:
+        from uranium.runner import evalworker
+
+        return evalworker.worker_main(args[1:])
+    if args[:1] == ["eval-status"]:
+        from uranium.runner import evalworker
+
+        return evalworker.status_main(args[1:])
     if args[:1] == ["calibrate"]:
         from uranium.runner import calibrate
 
@@ -70,6 +78,8 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("run", help="run a matchup plan on hostd hosts (020)", add_help=False)
     sub.add_parser("cmddump", help="replay command stream as JSON (050-R9)", add_help=False)
     sub.add_parser("opsdump", help="052 ops metrics from 048 shards", add_help=False)
+    sub.add_parser("eval-worker", help="play an evaluation job's games while holding its lease (020-R15)", add_help=False)
+    sub.add_parser("eval-status", help="evaluation job progress, merged records and summaries per stage (020-R15)", add_help=False)
     sub.add_parser("calibrate", help="measure concurrent games for hostd (020-R10)", add_help=False)
     a = p.parse_args(args)
     return a.fn(a)
