@@ -65,6 +65,8 @@ def test_trunk_column_and_branch_needs_it_048_r13():
     assert Row.parse("\t".join(["stardata", "r/b.rep", "cd", "1"])).trunk == ""
     with pytest.raises(ShardError, match="trunk"):
         build_perspective(b"", "branch_b1", 0, None, None, None, False)
+    with pytest.raises(ShardError, match="sha256 hex"):
+        build_perspective(b"", "branch_b1", 0, None, None, None, False, trunk="g12")
 
 
 def test_duplicates_logged_and_shared_040_r20(tmp_path, monkeypatch):

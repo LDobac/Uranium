@@ -6,6 +6,7 @@ import functools
 import hashlib
 import json
 import os
+import re
 import shutil
 import struct
 import subprocess
@@ -359,6 +360,8 @@ def build_perspective(rep_bytes: bytes, src: str, player_id: int, folder: Bundle
                       teacher: str = "", plan: dict | None = None, trunk: str = "") -> dict:
     if is_source(src, BRANCH_SOURCES) and not trunk:
         raise ShardError("branch game without trunk id column (040-R5, 048-R13)")
+    if is_source(src, BRANCH_SOURCES) and not re.fullmatch(r"[0-9a-f]{64}", trunk):
+        raise ShardError(f"trunk id is not lowercase sha256 hex: {trunk!r} (040-R5, 048-R13)")
     sha = hashlib.sha256(rep_bytes).digest()
     rep = rp.parse(rep_bytes)
     slot = slot_of(rep, player_id)
