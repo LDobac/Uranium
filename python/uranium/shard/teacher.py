@@ -1,0 +1,304 @@
+"""Teacher game build list: picks the games and views of the teacher sources (botgen teacher runs, iron) before build (040, 047-R1, 047-R6, 048 build list)."""
+
+import argparse
+import hashlib
+import json
+import os
+import struct
+import sys
+import tomllib
+from pathlib import Path
+
+from uranium import replay as rp
+from uranium.replay import container
+from uranium.replay import header as rheader
+
+from .automation import current, read_scan
+
+RAW = Path("datasets/replays/raw")
+SOURCES = ("botgen", "iron")
+TP_NAME = b"p0-T0-terran-terran_tp"
+P0 = b"p0-"
+RACES = {"Zerg": rheader.RACE_ZERG, "Terran": rheader.RACE_TERRAN, "Protoss": rheader.RACE_PROTOSS, "Random": rheader.RACE_RANDOM}
+IRON_P0 = {"kind": "oss", "name": "iron", "race": "terran"}
+TEACHER_BUILDS = ("terran_react", "terran_tp")
+SCAN = "scan.jsonl"
+DECISIONS = "decisions.jsonl"
+SUMMARY = "summary.json"
+GROUPS = (("unreadable", "unreadable replay header (040-R30)"), ("same replay", "same replay sha256 (040-R20, K411)"),
+          ("replay frames", "replay frames > max_frames (047-R6 ③)"))
+PARSE_ERRORS = (rp.ReplayError, ValueError, IndexError, KeyError, struct.error)
+
+
+class TeacherListError(Exception):
+    pass
+
+
+def scan_bytes(data: bytes) -> dict:
+    out = {"sha256": hashlib.sha256(data).hexdigest()}
+    try:
+        h = rheader.parse(container.read(data).header)
+    except PARSE_ERRORS as e:
+        return {**out, "error": f"{type(e).__name__}: {e}"}
+    out["frames"] = h.frames
+    out["players"] = [{"id": p.id, "race": p.race, "name": p.name.hex()} for p in h.humans()]
+    return out
+
+
+def _scan_file(job: tuple[str, str, int, int]) -> dict:
+    root, rel, size, mtime = job
+    return {"rel": rel, "size": size, "mtime_ns": mtime, **scan_bytes((Path(root) / rel).read_bytes())}
+
+
+def last_lines(path: Path) -> dict[int, dict]:
+    lines = path.read_text(encoding="utf-8").splitlines()
+    out: dict[int, dict] = {}
+    for n, ln in enumerate(lines, 1):
+        if not ln.strip():
+            continue
+        try:
+            d = json.loads(ln)
+        except ValueError:
+            if n == len(lines):
+                continue
+            raise TeacherListError(f"{path}:{n}: not JSON") from None
+        out[int(d["game_id"])] = d
+    return out
+
+
+def run_kind(plan: dict, src: str) -> str | None:
+    p0 = {json.dumps(m.get("p0"), sort_keys=True) for m in plan.get("matchup", [])}
+    if len(p0) != 1:
+        return None
+    p = json.loads(p0.pop())
+    if src == "iron":
+        return "iron" if p == IRON_P0 else None
+    if src == "botgen" and p.get("kind") == "t0" and p.get("race") == "terran" and p.get("build") in TEACHER_BUILDS:
+        return p["build"]
+    return None
+
+
+def game_id(rel: str) -> int | None:
+    stem = Path(rel).stem
+    return int(stem[1:]) if stem[:1] == "g" and stem[1:].isdigit() else None
+
+
+def p0_player(scan: dict) -> dict | None:
+    p0 = [p for p in scan["players"] if bytes.fromhex(p["name"]).startswith(P0)]
+    return p0[0] if len(p0) == 1 else None
+
+
+def judge(kind: str, line: dict | None, scan: dict | None, max_frames: int | None) -> tuple[dict | None, str]:
+    if kind == "iron":
+        if line is None:
+            return None, "no games.jsonl line (047-R6 ④)"
+        if line.get("outcome") != "Finished":
+            return None, f"outcome {line.get('outcome')} is not Finished (047-R6 ④)"
+    elif line is None:
+        if kind == "terran_tp":
+            return None, "no games.jsonl line (040 botgen row, 022-R12)"
+        raise TeacherListError("terran_react game without a games.jsonl line: no written rule")
+    elif line.get("outcome") != "Finished":
+        raise TeacherListError(f"{kind} game with outcome {line.get('outcome')}: no written rule")
+    if scan is None:
+        return None, "no replay file"
+    if "error" in scan:
+        return None, f"unreadable replay header (040-R30): {scan['error']}"
+    if kind == "iron" and max_frames is not None and scan["frames"] > max_frames:
+        return None, f"replay frames {scan['frames']} > max_frames {max_frames} (047-R6 ③)"
+    p0 = p0_player(scan)
+    if p0 is None:
+        return None, "not exactly one players[0] (p0-) name in the header (040 botgen row, 047-R1 ③)"
+    if kind == "terran_tp":
+        if bytes.fromhex(p0["name"]) != TP_NAME:
+            return None, f"players[0] is not the 022 teacher {TP_NAME.decode()} (040 botgen row)"
+        races = line.get("races") or []
+        if len(races) != 2 or races[0] != "Terran":
+            return None, f"players[0] lobby race {races[:1]} is not Terran (040 botgen row)"
+        if races[1] in ("Random", "Zerg"):
+            return None, f"opponent lobby race {races[1]} (040 botgen row, 022-R2)"
+        others = [p for p in scan["players"] if p is not p0]
+        if len(others) != 1 or RACES.get(races[0]) != p0["race"] or RACES.get(races[1]) != others[0]["race"]:
+            return None, "lobby races differ from the header races (040 botgen row)"
+    return p0, ""
+
+
+def find_runs(root: Path, sources=SOURCES) -> tuple[list[Path], list[str]]:
+    runs, loose = [], []
+    for src in sources:
+        base = root / RAW / src
+        if not base.is_dir():
+            continue
+        for dirpath, dirnames, filenames in os.walk(base):
+            dirnames.sort()
+            d = Path(dirpath)
+            if "games.jsonl" in filenames:
+                runs.append(d)
+                dirnames[:] = []
+                continue
+            loose += [(d / f).relative_to(root).as_posix() for f in filenames if f.lower().endswith(".rep")]
+    return sorted(runs, key=lambda p: p.relative_to(root).as_posix()), sorted(loose)
+
+
+def run_files(root: Path, run: Path) -> list[tuple[str, int, int]]:
+    out = []
+    for dirpath, dirnames, filenames in os.walk(run):
+        for f in filenames:
+            if f.lower().endswith(".rep"):
+                p = Path(dirpath) / f
+                st = p.stat()
+                out.append((p.relative_to(root).as_posix(), st.st_size, st.st_mtime_ns))
+    return sorted(out)
+
+
+def scan_files(root: Path, files: list[tuple[str, int, int]], work: Path, jobs: int, limit: int | None) -> dict[str, dict]:
+    log = work / SCAN
+    done = read_scan(log)
+    todo = [(str(root), *f) for f in files if not current(done.get(f[0]), f)][:limit]
+    with open(log, "a", encoding="utf-8", newline="\n") as fh:
+        pool = None
+        if jobs <= 1 or len(todo) <= 1:
+            results = map(_scan_file, todo)
+        else:
+            import multiprocessing
+
+            pool = multiprocessing.get_context("spawn").Pool(jobs)
+            results = pool.imap_unordered(_scan_file, todo, chunksize=8)
+        try:
+            for r in results:
+                fh.write(json.dumps(r) + "\n")
+                fh.flush()
+                done[r["rel"]] = r
+        finally:
+            if pool is not None:
+                pool.terminate()
+    return done
+
+
+def src_of(root: Path, run: Path) -> str:
+    return run.relative_to(root / RAW).parts[0]
+
+
+def decide(root: Path, runs: list[Path], loose: list[str], skip: dict[str, str], scans: dict[str, dict]) -> list[dict]:
+    out = []
+    for rel in loose:
+        out.append({"src": src_of(root, root / rel), "rel": rel, "run": None, "game_id": game_id(rel), "keep": False,
+                    "why": "replay outside a run folder: no games.jsonl line or plan, the teacher is not identified (040 botgen row: no guessing)"})
+    for run in runs:
+        run_rel = run.relative_to(root).as_posix()
+        src = src_of(root, run)
+        plan_path = run / "plan.toml"
+        plan = tomllib.loads(plan_path.read_text(encoding="utf-8")) if plan_path.is_file() else {}
+        kind = run_kind(plan, src)
+        lines = last_lines(run / "games.jsonl")
+        reps: dict[int, str] = {}
+        base = {"src": src, "run": run_rel}
+        for rel, _, _ in run_files(root, run):
+            g = game_id(rel)
+            if g is None or g in reps:
+                out.append({**base, "rel": rel, "game_id": g, "keep": False, "why": "replay name is not g<game id>.rep or repeats a game id"})
+                continue
+            reps[g] = rel
+        for g in sorted(set(lines) | set(reps)):
+            rel = reps.get(g)
+            item = {**base, "rel": rel, "game_id": g, "keep": False}
+            if run_rel in skip:
+                item["why"] = f"run left out: {skip[run_rel]}"
+            elif kind is None:
+                item["why"] = "plan players[0] is not a teacher (botgen terran_react / terran_tp, iron)"
+            else:
+                p0, why = judge(kind, lines.get(g), scans.get(rel) if rel else None, plan.get("max_frames"))
+                item["why"] = why
+                if p0 is not None:
+                    item.update({"keep": True, "sha256": scans[rel]["sha256"], "player_id": p0["id"], "time_limit": plan.get("max_frames"),
+                                 "teacher": "" if kind == "iron" else kind, "plan": plan_path.relative_to(root).as_posix()})
+            out.append(item)
+    kept = sorted((x for x in out if x["keep"]), key=lambda x: (x["src"], x["rel"]))
+    first: dict[str, dict] = {}
+    for x in kept:
+        if x["sha256"] in first:
+            f = first[x["sha256"]]
+            x.update({"keep": False, "why": f"same replay sha256 as {f['src']} {f['rel']} (040-R20, K411)"})
+        else:
+            first[x["sha256"]] = x
+    return sorted(out, key=lambda x: (x["src"], x["run"] or "", x["rel"] or "", x["game_id"] if x["game_id"] is not None else -1))
+
+
+def manifest_line(x: dict) -> str:
+    tl = "" if x["time_limit"] is None else str(x["time_limit"])
+    return "\t".join([x["src"], x["rel"], x["sha256"], str(x["player_id"]), tl, "", x["teacher"], x["plan"], ""]) + "\n"
+
+
+def summarize(items: list[dict]) -> dict:
+    out: dict = {}
+    for x in items:
+        for key in (x["src"], f"{x['src']}:{x['run'] or '(no run)'}"):
+            s = out.setdefault(key, {"kept": 0, "left_out": 0, "why": {}})
+            if x["keep"]:
+                s["kept"] += 1
+            else:
+                s["left_out"] += 1
+                w = next((g for p, g in GROUPS if x["why"].startswith(p)), x["why"])
+                s["why"][w] = s["why"].get(w, 0) + 1
+    return out
+
+
+def write_atomic(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(text, encoding="utf-8", newline="\n")
+    tmp.replace(path)
+
+
+def build_list(root: Path, out: Path, work: Path, skip: dict[str, str], jobs: int = 1, limit: int | None = None,
+               sources=SOURCES) -> dict | None:
+    work.mkdir(parents=True, exist_ok=True)
+    runs, loose = find_runs(root, sources)
+    unknown = sorted(set(skip) - {r.relative_to(root).as_posix() for r in runs})
+    if unknown:
+        raise TeacherListError(f"--skip names no run folder: {unknown}")
+    files = sorted(f for r in runs if r.relative_to(root).as_posix() not in skip for f in run_files(root, r))
+    scans = scan_files(root, files, work, jobs, limit)
+    if not all(current(scans.get(f[0]), f) for f in files):
+        return None
+    items = decide(root, runs, loose, skip, scans)
+    write_atomic(work / DECISIONS, "".join(json.dumps(x, ensure_ascii=False, sort_keys=True) + "\n" for x in items))
+    summary = summarize(items)
+    write_atomic(work / SUMMARY, json.dumps(summary, indent=1, sort_keys=True, ensure_ascii=False) + "\n")
+    write_atomic(out, "".join(manifest_line(x) for x in items if x["keep"]))
+    return summary
+
+
+def main(argv: list[str] | None = None) -> int:
+    from uranium import env
+
+    env.load()
+    p = argparse.ArgumentParser(prog="python -m uranium.shard.teacher", description=__doc__)
+    p.add_argument("--root", type=Path, default=None, help="shared drive root (default URANIUM_SHARED_DIR)")
+    p.add_argument("--out", required=True, type=Path, help="build list TSV (048 Interfaces, python -m uranium.shard.build --manifest)")
+    p.add_argument("--work", required=True, type=Path, help="scan record, per game decisions and summary (resumable)")
+    p.add_argument("--sources", nargs="+", default=list(SOURCES), choices=SOURCES, help=f"folders under {RAW.as_posix()}")
+    p.add_argument("--skip", nargs=2, action="append", default=[], metavar=("RUN", "WHY"),
+                   help="run folder under --root left out with its recorded reason (a user decision)")
+    p.add_argument("--jobs", type=int, default=1, help="header reading processes")
+    p.add_argument("--limit", type=int, default=None, help="read at most this many new or changed replays; outputs only when all are read")
+    a = p.parse_args(argv)
+    root = a.root or Path(os.environ.get("URANIUM_SHARED_DIR", ""))
+    if not str(root):
+        p.error("--root or URANIUM_SHARED_DIR needed")
+    if a.jobs < 1:
+        p.error("--jobs must be >= 1")
+    try:
+        summary = build_list(root, a.out, a.work, dict(a.skip), a.jobs, a.limit, tuple(a.sources))
+    except TeacherListError as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 2
+    if summary is None:
+        print(json.dumps({"scan": "partial", "outputs": "not written"}), flush=True)
+        return 0
+    print(json.dumps({k: {"kept": v["kept"], "left_out": v["left_out"]} for k, v in summary.items() if ":" not in k}), flush=True)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
