@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <cstdio>
 #include <string>
 
@@ -84,12 +85,38 @@ void event_order_010_r14() {
     check(ev[2].unit == 1 && ev[3].unit == 7 && ev[4].unit == 42, "rejected by cmd index then unit");
 }
 
+void frame_order_independent_010_r1() {
+    urb::Observation a;
+    a.frame = 7;
+    for (int i = 0; i < 6; ++i) {
+        UrEffectRec e{};
+        e.bullet_type = static_cast<uint16_t>(i % 2);
+        e.x = static_cast<uint16_t>(100 - i);
+        e.source = i;
+        a.effects.push_back(e);
+        UrUnitRec u{};
+        u.id = static_cast<uint32_t>(10 - i);
+        a.units.push_back(u);
+    }
+    a.visible.assign(16, 1);
+    a.explored.assign(16, 1);
+    a.creep.assign(16, 0);
+    urb::Observation b = a;
+    std::reverse(b.effects.begin(), b.effects.end());
+    std::reverse(b.units.begin(), b.units.end());
+    ur::MsgBuilder m1, m2;
+    std::vector<uint8_t> x = urb::encode_frame(m1, 4, 4, a);
+    std::vector<uint8_t> y = urb::encode_frame(m2, 4, 4, b);
+    check(x == y, "frame bytes independent of unit and effect order");
+}
+
 }
 
 int main() {
     surrender_010_ac8();
     act_parse_011_r24();
     event_order_010_r14();
+    frame_order_independent_010_r1();
     if (failures == 0) std::printf("ok\n");
     return failures == 0 ? 0 : 1;
 }

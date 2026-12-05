@@ -17,6 +17,11 @@ int64_t now_us() {
     return std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 
+auto effect_key(const UrEffectRec& e) {
+    return std::make_tuple(e.bullet_type, e.x, e.y, e.remaining, e.owner, e.source, e.target, e.target_x, e.target_y, e.vx, e.vy,
+                           e.angle);
+}
+
 std::tuple<int, int64_t, int64_t> event_key(const UrEventRec& e) {
     switch (e.kind) {
         case UR_EV_NUKE: return {e.kind, e.x, e.y};
@@ -95,11 +100,17 @@ void sort_events(std::vector<UrEventRec>& ev) {
     std::stable_sort(ev.begin(), ev.end(), [](const UrEventRec& a, const UrEventRec& b) { return event_key(a) < event_key(b); });
 }
 
+void sort_effects(std::vector<UrEffectRec>& ef) {
+    std::stable_sort(ef.begin(), ef.end(), [](const UrEffectRec& a, const UrEffectRec& b) { return effect_key(a) < effect_key(b); });
+}
+
 const std::vector<uint8_t>& encode_frame(ur::MsgBuilder& b, uint16_t w, uint16_t h, const Observation& o) {
     std::vector<UrUnitRec> units = o.units;
     std::stable_sort(units.begin(), units.end(), [](const UrUnitRec& x, const UrUnitRec& y) { return x.id < y.id; });
     std::vector<UrEventRec> events = o.events;
     sort_events(events);
+    std::vector<UrEffectRec> effects = o.effects;
+    sort_effects(effects);
     b.begin(UR_MSG_RAW_FRAME);
     UrRawFrameMsg* m = b.body<UrRawFrameMsg>();
     m->frame = o.frame;
@@ -109,7 +120,7 @@ const std::vector<uint8_t>& encode_frame(ur::MsgBuilder& b, uint16_t w, uint16_t
     m->self_score = o.self_score;
     b.array(units);
     b.array(events);
-    b.array(o.effects);
+    b.array(effects);
     std::vector<uint8_t> bits;
     size_t tiles = static_cast<size_t>(w) * h;
     for (const std::vector<uint8_t>* g : {&o.visible, &o.explored, &o.creep}) {

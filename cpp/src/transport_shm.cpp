@@ -28,6 +28,8 @@ constexpr uint32_t kChanMagic = 0x4E414843u;
 constexpr uint32_t kListenMagic = 0x4E54534Cu;
 constexpr uint32_t kLayout = 1;
 constexpr int kSlots = 64;
+constexpr uint32_t kSlotReady = 1u;
+constexpr uint32_t kSlotClaimed = 0x80000000u;
 constexpr int32_t kSliceMs = 50;
 constexpr uint64_t kDefaultRing = 4u << 20;
 constexpr uint64_t kMinRing = 64u << 10;
@@ -286,6 +288,8 @@ public:
         uint8_t* data_base = ring_data(peer);
         uint32_t n = 0;
         get(data_base, cap, tail, &n, 4);
+        uint64_t avail = r.head.pos.load(std::memory_order_seq_cst) - tail;
+        if (static_cast<uint64_t>(n) + 4 > avail || static_cast<uint64_t>(n) + 4 > cap) return UR_TR_ERR_IO;
         *len = n;
         if (n > cap_buf) return UR_TR_ERR_TOO_BIG;
         get(data_base, cap, tail + 4, buf, n);
@@ -346,11 +350,16 @@ public:
             int32_t rc = wait_for(
                 *m_, 0, h_->posted, dl,
                 [&] {
-                    for (int i = 0; i < kSlots; ++i)
-                        if (h_->slots[i].state.load(std::memory_order_seq_cst) == 2) {
+                    for (int i = 0; i < kSlots; ++i) {
+                        uint32_t st = h_->slots[i].state.load(std::memory_order_seq_cst);
+                        if (st == kSlotReady) {
                             found = i;
                             return true;
                         }
+                        if ((st & kSlotClaimed) && !pid_alive(st & ~kSlotClaimed) &&
+                            h_->slots[i].state.compare_exchange_strong(st, 0, std::memory_order_seq_cst))
+                            signal_side(*m_, 1, h_->freed);
+                    }
                     return false;
                 },
                 [] { return false; });
@@ -360,15 +369,19 @@ public:
             uint32_t pid = s.pid;
             s.state.store(0, std::memory_order_seq_cst);
             signal_side(*m_, 1, h_->freed);
-            if (!pid_alive(pid)) continue;
             auto* cm = new (std::nothrow) Mapping();
             if (cm == nullptr) return UR_TR_ERR_IO;
-            if (cm->open(chan, kChanEvents) != UR_TR_OK || cm->size < kChanData) {
+            cm->name = chan;
+            if (!pid_alive(pid) || cm->open(chan, kChanEvents) != UR_TR_OK || cm->size < kChanData) {
+                cm->unlink();
                 delete cm;
                 continue;
             }
             auto* ch = static_cast<ChanHeader*>(cm->base);
-            if (ch->magic != kChanMagic || ch->layout != kLayout || cm->size < kChanData + 2 * ch->ring_bytes) {
+            uint64_t ring = ch->ring_bytes;
+            if (ch->magic != kChanMagic || ch->layout != kLayout || ring < kMinRing || ring > kMaxRing || ring % 4096 != 0 ||
+                cm->size < kChanData + 2 * ring) {
+                cm->unlink();
                 delete cm;
                 continue;
             }
@@ -466,7 +479,7 @@ int32_t shm_connect(const std::string& name, int32_t timeout_ms, UrConn** out) {
         [&] {
             for (int i = 0; i < kSlots; ++i) {
                 uint32_t zero = 0;
-                if (lh->slots[i].state.compare_exchange_strong(zero, 1, std::memory_order_seq_cst)) {
+                if (lh->slots[i].state.compare_exchange_strong(zero, kSlotClaimed | self_pid(), std::memory_order_seq_cst)) {
                     slot = i;
                     return true;
                 }
@@ -483,7 +496,7 @@ int32_t shm_connect(const std::string& name, int32_t timeout_ms, UrConn** out) {
     std::memset(s.name, 0, sizeof s.name);
     std::memcpy(s.name, chan.data(), chan.size());
     s.pid = self_pid();
-    s.state.store(2, std::memory_order_seq_cst);
+    s.state.store(kSlotReady, std::memory_order_seq_cst);
     signal_side(lm, 0, lh->posted);
     *out = new ShmConn(cm, 0);
     return UR_TR_OK;

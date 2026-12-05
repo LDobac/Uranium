@@ -60,6 +60,7 @@ void log(const std::string& msg);
 std::string surrender_check(uint32_t n_cmds, const std::string& chat);
 std::string parse_act(const std::vector<uint8_t>& msg, Act& out);
 void sort_events(std::vector<UrEventRec>& ev);
+void sort_effects(std::vector<UrEffectRec>& ef);
 const std::vector<uint8_t>& encode_frame(ur::MsgBuilder& b, uint16_t w, uint16_t h, const Observation& o);
 
 class Session {

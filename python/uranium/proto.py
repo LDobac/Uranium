@@ -121,7 +121,7 @@ def decode(msg: bytes) -> tuple[int, np.void, dict]:
     arrays = {}
     for name, rdt in specs:
         off, n, rec = int(body[name]["off"]), int(body[name]["n"]), int(body[name]["rec_size"])
-        if off % 8 or off < bdt.itemsize or rec < rdt.itemsize or off + n * rec > len(msg):
+        if off % 8 or off < bdt.itemsize or rec < rdt.itemsize or off + n * rec > len(msg) or body[name]["reserved"] != 0:
             raise MessageError(f"bad array {name}")
         arrays[name] = np.frombuffer(msg, _rec_view(rdt, rec), count=n, offset=off)
     return kind, body, arrays
@@ -137,11 +137,27 @@ def pack_bits(bits: np.ndarray) -> np.ndarray:
 
 UNIT_TYPE_NONE = 228
 POS_NONE = 0xFFFF
+FLAG_BURROWED = 1 << 3
+FLAG_CLOAKED = 1 << 4
+FLAG_DETECTED = 1 << 5
+FLAG_LOADED = 1 << 9
 FLAG_HALLUCINATION = 1 << 18
 UNIT_ID_FIELDS = ("order_target", "loaded_in", "target", "build_unit", "addon", "nydus_exit", "hatchery", "power_up")
 
 
-def view_violations(arrays: dict, self_player: int) -> list[str]:
+def _tile_visible(vis: np.ndarray, w: int, h: int, px: np.ndarray, py: np.ndarray, reach: int) -> np.ndarray:
+    tx, ty = px.astype(np.int64) // 32, py.astype(np.int64) // 32
+    ok = np.zeros(len(tx), bool)
+    for dy in range(-reach, reach + 1):
+        for dx in range(-reach, reach + 1):
+            x, y = tx + dx, ty + dy
+            inside = (x >= 0) & (x < w) & (y >= 0) & (y < h)
+            idx = np.where(inside, y * w + x, 0)
+            ok |= inside & (vis[idx] != 0)
+    return ok
+
+
+def view_violations(arrays: dict, self_player: int, width: int = 0, height: int = 0) -> list[str]:
     units, effects = arrays["units"], arrays["effects"]
     ids = units["id"].astype(np.int64)
     out = []
@@ -156,13 +172,32 @@ def view_violations(arrays: dict, self_player: int) -> list[str]:
         if bad.any():
             out.append(f"effect.{name}: {int(bad.sum())} ids not in the observation")
     other = units[units["owner"] != self_player]
+    flags = other["flags"]
     checks = {
         "build_type": other["build_type"] != UNIT_TYPE_NONE,
         "rally": (other["rally_x"] != POS_NONE) | (other["rally_y"] != POS_NONE),
-        "hallucination": (other["flags"] & FLAG_HALLUCINATION) != 0,
+        "hallucination": (flags & FLAG_HALLUCINATION) != 0,
+        "loaded": (flags & FLAG_LOADED) != 0,
         "build_queue": (other["build_queue"] != UNIT_TYPE_NONE).any(axis=1),
         "remaining_train": other["remaining_train"] != 0,
+        "remaining_build": other["remaining_build"] != 0,
+        "remaining_research": other["remaining_research"] != 0,
+        "nuke_armed": other["nuke_armed"] != 0,
+        "loaded_in": other["loaded_in"] != ID_NONE,
+        "undetected_hidden": ((flags & (FLAG_CLOAKED | FLAG_BURROWED)) != 0) & ((flags & FLAG_DETECTED) == 0),
     }
+    if width and height and "visibility" in arrays:
+        vis = unpack_bits(arrays["visibility"], width * height)
+        checks["off_vision"] = ~_tile_visible(vis, width, height, other["x"], other["y"], 2)
+        ev = effects[effects["bullet_type"] != 0xFFFF]
+        bad_fx = ~_tile_visible(vis, width, height, ev["x"], ev["y"], 0)
+        if bad_fx.any():
+            out.append(f"effect off vision: {int(bad_fx.sum())}")
+        if "creep" in arrays:
+            creep = unpack_bits(arrays["creep"], width * height)
+            bad_creep = (creep != 0) & (vis == 0)
+            if bad_creep.any():
+                out.append(f"creep off vision: {int(bad_creep.sum())} tiles")
     for name, bad in checks.items():
         if bad.any():
             out.append(f"other owner {name}: {int(bad.sum())} units")

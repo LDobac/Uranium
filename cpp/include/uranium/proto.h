@@ -15,6 +15,7 @@ extern "C" {
 #define UR_ID_NONE (-1)
 #define UR_POS_NONE 0xFFFFu
 #define UR_UNIT_TYPE_COUNT 234
+#define UR_FLAG_LOADED (1u << 9)
 #define UR_FLAG_ATTACK_FRAME (1u << 16)
 #define UR_FLAG_STARTING_ATTACK (1u << 17)
 #define UR_FLAG_HALLUCINATION (1u << 18)

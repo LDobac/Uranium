@@ -69,6 +69,11 @@ def test_check_rejects_bad_arrays_010_r1():
     assert _check(bytes(msg[:-1])) == -4
     with pytest.raises(proto.MessageError):
         proto.decode(bytes(msg[:-1]))
+    bad = bytearray(msg)
+    bad[off + 12] = 1
+    assert _check(bytes(bad)) == -7
+    with pytest.raises(proto.MessageError, match="bad array units"):
+        proto.decode(bytes(bad))
 
 
 def test_bits_pack_little_endian_010_r1():
@@ -105,3 +110,32 @@ def test_view_rules_on_new_fields_048_r5_011_r5():
     assert got == ["unit.target: 1 ids not in the observation", "effect.target: 1 ids not in the observation",
                    "other owner build_type: 1 units", "other owner rally: 1 units", "other owner hallucination: 1 units",
                    "other owner build_queue: 1 units", "other owner remaining_train: 1 units"]
+
+
+def test_view_rules_hidden_and_vision_011_r5():
+    vis = np.zeros(64, np.uint8)
+    vis[9] = 1
+    creep = np.zeros(64, np.uint8)
+    units = _frame_units([
+        {"id": 1, "owner": 0, "x": 0, "y": 0},
+        {"id": 2, "owner": 1, "x": 40, "y": 40},
+        {"id": 3, "owner": 1, "x": 40, "y": 40, "flags": proto.FLAG_CLOAKED | proto.FLAG_DETECTED},
+    ])
+    fx = np.zeros(1, proto.EFFECT)
+    fx["source"] = fx["target"] = proto.ID_NONE
+    fx["x"], fx["y"] = 40, 40
+    arrays = {"units": units, "effects": fx, "visibility": proto.pack_bits(vis), "creep": proto.pack_bits(creep)}
+    assert proto.view_violations(arrays, 0, 8, 8) == []
+    units = _frame_units([
+        {"id": 2, "owner": 1, "x": 200, "y": 200, "remaining_build": 3, "remaining_research": 2, "nuke_armed": 1,
+         "flags": proto.FLAG_BURROWED | proto.FLAG_LOADED},
+    ])
+    units[0]["loaded_in"] = 9
+    fx["x"] = fx["y"] = 200
+    creep[0] = 1
+    arrays = {"units": units, "effects": fx, "visibility": proto.pack_bits(vis), "creep": proto.pack_bits(creep)}
+    got = proto.view_violations(arrays, 0, 8, 8)
+    for want in ("unit.loaded_in", "effect off vision", "creep off vision", "other owner loaded:", "other owner remaining_build",
+                 "other owner remaining_research", "other owner nuke_armed", "other owner loaded_in", "other owner undetected_hidden",
+                 "other owner off_vision"):
+        assert any(g.startswith(want) for g in got), want

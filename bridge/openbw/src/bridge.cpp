@@ -185,7 +185,7 @@ void fill_unit(Unit u, UrUnitRec& o) {
     o.rally_y = (uint16_t)UR_POS_NONE;
     o.loaded_in = UR_NONE;
     o.nuke_armed = 0;
-    o.flags &= ~UR_FLAG_HALLUCINATION;
+    o.flags &= ~(UR_FLAG_HALLUCINATION | UR_FLAG_LOADED);
   }
 }
 

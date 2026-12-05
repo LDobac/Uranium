@@ -21,6 +21,8 @@ constexpr sock_t kBad = INVALID_SOCKET;
 #include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <cerrno>
+#include <fcntl.h>
 #include <poll.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -57,6 +59,24 @@ bool split(const std::string& addr, std::string& host, std::string& port) {
     port = addr.substr(c + 1);
     if (host.size() >= 2 && host.front() == '[' && host.back() == ']') host = host.substr(1, host.size() - 2);
     return true;
+}
+
+void set_nonblock(sock_t s, bool on) {
+#if defined(_WIN32)
+    u_long m = on ? 1 : 0;
+    ioctlsocket(s, FIONBIO, &m);
+#else
+    int f = fcntl(s, F_GETFL, 0);
+    fcntl(s, F_SETFL, on ? (f | O_NONBLOCK) : (f & ~O_NONBLOCK));
+#endif
+}
+
+bool connect_pending() {
+#if defined(_WIN32)
+    return WSAGetLastError() == WSAEWOULDBLOCK;
+#else
+    return errno == EINPROGRESS;
+#endif
 }
 
 void set_nodelay(sock_t s) {
@@ -123,13 +143,13 @@ public:
             int32_t rc = wait_io(s_, POLLIN, dl);
             if (rc != UR_TR_OK) return rc;
             uint8_t h[4];
-            rc = read_all(h, 4, true);
+            rc = read_all(h, 4, true, dl);
             if (rc != UR_TR_OK) return rc;
             uint32_t n = static_cast<uint32_t>(h[0]) | static_cast<uint32_t>(h[1]) << 8 | static_cast<uint32_t>(h[2]) << 16 |
                          static_cast<uint32_t>(h[3]) << 24;
             if (n > UR_TR_MAX_MESSAGE) return UR_TR_ERR_IO;
             in_.resize(n);
-            rc = read_all(in_.data(), n, false);
+            rc = read_all(in_.data(), n, false, dl);
             if (rc != UR_TR_OK) return rc;
             unsigned long long size = ZSTD_getFrameContentSize(in_.data(), in_.size());
             if (size == ZSTD_CONTENTSIZE_ERROR || size == ZSTD_CONTENTSIZE_UNKNOWN || size > UR_TR_MAX_MESSAGE) return UR_TR_ERR_IO;
@@ -146,11 +166,11 @@ public:
     }
 
 private:
-    int32_t read_all(uint8_t* p, uint32_t n, bool header) {
+    int32_t read_all(uint8_t* p, uint32_t n, bool header, const Deadline& dl) {
         uint32_t got = 0;
-        Deadline dl(-1);
         while (got < n) {
             int32_t rc = wait_io(s_, POLLIN, dl);
+            if (rc == UR_TR_ERR_TIMEOUT) return UR_TR_ERR_IO;
             if (rc != UR_TR_OK) return rc;
             int chunk = static_cast<int>(std::min<uint32_t>(n - got, 1u << 30));
             auto r = ::recv(s_, reinterpret_cast<char*>(p + got), chunk, 0);
@@ -248,7 +268,15 @@ int32_t tcp_connect(const std::string& addr, int32_t timeout_ms, UrConn** out) {
         for (addrinfo* a = res; a; a = a->ai_next) {
             sock_t s = socket(a->ai_family, a->ai_socktype, a->ai_protocol);
             if (s == kBad) continue;
-            if (connect(s, a->ai_addr, static_cast<int>(a->ai_addrlen)) == 0) {
+            set_nonblock(s, true);
+            bool ok = connect(s, a->ai_addr, static_cast<int>(a->ai_addrlen)) == 0;
+            if (!ok && connect_pending() && wait_io(s, POLLOUT, dl) == UR_TR_OK) {
+                int err = 0;
+                socklen_t len = sizeof err;
+                ok = getsockopt(s, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&err), &len) == 0 && err == 0;
+            }
+            if (ok) {
+                set_nonblock(s, false);
                 *out = new TcpConn(s);
                 freeaddrinfo(res);
                 return UR_TR_OK;

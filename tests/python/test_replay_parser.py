@@ -41,8 +41,13 @@ def test_truncated_and_bad_files_040_r1():
         container.read(f[:-2])
     bad = bytearray(container.write_legacy(bytes(container.HEADER_SIZE), b"", b""))
     bad[12:16] = b"XXXX"
-    with pytest.raises(rp.ReplayError, match="not a replay"):
+    with pytest.raises(rp.ReplayError, match="checksum"):
         container.read(bytes(bad))
+    good = container.write_legacy(bytes(container.HEADER_SIZE), b"abc", b"map")
+    flipped = bytearray(good)
+    flipped[-1] ^= 1
+    with pytest.raises(rp.ReplayError, match="map section: section checksum mismatch"):
+        container.read(bytes(flipped))
 
 
 def test_map_title_cp949_and_utf8_040_r15():

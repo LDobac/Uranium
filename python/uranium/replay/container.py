@@ -75,7 +75,7 @@ class _Reader:
     def section(self, size: int, what: str) -> bytes:
         if size == 0:
             return b""
-        self.u32()
+        crc = self.u32()
         count = self.u32()
         out = bytearray()
         for _ in range(count):
@@ -92,6 +92,8 @@ class _Reader:
                 out += data
         if len(out) != size:
             raise ReplayError(f"{what}: section inflated to {len(out)} bytes, expected {size}")
+        if crc32(bytes(out)) != crc:
+            raise ReplayError(f"{what}: section checksum mismatch")
         return bytes(out)
 
     def section_any(self) -> bytes:
