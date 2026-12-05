@@ -63,12 +63,16 @@ class PlayConfig:
         bwapi = self.launcher.parent
         lib = next((bwapi / n for n in ("BWAPI.dll", "libBWAPILIB.so", "../lib/libBWAPILIB.so") if (bwapi / n).is_file()), self.launcher)
         return {"bridge": file_tag(self.bridge_lib), "openbw": file_tag(lib), "tool": FORMAT_TAG,
-                "actions": file_tag(ROOT / "tables" / "actions.toml"), "replay_orders": file_tag(ROOT / "tables" / "replay_orders.toml")}
+                "actions": text_tag(ROOT / "tables" / "actions.toml"), "replay_orders": text_tag(ROOT / "tables" / "replay_orders.toml")}
 
 
 @functools.cache
 def file_tag(p: Path) -> str:
     return hashlib.sha256(Path(p).read_bytes()).hexdigest()[:16] if Path(p).is_file() else ""
+
+
+def text_tag(p: Path) -> str:
+    return hashlib.sha256(Path(p).read_bytes().replace(b"\r\n", b"\n")).hexdigest()[:16] if Path(p).is_file() else ""
 
 
 def slot_of(rep: rp.Replay, player_id: int) -> int:
