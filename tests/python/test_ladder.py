@@ -698,3 +698,21 @@ def test_043_daily_since_is_normalized():
     lines = ['{"match":"MM-1","status":"ok","sha256":"a","players":[],"collected_at":"2026-12-04T23:00:00+09:00"}',
              '{"match":"MM-2","status":"ok","sha256":"b","players":[],"collected_at":"2026-12-05T01:00:00+09:00"}']
     assert sorted(daily.counts(lines, cli.since_day("20261205"))) == ["2026-12-05"]
+
+
+def test_043_r9_local_401_stops_at_once_with_cause(server, tmp_path, monkeypatch):
+    monkeypatch.setattr(ladder_api, "RETRY_PAUSE", 0.0)
+    server.put(api_path("/v1/leaderboard"), {"leaderboards": {"1": {"id": 101, "gamemode_id": 1, "gateway_id": 30, "season_id": 20}}})
+    server.put(api_path("/v1/leaderboard/101?offset=0&length=100"), {"columns": ["toon", "gateway_id", "rating", "bucket"], "rows": [["toonA", 30, 1, 7], ["toonB", 30, 1, 7]]})
+    server.routes[api_path(schema.profile("toonA", 30))] = (401, b"Unauthorized")
+    paths = collect.Paths(tmp_path / "ladder", tmp_path / "raw")
+    with pytest.raises(LadderError, match="HTTP 401"):
+        collect.run(Http(1000.0), server.port, paths, collect.Plan([30], 1, 6), collect.Opts())
+    assert server.paths.count(api_path(schema.profile("toonA", 30))) == 1
+    assert api_path(schema.profile("toonB", 30)) not in server.paths
+    server.routes.clear()
+    server.routes[api_path("/v1/leaderboard")] = (401, b"Unauthorized")
+    with pytest.raises(LadderError, match="HTTP 401.*ports tried"):
+        Api.connect(Http(1000.0), server.port)
+    assert Http.is_local("http://127.0.0.1:5/x") and Http.is_local("http://localhost/x")
+    assert not Http.is_local("https://storage.googleapis.com/x")

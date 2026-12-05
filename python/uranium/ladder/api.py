@@ -14,6 +14,7 @@ RETRIES = 2
 RETRY_PAUSE = 5.0
 TIMEOUT = 30.0
 LOOPBACK = ("127.0.0.1", "localhost", "::1")
+UNAUTHORIZED = "SC:R local API answered HTTP 401 (unauthorized): client logged out or its Battle.net session was lost; log in again (043-R9)"
 
 
 class LadderError(RuntimeError):
@@ -121,9 +122,12 @@ class Http:
         self.opener = urllib.request.build_opener(_PacedRedirect(self.limiter))
         self.local_opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _PacedRedirect(self.limiter))
 
+    @staticmethod
+    def is_local(url: str) -> bool:
+        return (urllib.parse.urlsplit(url).hostname or "") in LOOPBACK
+
     def _opener_for(self, url: str):
-        host = urllib.parse.urlsplit(url).hostname or ""
-        return self.local_opener if host in LOOPBACK else self.opener
+        return self.local_opener if self.is_local(url) else self.opener
 
     def rate_stats(self) -> RateStats:
         return self.limiter.stats()
@@ -148,6 +152,11 @@ class Http:
         while True:
             try:
                 r = self.get(url)
+            except NET_ERRORS as e:
+                r, err = None, FetchError("net", _net_reason(e))
+            if r is not None:
+                if r.status == 401 and self.is_local(url):
+                    raise LadderError(UNAUTHORIZED)
                 if r.status == 200 and not is_internal_error(r.body):
                     return r.body
                 if r.status == 200:
@@ -156,10 +165,6 @@ class Http:
                     raise FetchError("status", r.status)
                 else:
                     err = FetchError("status", r.status)
-            except FetchError:
-                raise
-            except NET_ERRORS as e:
-                err = FetchError("net", _net_reason(e))
             if attempt == RETRIES:
                 raise err
             attempt += 1
@@ -227,6 +232,7 @@ class Api:
     @classmethod
     def connect(cls, http: Http, api_port: int | None) -> "Api":
         ports = [api_port] if api_port is not None else port.candidates()
+        unauthorized = False
         for p in ports:
             for prefix in schema.PATH_PREFIXES:
                 base = f"http://127.0.0.1:{p}{prefix}"
@@ -244,6 +250,9 @@ class Api:
                         print(f"api: port {p}, prefix {prefix!r}", flush=True)
                         return cls(base)
                 print(f"api: port {p}, prefix {prefix!r} -> HTTP {r.status}", flush=True)
+                unauthorized |= r.status == 401
+        if unauthorized:
+            raise LadderError(f"{UNAUTHORIZED} (ports tried: {ports})")
         raise LadderError(f"no candidate port answered {schema.LEADERBOARD_LIST} with JSON (ports tried: {ports})")
 
     def url(self, path: str) -> str:
