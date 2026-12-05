@@ -15,6 +15,7 @@ ORD_HOLD, ORD_STOP = 3, 4
 def act_msg(advance_frames: int, cmds: np.ndarray | None = None, pool: np.ndarray | None = None) -> bytes:
     body = np.zeros(1, proto.ACT)
     body[0]["advance_frames"] = advance_frames
+    body[0]["valid_until_frame"] = proto.FRAME_NONE
     return proto.encode(proto.MSG_ACT, body, {"cmds": cmds, "unit_pool": pool})
 
 

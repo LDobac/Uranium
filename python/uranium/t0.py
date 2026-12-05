@@ -55,10 +55,6 @@ def lib() -> ctypes.CDLL:
         "ur_t0_const_count": (u32, []),
         "ur_t0_const_name": (cp, [u32]),
         "ur_t0_const_value": (i32, [u32]),
-        "ur_t0_golden_digest": (u64, [i32]),
-        "ur_t0_selftest_count": (u32, []),
-        "ur_t0_selftest_name": (cp, [u32]),
-        "ur_t0_selftest_run": (i32, [u32, cp, u64]),
     }
     for name, (res, args) in sigs.items():
         f = getattr(lb, name)
@@ -194,19 +190,3 @@ def constants() -> dict[str, int]:
     lb = lib()
     return {lb.ur_t0_const_name(i).decode(): lb.ur_t0_const_value(i) for i in range(lb.ur_t0_const_count())}
 
-
-def golden_digest(via_messages: bool = False) -> int:
-    return lib().ur_t0_golden_digest(1 if via_messages else 0)
-
-
-def selftests() -> list[str]:
-    lb = lib()
-    return [lb.ur_t0_selftest_name(i).decode() for i in range(lb.ur_t0_selftest_count())]
-
-
-def run_selftest(name: str) -> str | None:
-    lb = lib()
-    i = selftests().index(name)
-    msg = ctypes.create_string_buffer(4096)
-    r = lb.ur_t0_selftest_run(i, msg, len(msg))
-    return None if r == 0 else msg.value.decode(errors="replace")

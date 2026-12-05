@@ -1,9 +1,13 @@
+import ctypes
+import json
+import sys
 import tomllib
+from functools import cache
 
 import numpy as np
 import pytest
 
-from uranium import proto, t0
+from uranium import cpp, proto, t0
 
 pytestmark = pytest.mark.cpp
 
@@ -20,9 +24,41 @@ ORDERS = ("Move", "Attack", "Patrol", "Hold", "Stop", "RightClick", "Siege", "Un
 CANCELS = ("Construction", "Train", "Research", "Upgrade", "Addon", "Morph")
 
 
+@cache
+def _t0_test_lib() -> ctypes.CDLL:
+    name = "uranium_t0_test.dll" if sys.platform == "win32" else "liburanium_t0_test.so"
+    path = cpp.lib_path().parent / name
+    if not path.is_file():
+        raise cpp.NativeError(f"T0 test library not found: {path}")
+    lb = ctypes.CDLL(str(path))
+    u32, i32, u64, cp = ctypes.c_uint32, ctypes.c_int32, ctypes.c_uint64, ctypes.c_char_p
+    for fn, res, args in (("ur_t0_golden_digest", u64, [i32]), ("ur_t0_selftest_count", u32, []), ("ur_t0_selftest_name", cp, [u32]),
+                          ("ur_t0_selftest_run", i32, [u32, cp, u64])):
+        f = getattr(lb, fn)
+        f.restype = res
+        f.argtypes = args
+    return lb
+
+
+def golden_digest(via_messages: bool = False) -> int:
+    return _t0_test_lib().ur_t0_golden_digest(1 if via_messages else 0)
+
+
+def selftests() -> list[str]:
+    lb = _t0_test_lib()
+    return [lb.ur_t0_selftest_name(i).decode() for i in range(lb.ur_t0_selftest_count())]
+
+
+def run_selftest(name: str) -> str | None:
+    lb = _t0_test_lib()
+    msg = ctypes.create_string_buffer(4096)
+    r = lb.ur_t0_selftest_run(selftests().index(name), msg, len(msg))
+    return None if r == 0 else msg.value.decode(errors="replace")
+
+
 def _selftest_names() -> list[str]:
     try:
-        return t0.selftests()
+        return selftests()
     except Exception:
         return ["library_not_built"]
 
@@ -32,9 +68,9 @@ def _table(name: str) -> dict[int, dict]:
         return {r["id"]: r for r in tomllib.load(f)["rows"]}
 
 
-def game_info(enemy: str = "zerg") -> bytes:
+def game_info(enemy: str = "zerg", me: str = "terran") -> bytes:
     players = np.zeros(2, proto.PLAYER)
-    players[0] = (0, RACE_IDS["terran"], 1, 0, OURS[0], OURS[1], b"a")
+    players[0] = (0, RACE_IDS[me], 1, 0, OURS[0], OURS[1], b"a")
     players[1] = (1, RACE_IDS[enemy], 0, 1, proto.ID_NONE, proto.ID_NONE, b"b")
     body = np.zeros(1, proto.GAME_INFO)
     body[0]["map_name"] = b"t"
@@ -171,8 +207,8 @@ def fnv1a64(data: bytes) -> int:
 
 
 def test_terran_react_golden_digest_021_ac4():
-    assert t0.golden_digest() == GOLDEN
-    assert t0.golden_digest(via_messages=True) == GOLDEN
+    assert golden_digest() == GOLDEN
+    assert golden_digest(via_messages=True) == GOLDEN
 
 
 def test_terran_react_golden_digest_through_the_c_api_062_ac3():
@@ -187,13 +223,13 @@ def test_terran_react_golden_digest_through_the_c_api_062_ac3():
 
 @pytest.mark.parametrize("name", _selftest_names())
 def test_cpp_selftest_062_r8(name):
-    assert t0.run_selftest(name) is None
+    assert run_selftest(name) is None
 
 
 def test_selftests_cover_the_rust_suites_062_r8():
-    names = t0.selftests()
+    names = selftests()
     assert len(names) == len(set(names)) >= 70
-    assert all(any(tag in n for tag in ("_021_", "_022_", "_041_", "_050_")) for n in names)
+    assert all(any(tag in n for tag in ("_021_", "_022_", "_041_", "_050_", "_062_")) for n in names)
 
 
 def test_t0_layout_matches_dtypes_062_r5():
@@ -293,3 +329,54 @@ def test_bad_messages_are_rejected_062_r5():
     with t0.T0Bot(game_info(), "terran_react") as bot:
         with pytest.raises(t0.T0Error):
             bot.act(game_info())
+
+
+CROSS = ROOT / "tests" / "fixtures" / "t0_cross_062_ac2.json"
+CROSS_RACES = ("terran", "protoss", "zerg")
+
+
+RACE_TYPES = {
+    "terran": {CC: CC, SCV: SCV, BARRACKS: BARRACKS, DEPOT: DEPOT, MARINE: MARINE, BUNKER: BUNKER},
+    "protoss": {CC: 154, SCV: 64, BARRACKS: 160, DEPOT: 156, MARINE: 65, BUNKER: 162},
+    "zerg": {CC: HATCHERY, SCV: 41, BARRACKS: SPAWNING_POOL, DEPOT: 42, MARINE: ZERGLING, BUNKER: 146},
+}
+ENEMY_TYPES = {
+    "zerg": {HATCHERY: HATCHERY, SPAWNING_POOL: SPAWNING_POOL, ZERGLING: ZERGLING},
+    "protoss": {HATCHERY: 154, SPAWNING_POOL: 160, ZERGLING: 65},
+    "terran": {HATCHERY: CC, SPAWNING_POOL: BARRACKS, ZERGLING: MARINE},
+}
+
+
+def cross_units(n: int, me: str, enemy: str) -> tuple[list[dict], int]:
+    u, scvs = golden_units(n)
+    for x in u:
+        x["type"] = (RACE_TYPES[me] if x["owner"] == 0 else ENEMY_TYPES[enemy] if x["owner"] == 1 else {}).get(x["type"], x["type"])
+    if me == "zerg":
+        h = home()
+        u += [unit(300 + i, 35, (h[0] - 20 + 8 * i, h[1] + 40)) for i in range(3)]
+    return u, scvs
+
+
+def cross_digest(build: str, me: str, enemy: str) -> str:
+    h = 0xCBF29CE484222325
+    with t0.T0Bot(game_info(enemy, me), build, **HINTS) as bot:
+        for n in range(8, 7201, 8):
+            u, scvs = cross_units(n, me, enemy)
+            for b in bot.act(raw_frame(n, u, 120 + n % 400, 2 * scvs)):
+                h = ((h ^ b) * 0x100000001B3) & 0xFFFFFFFFFFFFFFFF
+    return f"{h:016x}"
+
+
+def cross_table() -> dict[str, str]:
+    return {f"{b}/{m}/{e}": cross_digest(b, m, e) for b in t0.builds() for m in CROSS_RACES for e in CROSS_RACES}
+
+
+def test_cross_compiler_act_digests_062_ac2():
+    want = json.loads(CROSS.read_text(encoding="utf-8"))
+    assert len(want) == 63
+    assert cross_table() == want
+
+
+def test_production_library_has_no_test_entry_points_062_r8():
+    lb = cpp.load()
+    assert not any(hasattr(lb, n) for n in ("ur_t0_golden_digest", "ur_t0_selftest_count", "ur_t0_selftest_run"))

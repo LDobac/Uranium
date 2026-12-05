@@ -21,6 +21,7 @@ extern "C" {
 #define UR_AG_ERR_STATE (-21)
 #define UR_AG_ERR_EMPTY (-22)
 #define UR_AG_ERR_CLOSED (-23)
+#define UR_AG_ERR_KICKED (-24)
 
 typedef struct UrAgentServer UrAgentServer;
 
@@ -55,6 +56,7 @@ UR_API int32_t ur_agent_poll(UrAgentServer* s, UrAgentEvent* events, uint32_t ca
                              int32_t timeout_ms);
 UR_API int64_t ur_agent_msg(UrAgentServer* s, uint64_t session, uint32_t which, void* buf, uint64_t cap);
 UR_API int32_t ur_agent_reply(UrAgentServer* s, uint64_t session, const void* act, uint64_t len, int32_t timeout_ms);
+UR_API int32_t ur_agent_kick(UrAgentServer* s, uint64_t session);
 UR_API int32_t ur_agent_release(UrAgentServer* s, uint64_t session);
 UR_API void ur_agent_stats(const UrAgentServer* s, UrAgentStats* out);
 UR_API void ur_agent_server_free(UrAgentServer* s);

@@ -20,6 +20,7 @@ namespace {
 
 constexpr int32_t kSliceMs = 200;
 constexpr int32_t kRecvSliceMs = 2000;
+constexpr int32_t kAcceptBackoffMs = 50;
 
 enum class State { Hello, Info, Running, Waiting, Ended, Gone };
 
@@ -37,7 +38,7 @@ struct Session {
     uint32_t frame_no = 0;
     bool priv_fresh = false;
     std::thread reader;
-    bool released = false;
+    std::atomic<bool> kicked{false};
 };
 
 struct Event {
@@ -81,6 +82,7 @@ struct UrAgentServer {
         buf.resize(std::max<size_t>(buf.capacity(), 1u << 16));
         for (;;) {
             if (stop) return UR_AG_ERR_CLOSED;
+            if (s.kicked) return UR_AG_ERR_KICKED;
             uint32_t n = 0;
             int32_t rc = ur_recv(s.conn, buf.data(), static_cast<uint32_t>(buf.size()), &n, kRecvSliceMs);
             if (rc == UR_TR_ERR_TIMEOUT) continue;
@@ -127,7 +129,7 @@ struct UrAgentServer {
                 s->state = State::Running;
                 ++stats.live_sessions;
                 push(s->id, UR_AG_EV_START, 0);
-            } else if (kind == UR_MSG_PRIVILEGED && s->state == State::Running) {
+            } else if (kind == UR_MSG_PRIVILEGED && s->state == State::Running && s->hello.mode == UR_MODE_LOCKSTEP) {
                 s->priv = buf;
                 s->priv_fresh = true;
             } else if (kind == UR_MSG_RAW_FRAME && (s->state == State::Running ||
@@ -169,7 +171,10 @@ struct UrAgentServer {
         while (!stop) {
             UrConn* c = nullptr;
             int32_t rc = ur_accept(l, kSliceMs, &c);
-            if (rc != UR_TR_OK || c == nullptr) continue;
+            if (rc != UR_TR_OK || c == nullptr) {
+                if (rc != UR_TR_ERR_TIMEOUT) std::this_thread::sleep_for(std::chrono::milliseconds(kAcceptBackoffMs));
+                continue;
+            }
             auto s = std::make_shared<Session>();
             s->conn = c;
             std::lock_guard<std::mutex> g(mu);
@@ -321,6 +326,15 @@ UR_API int32_t ur_agent_reply(UrAgentServer* s, uint64_t session, const void* ac
     std::lock_guard<std::mutex> g(ss->send_mu);
     if (ss->conn == nullptr) return UR_AG_ERR_CLOSED;
     return ur_send(ss->conn, act, static_cast<uint32_t>(len), timeout_ms);
+}
+
+UR_API int32_t ur_agent_kick(UrAgentServer* s, uint64_t session) {
+    if (s == nullptr) return UR_TR_ERR_ARG;
+    std::lock_guard<std::mutex> g(s->mu);
+    auto it = s->sessions.find(session);
+    if (it == s->sessions.end()) return UR_AG_ERR_SESSION;
+    it->second->kicked = true;
+    return UR_TR_OK;
 }
 
 UR_API int32_t ur_agent_release(UrAgentServer* s, uint64_t session) {

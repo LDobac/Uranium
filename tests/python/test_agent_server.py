@@ -168,10 +168,14 @@ def test_rejects_old_protocol_version_010_r2():
         out = {}
         t = threading.Thread(target=_bridge, args=(addr, 4, 0, 0, out), kwargs={"version": tr.PROTOCOL_VERSION - 1})
         t.start()
-        results = sv.Serve(s, RandomPolicy()).run(games=1)
+        serve = sv.Serve(s, RandomPolicy())
+        results = []
+        while not results:
+            results += serve.step(500)
         t.join()
         stats = s.stats()
-    assert results[0].ended is False and results[0].error == tr.ProtocolError(-3).code
+    assert results[0].ended is False and results[0].started is False and results[0].error == tr.ProtocolError(-3).code
+    assert results[0].record()["reason"] == "Rejected"
     assert stats["rejected"] == 1
     assert out[(4, 0)] in (tr.PEER_GONE, tr.IO)
 
@@ -286,3 +290,87 @@ def test_router_routes_by_game_and_index_default_t0_020_r11():
     assert [int(proto.decode(m)[1]["advance_frames"]) for m in out[(21, 0)]] == [4] * 4
     assert [int(proto.decode(m)[1]["advance_frames"]) for m in out[(21, 1)]] == [6] * 4
     assert router.table == {}
+
+
+class _Bots:
+    def __init__(self, fail_slot=None):
+        self.bots = {}
+        self.fail_slot = fail_slot
+
+    def start(self, game):
+        if game.slot == self.fail_slot:
+            raise RuntimeError("no bot")
+        self.bots[game.session] = game.slot
+
+    def act(self, batch):
+        return [act_msg(8) for f in batch if self.bots[f.game.session] is not None]
+
+    def end(self, game, result):
+        del self.bots[game.session]
+        return {"policy": "bots"}
+
+
+def _frame_then_gone(addr: str):
+    with tr.connect(addr, 5000) as c:
+        c.send(tr.hello(31, 0))
+        c.send(_info(0))
+        c.send(_frame(0, 0))
+
+
+@pytest.mark.parametrize("kind", ["tcp", "shm"])
+def test_frame_then_gone_in_one_batch_skips_act_062_r2(kind):
+    pol = _Bots()
+    with sv.Server() as s:
+        addr = s.listen(_addr(kind))
+        t = threading.Thread(target=_frame_then_gone, args=(addr,))
+        t.start()
+        t.join()
+        serve = sv.Serve(s, pol, min_frames=8, wait_ms=3000)
+        results = serve.run(games=1)
+    assert len(results) == 1 and results[0].ended is False and results[0].frames == 0
+    assert results[0].record()["reason"] == "Disconnected" and results[0].record()["policy"] == "bots"
+    assert pol.bots == {}
+
+
+def test_policy_start_error_fails_only_that_session_062_r2():
+    pol = _Bots(fail_slot=1)
+    with sv.Server() as s:
+        addr = s.listen(_addr("shm"))
+        out = {}
+        ts = [threading.Thread(target=_bridge_quiet, args=(addr, 32, i, 5, out)) for i in range(2)]
+        for t in ts:
+            t.start()
+        results = sv.Serve(s, pol).run(games=2)
+        for t in ts:
+            t.join()
+    by = {r.slot: r.record() for r in results}
+    assert by[0]["reason"] == "Elimination" and by[0]["observations"] == 5
+    assert by[1]["reason"] == "Disconnected" and by[1]["start_error"] == "RuntimeError: no bot" and by[1]["observations"] == 0
+    assert by[1]["error"] == sv.ERR_KICKED and len(out[(32, 0)]) == 5 and (32, 1) not in out
+
+
+def _bridge_quiet(addr, game_id, slot, steps, out):
+    try:
+        _bridge(addr, game_id, slot, steps, out)
+    except (tr.TransportError, AssertionError):
+        pass
+
+
+def test_realtime_privileged_is_rejected_010_r10():
+    def bridge(addr):
+        with tr.connect(addr, 5000) as c:
+            c.send(tr.hello(33, 0, mode=tr.MODE_REALTIME))
+            c.send(_info(0))
+            c.send(_priv(0))
+            try:
+                c.recv(5000)
+            except tr.TransportError:
+                pass
+
+    with sv.Server() as s:
+        addr = s.listen(_addr("tcp"))
+        t = threading.Thread(target=bridge, args=(addr,))
+        t.start()
+        results = sv.Serve(s, RandomPolicy()).run(games=1)
+        t.join()
+    assert results[0].ended is False and results[0].error == sv.ERR_STATE

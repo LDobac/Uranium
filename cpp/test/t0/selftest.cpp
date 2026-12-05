@@ -4,7 +4,7 @@
 #include <functional>
 #include <stdexcept>
 
-#include "t0.hpp"
+#include "t0_test.hpp"
 #include "testkit.hpp"
 #include "uranium/t0.h"
 
@@ -142,6 +142,32 @@ void geometry_and_keys_022_ac3() {
             check(octant(dx, dy) == k, "octant " + std::to_string(dx) + "," + std::to_string(dy));
         }
     check(octant(-5, 0) == 4 && octant(0, 0) == 0 && octant(0, 5) == 2 && octant(0, -5) == -2, "octant axes");
+}
+
+int64_t atan2_octant(int64_t dx, int64_t dy) {
+    double a = std::atan2(static_cast<double>(dy), static_cast<double>(dx));
+    return static_cast<int64_t>(std::round(a / 0.78539816339744830962));
+}
+
+void octant_matches_atan2_at_boundaries_062_r7() {
+    const int64_t pell[][2] = {{2, 1}, {5, 2}, {12, 5}, {29, 12}, {70, 29}, {169, 70}, {408, 169}, {985, 408}, {2378, 985}, {5741, 2378}};
+    for (const auto& q : pell)
+        for (int64_t scale = 1; q[0] * scale <= 9000; scale *= 3)
+            for (int64_t ex = -1; ex <= 1; ++ex)
+                for (int64_t ey = -1; ey <= 1; ++ey)
+                    for (int sx = -1; sx <= 1; sx += 2)
+                        for (int sy = -1; sy <= 1; sy += 2)
+                            for (int swap = 0; swap < 2; ++swap) {
+                                int64_t a = q[0] * scale + ex, b = q[1] * scale + ey;
+                                int64_t dx = sx * (swap ? b : a), dy = sy * (swap ? a : b);
+                                check(octant(dx, dy) == atan2_octant(dx, dy), "octant " + std::to_string(dx) + "," + std::to_string(dy));
+                            }
+    for (int64_t dy = -64; dy <= 64; ++dy)
+        for (int64_t dx = -64; dx <= 64; ++dx)
+            check(octant(dx, dy) == atan2_octant(dx, dy), "octant " + std::to_string(dx) + "," + std::to_string(dy));
+    for (int64_t v : {1, 7, 255, 8191, 65535})
+        check(octant(-v, 0) == 4 && octant(v, 0) == 0 && octant(0, v) == 2 && octant(0, -v) == -2 && octant(-v, -v) == -3 && octant(-v, v) == 3,
+              "octant axes and diagonals " + std::to_string(v));
 }
 
 void cadences_on_game_clock_windows_022_ac3() {
@@ -2070,6 +2096,7 @@ const Case kCases[] = {
     {"resource_pad_021_r8", resource_pad_021_r8},
     {"building_tile_inverts_center_021_r8", building_tile_inverts_center_021_r8},
     {"geometry_and_keys_022_ac3", geometry_and_keys_022_ac3},
+    {"octant_matches_atan2_at_boundaries_062_r7", octant_matches_atan2_at_boundaries_062_r7},
     {"cadences_on_game_clock_windows_022_ac3", cadences_on_game_clock_windows_022_ac3},
 };
 

@@ -68,3 +68,16 @@ set_target_properties(uranium_cpp PROPERTIES
 if(NOT MSVC)
   target_link_options(uranium_cpp PRIVATE "-Wl,--exclude-libs,liburanium_zstd.a")
 endif()
+
+file(GLOB URANIUM_T0_TEST_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_LIST_DIR}/test/t0/*.cpp")
+add_library(uranium_t0_test SHARED ${URANIUM_T0_SOURCES} ${URANIUM_T0_TEST_SOURCES})
+target_include_directories(uranium_t0_test PRIVATE include test/t0)
+target_compile_definitions(uranium_t0_test PRIVATE URANIUM_CPP_BUILD)
+target_link_libraries(uranium_t0_test PRIVATE uranium_proto)
+uranium_fixed_options(uranium_t0_test)
+set_target_properties(uranium_t0_test PROPERTIES
+  RUNTIME_OUTPUT_DIRECTORY "${URANIUM_CPP_OUT}/$<0:>"
+  LIBRARY_OUTPUT_DIRECTORY "${URANIUM_CPP_OUT}/$<0:>"
+  ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/archive/$<0:>"
+  CXX_VISIBILITY_PRESET hidden
+  VISIBILITY_INLINES_HIDDEN ON)

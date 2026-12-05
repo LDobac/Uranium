@@ -740,13 +740,9 @@ bool clear_of_units(const RawFrame& f, Tile t);
 
 Brain for_game_hints(const GameInfo& info, Build build, const MapHints& hints);
 
-std::string debug_cmds(const std::vector<Command>& cmds);
-uint64_t fnv1a64(const std::string& s);
 
 bool decode_game_info(const void* msg, uint64_t len, GameInfo& out);
 bool decode_raw_frame(const void* msg, uint64_t len, RawFrame& out);
 std::vector<uint8_t> encode_act(const Act& act);
-std::vector<uint8_t> encode_game_info(const GameInfo& info);
-std::vector<uint8_t> encode_raw_frame(const RawFrame& f, uint16_t w, uint16_t h);
 
 }

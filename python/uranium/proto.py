@@ -137,6 +137,7 @@ def pack_bits(bits: np.ndarray) -> np.ndarray:
 
 UNIT_TYPE_NONE = 228
 POS_NONE = 0xFFFF
+FRAME_NONE = 0xFFFFFFFF
 FLAG_BURROWED = 1 << 3
 FLAG_CLOAKED = 1 << 4
 FLAG_DETECTED = 1 << 5

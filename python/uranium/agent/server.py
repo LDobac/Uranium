@@ -12,8 +12,9 @@ from uranium.transport import TransportError
 
 EV_START, EV_FRAME, EV_END, EV_GONE = 1, 2, 3, 4
 MSG_INFO, MSG_FRAME, MSG_PRIV, MSG_END, MSG_HELLO = 0, 1, 2, 3, 4
-ERR_SESSION, ERR_STATE, ERR_EMPTY, ERR_CLOSED = -20, -21, -22, -23
-AGENT_ERRORS = {ERR_SESSION: "no such session", ERR_STATE: "wrong session state", ERR_EMPTY: "no message", ERR_CLOSED: "connection closed"}
+ERR_SESSION, ERR_STATE, ERR_EMPTY, ERR_CLOSED, ERR_KICKED = -20, -21, -22, -23, -24
+AGENT_ERRORS = {ERR_SESSION: "no such session", ERR_STATE: "wrong session state", ERR_EMPTY: "no message", ERR_CLOSED: "connection closed",
+                ERR_KICKED: "closed by server"}
 END_REASONS = {0: "Elimination", 1: "Surrender", 2: "TimeLimitDraw", 3: "AgentTimeout", 4: "Aborted"}
 EVENT = cpp.DTYPES["UrAgentEvent"]
 STATS = cpp.DTYPES["UrAgentStats"]
@@ -36,6 +37,7 @@ def _lib() -> ctypes.CDLL:
         "ur_agent_msg": (i64, [vp, u64, u32, vp, u64]),
         "ur_agent_reply": (i32, [vp, u64, vp, u64, i32]),
         "ur_agent_release": (i32, [vp, u64]),
+        "ur_agent_kick": (i32, [vp, u64]),
         "ur_agent_stats": (None, [vp, vp]),
         "ur_agent_server_free": (None, [vp]),
     }
@@ -86,6 +88,9 @@ class Server:
     def reply(self, session: int, act: bytes, timeout_ms: int = 60000) -> None:
         src = np.frombuffer(act, np.uint8)
         _check(_lib().ur_agent_reply(self._h, session, cpp._ptr(src), src.size, timeout_ms), "reply")
+
+    def kick(self, session: int) -> None:
+        _check(_lib().ur_agent_kick(self._h, session), "kick")
 
     def release(self, session: int) -> None:
         _check(_lib().ur_agent_release(self._h, session), "release")
@@ -158,12 +163,13 @@ class Result:
     frames: int = 0
     digest: str = ""
     player_index: int | None = None
+    started: bool = True
     extra: dict = field(default_factory=dict)
 
     def record(self) -> dict:
         from uranium import proto
 
-        winner, reason, end_frame = None, "Disconnected", None
+        winner, reason, end_frame = None, "Disconnected" if self.started else "Rejected", None
         if self.end is not None:
             _, b, _ = proto.decode(self.end)
             w = int(b["winner"])
@@ -195,54 +201,69 @@ class Serve:
     games: dict = field(default_factory=dict)
     counts: dict = field(default_factory=dict)
     hashes: dict = field(default_factory=dict)
+    failed: dict = field(default_factory=dict)
+
+    def _start(self, e) -> None:
+        s = int(e["session"])
+        info = self.server.msg(s, MSG_INFO)
+        g = Game(s, int(e["game_id"]), int(e["slot"]), int(e["mode"]), info, player_index(info, int(e["slot"])))
+        self.games[s] = g
+        self.counts[s] = 0
+        if self.digest:
+            self.hashes[s] = hashlib.sha256(g.info)
+        try:
+            self.policy.start(g)
+        except Exception as ex:
+            self.failed[s] = f"{type(ex).__name__}: {ex}"
+            self.server.kick(s)
+
+    def _finish(self, e) -> Result:
+        s, kind = int(e["session"]), int(e["kind"])
+        g = self.games.pop(s, None)
+        end = self.server.msg(s, MSG_END) if kind == EV_END else None
+        h = self.hashes.pop(s, None)
+        r = Result(int(e["game_id"]), int(e["slot"]), kind == EV_END, end, int(e["error"]), self.counts.pop(s, 0),
+                   h.hexdigest() if h is not None else "", g.player_index if g is not None else None, started=g is not None)
+        failed = self.failed.pop(s, None)
+        if g is not None and failed is None:
+            r.extra = self.policy.end(g, r) or {}
+        if failed is not None:
+            r.extra = {"start_error": failed}
+        if self.results is not None:
+            with open(self.results, "a", encoding="utf-8") as fh:
+                fh.write(json.dumps(r.record()) + "\n")
+        self.server.release(s)
+        return r
 
     def step(self, timeout_ms: int = -1) -> list[Result]:
-        done = []
+        events = self.server.poll(self.batch, self.min_frames, self.wait_ms, timeout_ms)
+        ending = {int(e["session"]) for e in events if int(e["kind"]) in (EV_END, EV_GONE)}
         frames = []
-        for e in self.server.poll(self.batch, self.min_frames, self.wait_ms, timeout_ms):
+        for e in events:
             s, kind = int(e["session"]), int(e["kind"])
             if kind == EV_START:
-                info = self.server.msg(s, MSG_INFO)
-                g = Game(s, int(e["game_id"]), int(e["slot"]), int(e["mode"]), info, player_index(info, int(e["slot"])))
-                self.games[s] = g
-                self.counts[s] = 0
-                if self.digest:
-                    self.hashes[s] = hashlib.sha256(g.info)
-                self.policy.start(g)
+                self._start(e)
             elif kind == EV_FRAME:
+                if s in ending or s in self.failed or s not in self.games:
+                    continue
                 priv = self.server.msg(s, MSG_PRIV) if e["has_priv"] else None
                 msg = self.server.msg(s, MSG_FRAME)
                 if s in self.hashes:
                     self.hashes[s].update(msg)
                 frames.append(Frame(self.games[s], int(e["frame"]), msg, priv))
-            else:
-                g = self.games.pop(s, None)
-                end = self.server.msg(s, MSG_END) if kind == EV_END else None
-                h = self.hashes.pop(s, None)
-                r = Result(int(e["game_id"]), int(e["slot"]), kind == EV_END, end, int(e["error"]), self.counts.pop(s, 0),
-                           h.hexdigest() if h is not None else "", g.player_index if g is not None else None)
-                if g is not None:
-                    r.extra = self.policy.end(g, r) or {}
-                if self.results is not None:
-                    with open(self.results, "a", encoding="utf-8") as fh:
-                        fh.write(json.dumps(r.record()) + "\n")
-                self.server.release(s)
-                done.append(r)
         if frames:
             acts = self.policy.act(frames)
             for f, a in zip(frames, acts, strict=True):
-                if f.game.session not in self.counts:
-                    continue
                 self.counts[f.game.session] += 1
                 try:
                     self.server.reply(f.game.session, a)
                 except (AgentError, TransportError):
                     pass
-        return done
+        return [self._finish(e) for e in events if int(e["kind"]) in (EV_END, EV_GONE)]
 
     def run(self, games: int | None = None, stop: Callable[[], bool] | None = None, idle_ms: int = 500) -> list[Result]:
         out = []
-        while games is None or len(out) < games:
+        while games is None or sum(r.started for r in out) < games:
             if stop is not None and stop():
                 break
             out += self.step(idle_ms)
