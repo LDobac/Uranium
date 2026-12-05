@@ -66,6 +66,7 @@ def lib() -> ctypes.CDLL:
         "ur_feat_dims": (i32, [vp, vp]),
         "ur_feat_begin": (i32, [vp, vp, u64, vp, i32, u32]),
         "ur_feat_step": (i32, [vp, vp, u64, vp]),
+        "ur_feat_step_batch": (i32, [vp, vp, vp, vp, vp, u32, u32]),
         "ur_feat_execute": (i32, [vp, vp, vp]),
         "ur_feat_record": (i32, [vp, u16, vp, u32]),
         "ur_feat_record_unknown": (i32, [vp]),
@@ -281,6 +282,10 @@ class Features:
         msg = np.frombuffer(raw_frame_msg, np.uint8)
         _check(lib().ur_feat_step(self._h, _ptr(msg), msg.size, _ptr(out.rec)), "ur_feat_step")
         return out
+
+    @property
+    def handle(self) -> int:
+        return self._h
 
     def execute(self, action: int, selected=(), target_unit: int = -1, target_loc: int = -1, queued: bool = False) -> tuple[str, dict | None]:
         a = np.zeros(1, ACTION)

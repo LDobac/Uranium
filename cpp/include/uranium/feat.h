@@ -144,6 +144,8 @@ UR_API void ur_feat_free(UrFeat* f);
 UR_API int32_t ur_feat_dims(const UrFeat* f, UrFeatDims* out);
 UR_API int32_t ur_feat_begin(UrFeat* f, const void* game_info, uint64_t len, const UrMapPre* pre, int32_t map_family, uint32_t flags);
 UR_API int32_t ur_feat_step(UrFeat* f, const void* raw_frame, uint64_t len, UrFeatObs* out);
+UR_API int32_t ur_feat_step_batch(UrFeat* const* fs, const void* const* raw_frames, const uint64_t* lens, UrFeatObs* outs, int32_t* results,
+                                  uint32_t n, uint32_t threads);
 UR_API int32_t ur_feat_execute(UrFeat* f, const UrFeatAction* act, UrFeatCommand* out);
 UR_API int32_t ur_feat_record(UrFeat* f, uint16_t action, const uint32_t* units, uint32_t n_units);
 UR_API int32_t ur_feat_record_unknown(UrFeat* f);

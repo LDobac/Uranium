@@ -1,6 +1,8 @@
 #include <algorithm>
 #include <cstring>
 #include <memory>
+#include <thread>
+#include <vector>
 
 #include "../layout.hpp"
 #include "policy.hpp"
@@ -167,6 +169,32 @@ UR_API int32_t ur_feat_step(UrFeat* f, const void* raw_frame, uint64_t len, UrFe
         f->world.reset();
         return UR_FEAT_ERR_STATE;
     }
+}
+
+UR_API int32_t ur_feat_step_batch(UrFeat* const* fs, const void* const* raw_frames, const uint64_t* lens, UrFeatObs* outs, int32_t* results,
+                                  uint32_t n, uint32_t threads) {
+    if (n == 0) return UR_FEAT_OK;
+    if (!fs || !raw_frames || !lens || !outs || !results) return UR_FEAT_ERR_ARG;
+    std::vector<const UrFeat*> seen;
+    for (uint32_t i = 0; i < n; ++i)
+        if (fs[i]) seen.push_back(fs[i]);
+    std::sort(seen.begin(), seen.end());
+    if (std::adjacent_find(seen.begin(), seen.end()) != seen.end()) return UR_FEAT_ERR_ARG;
+    auto run = [&](uint32_t lo, uint32_t hi) {
+        for (uint32_t i = lo; i < hi; ++i) results[i] = ur_feat_step(fs[i], raw_frames[i], lens[i], &outs[i]);
+    };
+    uint32_t t = std::clamp<uint32_t>(threads, 1u, n);
+    auto lo = [&](uint32_t k) { return static_cast<uint32_t>(uint64_t(n) * k / t); };
+    std::vector<std::thread> pool;
+    uint32_t k = 1;
+    try {
+        for (; k < t; ++k) pool.emplace_back(run, lo(k), lo(k + 1));
+    } catch (...) {
+    }
+    run(0, lo(1));
+    run(lo(k), n);
+    for (std::thread& th : pool) th.join();
+    return UR_FEAT_OK;
 }
 
 UR_API int32_t ur_feat_record(UrFeat* f, uint16_t action, const uint32_t* units, uint32_t n_units) {

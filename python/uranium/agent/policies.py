@@ -5,12 +5,13 @@ from typing import Callable
 
 import numpy as np
 
-from uranium import proto, t0
+from uranium import maps, proto, t0
 from uranium.agent.server import Frame, Game, Result
 
 CMD_UNIT = 0
 ORDERS = (0, 1, 3, 4)
 ORD_HOLD, ORD_STOP = 3, 4
+RACE_TERRAN = 1
 
 
 def act_msg(advance_frames: int, cmds: np.ndarray | None = None, pool: np.ndarray | None = None) -> bytes:
@@ -72,8 +73,19 @@ class PolicySpec:
     sampling: str = ""
 
 
+def self_race(info: bytes) -> int | None:
+    _, _, a = proto.decode(info)
+    me = [p for p in a["players"] if p["is_self"]]
+    return int(me[0]["race"]) if me else None
+
+
+def map_hints(game: Game) -> tuple[list, list] | None:
+    m = maps.for_session(game.info)
+    return None if m.pre is None else (m.pre.base_locs, m.pre.chokes)
+
+
 class T0Policy:
-    def __init__(self, build: str = "standard", hints: Callable[[Game], tuple[list, list] | None] | None = None):
+    def __init__(self, build: str = "standard", hints: Callable[[Game], tuple[list, list] | None] | None = map_hints):
         self.build = build
         self.hints = hints
         self.bots: dict[int, t0.T0Bot] = {}
@@ -83,7 +95,7 @@ class T0Policy:
         spec = game.spec
         build = spec.build if spec is not None else self.build
         base_locs, chokes = None, None
-        if t0.needs_map_hints(build):
+        if t0.needs_map_hints(build) and self_race(game.info) == RACE_TERRAN:
             h = self.hints(game) if self.hints is not None else None
             if h is None:
                 if build not in self.warned:
