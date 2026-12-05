@@ -395,6 +395,7 @@ URANIUM_BC_FEED_THREADS=2                # 공급 스레드 (이 호스트는 3�
   - `config/map_exclude.toml` 맵(디싱크 10% 초과, [040-R16](../spec/2026_10_15_22_24_040-replay-dataset.md))은 재생 전 제외. 대상 맵은 넣을 수 없음.
   - 브리지와 `uranium-replay`는 같은 커밋([011-R10](../spec/2026_10_15_22_24_011-bridge-openbw.md)).
 - 자동화 의심 계정 명단([040-R28](../spec/2026_10_15_22_24_040-replay-dataset.md), 사람 출처 build 전 필수, 래더 수집 정지 뒤 한 번): `python -m uranium.shard.automation [--root <shared>] [--jobs N] [--sources <출처>...] [--limit N]` → `datasets/replays/build/hashes/automation_accounts.txt`·`automation_scanned.txt`, 근거 `datasets/replays/build/automation/`. 다시 돌리면 이미 훑은 파일(크기·수정 시각 같음)은 건너뜀. `--sources`는 이번에 훑을 출처만 고름: 명단은 늘 사람 출처 전부로 만들고, 안 훑은 파일이 남으면 쓰지 않음.
+- 같은 판 판정 표([040-R20](../spec/2026_10_15_22_24_040-replay-dataset.md), 전체 build 전 한 장비에서 한 번): `python -m uranium.shard.build --manifest <전체 manifest> --out <로컬> --work <로컬> --limit 0 --content-keys <로컬 표>` → 공용 드라이브에 복사, 파트마다 그 표를 로컬로 받아 같은 `--content-keys`로(없으면 파트마다 manifest 전 파일을 다시 읽음).
 - 교사·DAgger·증류·분기 build 옵션: [4](#4-교사dagger증류-데이터), [5](#5-분기-게임경로-측정).
 
 ## 7. BC

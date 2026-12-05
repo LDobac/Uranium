@@ -13,6 +13,7 @@ import subprocess
 import sys
 import time
 import tomllib
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -38,6 +39,7 @@ HUMAN_SOURCES = ("stardata", "community", "personal", "scr_ladder", "scr_public"
 RACES = {rheader.RACE_ZERG: "Z", rheader.RACE_TERRAN: "T", rheader.RACE_PROTOSS: "P"}
 CHECK_RATE_FULL = 0.05
 BRANCH_SOURCES = ("branch",)
+TEST_ONLY_SOURCES = ("probe",)
 
 
 def is_source(src: str, names: tuple) -> bool:
@@ -468,10 +470,171 @@ def duplicates(rows: list[Row]) -> dict[int, int]:
     order = {src: {rel: n for n, rel in enumerate(sorted(set(v)))} for src, v in files.items()}
     first: dict[tuple[str, str], str] = {}
     for r in rows:
-        k = (r.src, r.sha256)
+        k = (r.src, r.sha256.lower())
         if k not in first or order[r.src][r.rel] < order[r.src][first[k]]:
             first[k] = r.rel
-    return {i: order[r.src][first[(r.src, r.sha256)]] for i, r in enumerate(rows) if r.rel != first[(r.src, r.sha256)]}
+    return {i: order[r.src][first[(r.src, r.sha256.lower())]] for i, r in enumerate(rows) if r.rel != first[(r.src, r.sha256.lower())]}
+
+
+CONTENT_KEYS_TAG = "uranium-content-keys\t3"
+CONTENT_KEYS_FILE = "content_keys_v3.tsv"
+PARSER_PARTS = ("python/uranium/replay",)
+IDENT_RANGES = ((0x08, 0x0C), (0x18, 0x38), (0x61, 0x7B), (0xA1, 0x251))
+SAVER_OPS = (rcmd.CHAT, rcmd.LEAVE_GAME)
+
+
+@dataclass(frozen=True)
+class GameKey:
+    ident: str
+    cmd_len: int
+    cmd_sha: str
+
+
+def game_commands(rep: rp.Replay) -> bytes:
+    return b"".join(struct.pack("<IBBH", c.frame, c.player, c.op, len(c.data)) + c.data for c in rep.cmds() if c.op not in SAVER_OPS)
+
+
+def _parse(data: bytes) -> rp.Replay | None:
+    try:
+        return rp.parse(data)
+    except (rp.ReplayError, ValueError, IndexError, KeyError, struct.error):
+        return None
+
+
+def game_key(data: bytes) -> GameKey | None:
+    rep = _parse(data)
+    if rep is None:
+        return None
+    h = bytes(rep.raw_header)
+    ident = hashlib.sha256(b"|".join(h[a:b] for a, b in IDENT_RANGES)).hexdigest()
+    c = game_commands(rep)
+    return GameKey(ident, len(c), hashlib.sha256(c).hexdigest())
+
+
+def _read_checked(root: Path, rel: str, sha: str) -> bytes:
+    try:
+        data = (root / rel).read_bytes()
+    except OSError as e:
+        raise ShardError(f"{rel}: {type(e).__name__}: {e} (040-R20 needs every manifest file before the build)") from None
+    if hashlib.sha256(data).hexdigest() != sha:
+        raise ShardError(f"{rel}: sha256 differs from manifest (040-R20)")
+    return data
+
+
+def content_keys_tag() -> str:
+    return f"{CONTENT_KEYS_TAG}\t{tree_tag(PARSER_PARTS)}"
+
+
+def content_keys(rows: list[Row], root: Path, cache: Path, jobs: int = 8) -> dict[str, GameKey | None]:
+    cpp.load()
+    tag = content_keys_tag()
+    known: dict[str, GameKey | None] = {}
+    if cache.is_file():
+        raw = cache.read_bytes()
+        lines = raw.decode("utf-8").split("\n")
+        if lines[0] != tag:
+            raise ShardError(f"{cache}: not a content key table of this definition and parser ({tag!r}); use a new file (040-R20)")
+        for ln in lines[1:-1]:
+            c = ln.split("\t")
+            if len(c) != 4 or not re.fullmatch(r"[0-9a-f]{64}", c[0]):
+                continue
+            if c[1:] == ["", "", ""]:
+                known[c[0]] = None
+            elif re.fullmatch(r"[0-9a-f]{64}", c[1]) and c[2].isdigit() and re.fullmatch(r"[0-9a-f]{64}", c[3]):
+                known[c[0]] = GameKey(c[1], int(c[2]), c[3])
+        if not raw.endswith(b"\n"):
+            with open(cache, "ab") as f:
+                f.write(b"\n")
+    else:
+        cache.write_text(tag + "\n", encoding="utf-8", newline="\n")
+    todo = {}
+    for r in rows:
+        h = r.sha256.lower()
+        if h not in known:
+            todo.setdefault(h, r.rel)
+
+    def one(item):
+        h, rel = item
+        return h, game_key(_read_checked(root, rel, h))
+
+    with ThreadPoolExecutor(jobs) as ex, open(cache, "a", encoding="utf-8", newline="\n") as f:
+        for h, k in ex.map(one, sorted(todo.items())):
+            known[h] = k
+            f.write(f"{h}\t{k.ident}\t{k.cmd_len}\t{k.cmd_sha}\n" if k else f"{h}\t\t\t\n")
+            f.flush()
+    return known
+
+
+def other_copies(rows: list[Row], keys: dict[str, GameKey | None] | None = None, commands=None) -> dict[int, str]:
+    keys = keys or {}
+    shas = sorted({r.sha256.lower() for r in rows})
+    variants: dict[str, dict[str, GameKey]] = {}
+    for h in shas:
+        k = keys.get(h)
+        if k is not None:
+            variants.setdefault(k.ident, {}).setdefault(k.cmd_sha, k)
+    bot_cmds = {(keys[r.sha256.lower()].ident, keys[r.sha256.lower()].cmd_sha) for r in rows
+                if keys.get(r.sha256.lower()) is not None and not is_source(r.src, HUMAN_SOURCES)}
+    root_of: dict[tuple[str, str], str] = {}
+    for ident, vs in variants.items():
+        roots: list[GameKey] = []
+        human = [v for v in vs.values() if (ident, v.cmd_sha) not in bot_cmds]
+        for v in sorted(vs.values(), key=lambda k: (-k.cmd_len, k.cmd_sha)):
+            got = None
+            if len(human) > 1 and (ident, v.cmd_sha) not in bot_cmds:
+                mine = commands(ident, v.cmd_sha)
+                got = next((r for r in roots if (ident, r.cmd_sha) not in bot_cmds and commands(ident, r.cmd_sha)[:v.cmd_len] == mine), None)
+            if got is None:
+                roots.append(v)
+                got = v
+            root_of[(ident, v.cmd_sha)] = got.cmd_sha
+
+    def game(h):
+        k = keys.get(h)
+        return ("file", h) if k is None else (k.ident, root_of[(k.ident, k.cmd_sha)])
+
+    copies: dict[tuple[str, str], set[tuple[str, str]]] = {}
+    for r in rows:
+        h = r.sha256.lower()
+        copies.setdefault(game(h), set()).add((r.src, h))
+    kept = {}
+    for g, c in copies.items():
+        if len(c) < 2:
+            continue
+        srcs = sorted({x for x, _ in c})
+        held = [x for x in srcs if is_source(x, TEST_ONLY_SOURCES + BRANCH_SOURCES)]
+        if held and len(srcs) > 1:
+            raise ShardError(f"game {g[1]}: in sources {srcs} including test-only or branch {held}; settle which copy to keep first (040-R20)")
+        kept[g] = min(c, key=lambda x: (-(keys[x[1]].cmd_len if keys.get(x[1]) else 0), x))
+    out = {}
+    for i, r in enumerate(rows):
+        h = r.sha256.lower()
+        k = kept.get(game(h))
+        if k is None or k == (r.src, h):
+            continue
+        if k[1] == h:
+            out[i] = f"duplicate game in another source (040-R20): kept in source {k[0]}"
+        elif keys[h].cmd_sha == keys[k[1]].cmd_sha:
+            out[i] = f"duplicate game content (040-R20): same game as {k[1]} kept in source {k[0]}"
+        else:
+            out[i] = f"shorter save of the same game (040-R20): commands are the start of {k[1]} kept in source {k[0]}"
+    return out
+
+
+def commands_reader(rows: list[Row], keys: dict[str, GameKey | None], root: Path):
+    rel = {}
+    for r in rows:
+        h = r.sha256.lower()
+        k = keys.get(h)
+        if k is not None:
+            rel.setdefault((k.ident, k.cmd_sha), (r.rel, h))
+
+    @functools.cache
+    def read(ident: str, cmd_sha: str) -> bytes:
+        p, h = rel[(ident, cmd_sha)]
+        return game_commands(rp.parse(_read_checked(root, p, h)))
+
+    return read
 
 
 def logged_final(log: Path) -> dict[tuple[str, int], str]:
@@ -524,7 +687,9 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--out", required=True, type=Path, help="local bundle folder (not on the shared drive, 040-R17)")
     p.add_argument("--work", required=True, type=Path, help="local work folder")
     p.add_argument("--check-rate", type=float, default=CHECK_RATE_FULL, help="share of perspectives replayed twice (040-R8: sample 1, full 0.05)")
-    p.add_argument("--part", default="0/1", help="i/n: rows whose index mod n == i (duplicates judged on the whole sorted file list of each source, 040-R20)")
+    p.add_argument("--part", default="0/1", help="i/n: rows whose index mod n == i (duplicates judged on the whole manifest: within a source by its sorted file list, across sources and same-game copies the longest game commands, then the first source name, then the first sha256, keeps the game; shorter saves only in human sources, 040-R20)")
+    p.add_argument("--content-keys", type=Path, default=None,
+                   help="sha256 to game identity header fields and game commands (no chat or leave) hash table, resumable; build it once on one host and share it (default <work>/content_keys_v3.tsv, 040-R20)")
     p.add_argument("--retry-skipped", action="store_true", help="replay rows logged as filtered or desync again")
     p.add_argument("--publish", type=Path, default=None, help="shared folder: verified copy when every row is final (040-R17)")
     p.add_argument("--allow-errors", action="store_true", help="publish without the rows that ended in error; they are listed in publish.json")
@@ -550,6 +715,11 @@ def main(argv: list[str] | None = None) -> int:
                 p.error(f"{root / lst} not found: human sources need the automation lists, run python -m uranium.shard.automation (040-R28)")
         accounts, scanned = read_hash_list(root / automation.ACCOUNT_LIST), read_hash_list(root / automation.SCANNED_LIST)
     dup = duplicates(rows)
+    try:
+        keys = content_keys(rows, root, a.content_keys or a.work / CONTENT_KEYS_FILE)
+        xdup = other_copies(rows, keys, commands_reader(rows, keys, root))
+    except (ShardError, cpp.NativeError) as e:
+        p.error(str(e))
     skip = {} if a.retry_skipped else logged_final(log)
     errors: list[dict] = []
     picked = [i for i in range(len(rows)) if i % parts == part][:a.limit]
@@ -558,7 +728,9 @@ def main(argv: list[str] | None = None) -> int:
             row = rows[i]
             src, rel, sha_hex, pid = row.src, row.rel, row.sha256, row.player_id
             t0 = time.monotonic()
-            if i in dup:
+            if i in xdup:
+                out = {"status": "filtered", "why": xdup[i]}
+            elif i in dup:
                 out = {"status": "filtered", "why": f"duplicate file in this source (040-R20): same file as global index {dup[i]}"}
             elif scanned is not None and is_source(src, HUMAN_SOURCES) and sha_hex.lower() not in scanned:
                 out = {"status": "error", "why": "replay not in the automation scan: run python -m uranium.shard.automation (040-R28)"}

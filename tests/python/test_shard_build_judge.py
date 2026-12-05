@@ -88,6 +88,51 @@ def test_duplicates_logged_and_shared_040_r20(tmp_path, monkeypatch):
     assert on_shared(tmp_path / "shared" / "x") and on_shared(Path("//server/share/x")) and not on_shared(tmp_path / "local")
 
 
+def test_cross_source_duplicates_first_source_keeps_040_r20_040_ac14():
+    import pytest
+
+    from uranium.shard.build import GameKey, Row, ShardError, other_copies
+
+    def rows(*xs):
+        return [Row.parse("\t".join(x)) for x in xs]
+
+    r = rows(("dagger_m2b", "x/1.rep", "H1", "0"), ("botgen", "y/1.rep", "h1", "0"), ("dagger_m2", "z/1.rep", "h1", "1"),
+             ("botgen", "y/2.rep", "h2", "0"), ("stardata", "s/2.rep", "h3", "0"))
+    other = "duplicate game in another source (040-R20): kept in source botgen"
+    assert other_copies(r) == {0: other, 2: other}
+    assert other_copies(list(reversed(r))) == {4: other, 2: other}
+    cmds = {"c1": b"abcd", "c2": b"ab", "c3": b"abx"}
+
+    def k(c, ident="i"):
+        return GameKey(ident, len(cmds[c]), c)
+
+    def commands(ident, c):
+        return cmds[c]
+
+    keys = {"h1": k("c1"), "h2": k("c1"), "h3": None}
+    same = "duplicate game content (040-R20): same game as h1 kept in source botgen"
+    assert other_copies(r, keys, commands) == {0: other, 2: other, 3: same}
+    assert other_copies(list(reversed(r)), keys, commands) == {1: same, 2: other, 4: other}
+    r2 = rows(("stardata", "a.rep", "h9", "0"), ("stardata", "b.rep", "h8", "0"), ("stardata", "b.rep", "h8", "1"))
+    assert other_copies(r2, {"h9": k("c1"), "h8": k("c1")}, commands) == {
+        0: "duplicate game content (040-R20): same game as h8 kept in source stardata"}
+    r3 = rows(("community", "a.rep", "h2", "0"), ("stardata", "b.rep", "h1", "0"), ("personal", "c.rep", "h3", "0"),
+              ("scr_ladder", "d.rep", "h4", "0"))
+    keys3 = {"h1": k("c1"), "h2": k("c2"), "h3": k("c3"), "h4": k("c2", "j")}
+    assert other_copies(r3, keys3, commands) == {
+        0: "shorter save of the same game (040-R20): commands are the start of h1 kept in source stardata"}
+    assert other_copies(list(reversed(r3)), keys3, commands) == {
+        3: "shorter save of the same game (040-R20): commands are the start of h1 kept in source stardata"}
+    for bot in (("botgen", "botgen"), ("botgen", "stardata"), ("stardata", "branch_b1")):
+        assert other_copies(rows((bot[0], "a.rep", "h1", "0"), (bot[1], "b.rep", "h2", "0")), {"h1": k("c1"), "h2": k("c2")}, commands) == {}
+    with pytest.raises(ShardError, match="040-R20"):
+        other_copies(rows(("probe", "a.rep", "h1", "0"), ("botgen", "b.rep", "h2", "0")), {"h1": k("c1"), "h2": k("c1")}, commands)
+    assert other_copies(rows(("probe", "a.rep", "h1", "0"), ("probe", "b.rep", "h1", "0"))) == {}
+    for src in ("probe", "branch_b1"):
+        with pytest.raises(ShardError, match="040-R20"):
+            other_copies(rows((src, "a.rep", "h1", "0"), ("stardata", "b.rep", "h1", "0")))
+
+
 def test_map_exclude_and_source_tags_040_r16(tmp_path, monkeypatch):
     import pytest
 
@@ -135,6 +180,7 @@ def test_publish_blocks_on_error_rows_unless_allowed_040_r17(tmp_path, monkeypat
     man = tmp_path / "m.tsv"
     man.write_text("\t".join(["stardata", "a.rep", hashlib.sha256(b"a.rep").hexdigest(), "0"]) + "\n"
                    + "\t".join(["stardata", "b.rep", "00" * 32, "0"]) + "\n", encoding="utf-8")
+    monkeypatch.setattr(B, "content_keys", lambda rows, *a, **k: {r.sha256: None for r in rows})
 
     def fake(data, src, pid, folder, *a, **k):
         sha = hashlib.sha256(data).digest()

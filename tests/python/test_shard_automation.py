@@ -1,5 +1,6 @@
 import hashlib
 import json
+import os
 import struct
 from types import SimpleNamespace
 
@@ -72,9 +73,10 @@ def test_frame_threshold_three_k152_040_r28():
     assert au.MIN_FRAMES == 3
 
 
-def _rep_bytes(names, cmds, frames=2000, races=None):
+def _rep_bytes(names, cmds, frames=2000, races=None, start=0):
     h = bytearray(container.HEADER_SIZE)
     h[1:5] = struct.pack("<I", frames)
+    h[8:12] = struct.pack("<I", start)
     h[0x34:0x38] = struct.pack("<HH", 128, 128)
     h[0x61:0x65] = b"zzzz"
     for i, name in enumerate(names):
@@ -242,17 +244,20 @@ def test_bot_source_not_checked_040_r28(tmp_path, monkeypatch):
             B.build_perspective(data, "botgen", 0, folder, None, tmp_path / "p", False, accounts=accounts)
 
 
+@pytest.mark.cpp
 def test_build_main_needs_lists_for_human_rows_040_r28(tmp_path, monkeypatch):
     for k in ("URANIUM_BWAPI_DIR", "URANIUM_BRIDGE_LIB", "URANIUM_DATA_DIR"):
         monkeypatch.setenv(k, str(tmp_path))
     man = tmp_path / "m.tsv"
+    data = _game([b"a", b"b"])
+    (tmp_path / "x.rep").write_bytes(data)
+    real = hashlib.sha256(data).hexdigest()
 
-    def run(src, n, sha="0" * 64):
+    def run(src, n, sha=real):
         man.write_text("\t".join([src, "x.rep", sha, "0"]) + "\n", encoding="utf-8")
         B.main(["--manifest", str(man), "--root", str(tmp_path), "--out", str(tmp_path / f"o{n}"), "--work", str(tmp_path / f"w{n}")])
         return [json.loads(x) for x in (tmp_path / f"w{n}" / "build_log.jsonl").read_text(encoding="utf-8").splitlines()]
 
-    assert [d["status"] for d in run("botgen", 0)] == ["error"]
     (tmp_path / au.ACCOUNT_LIST).parent.mkdir(parents=True)
     write_hash_list(tmp_path / au.ACCOUNT_LIST, [])
     with pytest.raises(SystemExit):
@@ -260,11 +265,117 @@ def test_build_main_needs_lists_for_human_rows_040_r28(tmp_path, monkeypatch):
     write_hash_list(tmp_path / au.SCANNED_LIST, ["1" * 64])
     log = run("scr_ladder", 2)
     assert [d["status"] for d in log] == ["error"] and "not in the automation scan" in log[0]["why"]
-    log = run("scr_ladder", 3, "1" * 64)
-    assert [d["status"] for d in log] == ["error"] and "FileNotFoundError" in log[0]["why"]
 
 
 def test_parse_matches_scan_cmds_040_r28():
     data = _game([b"a", b"b"], macro=[0, 1])
     rep = rp.parse(data)
     assert au.player_hits(rep) == {0: [10, 20, 30], 1: [10, 20, 30]}
+
+
+def _saves(start):
+    cmds = [_c(1, cmd.TRAIN, [0x07, 0], p) for p in range(2)]
+    for f in (10, 20, 30):
+        cmds += _fan(f, [12, 1], player=1, first=120)
+    full = _rep_bytes([b"a", b"b"], cmds, start=start)
+    chat = _c(15, cmd.CHAT, bytes(81), 1)
+    again = _rep_bytes([b"a", b"b"], cmds + [chat, _c(40, cmd.LEAVE_GAME, [1], 0)], frames=2100, start=start)
+    part = _rep_bytes([b"a", b"b"], [c for c in cmds if c.frame < 20] + [_c(12, cmd.CHAT, bytes(81), 0), _c(19, cmd.LEAVE_GAME, [1], 1)],
+                      frames=900, start=start)
+    return full, again, part
+
+
+@pytest.mark.cpp
+def test_game_key_table_and_kept_copy_040_r20(tmp_path):
+    full, again, part = _saves(7)
+    other = _saves(8)[0]
+    bad = bytes(10)
+    kf, ka, kp, ko = (B.game_key(x) for x in (full, again, part, other))
+    assert again != full and kf == ka and kp.ident == kf.ident and kp.cmd_len < kf.cmd_len and ko.ident != kf.ident
+    assert B.game_key(bad) is None
+    files = {"full.rep": full, "again.rep": again, "part.rep": part, "other.rep": other, "bad.rep": bad}
+    for k, v in files.items():
+        (tmp_path / k).write_bytes(v)
+    sha = {k: hashlib.sha256(v).hexdigest() for k, v in files.items()}
+    srcs = {"full.rep": "stardata", "again.rep": "community", "part.rep": "personal", "other.rep": "stardata", "bad.rep": "community"}
+    rows = [B.Row(srcs[k], k, sha[k].upper() if k == "part.rep" else sha[k], 0) for k in files]
+    cache = tmp_path / "keys.tsv"
+    B.content_keys(rows[:1], tmp_path, cache)
+    assert cache.read_text(encoding="utf-8").splitlines()[0] == B.content_keys_tag()
+    with open(cache, "a", encoding="utf-8") as f:
+        f.write(sha["again.rep"] + "\tab")
+    keys = B.content_keys(rows, tmp_path, cache)
+    assert keys[sha["full.rep"]] == kf and keys[sha["again.rep"]] == kf and keys[sha["bad.rep"]] is None
+    assert len(cache.read_text(encoding="utf-8").splitlines()) == 7
+    assert B.content_keys(rows, tmp_path, cache) == keys
+    kept = min(("community", sha["again.rep"]), ("stardata", sha["full.rep"]))
+    out = B.other_copies(rows, keys, B.commands_reader(rows, keys, tmp_path))
+    assert out == {0: f"duplicate game content (040-R20): same game as {kept[1]} kept in source {kept[0]}",
+                   2: f"shorter save of the same game (040-R20): commands are the start of {kept[1]} kept in source {kept[0]}"}
+    with pytest.raises(B.ShardError, match="040-R20"):
+        B.content_keys([B.Row("x", "gone.rep", "f" * 64, 0)], tmp_path, cache)
+    with pytest.raises(B.ShardError, match="sha256 differs"):
+        B.content_keys([B.Row("x", "full.rep", "e" * 64, 0)], tmp_path, cache)
+    (tmp_path / "old.tsv").write_text("x\n", encoding="utf-8")
+    with pytest.raises(B.ShardError, match="content key table"):
+        B.content_keys(rows, tmp_path, tmp_path / "old.tsv")
+
+
+@pytest.mark.cpp
+def test_missing_cpp_library_stops_build_040_r20(tmp_path, monkeypatch):
+    from uranium import cpp
+
+    for k in ("URANIUM_BWAPI_DIR", "URANIUM_BRIDGE_LIB", "URANIUM_DATA_DIR"):
+        monkeypatch.setenv(k, str(tmp_path))
+    data = _game([b"a", b"b"])
+    (tmp_path / "x.rep").write_bytes(data)
+    man = tmp_path / "m.tsv"
+    man.write_text("\t".join(["botgen", "x.rep", hashlib.sha256(data).hexdigest(), "0"]) + "\n", encoding="utf-8")
+    (tmp_path / "nolib").mkdir()
+    lib_dir = os.environ.get(cpp.LIB_DIR_KEY)
+    os.environ[cpp.LIB_DIR_KEY] = str(tmp_path / "nolib")
+    cpp.load.cache_clear()
+    args = ["--manifest", str(man), "--root", str(tmp_path), "--out", str(tmp_path / "o"), "--work", str(tmp_path / "w")]
+    try:
+        with pytest.raises(SystemExit):
+            B.main(args)
+    finally:
+        os.environ.pop(cpp.LIB_DIR_KEY)
+        if lib_dir is not None:
+            os.environ[cpp.LIB_DIR_KEY] = lib_dir
+        cpp.load.cache_clear()
+    assert not (tmp_path / "w" / "build_log.jsonl").exists() and not (tmp_path / "w" / "content_keys_v3.tsv").exists()
+    B.main(args + ["--limit", "0"])
+    lines = (tmp_path / "w" / "content_keys_v3.tsv").read_text(encoding="utf-8").splitlines()
+    assert lines[0] == B.content_keys_tag() and len(lines) == 2 and lines[1].split("\t")[1:] != ["", "", ""]
+
+
+@pytest.mark.cpp
+def test_build_main_drops_copies_before_replay_040_r20(tmp_path, monkeypatch):
+    for k in ("URANIUM_BWAPI_DIR", "URANIUM_BRIDGE_LIB", "URANIUM_DATA_DIR"):
+        monkeypatch.setenv(k, str(tmp_path))
+    full, again, part = _saves(7)
+    for k, v in {"a.rep": full, "b.rep": full, "p.rep": part}.items():
+        (tmp_path / k).write_bytes(v)
+    hf, hp = hashlib.sha256(full).hexdigest(), hashlib.sha256(part).hexdigest()
+    man = tmp_path / "m.tsv"
+
+    def run(lines, n, part="1/2"):
+        man.write_text("".join("\t".join(x) + "\n" for x in lines), encoding="utf-8")
+        B.main(["--manifest", str(man), "--root", str(tmp_path), "--out", str(tmp_path / f"o{n}"), "--work", str(tmp_path / f"w{n}"),
+                "--part", part])
+        return [json.loads(x) for x in (tmp_path / f"w{n}" / "build_log.jsonl").read_text(encoding="utf-8").splitlines()]
+
+    log = run([("dagger_m2", "a.rep", hf, "0"), ("dagger_m2", "a.rep", hf, "1"), ("botgen", "b.rep", hf, "0"), ("dagger_m2", "p.rep", hp, "1")], 0)
+    assert [(d["i"], d["status"]) for d in log] == [(1, "filtered"), (3, "error")]
+    assert log[0]["why"] == "duplicate game in another source (040-R20): kept in source botgen"
+    (tmp_path / au.ACCOUNT_LIST).parent.mkdir(parents=True)
+    write_hash_list(tmp_path / au.ACCOUNT_LIST, [])
+    write_hash_list(tmp_path / au.SCANNED_LIST, [hf, hp])
+    log = run([("stardata", "a.rep", hf, "0"), ("stardata", "a.rep", hf, "1"), ("community", "p.rep", hp, "0"), ("community", "p.rep", hp, "1")], 3)
+    assert log[1]["i"] == 3 and log[1]["status"] == "filtered"
+    assert log[1]["why"] == f"shorter save of the same game (040-R20): commands are the start of {hf} kept in source stardata"
+    with pytest.raises(SystemExit):
+        run([("probe", "a.rep", hf, "0"), ("botgen", "b.rep", hf, "0")], 1)
+    with pytest.raises(SystemExit):
+        run([("botgen", "gone.rep", "f" * 64, "0")], 2)

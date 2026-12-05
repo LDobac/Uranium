@@ -8,7 +8,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
 
-from uranium.shard.build import BRANCH_SOURCES, is_source
+from uranium.shard.build import BRANCH_SOURCES, TEST_ONLY_SOURCES, is_source
 from uranium.shard.hashlist import HASHES, is_sha_hex, read_hash_list, write_hash_list
 
 TRAIN = "train"
@@ -18,7 +18,6 @@ HALF_ROUND = "half_round"
 BUCKETS = 100
 TRAIN_END = 90
 VAL_END = 95
-TEST_ONLY_SOURCES = ("probe",)
 TEST_ONLY_GAMES = HASHES / "test_only_probe.txt"
 TEST_ONLY_PROBE_TRUNKS = HASHES / "test_only_probe_trunks.txt"
 TEST_ONLY_B1_TRUNKS = HASHES / "test_only_b1_trunks.txt"
