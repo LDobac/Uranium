@@ -8,7 +8,7 @@ import pytest
 import feat_kit as kit
 import label_ref
 from feat_kit import ENEMY, SELF, Builder
-from uranium import feat, label
+from uranium import feat, label, tables
 
 pytestmark = pytest.mark.cpp
 
@@ -17,6 +17,7 @@ MOVE, ATTACK_U, SMART_P, SMART_U, TRAIN, BUILD = (kit.action(n) for n in ("Move_
                                                                          "Build_Barracks"))
 RALLY_P, RALLY_U, UNLOAD, STOP = (kit.action(n) for n in ("SetRally_Pos", "SetRally_Unit", "Unload_Unit", "Stop"))
 U = label.UNKNOWN_ACTION
+OP_BUILD = tables.replay_orders()["build"]["opcode"]
 
 
 @pytest.fixture(scope="module")
@@ -134,8 +135,8 @@ def world():
     return b, {"m": m, "scv": scv, "rax": rax, "rax2": rax2, "ship": ship, "inside": inside, "zl": zl}
 
 
-def observe(fx, b, n=10):
-    fx.begin(kit.game_info())
+def observe(fx, b, n=7, replay_labels=False):
+    fx.begin(kit.game_info(), replay_labels=replay_labels)
     raw = kit.frame(n, b)
     return fx.step(raw), raw
 
@@ -168,13 +169,12 @@ def test_resolve_unseen_units_048_ac4_r10_7(fx):
 
 def test_resolve_noop_unknown_cutoff_031_ac3(fx):
     b, u = world()
-    o, raw = observe(fx, b)
     st, _ = run(fx, [cmd(7, U)], 3, cutoff_frame=13)
-    why, h = resolve(fx, o, st[0])
+    why, h = resolve(fx, observe(fx, b, 1)[0], st[0])
     assert why == "valid" and h["weight"] == 1 and h["action"] == 0 and h["record_action"] == 0
-    why, h = resolve(fx, o, st[1])
+    why, h = resolve(fx, observe(fx, b, 7)[0], st[1])
     assert why == "unknown" and h["weight"] == 0 and h["record_action"] == 0 and h["n_acting"] == 0
-    why, h = resolve(fx, o, st[2])
+    why, h = resolve(fx, observe(fx, b, 13)[0], st[2])
     assert why == "valid" and h["weight"] == 0
 
 
@@ -227,8 +227,8 @@ def test_validity_threshold_040_r19(fx):
     assert v.bc_excluded is False and v.by_reason() == {"select_not_visible": 1}
     st, _ = run(fx, [cmd(7, U)], 3, cutoff_frame=13)
     v2 = label.Validity()
-    for s in st:
-        v2.add(s, label.resolve(fx, o, s))
+    for k, s in enumerate(st):
+        v2.add(s, label.resolve(fx, observe(fx, b, 1 + 6 * k)[0], s))
     assert (v2.labeled, v2.unknown) == (1, 1)
 
 
@@ -238,18 +238,161 @@ def test_view_raw_from_shard_cmd_column_048_r4(fx, tmp_path):
     from uranium.replay.select import Raw
     from uranium.shard.build import cmd_blob
     raws = [Raw(7, 0x14, MOVE, False, [3, 4], -1, 640, 320, bytes(3)), Raw(7, 0x14, MOVE, False, [5], -1, 640, 320, b""),
-            Raw(9, 0x0C, BUILD, False, [], -1, 20, 30, bytes([1, 2])), Raw(13, 0x2F, U, False, [], -1, 0xFFFF, 0xFFFF, b"")]
-    d = _perspective(3, 6)[0]
+            Raw(9, OP_BUILD, BUILD, False, [], -1, 20, 30, bytes([1, 2])), Raw(13, 0x2F, U, False, [], -1, 0xFFFF, 0xFFFF, b"")]
+    d, obs = _perspective(3, 6)
     d.cmd = cmd_blob(raws)
     with sh.BundleFolder(tmp_path) as bf:
         bf.append(d)
     r = sh.Reader(tmp_path)
     v = label.view_raw(fx, r, r.entries[0])
     assert v.commands.n == 4 and v.counts["groups"] == 2 and v.counts["unknown"] == 1
-    assert emitted(v.labels) == [(1, MOVE, 1, 0), (2, BUILD, 1, 1)]
-    assert v.labels[1]["target_tile"] == (10 << 16) | 20 and v.labels[2]["target_tile"] == (30 << 16) | 20
-    assert v.labels[2]["cmd_frame"] == 9 and list(v.labels[1]["sel"][:3]) == [3, 4, 5]
+    assert emitted(v.labels) == [(1, MOVE, 1, 0), (3, BUILD, 1, 2)] and v.labels[2]["kind"] == label.KIND_UNKNOWN_ONLY
+    assert v.labels[1]["target_tile"] == (10 << 16) | 20 and v.labels[3]["target_tile"] == (30 << 16) | 20
+    assert v.labels[3]["cmd_frame"] == 9 and list(v.labels[1]["sel"][:3]) == [3, 4, 5]
     assert "e.frame" in v.events
+    grid = [o for o in obs if sh.is_grid_frame(sh.parse_obs(o[0])[0].frame)]
+    assert [o.to_bytes() for o in v.self_obs] == [o[0] for o in grid] and len(v.self_obs) == 6
+    assert [o.to_bytes() for o in v.enemy_obs] == [o[1] for o in grid]
+    assert [p["frame"] for p in v.privileged] == [1 + 6 * k for k in range(6)]
+    assert all(p["state"].tobytes() == o.priv.tobytes() for p, o in zip(v.privileged, v.self_obs))
+    assert any(a.units.tobytes() != b.units.tobytes() for a, b in zip(v.self_obs, v.enemy_obs))
+    assert any(p["state"].tobytes() != o.state.tobytes() for p, o in zip(v.privileged, v.self_obs))
+    vm = label.view_raw(fx, r, r.entries[0], mid=True)
+    assert [o.to_bytes() for o in vm.self_obs] == [o[0] for o in obs] and [o.to_bytes() for o in vm.enemy_obs] == [o[1] for o in obs]
+
+
+def test_lengths_outside_u32_rejected_048_r10(fx):
+    cmds = label.Commands.from_rows([cmd(7, TRAIN)])
+    for n, cut in ((-1, 0), (2**32, 0), (4, -1), (4, 2**32)):
+        with pytest.raises(label.LabelError, match="out of range"):
+            label.steps(fx, cmds, n, cut)
+
+
+def test_commands_columns_checked_before_native_048_r10(fx):
+    cmds = label.Commands.from_rows([cmd(7, MOVE, [1], x=64, y=64), cmd(13, TRAIN)])
+    with pytest.raises(ValueError):
+        cmds.cols["c.frame"][0] = 99
+    cols = cmds.cols
+    cols["c.action"] = np.zeros(1, "<u2")
+    assert cmds.cols["c.action"].size == 2
+    bad = dict(cmds.cols)
+    bad["c.action"] = np.zeros(1, "<u2")
+    with pytest.raises(label.LabelError, match="length"):
+        label.Commands(bad)
+    bad = dict(cmds.cols)
+    bad["c.frame"] = np.zeros(2, "<u8")
+    with pytest.raises(label.LabelError, match="bad column"):
+        label.Commands(bad)
+    bad = dict(cmds.cols)
+    bad["c.sel"] = np.zeros(0, "<i4")
+    with pytest.raises(label.LabelError, match="c.sel"):
+        label.Commands(bad)
+
+
+def test_rally_raw_queued_kept_048_r11(fx):
+    b, u = world()
+    rows = [cmd(7, RALLY_P, [u["rax"]], x=640, y=640), cmd(7, RALLY_P, [u["rax2"]], x=640, y=640, queued=1)]
+    st, c = run(fx, rows, 4)
+    assert c["groups"] == 2 and c["emitted"] == 2
+    o, raw = observe(fx, b)
+    assert [resolve(fx, o, st[1], raw)[1]["weight"], int(st[1]["n_raw"])] == [1, 1]
+    st, c = run(fx, [cmd(7, RALLY_P, [u["rax"]], x=640, y=640), cmd(8, RALLY_P, [u["rax"]], x=960, y=640, queued=1)], 4)
+    assert c["overwrite"] == 0 and c["emitted"] == 2
+    st, c = run(fx, [cmd(7, RALLY_P, [u["rax"]], x=640, y=640), cmd(8, RALLY_P, [u["rax"]], x=960, y=640)], 4)
+    assert c["overwrite"] == 1 and emitted(st) == [(1, RALLY_P, 1, 0)] and st[1]["cmd_frame"] == 8
+    st, c = run(fx, [cmd(7, SMART_P, [1], x=640, y=640), cmd(7, RALLY_P, [50], x=640, y=640, queued=1)], 4)
+    assert c["groups"] == 2
+    st, c = run(fx, [cmd(7, TRAIN, [50]), cmd(7, TRAIN, [51], queued=1)], 4)
+    assert c["groups"] == 2
+
+
+def test_unknown_only_step_keeps_fifo_031_ac3(fx):
+    st, c = run(fx, [cmd(7, TRAIN), cmd(7, TRAIN), cmd(13, U)], 5)
+    assert [int(s["kind"]) for s in st] == [label.KIND_NOOP, label.KIND_CMD, label.KIND_UNKNOWN_ONLY, label.KIND_CMD, label.KIND_NOOP]
+    assert emitted(st) == [(1, TRAIN, 1, 0), (3, TRAIN, 1, 2)] and c["unknown_only_steps"] == 1 and c["cap"] == 0
+    st, c = run(fx, [cmd(7, TRAIN)] * 6 + [cmd(13, U)], 10)
+    assert emitted(st) == [(1, TRAIN, 1, 0), (3, TRAIN, 1, 2), (4, TRAIN, 1, 3), (5, TRAIN, 1, 4)] and c["cap"] == 2
+    b, u = world()
+    st, _ = run(fx, [cmd(7, TRAIN, [u["rax"]]), cmd(7, TRAIN, [u["rax"]]), cmd(13, U)], 4)
+    fx.begin(kit.game_info())
+    lb = label.Labeler(fx, st)
+    hosts = [lb.push(kit.frame(1 + 6 * k, b))[1] for k in range(4)]
+    assert [label.REASONS[int(h["reason"])] for h in hosts] == ["valid", "valid", "unknown", "valid"]
+    assert [int(h["weight"]) for h in hosts] == [1, 1, 0, 1] and int(hosts[2]["record_action"]) == 0
+
+
+def test_labeler_uses_original_obs_048_ac9(fx):
+    b, u = world()
+    gone = Builder()
+    for x in b.units:
+        if int(x["id"]) != u["m"][0]:
+            gone.units.append(x.copy())
+    st, c = run(fx, [cmd(7, TRAIN, [u["rax"]]), cmd(7, TRAIN, [u["rax"]]), cmd(8, MOVE, [u["m"][0]], x=640, y=640)], 4)
+    assert emitted(st)[-1] == (3, MOVE, 1, 2)
+    fx.begin(kit.game_info())
+    v = label.Validity()
+    lb = label.Labeler(fx, st, v)
+    frames = [kit.frame(1, b), kit.frame(7, b), kit.frame(13, gone), kit.frame(19, gone)]
+    snap = None
+    for k, raw in enumerate(frames):
+        o, h = lb.push(raw)
+        if k == 1:
+            snap = {n: a.copy() for n, a in o.tensors().items()}
+    assert o.frame == 7 and all(np.array_equal(snap[n], a) for n, a in o.tensors().items())
+    assert label.REASONS[int(h["reason"])] == "valid" and h["weight"] == 1 and list(h["acting"][:h["n_acting"]]) == [u["m"][0]]
+    later = lb.obs_of(3)
+    with pytest.raises(label.LabelError, match="not step"):
+        label.resolve(fx, later, st[3])
+    moved = st[3].copy()
+    moved["obs_step"] = 3
+    assert resolve(fx, later, moved)[0] == "select_not_visible"
+    with pytest.raises(label.LabelError, match="not kept"):
+        lb.obs_of(4)
+    with pytest.raises(label.LabelError, match="more frames"):
+        lb.push(kit.frame(25, gone))
+    assert v.labeled == 4
+
+
+def test_target_outside_map_040_r19(fx):
+    b, u = world()
+    o, raw = observe(fx, b)
+    why, h = resolve(fx, o, one(fx, [cmd(7, MOVE, [u["m"][0]], x=4096, y=512)], 1), raw)
+    assert why == "target_loc" and h["weight"] == 0 and h["target_loc"] == -1
+    why, h = resolve(fx, o, one(fx, [cmd(7, MOVE, [u["m"][0]], x=0, y=544)], 1), raw)
+    assert why == "valid" and h["target_loc"] == 17 * feat.MAP
+    why, h = resolve(fx, o, one(fx, [cmd(7, MOVE, [u["m"][0]], x=kit.W * 32, y=0)], 1), raw)
+    assert why == "target_loc"
+
+
+def test_unknown_action_id_records_noop_040_r19(fx):
+    b, u = world()
+    st, _ = run(fx, [cmd(7, 65534, [u["m"][0]]), cmd(13, MOVE, [u["m"][0]], x=640, y=640)], 3)
+    assert int(st[1]["action"]) == 65534
+    fx.begin(kit.game_info())
+    v = label.Validity()
+    lb = label.Labeler(fx, st, v)
+    hosts = [lb.push(kit.frame(1 + 6 * k, b))[1] for k in range(3)]
+    assert label.REASONS[int(hosts[1]["reason"])] == "unknown_action" and hosts[1]["weight"] == 0
+    assert int(hosts[1]["record_action"]) == 0 and int(hosts[1]["n_acting"]) == 0
+    assert label.REASONS[int(hosts[2]["reason"])] == "valid"
+    assert v.by_reason() == {"unknown_action": 1} and v.labeled == 3
+
+
+def test_tile_coords_from_table_013_r1(fx):
+    assert list(label.tile_coord_ops()) == [tables.replay_orders()["build"]["opcode"]]
+    st, _ = run(fx, [cmd(7, BUILD, [1], x=20, y=30, op=OP_BUILD), cmd(13, BUILD, [1], x=20 * 32, y=30 * 32, op=0)], 4)
+    assert st[1]["target_tile"] == st[2]["target_tile"] == (30 << 16) | 20
+
+
+def test_replay_label_mask_tank_transition_040_r19(fx):
+    b = Builder()
+    tank = b.add(SELF, "Terran_Siege_Tank_Tank_Mode", (18, 18), order=kit.order("Sieging"))
+    b.add(SELF, "Terran_Marine", (24, 24))
+    s = one(fx, [cmd(7, MOVE, [tank], x=640, y=640)], 1)
+    o, raw = observe(fx, b)
+    assert resolve(fx, o, s, raw)[0] == "select_cap"
+    o, raw = observe(fx, b, replay_labels=True)
+    assert resolve(fx, o, s, raw)[0] == "valid"
 
 
 def random_rows(rng, n, frames):
@@ -260,7 +403,7 @@ def random_rows(rng, n, frames):
         a = int(rng.choice(acts))
         sel = sorted(set(int(x) for x in rng.integers(1, 8, size=int(rng.integers(0, 4)))))
         rows.append(cmd(min(f, frames), a, sel, target=int(rng.integers(-1, 3)), x=int(rng.integers(0, 3)) * 32,
-                        y=int(rng.integers(0, 2)) * 32, queued=int(rng.random() < 0.2), op=0x0C if a == BUILD else 0))
+                        y=int(rng.integers(0, 2)) * 32, queued=int(rng.random() < 0.2), op=OP_BUILD if a == BUILD else 0))
     return rows
 
 
@@ -298,7 +441,7 @@ def cross_outputs(fx) -> dict:
     ids = [*u["m"], u["scv"], u["rax"], u["rax2"], u["ship"], u["inside"], u["zl"], 9999]
     for a in range(len(kit.actions())):
         for k in range(len(ids)):
-            s = one(fx, [cmd(7, a, ids[k:k + 3], target=ids[(k + 5) % len(ids)], x=640 + 32 * k, y=640, op=0x0C if a == BUILD else 0)], 1)
+            s = one(fx, [cmd(7, a, ids[k:k + 3], target=ids[(k + 5) % len(ids)], x=640 + 32 * k, y=640, op=OP_BUILD if a == BUILD else 0)], 1)
             h.update(label.resolve(fx, o, s, raw).tobytes())
     out["resolve"] = h.hexdigest()
     return out

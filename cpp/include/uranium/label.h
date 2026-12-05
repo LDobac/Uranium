@@ -45,7 +45,7 @@ extern "C" {
 
 typedef struct UrLabelCmds {
     const uint32_t* frame;
-    const uint8_t* op;
+    const uint8_t* tile_coords;
     const uint16_t* action;
     const uint16_t* n_sel;
     const int32_t* sel;

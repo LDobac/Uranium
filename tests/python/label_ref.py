@@ -4,6 +4,7 @@ from uranium import tables
 
 UNIT_ORDER = {"UnitMove", "UnitAttack", "UnitPatrol", "UnitHold", "UnitStop", "UnitRightClick", "UnitGather", "UnitReturnCargo", "UnitRepair"}
 CLICK = {"Smart_Pos": 1, "SetRally_Pos": 1, "Smart_Unit": 2, "SetRally_Unit": 2}
+OP_BUILD = tables.replay_orders()["build"]["opcode"]
 
 
 def table() -> dict:
@@ -32,7 +33,7 @@ def normalize(t: dict, rows: list) -> list:
             if a["target"] == "unit" and r.get("target", -1) >= 0:
                 tu = r["target"]
             if a["target"] == "loc":
-                bx = r.get("op", 0) == 0x0C
+                bx = r.get("op", 0) == OP_BUILD
                 x, y = r.get("x", 0xFFFF), r.get("y", 0xFFFF)
                 tt = ((y if bx else y // 32) << 16) | (x if bx else x // 32)
         else:
@@ -47,12 +48,14 @@ def group(t: dict, known: list) -> list:
     for k in known:
         g = groups[-1] if groups else None
         if g and g["frame"] == k["frame"] and g["sel"] and k["sel"] and g["tu"] == k["tu"] and g["tt"] == k["tt"]:
-            if g["action"] == k["action"]:
-                ok = g["q"] == k["q"]
+            if g["rq"] != k["rq"]:
+                ok = False
+            elif g["action"] == k["action"]:
+                ok = True
             else:
                 ca = CLICK.get(t[g["action"]]["name"]) if g["action"] in t else None
                 cb = CLICK.get(t[k["action"]]["name"]) if k["action"] in t else None
-                ok = ca is not None and ca == cb and g["rq"] == k["rq"]
+                ok = ca is not None and ca == cb
             if ok:
                 u = g["sel"] + [x for x in k["sel"] if x not in g["sel"]]
                 if len(u) <= 12:
@@ -75,12 +78,14 @@ def label(rows: list, n_steps: int) -> dict:
     arrive = {}
     for i, g in enumerate(groups):
         arrive.setdefault(step_of(g["frame"]), []).append(i)
+    unk_steps = {step_of(r["frame"]) for r in unknown}
+    known_steps = {step_of(k["frame"]) for k in known}
     fate, out, q = {}, [], []
     for s in range(n_steps):
         for i in arrive.get(s, []):
             g = groups[i]
             fm = family(t, g["action"])
-            if fm and not g["q"] and g["sel"]:
+            if fm and not g["rq"] and g["sel"]:
                 keep = []
                 for j, sj in q:
                     h = groups[j]
@@ -92,7 +97,9 @@ def label(rows: list, n_steps: int) -> dict:
             q.append((i, s))
         while q and s - q[0][1] > 4:
             fate[q.pop(0)[0]] = "cap"
-        if q:
+        if s in unk_steps and s not in known_steps:
+            out.append((s, None, None))
+        elif q:
             i, a = q.pop(0)
             fate[i] = "emit"
             out.append((s, i, a))
@@ -102,8 +109,6 @@ def label(rows: list, n_steps: int) -> dict:
         fate[j] = "end"
     for i in range(len(groups)):
         fate.setdefault(i, "end")
-    unk_steps = {step_of(r["frame"]) for r in unknown}
-    known_steps = {step_of(k["frame"]) for k in known}
     steps = []
     for s, i, a in out:
         if i is None:

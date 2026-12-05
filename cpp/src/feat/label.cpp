@@ -12,8 +12,6 @@ using namespace ur::feat;
 
 namespace {
 
-constexpr uint8_t kOpBuild = 0x0C;
-
 enum Family : uint8_t { kNoFamily = 0, kUnitOrder = 1, kBuildPlace = 2, kRally = 3 };
 
 Family family_of(Cmd c) {
@@ -72,10 +70,11 @@ uint32_t step_of(uint32_t frame) { return frame == 0 ? 0 : (frame - 1) / UR_LABE
 bool contains(const std::vector<int32_t>& v, int32_t x) { return std::find(v.begin(), v.end(), x) != v.end(); }
 
 bool same_click(const Tables& t, const Group& g, const Known& k) {
-    if (g.action == k.action) return g.queued == k.queued;
+    if (g.raw_queued != k.raw_queued) return false;
+    if (g.action == k.action) return true;
     if (g.action >= t.actions.size() || k.action >= t.actions.size()) return false;
     int a = click_class(t.actions[g.action]), b = click_class(t.actions[k.action]);
-    return a != 0 && a == b && g.raw_queued == k.raw_queued;
+    return a != 0 && a == b;
 }
 
 std::vector<Group> group_commands(const Tables& t, const std::vector<Known>& known) {
@@ -114,7 +113,7 @@ UR_API int32_t ur_label_steps(const UrFeat* f, const UrLabelCmds* c, uint32_t n_
                               UrLabelStep* out, UrLabelCounts* counts) {
     if (!f || !c || !counts || (n_steps > 0 && !out)) return UR_LABEL_ERR_ARG;
     if (!f->tables) return UR_LABEL_ERR_STATE;
-    if (c->n > 0 && (!c->frame || !c->op || !c->action || !c->n_sel || !c->target || !c->x || !c->y || !c->queued || !c->unknown))
+    if (c->n > 0 && (!c->frame || !c->tile_coords || !c->action || !c->n_sel || !c->target || !c->x || !c->y || !c->queued || !c->unknown))
         return UR_LABEL_ERR_ARG;
     if (c->n_sel_total > 0 && !c->sel) return UR_LABEL_ERR_ARG;
     try {
@@ -147,7 +146,8 @@ UR_API int32_t ur_label_steps(const UrFeat* f, const UrLabelCmds* c, uint32_t n_
                 }
                 if (a.target == Target::Unit && c->target[i] >= 0) k.target_unit = c->target[i];
                 if (a.target == Target::Loc) {
-                    uint32_t tx = c->op[i] == kOpBuild ? c->x[i] : c->x[i] / 32u, ty = c->op[i] == kOpBuild ? c->y[i] : c->y[i] / 32u;
+                    uint32_t tx = c->tile_coords[i] ? c->x[i] : c->x[i] / 32u;
+                    uint32_t ty = c->tile_coords[i] ? c->y[i] : c->y[i] / 32u;
                     k.target_tile = static_cast<int32_t>((ty << 16) | tx);
                 }
             } else {
@@ -183,7 +183,7 @@ UR_API int32_t ur_label_steps(const UrFeat* f, const UrLabelCmds* c, uint32_t n_
             while (gi < groups.size() && step_of(groups[gi].frame) == st) {
                 const Group& g = groups[gi];
                 Family fam = group_family(t, g);
-                if (fam != kNoFamily && !g.queued && !g.sel.empty()) {
+                if (fam != kNoFamily && !g.raw_queued && !g.sel.empty()) {
                     std::deque<std::pair<uint32_t, uint32_t>> keep;
                     for (const auto& p : pending) {
                         const Group& h = groups[p.first];
@@ -205,7 +205,10 @@ UR_API int32_t ur_label_steps(const UrFeat* f, const UrLabelCmds* c, uint32_t n_
                 pending.pop_front();
             }
             UrLabelStep& s = out[st];
-            if (!pending.empty()) {
+            if (unknown_at[st] && !known_at[st]) {
+                s.kind = UR_LABEL_KIND_UNKNOWN_ONLY;
+                n.unknown_only_steps += 1;
+            } else if (!pending.empty()) {
                 const auto [idx, arr] = pending.front();
                 pending.pop_front();
                 const Group& g = groups[idx];
@@ -223,9 +226,6 @@ UR_API int32_t ur_label_steps(const UrFeat* f, const UrLabelCmds* c, uint32_t n_
                 for (size_t j = 0; j < g.sel.size(); ++j) s.sel[j] = g.sel[j];
                 n.emitted += 1;
                 n.delay_hist[s.delay] += 1;
-            } else if (unknown_at[st] && !known_at[st]) {
-                s.kind = UR_LABEL_KIND_UNKNOWN_ONLY;
-                n.unknown_only_steps += 1;
             } else {
                 n.noop_steps += 1;
             }
@@ -257,6 +257,7 @@ UR_API int32_t ur_label_resolve(const UrFeat* f, const UrFeatObs* o, const void*
                                 UrLabelHost* out) {
     if (!f || !o || !s || !out) return UR_LABEL_ERR_ARG;
     if (!f->begun || !f->tables) return UR_LABEL_ERR_STATE;
+    if (o->frame != 1ull + UR_LABEL_STEP_FRAMES * static_cast<uint64_t>(s->obs_step)) return UR_LABEL_ERR_ARG;
     if (o->n > o->n_cap || (o->n > 0 && (!o->entity_id || !o->unit_cap || !o->is_building)) || !o->type_mask || !o->loc_class_mask)
         return UR_LABEL_ERR_ARG;
     if (s->n_sel > UR_LABEL_MAX_GROUP) return UR_LABEL_ERR_ARG;
@@ -273,6 +274,11 @@ UR_API int32_t ur_label_resolve(const UrFeat* f, const UrFeatObs* o, const void*
         }
         h.action = s->action;
         h.queued = s->queued;
+        if (h.action >= t.actions.size()) {
+            h.reason = UR_LABEL_R_UNKNOWN_ACTION;
+            *out = h;
+            return UR_LABEL_OK;
+        }
         h.record_action = s->action;
         std::unordered_map<uint32_t, uint32_t> index;
         index.reserve(o->n * 2 + 1);
@@ -289,18 +295,14 @@ UR_API int32_t ur_label_resolve(const UrFeat* f, const UrFeatObs* o, const void*
         }
         int64_t tu = find(s->target_unit);
         int64_t tl = -1;
-        if (s->target_tile >= 0) {
-            int64_t tx = s->target_tile & 0xFFFF, ty = (s->target_tile >> 16) & 0xFFFF;
-            tl = ty * UR_FEAT_MAP + tx;
-        }
+        uint32_t tile = static_cast<uint32_t>(s->target_tile);
+        uint32_t tx = tile & 0xFFFF, ty = tile >> 16;
+        if (tx < o->map_w && ty < o->map_h) tl = ty * UR_FEAT_MAP + tx;
         h.target_unit = static_cast<int32_t>(tu);
         h.target_loc = static_cast<int32_t>(tl);
         uint8_t why = UR_LABEL_VALID;
         auto cap = [&](uint32_t i, int c) { return c >= 0 && c < static_cast<int>(UR_FEAT_CAPS) && o->unit_cap[i * UR_FEAT_CAPS + c] != 0; };
-        if (h.action >= t.actions.size()) {
-            std::sort(sel.begin(), sel.end());
-            why = UR_LABEL_R_UNKNOWN_ACTION;
-        } else {
+        {
             const Action& a = t.actions[h.action];
             size_t visible = sel.size();
             bool mixed = false;
@@ -398,7 +400,7 @@ UR_API const char* ur_label_reason_name(uint32_t r) {
 
 namespace {
 const UrLayoutEntry kLabelLayout[] = {
-    UR_LAYOUT(UrLabelCmds, frame), UR_LAYOUT(UrLabelCmds, op), UR_LAYOUT(UrLabelCmds, action), UR_LAYOUT(UrLabelCmds, n_sel),
+    UR_LAYOUT(UrLabelCmds, frame), UR_LAYOUT(UrLabelCmds, tile_coords), UR_LAYOUT(UrLabelCmds, action), UR_LAYOUT(UrLabelCmds, n_sel),
     UR_LAYOUT(UrLabelCmds, sel), UR_LAYOUT(UrLabelCmds, target), UR_LAYOUT(UrLabelCmds, x), UR_LAYOUT(UrLabelCmds, y),
     UR_LAYOUT(UrLabelCmds, queued), UR_LAYOUT(UrLabelCmds, unknown), UR_LAYOUT(UrLabelCmds, n), UR_LAYOUT(UrLabelCmds, n_sel_total),
     UR_LAYOUT(UrLabelStep, action), UR_LAYOUT(UrLabelStep, kind), UR_LAYOUT(UrLabelStep, queued), UR_LAYOUT(UrLabelStep, drop),

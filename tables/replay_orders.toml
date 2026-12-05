@@ -1,3 +1,5 @@
+version = "1.16.1"
+
 [[order]]
 names = ["Move", "Follow"]
 ids = [6, 49]
@@ -149,6 +151,7 @@ unit = "ScannerSweep_Pos"
 pos = "ScannerSweep_Pos"
 
 [build]
+opcode = 0x0C
 place_building = 30
 place_addon = [36, 37]
 building_land = 71

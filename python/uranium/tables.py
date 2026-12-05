@@ -24,6 +24,11 @@ def rows(name: str) -> list:
 
 
 @functools.cache
+def replay_orders() -> dict:
+    return tomllib.loads((TABLES / "replay_orders.toml").read_text(encoding="utf-8"))
+
+
+@functools.cache
 def units() -> dict:
     return {u["id"]: u for u in rows("unit_types")}
 

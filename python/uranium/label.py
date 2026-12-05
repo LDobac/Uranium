@@ -4,7 +4,8 @@ from functools import cache
 
 import numpy as np
 
-from uranium import cpp, feat
+from uranium import cpp, feat, tables
+from uranium import shard as sh
 
 VERSION = 1
 STEP_FRAMES, MAX_DEFER, MAX_GROUP = 6, 4, 12
@@ -20,7 +21,7 @@ CMD_COLUMNS = ("c.frame", "c.op", "c.action", "c.n_sel", "c.sel", "c.target", "c
 CMD_DTYPES = {"c.frame": "<u4", "c.op": "u1", "c.action": "<u2", "c.n_sel": "<u2", "c.sel": "<i4", "c.target": "<i4", "c.x": "<u2",
               "c.y": "<u2", "c.queued": "u1", "c.unknown": "u1"}
 
-CMDS = np.dtype([(n, "<u8") for n in ("frame", "op", "action", "n_sel", "sel", "target", "x", "y", "queued", "unknown")] +
+CMDS = np.dtype([(n, "<u8") for n in ("frame", "tile_coords", "action", "n_sel", "sel", "target", "x", "y", "queued", "unknown")] +
                 [("n", "<u8"), ("n_sel_total", "<u8")], align=True)
 STEP = np.dtype([("action", "<u2"), ("kind", "u1"), ("queued", "u1"), ("drop", "u1"), ("n_sel", "u1"), ("n_raw", "<u2"),
                  ("target_unit", "<i4"), ("target_tile", "<i4"), ("obs_step", "<u4"), ("cmd_frame", "<u4"), ("first_cmd", "<u4"),
@@ -36,8 +37,16 @@ VALIDITY = np.dtype([("labeled", "<u8"), ("invalid", "<u8"), ("unknown", "<u8"),
 DTYPES = {"UrLabelCmds": CMDS, "UrLabelStep": STEP, "UrLabelCounts": COUNTS, "UrLabelHost": HOST, "UrLabelValidity": VALIDITY}
 
 
+U32_MAX = 0xFFFFFFFF
+
+
 class LabelError(RuntimeError):
     pass
+
+
+@cache
+def tile_coord_ops() -> np.ndarray:
+    return np.array([tables.replay_orders()["build"]["opcode"]], np.uint8)
 
 
 def _ptr(a: np.ndarray) -> ctypes.c_void_p:
@@ -96,13 +105,30 @@ def layout_mismatches() -> list[str]:
     return sorted(set(bad))
 
 
-@dataclass
 class Commands:
-    cols: dict
+    def __init__(self, cols: dict):
+        self._cols = dict(cols)
+        self._tile = np.isin(cols["c.op"], tile_coord_ops()).astype(np.uint8)
+        self._check()
+
+    @property
+    def cols(self) -> dict:
+        return dict(self._cols)
 
     @property
     def n(self) -> int:
-        return int(self.cols["c.frame"].size)
+        return int(self._cols["c.frame"].size)
+
+    def _check(self) -> None:
+        for k in CMD_COLUMNS:
+            a = self._cols[k]
+            if not isinstance(a, np.ndarray) or a.dtype != np.dtype(CMD_DTYPES[k]) or a.ndim != 1 or not a.flags.c_contiguous:
+                raise LabelError(f"{k}: bad column array")
+        n = self.n
+        if any(self._cols[k].size != n for k in CMD_COLUMNS if k != "c.sel") or self._tile.size != n:
+            raise LabelError("command columns differ in length")
+        if int(self._cols["c.n_sel"].sum(dtype=np.int64)) != self._cols["c.sel"].size:
+            raise LabelError("c.sel length does not match c.n_sel")
 
     @classmethod
     def from_blob(cls, blob: bytes) -> "Commands":
@@ -113,13 +139,9 @@ class Commands:
         cols = {}
         for k in CMD_COLUMNS:
             v = raw[k]
-            cols[k] = np.ascontiguousarray(np.frombuffer(v, CMD_DTYPES[k]) if isinstance(v, (bytes, bytearray, memoryview)) else
-                                           np.asarray(v, CMD_DTYPES[k]))
-        n = cols["c.frame"].size
-        if any(cols[k].size != n for k in CMD_COLUMNS if k != "c.sel"):
-            raise LabelError("command columns differ in length")
-        if int(cols["c.n_sel"].sum(dtype=np.int64)) != cols["c.sel"].size:
-            raise LabelError("c.sel length does not match c.n_sel")
+            a = np.frombuffer(v, CMD_DTYPES[k]) if isinstance(v, (bytes, bytearray, memoryview)) else np.asarray(v, CMD_DTYPES[k])
+            cols[k] = np.array(a, CMD_DTYPES[k], copy=True, order="C").reshape(-1)
+            cols[k].flags.writeable = False
         return cls(cols)
 
     @classmethod
@@ -140,15 +162,27 @@ class Commands:
         return cls.from_columns(cols)
 
     def rec(self) -> np.ndarray:
+        self._check()
         r = np.zeros(1, CMDS)
         for k in CMD_COLUMNS:
-            a = self.cols[k]
+            if k == "c.op":
+                continue
+            a = self._cols[k]
             r[0][k[2:]] = a.ctypes.data if a.size else 0
-        r[0]["n"], r[0]["n_sel_total"] = self.n, self.cols["c.sel"].size
+        r[0]["tile_coords"] = self._tile.ctypes.data if self._tile.size else 0
+        r[0]["n"], r[0]["n_sel_total"] = self.n, self._cols["c.sel"].size
         return r
 
 
+def _u32(v, what: str) -> int:
+    v = int(v)
+    if not 0 <= v <= U32_MAX:
+        raise LabelError(f"{what} out of range: {v}")
+    return v
+
+
 def steps(fe: "feat.Features", cmds: Commands, n_steps: int, cutoff_frame: int = 0, teacher_drop=None) -> tuple[np.ndarray, dict]:
+    n_steps, cutoff_frame = _u32(n_steps, "n_steps"), _u32(cutoff_frame, "cutoff_frame")
     out = np.zeros(max(n_steps, 1), STEP)
     counts = np.zeros(1, COUNTS)
     rec = cmds.rec()
@@ -167,6 +201,8 @@ def steps(fe: "feat.Features", cmds: Commands, n_steps: int, cutoff_frame: int =
 
 def resolve(fe: "feat.Features", obs: "feat.Obs", step: np.ndarray, raw_frame: bytes | None = None) -> np.ndarray:
     s = np.ascontiguousarray(np.asarray(step, STEP).reshape(1))
+    if obs.frame != 1 + STEP_FRAMES * int(s[0]["obs_step"]):
+        raise LabelError(f"observation frame {obs.frame} is not step {int(s[0]['obs_step'])}")
     out = np.zeros(1, HOST)
     if raw_frame is not None:
         msg = np.frombuffer(raw_frame, np.uint8)
@@ -214,16 +250,64 @@ class Validity:
         return {REASONS[i]: int(v) for i, v in enumerate(self.rec[0]["by_reason"]) if v}
 
 
+class Labeler:
+    def __init__(self, fe: "feat.Features", labels: np.ndarray, validity: "Validity | None" = None):
+        self.fe = fe
+        self.labels = np.ascontiguousarray(np.asarray(labels, STEP).reshape(-1))
+        self.validity = validity
+        self.step = 0
+        self._ring = [(fe.obs(), None) for _ in range(MAX_DEFER + 1)]
+
+    def obs_of(self, step: int) -> "feat.Obs":
+        if not self.step - 1 - MAX_DEFER <= step < self.step:
+            raise LabelError(f"observation of step {step} is not kept")
+        o = self._ring[step % (MAX_DEFER + 1)][0]
+        if o.frame != 1 + STEP_FRAMES * step:
+            raise LabelError(f"observation of step {step} is not kept")
+        return o
+
+    def push(self, raw_frame: bytes) -> tuple["feat.Obs", np.ndarray]:
+        st = self.step
+        if st >= self.labels.size:
+            raise LabelError("more frames than label steps")
+        slot = st % (MAX_DEFER + 1)
+        o = self.fe.step(raw_frame, self._ring[slot][0])
+        if o.frame != 1 + STEP_FRAMES * st:
+            raise LabelError(f"frame {o.frame} is not step {st}")
+        self._ring[slot] = (o, bytes(raw_frame))
+        self.step = st + 1
+        s = self.labels[st]
+        src = int(s["obs_step"])
+        h = resolve(self.fe, self.obs_of(src), s, self._ring[src % (MAX_DEFER + 1)][1])
+        record(self.fe, h)
+        if self.validity is not None:
+            self.validity.add(s, h)
+        return self.obs_of(src), h
+
+
 @dataclass
 class ViewRaw:
     commands: Commands
     events: dict
     labels: np.ndarray
     counts: dict
+    self_obs: list
+    enemy_obs: list
+    privileged: list
 
 
-def view_raw(fe: "feat.Features", reader, entry, cutoff_frame: int = 0, teacher_drop=None) -> ViewRaw:
+def decode_views(reader, entry, mid: bool = False) -> tuple[list, list]:
+    views = ([], [])
+    for i in range(len(entry.bundles)):
+        for v, (b, _) in enumerate(cpp.shard_decode_both(*reader.bundle(entry, i, mid))):
+            views[v].extend(sh.parse_obs_stream(b))
+    return views
+
+
+def view_raw(fe: "feat.Features", reader, entry, cutoff_frame: int = 0, teacher_drop=None, mid: bool = False) -> ViewRaw:
     cmds = Commands.from_blob(reader.cmd(entry))
     events = cpp.shard_unpack(reader.event(entry))
     labels, counts = steps(fe, cmds, int(entry.n_steps), cutoff_frame, teacher_drop)
-    return ViewRaw(cmds, events, labels, counts)
+    own, enemy = decode_views(reader, entry, mid)
+    priv = [{"frame": o.frame, "state": o.priv, "completed": o.completed, "producing": o.producing} for o in own]
+    return ViewRaw(cmds, events, labels, counts, own, enemy, priv)
