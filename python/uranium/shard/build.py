@@ -379,12 +379,12 @@ def main(argv: list[str] | None = None) -> int:
 
     env.load()
     p = argparse.ArgumentParser(prog="python -m uranium.shard.build", description=__doc__)
-    p.add_argument("--manifest", required=True, type=Path, help="TSV: src, path under --root, sha256, perspective player id")
+    p.add_argument("--manifest", required=True, type=Path,
+                   help="TSV: src, path under --root, sha256, perspective player id, optional time limit frames (040-R21)")
     p.add_argument("--root", type=Path, default=None, help="root of manifest paths (default URANIUM_SHARED_DIR)")
     p.add_argument("--out", required=True, type=Path, help="bundle folder")
     p.add_argument("--work", required=True, type=Path, help="local work folder")
     p.add_argument("--check-rate", type=float, default=CHECK_RATE_FULL, help="share of perspectives replayed twice (040-R8: sample 1, full 0.05)")
-    p.add_argument("--time-limit", type=int, default=None, help="time limit frames (040-R21)")
     p.add_argument("--limit", type=int, default=None)
     a = p.parse_args(argv)
     root = a.root or Path(os.environ.get("URANIUM_SHARED_DIR", ""))
@@ -396,12 +396,13 @@ def main(argv: list[str] | None = None) -> int:
     rows = [ln.split("\t") for ln in a.manifest.read_text(encoding="utf-8").splitlines() if ln.strip()]
     for i, row in enumerate(rows[:a.limit]):
         src, rel, sha_hex, pid = row[0], row[1], row[2], int(row[3])
+        limit = int(row[4]) if len(row) > 4 and row[4].strip() else None
         t0 = time.monotonic()
         try:
             data = (root / rel).read_bytes()
             if hashlib.sha256(data).hexdigest() != sha_hex:
                 raise ShardError("sha256 differs from manifest")
-            out = build_perspective(data, src, pid, folder, cfg, a.work / "p", check_selected(sha_hex, a.check_rate), a.time_limit)
+            out = build_perspective(data, src, pid, folder, cfg, a.work / "p", check_selected(sha_hex, a.check_rate), limit)
         except (ShardError, rp.ReplayError, OSError, ValueError) as e:
             out = {"status": "error", "why": str(e)}
         out.update({"i": i, "src": src, "rel": rel, "perspective_player_id": pid, "total_s": time.monotonic() - t0})
