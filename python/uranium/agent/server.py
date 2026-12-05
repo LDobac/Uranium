@@ -1,4 +1,5 @@
 import ctypes
+import hashlib
 from dataclasses import dataclass, field
 from functools import cache
 from typing import Callable, Protocol
@@ -132,6 +133,7 @@ class Result:
     end: bytes | None = None
     error: int = 0
     frames: int = 0
+    digest: str = ""
 
 
 class Policy(Protocol):
@@ -149,8 +151,10 @@ class Serve:
     batch: int = 256
     min_frames: int = 1
     wait_ms: int = 0
+    digest: bool = False
     games: dict = field(default_factory=dict)
     counts: dict = field(default_factory=dict)
+    hashes: dict = field(default_factory=dict)
 
     def step(self, timeout_ms: int = -1) -> list[Result]:
         done = []
@@ -161,14 +165,21 @@ class Serve:
                 g = Game(s, int(e["game_id"]), int(e["slot"]), int(e["mode"]), self.server.msg(s, MSG_INFO))
                 self.games[s] = g
                 self.counts[s] = 0
+                if self.digest:
+                    self.hashes[s] = hashlib.sha256(g.info)
                 self.policy.start(g)
             elif kind == EV_FRAME:
                 priv = self.server.msg(s, MSG_PRIV) if e["has_priv"] else None
-                frames.append(Frame(self.games[s], int(e["frame"]), self.server.msg(s, MSG_FRAME), priv))
+                msg = self.server.msg(s, MSG_FRAME)
+                if s in self.hashes:
+                    self.hashes[s].update(msg)
+                frames.append(Frame(self.games[s], int(e["frame"]), msg, priv))
             else:
                 g = self.games.pop(s, None)
-                r = Result(int(e["game_id"]), int(e["slot"]), kind == EV_END, self.server.msg(s, MSG_END) if kind == EV_END else None,
-                           int(e["error"]), self.counts.pop(s, 0))
+                end = self.server.msg(s, MSG_END) if kind == EV_END else None
+                h = self.hashes.pop(s, None)
+                r = Result(int(e["game_id"]), int(e["slot"]), kind == EV_END, end, int(e["error"]), self.counts.pop(s, 0),
+                           h.hexdigest() if h is not None else "")
                 if g is not None:
                     self.policy.end(g, r)
                 self.server.release(s)
@@ -176,6 +187,8 @@ class Serve:
         if frames:
             acts = self.policy.act(frames)
             for f, a in zip(frames, acts, strict=True):
+                if f.game.session not in self.counts:
+                    continue
                 self.counts[f.game.session] += 1
                 try:
                     self.server.reply(f.game.session, a)

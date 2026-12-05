@@ -204,3 +204,18 @@ def test_random_policy_same_seed_same_acts_062_r2():
             for cmd in arr["cmds"]:
                 ids = arr["unit_pool"][cmd["units_offset"]:cmd["units_offset"] + cmd["n_units"]]
                 assert 1 <= len(ids) <= 12 and set(ids["v"] if ids.dtype.names else ids) <= set(range(10, 15))
+
+
+def test_digest_same_messages_same_hash_011_ac4():
+    def run():
+        with sv.Server() as s:
+            addr = s.listen(_addr("shm"))
+            out = {}
+            t = threading.Thread(target=_bridge, args=(addr, 9, 0, 5, out))
+            t.start()
+            r = sv.Serve(s, RandomPolicy(), digest=True).run(games=1)
+            t.join()
+        return r[0].digest
+
+    a, b = run(), run()
+    assert a == b and len(a) == 64
