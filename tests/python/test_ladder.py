@@ -555,7 +555,7 @@ def test_043_r3_listen_ports_of_pid():
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows API")
 def test_043_r3_windows_api_tables_readable():
-    rows = port._tcp_rows()
+    rows = port.tcp_rows()
     assert all(len(r) == 4 for r in rows)
     assert isinstance(port._process_pids("python.exe"), list)
     assert os.getpid() in port._process_pids(Path(sys.executable).name) or Path(sys.executable).name.lower() != "python.exe"

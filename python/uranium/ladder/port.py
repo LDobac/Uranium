@@ -62,7 +62,7 @@ def _process_pids(image: str) -> list[int]:
     return pids
 
 
-def _tcp_rows() -> list[tuple[str, int, int, int]]:
+def tcp_rows() -> list[tuple[str, int, int, int]]:
     import ctypes
     from ctypes import wintypes
 
@@ -93,7 +93,7 @@ def candidates() -> list[int]:
     pids = _process_pids(PROCESS_IMAGE)
     if not pids:
         raise LadderError(f"{PROCESS_IMAGE} is not running (log in to SC:R first, or set URANIUM_SCR_API_PORT)")
-    ports = listen_ports(_tcp_rows(), set(pids))
+    ports = listen_ports(tcp_rows(), set(pids))
     if not ports:
         raise LadderError(f"{PROCESS_IMAGE} has no listening TCP port yet (is the client logged in?)")
     return ports

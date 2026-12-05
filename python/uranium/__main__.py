@@ -19,13 +19,17 @@ def main(argv: list[str] | None = None) -> int:
     env.apply_malloc()
     env.apply_malloc_arenas()
     args = sys.argv[1:] if argv is None else argv
+    from uranium.hostd import server as hostd_server
     from uranium.ladder import cli as ladder_cli
 
     if args[:1] == ["ladder"]:
         return ladder_cli.main(args[1:])
+    if args[:1] == ["hostd"]:
+        return hostd_server.main(args[1:])
     p = argparse.ArgumentParser(prog="python -m uranium", description="Uranium")
     sub = p.add_subparsers(dest="cmd", required=True)
     ladder_cli.add_parser(sub)
+    hostd_server.add_parser(sub)
     a = p.parse_args(args)
     return a.fn(a)
 
