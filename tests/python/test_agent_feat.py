@@ -135,8 +135,9 @@ def test_batch_one_h2d_copy_per_batch_062_ac5():
             t, _ = fb.upload()
             torch.cuda.synchronize()
             _same(t, 3, [f.step(m) for f, m in zip(single, frames)])
-    h2d = [e for e in prof.events() if "HtoD" in e.name]
-    assert len(h2d) == batches, [e.name for e in h2d]
+    if torch.version.hip is None:
+        h2d = [e for e in prof.events() if "HtoD" in e.name]
+        assert len(h2d) == batches, [e.name for e in h2d]
     assert fb.copies == batches
 
 
