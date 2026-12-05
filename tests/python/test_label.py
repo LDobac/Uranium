@@ -246,9 +246,9 @@ def test_view_raw_from_shard_cmd_column_048_r4(fx, tmp_path):
     r = sh.Reader(tmp_path)
     v = label.view_raw(fx, r, r.entries[0])
     assert v.commands.n == 4 and v.counts["groups"] == 2 and v.counts["unknown"] == 1
-    assert emitted(v.labels) == [(1, MOVE, 1, 0), (3, BUILD, 1, 2)] and v.labels[2]["kind"] == label.KIND_UNKNOWN_ONLY
-    assert v.labels[1]["target_tile"] == (10 << 16) | 20 and v.labels[3]["target_tile"] == (30 << 16) | 20
-    assert v.labels[3]["cmd_frame"] == 9 and list(v.labels[1]["sel"][:3]) == [3, 4, 5]
+    assert emitted(v.labels) == [(1, MOVE, 1, 0), (2, BUILD, 1, 1)]
+    assert v.labels[1]["target_tile"] == (10 << 16) | 20 and v.labels[2]["target_tile"] == (30 << 16) | 20
+    assert v.labels[2]["cmd_frame"] == 9 and list(v.labels[1]["sel"][:3]) == [3, 4, 5]
     assert "e.frame" in v.events
     grid = [o for o in obs if sh.is_grid_frame(sh.parse_obs(o[0])[0].frame)]
     assert [o.to_bytes() for o in v.self_obs] == [o[0] for o in grid] and len(v.self_obs) == 6
@@ -306,19 +306,21 @@ def test_rally_raw_queued_kept_048_r11(fx):
     assert c["groups"] == 2
 
 
-def test_unknown_only_step_keeps_fifo_031_ac3(fx):
+def test_unknown_only_step_takes_pending_048_r10_6(fx):
     st, c = run(fx, [cmd(7, TRAIN), cmd(7, TRAIN), cmd(13, U)], 5)
-    assert [int(s["kind"]) for s in st] == [label.KIND_NOOP, label.KIND_CMD, label.KIND_UNKNOWN_ONLY, label.KIND_CMD, label.KIND_NOOP]
-    assert emitted(st) == [(1, TRAIN, 1, 0), (3, TRAIN, 1, 2)] and c["unknown_only_steps"] == 1 and c["cap"] == 0
+    assert [int(s["kind"]) for s in st] == [label.KIND_NOOP, label.KIND_CMD, label.KIND_CMD, label.KIND_NOOP, label.KIND_NOOP]
+    assert emitted(st) == [(1, TRAIN, 1, 0), (2, TRAIN, 1, 1)] and c["unknown_only_steps"] == 0 and c["noop_steps"] == 3
     st, c = run(fx, [cmd(7, TRAIN)] * 6 + [cmd(13, U)], 10)
-    assert emitted(st) == [(1, TRAIN, 1, 0), (3, TRAIN, 1, 2), (4, TRAIN, 1, 3), (5, TRAIN, 1, 4)] and c["cap"] == 2
+    assert emitted(st) == [(k, TRAIN, 1, k - 1) for k in range(1, 6)] and c["cap"] == 1
+    st, c = run(fx, [cmd(7, TRAIN), cmd(19, U)], 5)
+    assert int(st[3]["kind"]) == label.KIND_UNKNOWN_ONLY and c["unknown_only_steps"] == 1
     b, u = world()
     st, _ = run(fx, [cmd(7, TRAIN, [u["rax"]]), cmd(7, TRAIN, [u["rax"]]), cmd(13, U)], 4)
     fx.begin(kit.game_info())
     lb = label.Labeler(fx, st)
     hosts = [lb.push(kit.frame(1 + 6 * k, b))[1] for k in range(4)]
-    assert [label.REASONS[int(h["reason"])] for h in hosts] == ["valid", "valid", "unknown", "valid"]
-    assert [int(h["weight"]) for h in hosts] == [1, 1, 0, 1] and int(hosts[2]["record_action"]) == 0
+    assert [label.REASONS[int(h["reason"])] for h in hosts] == ["valid"] * 4
+    assert [int(h["weight"]) for h in hosts] == [1, 1, 1, 1] and int(hosts[2]["record_action"]) == TRAIN
 
 
 def test_labeler_uses_original_obs_048_ac9(fx):

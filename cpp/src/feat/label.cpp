@@ -205,10 +205,7 @@ UR_API int32_t ur_label_steps(const UrFeat* f, const UrLabelCmds* c, uint32_t n_
                 pending.pop_front();
             }
             UrLabelStep& s = out[st];
-            if (unknown_at[st] && !known_at[st]) {
-                s.kind = UR_LABEL_KIND_UNKNOWN_ONLY;
-                n.unknown_only_steps += 1;
-            } else if (!pending.empty()) {
+            if (!pending.empty()) {
                 const auto [idx, arr] = pending.front();
                 pending.pop_front();
                 const Group& g = groups[idx];
@@ -226,6 +223,9 @@ UR_API int32_t ur_label_steps(const UrFeat* f, const UrLabelCmds* c, uint32_t n_
                 for (size_t j = 0; j < g.sel.size(); ++j) s.sel[j] = g.sel[j];
                 n.emitted += 1;
                 n.delay_hist[s.delay] += 1;
+            } else if (unknown_at[st] && !known_at[st]) {
+                s.kind = UR_LABEL_KIND_UNKNOWN_ONLY;
+                n.unknown_only_steps += 1;
             } else {
                 n.noop_steps += 1;
             }

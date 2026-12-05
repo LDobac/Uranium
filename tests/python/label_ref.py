@@ -97,9 +97,7 @@ def label(rows: list, n_steps: int) -> dict:
             q.append((i, s))
         while q and s - q[0][1] > 4:
             fate[q.pop(0)[0]] = "cap"
-        if s in unk_steps and s not in known_steps:
-            out.append((s, None, None))
-        elif q:
+        if q:
             i, a = q.pop(0)
             fate[i] = "emit"
             out.append((s, i, a))
