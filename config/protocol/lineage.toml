@@ -4,76 +4,16 @@ point = []
 [lineage.ck1]
 description = "Checkpoint 1 lineage: BC S1 / S2, teacher mix e1..e10, DAgger r1 / r2, AC1 V-trace RL"
 run_prefix = ""
-new_metrics = ["cue_diag", "ops", "rush_combat"]
+new_metrics = ["ops", "rush_combat"]
 
 [lineage.m2]
 description = "model 2 lineage (BC retrained with the fixes, the same points and metrics)"
 run_prefix = "m2-"
 
 [lineage.m2b]
-description = "scale-up B lineage (045: candidate B sizes with the patch spatial path, the m2 lineage retrained); points s2e2b / t1b / t2b only, plus the 046 context-length points t2b-ctx / t2b-ctx64 and the 047 Iron points t2b-iron / t2b-irononly / t2b-ironp01 / t2b-iron1k / t2b-iron3k / t2b-iron6k / t2b-irond1 (T1 300 only); cue diagnostics without the sp_pool stage, no dead-channel statistics (045-R6 5)"
+description = "scale-up B lineage (045: candidate B sizes with the patch spatial path, the m2 lineage retrained); points s2e2b / t1b / t2b only, plus the 046 context-length points t2b-ctx / t2b-ctx64 and the 047 Iron points t2b-iron / t2b-irononly / t2b-ironp01 / t2b-iron1k / t2b-iron3k / t2b-iron6k / t2b-irond1 (T1 300 only)"
 run_prefix = "m2b-"
 points = ["s2e2b", "t1b", "t2b", "t2b-ctx", "t2b-ctx64", "t2b-iron", "t2b-irononly", "t2b-ironp01", "t2b-iron1k", "t2b-iron3k", "t2b-iron6k", "t2b-irond1"]
-cue_drop_stages = ["sp_pool"]
-
-[metric.val500]
-kind = "bc_eval"
-description = "action top-1 etc. on 500 target-map val games (032-R17 2, record only from the teacher path on)"
-datasets = ["replays/shards/stardata", "replays/shards/community", "replays/shards/scr_ladder", "replays/shards/personal"]
-split = "val"
-games = 500
-seed = 1
-backend = "rocm"
-config = "config/bc.toml"
-output = "artifacts/bc_e2_val/val500/<run>__<ckpt>.json"
-extra_args = ["--bunker-before", "5760"]
-
-[metric.val500_race]
-kind = "bc_eval"
-description = "val500 split by opponent race (050-R9 point table, 050-R10 regression gate 2: per-race top-1 / NLL)"
-datasets = ["replays/shards/stardata", "replays/shards/community", "replays/shards/scr_ladder", "replays/shards/personal"]
-split = "val"
-games = 500
-seed = 1
-backend = "rocm"
-config = "config/bc.toml"
-requires_field = "by_enemy_race"
-races = ["terran", "protoss", "zerg"]
-note = "bc-eval writes by_enemy_race (per enemy race steps / action_top1 / nll) in its JSON; an older output lacks it"
-extra_args = ["--bunker-before", "5760"]
-output = "artifacts/bc_e2_val/val500/<run>__<ckpt>.json"
-
-[metric.val_loc]
-kind = "bc_eval"
-description = "045-R7 location metrics on every target-map val game (the spatial-ablation condition: 2,395 games, CUDA f32): bc-eval target_loc_groups (location NLL, share within 4 cells, exact cell, mean distance; all and build / move / rally / other); tracked: all nll, all within4, build exact, rally err_mean"
-datasets = ["replays/shards/stardata", "replays/shards/community", "replays/shards/scr_ladder", "replays/shards/personal"]
-split = "val"
-expect_games = 2395
-backend = "cuda"
-precision = "f32"
-config = "config/bc.toml"
-loc_groups = ["all", "build", "move", "rally", "other"]
-reuse = { "m2:t2" = "A0 of docs/report/investigation/2026_11_19_23_00_spatial_ablation.md (sections 2 and 3, the same definition; user decision 2026-11-20): its t2_valall__summary.json keys loc_nll, loc_le4, loc_exact, loc_err_mean, fam.<group>.nll / .le4 / .exact / .err = all and group nll, within4, exact, err_mean" }
-output = "artifacts/bc_loc/val_all/<run>__<ckpt>.json"
-
-[metric.test]
-kind = "bc_eval"
-description = "action top-1 etc. on every target-map test game (041-AC1, the BC baseline)"
-datasets = ["replays/shards/stardata", "replays/shards/community", "replays/shards/scr_ladder", "replays/shards/personal"]
-split = "test"
-expect_games = 1199
-backend = "cuda"
-config = "config/bc.toml"
-output = "artifacts/bc_main_eval/test_cuda/<run>.json"
-
-[metric.per_action]
-kind = "per_action"
-description = "per-action teacher-forced top-1 / tile accuracy on the teacher hold-out (val split of the botgen teacher games)"
-holdout = "orig"
-split = "val"
-seed = 1
-backend = "cuda"
-config = "config/bc.toml"
 
 [metric.rush]
 kind = "games"
@@ -134,102 +74,6 @@ source = "replay"
 kind = "games_table"
 description = "050-R10 game style (TvT and TvP apart): zerg_build games (fewer than 150 commands per minute over 0-6 min and no refinery or factory build order before 5:00) and tp_style games (fewer than 120 commands per minute over 0-6 min and not zerg_build), with W/D/L and losses before 10:00 per style (zerg_build / tp_style / human); the old teacher_mode rule (fewer than 150 commands per minute over 0-6 min and no refinery build order before 4:00) stays as a recorded field with its own W/D/L"
 source = "cmd"
-
-[metric.cue_diag]
-kind = "diag_cue"
-description = "050-R9 cue diagnostics: ridge R2 of the enemy production building's HP / start at the model's stages up to h_t (teacher hold-out, Zerg), the enemy max-seen production-building count (human TvT / TvP), counterfactual intervention deltas (teacher hold-out)"
-config = "config/bc.toml"
-backend = "rocm"
-output = "artifacts/diag/<run>__<ckpt>"
-sets = ["teacher", "human"]
-
-[metric.cue_diag.teacher]
-splits = ["val", "test"]
-holdout = [
-    { name = "hold_orig", source = "datasets/replays/shards/botgen", parts = ["teacher-20261106-a", "teacher-20261106-b", "teacher-20261106-c", "teacher-20261106-d"], files = 20, files_sha256 = "48736f36a5fb464b5ab0e8537c1c7a62970aa591bad10d1fe07998bf2e5c493b" },
-    { name = "hold_macro2", source = "datasets/replays/shards/botgen", parts = ["teacher-20261107-macro2"], files = 5, files_sha256 = "379d41132e47efdac27321760eda2e0f38698d91ea0608f1d3eb9e7157faf6ad" },
-]
-
-[metric.cue_diag.teacher.dump]
-lanes_per_group = 4
-row_until = 8640
-act_until = 5760
-act_every = 1
-core_points = "gate"
-cf = true
-cf_starts = { T = [1280, 2080], P = [1720, 3030], Z = [1800, 3240] }
-expect_games = 433
-expect_rows = 176873
-expect_act_rows = 36516
-expect_game_rows_sha256 = "a29f81c1580c83db17e056b45b28de871675b30985735d0c74a67be25371bdf6"
-
-[metric.cue_diag.teacher.probes]
-races = ["Z"]
-stages = ["token", "e_pool", "sp_pool", "c", "x_in", "L1.g1", "L1.out", "h", "hc"]
-gain = "resid"
-boot = 500
-cap = 0
-seed = 7
-expect_tasks = { "hp|unf_token" = [17097, 154], "start|unf_token" = [17097, 154], "start|all_token_rows" = [36516, 351] }
-expect_skipped = { "count|focus_rows" = "constant target" }
-
-[metric.cue_diag.teacher.intervene]
-races = ["Z"]
-window = [2160, 5760]
-boot = 2000
-seed = 3
-
-[metric.cue_diag.teacher.report]
-stages = ["token", "e_pool", "x_in", "L1.out", "h"]
-tasks = ["hp|unf_token", "start|unf_token", "start|all_token_rows"]
-effects = ["start", "start_unf", "count_sc", "count_tok"]
-effect_metrics = ["bunker_any", "marine_sum", "rax2_any", "label_p"]
-
-[metric.cue_diag.human]
-splits = ["val", "test"]
-games = 500
-seed = 1
-datasets = ["replays/shards/stardata", "replays/shards/community", "replays/shards/scr_ladder", "replays/shards/personal"]
-files = 2069
-files_sha256 = "d170f56d53279892d19615b547e3489a79f9d2f31bb75b9758d407667e4adfaa"
-
-[metric.cue_diag.human.dump]
-lanes_per_group = 4
-row_until = 8640
-act_until = 8640
-act_every = 4
-core_points = "gate"
-cf = false
-read_until = 8640
-expect_games = 1000
-expect_rows = 763946
-expect_act_rows = 85872
-expect_game_rows_sha256 = "253ecf0c9a60328ec3764ffccd4d12fb29660005d0c8f044bc764f1d781f9e08"
-
-[metric.cue_diag.human.probes]
-races = ["T", "P"]
-stages = ["token", "e_pool", "sp_pool", "c", "x_in", "L1.g1", "L1.out", "h", "hc"]
-gain = "resid"
-boot = 300
-cap = 60
-seed = 7
-expect_tasks = {}
-expect_skipped = {}
-
-[metric.cue_diag.human.report]
-stages = ["token", "e_pool", "x_in", "L1.out", "h"]
-tasks = ["count|focus_rows", "hp|unf_token", "start|all_token_rows", "focus2_by_300|all_token_rows"]
-required = ["count|focus_rows"]
-not_measurable = { T = { "count|focus_rows" = "TvT: the max-seen barracks count is 1 on nearly every row (user decision 2026-11-11)" } }
-
-[metric.dead_channels]
-kind = "diag_train_log"
-description = "032-R25 / 041-R25 dead-channel statistics from the run's training-log sp_* records (tools/eval/spatial_logs.py): max dead share per ReLU output layer, max const S8 / s_pool, min positive share, alarms"
-output = "artifacts/diag/<run>__<ckpt>"
-not_measured = { ck1 = "not measured (no training-log statistics, AMB-050-5)", m2b = "no statistics on the patch spatial path (032-R25 scope, 045-R6 5)" }
-no_targets = ["m2b"]
-from_update = 600
-layers = ["stem", "c0", "c1", "c2", "c3", "r0", "r1", "r2", "r3", "r4", "r5"]
 
 [plan.rush_check]
 template = "config/plans/protocol/rush_check.toml"
