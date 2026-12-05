@@ -107,6 +107,17 @@ uint32_t unit_flags(const View& v, Unit u) {
     return f;
 }
 
+int32_t build_unit_id(const View& v, Unit u) {
+    if (!u->isBeingConstructed() || !u->getType().isBuilding()) return v.id_or_none(u->getBuildUnit());
+    int32_t best = UR_ID_NONE;
+    for (Unit s : v.observed) {
+        if (s->getOrder() != Orders::ConstructingBuilding || s->getOrderTarget() != u) continue;
+        int32_t id = s->getReplayID();
+        if (best == UR_ID_NONE || id < best) best = id;
+    }
+    return best != UR_ID_NONE ? best : v.id_or_none(u->getBuildUnit());
+}
+
 bool valid_pos(Position p) { return p.isValid() && p != Positions::None && p != Positions::Unknown && p != Positions::Invalid; }
 
 }
@@ -165,7 +176,7 @@ void fill_unit(const View& v, Unit u, UrUnitRec& o) {
     o.rally_x = rally ? (uint16_t)rp.x : (uint16_t)UR_POS_NONE;
     o.rally_y = rally ? (uint16_t)rp.y : (uint16_t)UR_POS_NONE;
     o.target = v.id_or_none(u->getTarget());
-    o.build_unit = v.id_or_none(u->getBuildUnit());
+    o.build_unit = build_unit_id(v, u);
     o.addon = v.id_or_none(u->getAddon());
     o.nydus_exit = v.id_or_none(u->getNydusExit());
     o.hatchery = v.id_or_none(u->getHatchery());
