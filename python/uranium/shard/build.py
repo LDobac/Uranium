@@ -61,8 +61,10 @@ class PlayConfig:
 
     def versions(self) -> dict:
         bwapi = self.launcher.parent
-        lib = next((bwapi / n for n in ("BWAPI.dll", "libBWAPILIB.so", "../lib/libBWAPILIB.so") if (bwapi / n).is_file()), self.launcher)
-        return {"bridge": file_tag(self.bridge_lib), "openbw": file_tag(lib), "tool": FORMAT_TAG,
+        libs = [bwapi / n for n in ("BWAPI.dll", "libBWAPI.so", "libBWAPILIB.so", "../lib/libBWAPI.so", "../lib/libBWAPILIB.so") if (bwapi / n).is_file()]
+        tags = [file_tag(p) for p in libs] or [file_tag(self.launcher)]
+        openbw = tags[0] if len(tags) == 1 else hashlib.sha256("".join(tags).encode()).hexdigest()[:16]
+        return {"bridge": file_tag(self.bridge_lib), "openbw": openbw, "tool": FORMAT_TAG,
                 "actions": text_tag(ROOT / "tables" / "actions.toml"), "replay_orders": text_tag(ROOT / "tables" / "replay_orders.toml")}
 
 
