@@ -39,14 +39,16 @@ def main(argv: list[str] | None = None) -> int:
 
         return calibrate.main(args[1:])
     if args[:1] == ["cmddump"]:
-        from uranium.measure import eval_common
+        import json
         from pathlib import Path
+
+        from uranium.measure import eval_common
 
         bad = 0
         for rep in args[1:]:
             text = eval_common.cmddump(Path(rep))
             bad += text is None
-            print(text if text is not None else f'{{"rep": "{rep}", "error": "unreadable replay"}}', flush=True)
+            print(text if text is not None else json.dumps({"rep": rep, "error": "unreadable replay"}), flush=True)
         return 1 if bad or not args[1:] else 0
     if args[:1] == ["opsdump"]:
         from uranium.measure import opsdump

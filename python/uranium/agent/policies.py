@@ -23,12 +23,15 @@ def act_msg(advance_frames: int, cmds: np.ndarray | None = None, pool: np.ndarra
     return proto.encode(proto.MSG_ACT, body, {"cmds": cmds, "unit_pool": pool})
 
 
-def surrender_msg() -> bytes:
+SURRENDER_CHAT = b"gg"
+
+
+def surrender_msg(chat: bytes = SURRENDER_CHAT) -> bytes:
     body = np.zeros(1, proto.ACT)
     body[0]["advance_frames"] = 1
     body[0]["valid_until_frame"] = proto.FRAME_NONE
     body[0]["surrender"] = 1
-    return proto.encode(proto.MSG_ACT, body, {})
+    return proto.encode(proto.MSG_ACT, body, {"surrender_chat": np.frombuffer(chat, np.uint8)})
 
 
 @dataclass(frozen=True)
@@ -170,9 +173,22 @@ class T0Policy:
             out["tp"] = tp
         tr = self.trackers.pop(game.session, None)
         if tr is not None:
+            last = final_frame(result)
+            if last is not None and (tr.last is None or tr.last < tr.play_until(OPS_WINDOW_END)):
+                from uranium.measure.ops import obs_from_msg
+
+                tr.step(obs_from_msg(last))
             out["scripted"] = tr.record()
         bot.close()
         return out
+
+
+def final_frame(result: Result | None) -> bytes | None:
+    if result is None or result.end is None:
+        return None
+    _, _, a = proto.decode(result.end)
+    b = a["final_frame"].tobytes()
+    return b or None
 
 
 class Unrouted(RuntimeError):
@@ -191,6 +207,8 @@ class Router:
         self.watch: dict[int, Collapse] = {}
         self.conceded: dict[int, int] = {}
         self.games_conceded: set[int] = set()
+        self.live: dict[int, int] = {}
+        self.started: dict[int, int] = {}
 
     def route(self, game_id: int, index: int, spec: PolicySpec) -> None:
         with self.lock:
@@ -208,11 +226,18 @@ class Router:
         self.policies[spec.kind].start(game)
         if spec.surrender and spec.kind == "model":
             self.watch[game.session] = Collapse(self.concede)
+        with self.lock:
+            self.live[game.game_id] = self.live.get(game.game_id, 0) + 1
+            self.started[game.game_id] = self.started.get(game.game_id, 0) + 1
+
+    def sessions(self, game_id: int, pop: bool = True) -> int:
+        with self.lock:
+            return self.started.pop(game_id, 0) if pop else self.started.get(game_id, 0)
 
     def _collapsed(self, f: Frame) -> bool:
         s = f.game.session
         if s in self.conceded:
-            return True
+            return False
         c = self.watch.get(s)
         if c is None or f.game.game_id in self.games_conceded:
             return False
@@ -241,6 +266,14 @@ class Router:
         kind = self.kind.pop(game.session, None)
         self.watch.pop(game.session, None)
         frame = self.conceded.pop(game.session, None)
+        if kind is not None:
+            with self.lock:
+                left = self.live.get(game.game_id, 0) - 1
+                if left > 0:
+                    self.live[game.game_id] = left
+                else:
+                    self.live.pop(game.game_id, None)
+                    self.games_conceded.discard(game.game_id)
         out = (self.policies[kind].end(game, result) or {}) if kind is not None else {}
         if frame is not None:
             out = {**out, "conceded": {"frame": frame, "rule": "collapse (042-R14)"}}

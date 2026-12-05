@@ -45,6 +45,8 @@ def handle(router: Router, line: bytes) -> dict:
                 return {"ok": False, "error": f"policy {spec.kind!r} not served here"}
             router.route(int(req["game_id"]), int(req["index"]), spec)
             return {"ok": True}
+        if op == "sessions":
+            return {"ok": True, "sessions": router.sessions(int(req["game_id"]), bool(req.get("pop", True)))}
         return {"ok": False, "error": f"unknown op {op!r}"}
     except (ValueError, KeyError, TypeError) as e:
         return {"ok": False, "error": f"{type(e).__name__}: {e}"}
@@ -99,6 +101,12 @@ class Client:
         r = self.call({"op": "route", "game_id": game_id, "index": index, "spec": asdict(spec)})
         if not r.get("ok"):
             raise RuntimeError(f"route ({game_id}, {index}) rejected: {r.get('error')}")
+
+    def sessions(self, game_id: int, pop: bool = True) -> int:
+        r = self.call({"op": "sessions", "game_id": game_id, "pop": pop})
+        if not r.get("ok"):
+            raise RuntimeError(f"sessions ({game_id}) failed: {r.get('error')}")
+        return int(r["sessions"])
 
     def close(self) -> None:
         self.rf.close()

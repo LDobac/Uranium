@@ -226,3 +226,15 @@ def test_cmddump_json_050_r9():
     blocks = [cmd.Block(3, (cmd.Cmd(3, 0, cmd.BUILD, bytes([0x1E, 0x10, 0x00, 0x20, 0x00, 0x7D, 0x00])),))]
     rep = replay.Replay(container.Format.LEGACY, header.parse(bytes(h)), bytes(h), blocks, b"", None)
     assert rep.cmddump("g1.rep") == {"rep": "g1.rep", "frames": 100, "players": [{"id": 0, "race": 1}], "cmds": [[3, 0, cmd.BUILD, "1e100020007d00"]]}
+
+
+def test_cmddump_cli_error_line_is_json(tmp_path, capsys):
+    import json
+
+    from uranium.__main__ import main
+
+    bad = tmp_path / "sub" / "a.rep"
+    bad.parent.mkdir()
+    bad.write_bytes(b"x")
+    assert main(["cmddump", str(bad)]) == 1
+    assert json.loads(capsys.readouterr().out)["error"] == "unreadable replay"

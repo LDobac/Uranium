@@ -7,7 +7,7 @@ from pathlib import Path
 from uranium.agent.policies import PolicySpec
 
 DEFAULT_LISTEN = "127.0.0.1:7600"
-SESSION_WAIT_S = 10.0
+SESSION_WAIT_S = 30.0
 
 
 def listen_addr(environ=os.environ) -> str:
@@ -16,6 +16,13 @@ def listen_addr(environ=os.environ) -> str:
 
 def public_addr(listen: str, environ=os.environ) -> str:
     return environ.get("URANIUM_AGENT_PUBLIC_ADDR", "").strip() or listen
+
+
+def wait_sessions(count, want: int) -> int:
+    end = time.monotonic() + SESSION_WAIT_S
+    while count(False) < want and time.monotonic() < end:
+        time.sleep(0.05)
+    return count(True)
 
 
 class LocalAgent:
@@ -28,8 +35,6 @@ class LocalAgent:
         self.addr = public or bound
         self.router = Router(policies if policies is not None else {"t0": T0Policy()})
         self.serve = sv.Serve(self.server, self.router, results=str(results))
-        self.lock = threading.Condition()
-        self.seen: dict[int, list[dict]] = {}
         self.stop = threading.Event()
         self.thread = threading.Thread(target=self._loop, daemon=True)
         self.thread.start()
@@ -37,29 +42,16 @@ class LocalAgent:
     def _loop(self) -> None:
         while not self.stop.is_set():
             try:
-                results = self.serve.step(200)
+                self.serve.step(200)
             except Exception as e:
                 print(f"[run] agent loop error: {type(e).__name__}: {e}", file=sys.stderr, flush=True)
                 time.sleep(0.2)
-                continue
-            for r in results:
-                rec = r.record()
-                with self.lock:
-                    self.seen.setdefault(r.game_id, []).append(rec)
-                    self.lock.notify_all()
 
     def route(self, game_id: int, index: int, spec: PolicySpec) -> None:
         self.router.route(game_id, index, spec)
 
-    def sessions(self, game_id: int, n: int) -> list[dict]:
-        end = time.monotonic() + SESSION_WAIT_S
-        with self.lock:
-            while len(self.seen.get(game_id, [])) < n:
-                left = end - time.monotonic()
-                if left <= 0:
-                    break
-                self.lock.wait(left)
-            return list(self.seen.pop(game_id, []))
+    def connected(self, game_id: int, want: int) -> int:
+        return wait_sessions(lambda pop: self.router.sessions(game_id, pop), want)
 
     def close(self) -> None:
         self.stop.set()
@@ -79,8 +71,12 @@ class RemoteAgent:
         with self.lock:
             self.client.route(game_id, index, spec)
 
-    def sessions(self, game_id: int, n: int) -> list[dict] | None:
-        return None
+    def connected(self, game_id: int, want: int) -> int:
+        def count(pop: bool) -> int:
+            with self.lock:
+                return self.client.sessions(game_id, pop)
+
+        return wait_sessions(count, want)
 
     def close(self) -> None:
         self.client.close()

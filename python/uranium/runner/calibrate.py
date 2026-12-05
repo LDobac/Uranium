@@ -133,6 +133,8 @@ def run_step(n: int, frames: int, d: Path) -> Step:
     if not pf.is_file():
         write_durable(pf, step_plan(n, frames).encode("utf-8"))
     out = d / "out"
+    if out.exists():
+        shutil.rmtree(out)
     addr = f"127.0.0.1:{free_port()}"
     child = spawn_hostd(n, addr, d)
     try:
@@ -141,7 +143,7 @@ def run_step(n: int, frames: int, d: Path) -> Step:
         wall = time.monotonic() - t
     finally:
         stop_hostd(child)
-    games = list(run.latest(run.read_records(out / "games.jsonl")).values())
+    games = run.read_records(out / "games.jsonl")
     step = summarize(n, report.lines(out / "results.jsonl"), games, wall)
     step.aborted += left
     write_durable(done, json.dumps(asdict(step)).encode("utf-8"))

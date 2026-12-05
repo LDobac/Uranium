@@ -46,3 +46,22 @@ def test_020_r10_finished_step_is_reused(tmp_path, monkeypatch):
     (d / "step.json").write_text('{"games": 1, "sessions": 2, "aborted": 0, "serialize_p99_median_us": 90.0, "serialize_p99_max_us": 95.0, '
                                  '"engine_fps_p50": 1.0, "throughput_fps": 1.0}', encoding="utf-8")
     assert C.run_step(1, 8000, d).serialize_p99_median_us == 90.0 and calls == []
+
+
+def test_020_r10_cut_step_starts_over(tmp_path, monkeypatch):
+    seen = []
+    d = tmp_path / "n2"
+    (d / "out").mkdir(parents=True)
+    (d / "out" / "games.jsonl").write_text('{"game_id": 1, "outcome": "Finished"}\n', encoding="utf-8")
+    monkeypatch.setattr(C, "spawn_hostd", lambda *a: None)
+    monkeypatch.setattr(C, "stop_hostd", lambda c: None)
+
+    def plan(pf, out, hosts, agent, install_signals):
+        seen.append(out.exists())
+        out.mkdir()
+        (out / "games.jsonl").write_text('{"game_id": 1, "outcome": "Aborted"}\n{"game_id": 1, "outcome": "Finished"}\n', encoding="utf-8")
+        return 0
+
+    monkeypatch.setattr(C.run, "run_plan", plan)
+    s = C.run_step(2, 3000, d)
+    assert seen == [False] and s.aborted == 1 and (d / "step.json").is_file()

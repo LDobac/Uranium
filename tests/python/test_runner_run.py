@@ -263,3 +263,30 @@ def test_020_r4_quarantine_rejection_runs_again_bad_spec_is_final():
     games = [{"game_id": 1, "matchup": 0, "map": "FightingSpirit", "outcome": "Rejected", "detail": "configuration quarantined after 3 aborts: x"},
              {"game_id": 2, "matchup": 0, "map": "FightingSpirit", "outcome": "Rejected", "detail": "bad game spec: map"}]
     assert "Rejected 1, Rejected-quarantine 1" in report.markdown(pl, report.summarize(pl, games, []))
+
+
+def test_020_r11_agent_without_control_is_an_error(tmp_path):
+    pf = tmp_path / "p.toml"
+    pf.write_text(T0_PLAN, encoding="utf-8")
+    with pytest.raises(run.RunError, match="--agent-control"):
+        run.run_plan(pf, tmp_path / "o", [], {"addr": "127.0.0.1:1"}, install_signals=False)
+    assert run.main(["--plan", str(pf), "--agent", "127.0.0.1:1", "--host", "127.0.0.1:1"]) == 2
+
+
+def test_020_r4_remote_server_reports_started_sessions():
+    import json as js
+
+    from uranium.agent.control import handle
+    from uranium.agent.policies import PolicySpec, Router
+
+    class P:
+        def start(self, g):
+            pass
+
+    r = Router({"t0": P()})
+    from uranium.agent.server import Game
+
+    r.start(Game(session=1, game_id=10_000_003, slot=0, mode=0, info=b"", player_index=0))
+    ask = lambda pop: handle(r, js.dumps({"op": "sessions", "game_id": 10_000_003, "pop": pop}).encode())
+    assert ask(False) == {"ok": True, "sessions": 1} and ask(True)["sessions"] == 1 and ask(True)["sessions"] == 0
+    assert run.never_connected(0, 1) == "bridge never connected (0 of 1 sessions)" and run.never_connected(2, 2) is None

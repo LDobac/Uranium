@@ -403,3 +403,52 @@ def test_052_r6_object_keys_in_interface_order():
         '{"in_s":0.0,"enemy_max":0,"pull_s":null,"pull_max":0,"scv_move_max":0,"scv_lost":0,"kills":0,"bunker_marines_max":0,'
         '"bunker_load_s":null,"bunker_empty_s":0.0,"focus_hhi":null,"focus_obs":0}')
     assert [c[1:] for c in tracker().cheapest] == [(50, 0, 2), (50, 0, 2), (75, 0, 4), (150, 100, 4)]
+
+
+def test_052_r7_opsdump_counts_the_observation_past_the_window():
+    from uranium.measure import opsdump as D
+
+    obs = lambda: [frame(f, [cc(), field()] + [scv(10 + i, "MiningMinerals", FIELD_ID, False) for i in range(5)]) for f in range(1, 16_000, 2)]
+    a = tracker()
+    n = D.count(a, obs(), [])
+    b = tracker()
+    for o in obs():
+        if (o.frame - 1) % 8 == 0 and o.frame <= 14_401:
+            b.step(o)
+    assert a.last == 14_401 and n == 1_801
+    assert a.ops() == b.ops() and a.ops().end_s == 600.0 and a.ops().inc_10m == 0.0 and a.ops().inc_scv_10m == 0.0
+
+
+def test_052_r6_t0_session_counts_the_final_observation():
+    import numpy as np
+
+    from uranium import proto
+    from uranium.agent.policies import T0Policy
+    from uranium.agent.server import Game, Result
+
+    class Bot:
+        build = "standard"
+
+        def react_stats(self):
+            return None
+
+        def tp_stats(self):
+            return None
+
+        def close(self):
+            pass
+
+    def raw(f):
+        body = np.zeros(1, proto.RAW_FRAME)
+        body[0]["frame"] = f
+        return proto.encode(proto.MSG_RAW_FRAME, body, {"units": np.zeros(0, proto.UNIT)})
+
+    pol = T0Policy(hints=None)
+    pol.bots[1], pol.trackers[1] = Bot(), tracker()
+    pol.trackers[1].step(frame(11_000, []))
+    end = np.zeros(1, proto.GAME_END)
+    end[0]["frame"], end[0]["winner"] = 11_520, 0
+    msg = proto.encode(proto.MSG_GAME_END, end, {"final_frame": np.frombuffer(raw(11_520), np.uint8)})
+    g = Game(session=1, game_id=1, slot=0, mode=0, info=b"")
+    out = pol.end(g, Result(1, 0, True, msg))
+    assert out["scripted"]["ops"]["end_s"] == 480.0

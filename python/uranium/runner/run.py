@@ -189,8 +189,7 @@ def bridge_players(job: Job) -> list[int]:
     return [i for i, p in enumerate(job.spec.players) if p.kind == "bridge"]
 
 
-def never_connected(sessions: list[dict], want: int) -> str | None:
-    got = sum(1 for s in sessions if s.get("reason") != "Rejected")
+def never_connected(got: int, want: int) -> str | None:
     return None if got >= want else f"{BRIDGE_NEVER_CONNECTED} ({got} of {want} sessions)"
 
 
@@ -284,8 +283,12 @@ def worker(addr: str, oss_ids: dict[str, str], sh: Shared) -> None:
             outcome = m.body.get("outcome", "Aborted")
             detail = m.body.get("reason") or None
             if want:
-                ss = sh.agent.sessions(hid, len(want))
-                lost = never_connected(ss, len(want)) if ss is not None and outcome == "Finished" else None
+                try:
+                    got = sh.agent.connected(hid, len(want))
+                except (OSError, RuntimeError, ValueError) as e:
+                    log(f"[run] agent session count for game {gid} failed: {e}")
+                    got = None
+                lost = never_connected(got, len(want)) if got is not None and outcome == "Finished" else None
                 if lost is not None:
                     outcome, detail = "Aborted", lost
             if m.blob and outcome == "Finished":
@@ -319,6 +322,8 @@ def open_agent(plan: Plan, out: Path, agent: dict | None):
     if any(m.p0.kind == "model" or m.p1.kind == "model" for m in plan.matchups) and not (agent or {}).get("control"):
         raise RunError("plan has model players: model inference is not ported yet (P6.2); use a remote inference server with --agent-control")
     a = agent or {}
+    if a.get("addr") and not a.get("control"):
+        raise RunError("--agent needs --agent-control (route registration on the remote inference server, 020-R11)")
     if a.get("control"):
         if not a.get("addr"):
             raise RunError("--agent-control needs --agent (the inference server address the bridges connect to)")
@@ -418,6 +423,8 @@ def main(argv: list[str]) -> int:
             hosts = load_hosts(f)
         out = a.out or Path("runs") / load_plan(a.plan).name
         agent = {"listen": a.agent_listen, "public": a.agent_public, "addr": a.agent, "control": a.agent_control}
+        if bool(a.agent) != bool(a.agent_control):
+            raise RunError("--agent and --agent-control go together (020-R11)")
         return run_plan(a.plan, out, hosts, agent)
     except (RunError, PlanError, OSError) as e:
         print(f"Error: {e}", file=sys.stderr)

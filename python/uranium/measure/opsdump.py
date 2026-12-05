@@ -59,9 +59,40 @@ def perspective_players(meta: dict) -> tuple[int, list[int], tuple[int, int] | N
 
 
 def map_pre(meta: dict, maps_dir: Path | None):
-    if maps_dir is None or not meta.get("map_hash"):
-        return None
-    return feat.read_precompute(maps_dir / f"{meta['map_hash']}.toml")
+    if maps_dir is None:
+        raise OpsDumpError("URANIUM_MAPS_DIR is not set: the count needs the map precompute (052-R1)")
+    pre = feat.read_precompute(maps_dir / f"{meta.get('map_hash', '')}.toml")
+    if pre is None:
+        raise OpsDumpError(f"no map precompute {meta.get('map_hash')}.toml in {maps_dir} (052-R1)")
+    return pre
+
+
+def count(t: OpsTracker, observations, dead: list[tuple[int, int]], until: int = UNTIL_FRAME, stride: int = STRIDE) -> int:
+    di, frames, prev = 0, 0, 0
+    for o in observations:
+        if (o.frame - 1) % stride:
+            continue
+        gone = []
+        while di < len(dead) and dead[di][0] <= o.frame:
+            if dead[di][0] > prev:
+                gone.append(dead[di][1])
+            di += 1
+        o.destroyed = gone
+        t.step(o)
+        prev = o.frame
+        frames += 1
+        if o.frame >= t.play_until(until):
+            break
+    return frames
+
+
+def shard_obs(reader: Reader, entry):
+    for i in range(len(entry.bundles)):
+        grid, mid = reader.bundle(entry, i)
+        view, _ = cpp.shard_decode(grid, mid, SELF_VIEW)
+        for o in parse_obs_stream(view):
+            st = o.state[0]
+            yield Obs(o.frame, units_of(o.units), [], int(st["minerals"]), int(st["gas"]), int(st["supply_used"]), int(st["supply_total"]))
 
 
 def measure(reader: Reader, entry, until: int = UNTIL_FRAME, stride: int = STRIDE, maps_dir: Path | None = None, field_check: bool = False) -> dict:
@@ -69,55 +100,34 @@ def measure(reader: Reader, entry, until: int = UNTIL_FRAME, stride: int = STRID
     me, enemies, start = perspective_players(meta)
     pre = map_pre(meta, maps_dir)
     t = OpsTracker(me, enemies, start, pre)
-    dead = destroyed_by_frame(reader.event(entry))
-    di, frames, prev = 0, 0, 0
-    done = False
-    for i in range(len(entry.bundles)):
-        grid, mid = reader.bundle(entry, i)
-        view, _ = cpp.shard_decode(grid, mid, SELF_VIEW)
-        for o in parse_obs_stream(view):
-            if (o.frame - 1) % stride:
-                continue
-            if o.frame > t.play_until(until):
-                done = True
-                break
-            gone = []
-            while di < len(dead) and dead[di][0] <= o.frame:
-                if dead[di][0] > prev:
-                    gone.append(dead[di][1])
-                di += 1
-            st = o.state[0]
-            t.step(Obs(o.frame, units_of(o.units), gone, int(st["minerals"]), int(st["gas"]), int(st["supply_used"]), int(st["supply_total"])))
-            prev = o.frame
-            frames += 1
-        if done:
-            break
+    frames = count(t, shard_obs(reader, entry), destroyed_by_frame(reader.event(entry)), until, stride)
     rc = t.rush_combat()
-    out = {"perspective": entry.perspective, "frames": frames, "ops": asdict(t.ops()), "rush_combat": None if rc is None else asdict(rc),
-           "map_precompute": pre is not None}
+    out = {"perspective": entry.perspective, "frames": frames, "ops": asdict(t.ops()), "rush_combat": None if rc is None else asdict(rc)}
     if field_check:
         out["field_check"] = asdict(t.field_check())
     return out
 
 
-def pick_perspective(reader: Reader, sha: str, slot: int | None):
-    cands = [e for e in reader.entries if e.rep_sha256.hex() == sha]
+def is_terran(reader: Reader, e) -> bool:
+    return any(p["is_self"] and p["race"] == RACE_TERRAN for p in reader.meta(e)["game_info"]["players"])
+
+
+def perspectives(reader: Reader, sha: str, slot: int | None) -> list:
+    cands = sorted((e for e in reader.entries if e.rep_sha256.hex() == sha), key=lambda e: e.perspective)
     if slot is not None:
         cands = [e for e in cands if e.perspective == slot]
-    if not cands:
-        return None
-    if slot is None:
-        terran = [e for e in cands if any(p["is_self"] and p["race"] == RACE_TERRAN for p in reader.meta(e)["game_info"]["players"])]
-        cands = terran or cands
-    return min(cands, key=lambda e: e.perspective)
+        if cands and not is_terran(reader, cands[0]):
+            raise OpsDumpError(f"slot {slot} is not a Terran perspective")
+        return cands
+    return [e for e in cands if is_terran(reader, e)]
 
 
-def cache_path(cache: Path, rep: Path, sha: str, slot: int) -> Path:
+def cache_path(cache: Path, rep: Path, sha: str) -> Path:
     m = GAME_REP.match(rep.name)
     if m and rep.parent.name == "replays":
         stage, job = rep.parent.parent, rep.parent.parent.parent
         return cache / job.name / stage.name / f"g{m.group(1)}.ops.json"
-    return cache / f"{sha}.p{slot}.ops.json"
+    return cache / f"{sha}.ops.json"
 
 
 def main(argv: list[str]) -> int:
@@ -125,7 +135,7 @@ def main(argv: list[str]) -> int:
     p.add_argument("reps", nargs="+", type=Path)
     p.add_argument("--shards", required=True, type=Path, action="append", help="048 shard folder holding these games; repeat for more")
     p.add_argument("--cache", required=True, type=Path, help="per-game result cache, the completion record (052-R10)")
-    p.add_argument("--perspective", type=int, help="our slot (default: the Terran perspective in the shard)")
+    p.add_argument("--perspective", type=int, help="our slot, a Terran one (default: every Terran perspective in the shard)")
     p.add_argument("--until-frame", type=int, default=UNTIL_FRAME)
     p.add_argument("--stride", type=int, default=STRIDE)
     p.add_argument("--field-check", action="store_true", help="052-AC2 return count check")
@@ -139,21 +149,25 @@ def main(argv: list[str]) -> int:
     for rep in a.reps:
         try:
             sha = hashlib.sha256(rep.read_bytes()).hexdigest()
-            hit = next(((r, e) for r in readers if (e := pick_perspective(r, sha, a.perspective)) is not None), None)
+            hit = next(((r, es) for r in readers if (es := perspectives(r, sha, a.perspective))), None)
             if hit is None:
-                raise OpsDumpError("no shard perspective for this replay")
-            reader, entry = hit
-            cp = cache_path(a.cache, rep, sha, entry.perspective)
-            want = {"until_frame": a.until_frame, "stride": a.stride, "field_check": a.field_check}
-            if cp.is_file():
-                rec = json.loads(cp.read_text(encoding="utf-8"))
-                if rec.get("settings") != want:
-                    raise OpsDumpError(f"{cp} was counted with other settings {rec.get('settings')}")
-            else:
-                rec = {"rep": str(rep), "rep_sha256": sha, **measure(reader, entry, a.until_frame, a.stride, maps_dir, a.field_check), "settings": want}
-                cp.parent.mkdir(parents=True, exist_ok=True)
-                write_durable(cp, json.dumps(rec, ensure_ascii=False).encode("utf-8"))
-            print(json.dumps({k: v for k, v in rec.items() if k != "settings"}, ensure_ascii=False), flush=True)
+                raise OpsDumpError("no Terran shard perspective for this replay")
+            reader, entries = hit
+            cp = cache_path(a.cache, rep, sha)
+            done = json.loads(cp.read_text(encoding="utf-8")) if cp.is_file() else {}
+            for entry in entries:
+                key = str(entry.perspective)
+                want = {"until_frame": a.until_frame, "stride": a.stride, "field_check": a.field_check, "perspective": entry.perspective,
+                        "map_hash": reader.meta(entry).get("map_hash")}
+                rec = done.get(key)
+                if rec is not None and rec.get("settings") != want:
+                    raise OpsDumpError(f"{cp} perspective {key} was counted with other settings {rec.get('settings')}")
+                if rec is None:
+                    rec = {"rep": str(rep), "rep_sha256": sha, **measure(reader, entry, a.until_frame, a.stride, maps_dir, a.field_check), "settings": want}
+                    done[key] = rec
+                    cp.parent.mkdir(parents=True, exist_ok=True)
+                    write_durable(cp, json.dumps(done, ensure_ascii=False).encode("utf-8"))
+                print(json.dumps({k: v for k, v in rec.items() if k != "settings"}, ensure_ascii=False), flush=True)
         except (OSError, ValueError, KeyError, OpsDumpError) as e:
             bad += 1
             print(json.dumps({"rep": str(rep), "error": f"{type(e).__name__}: {e}"}), flush=True)
