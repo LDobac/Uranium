@@ -257,6 +257,8 @@ class ShardEncoder:
     def __init__(self, level: int = 9):
         self._lib = load()
         self._h = self._lib.ur_shard_enc_new(level)
+        if not self._h:
+            raise NativeError("ur_shard_enc_new failed")
 
     def push(self, self_obs: bytes, opp_obs: bytes) -> None:
         a, b = _buf(self_obs), _buf(opp_obs)

@@ -239,8 +239,9 @@ void ReplayBuild::dump_units(uint32_t frame) {
     std::sort(own.begin(), own.end(), [](const UrUnitRec& a, const UrUnitRec& b) { return a.id < b.id; });
     uint32_t head[4] = {frame, (uint32_t)v.me->supplyUsed(v.me->getRace()), (uint32_t)v.enemy->supplyUsed(v.enemy->getRace()),
                         (uint32_t)own.size()};
-    std::fwrite(head, 4, 4, units_);
-    if (!own.empty()) std::fwrite(own.data(), sizeof(UrUnitRec), own.size(), units_);
+    if (std::fwrite(head, 4, 4, units_) != 4 ||
+        (!own.empty() && std::fwrite(own.data(), sizeof(UrUnitRec), own.size(), units_) != own.size()))
+        fail("units write failed");
     ++unit_dumps_;
 }
 
@@ -280,9 +281,9 @@ void ReplayBuild::on_frame() {
         canon.clear();
         ur::shard::canonical(o[v], canon);
         uint64_t h = fnv64(canon);
-        std::fwrite(&h, 8, 1, hashes_[v]);
+        if (std::fwrite(&h, 8, 1, hashes_[v]) != 1) fail("hashes write failed");
         digest_[v].update(canon.data(), canon.size());
-        if (dumps_[v]) std::fwrite(canon.data(), 1, canon.size(), dumps_[v]);
+        if (dumps_[v] && std::fwrite(canon.data(), 1, canon.size(), dumps_[v]) != canon.size()) fail("dump write failed");
     }
     if (enc_) {
         std::string e = enc_->push(o[0], o[1]);
