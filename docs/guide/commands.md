@@ -391,6 +391,7 @@ URANIUM_BC_FEED_THREADS=2                # 공급 스레드 (이 호스트는 3�
   - 중복(040-R20): 같은 SHA-256 파일은 출처 전체 정렬 목록(`--part` 분할 전) 첫 파일만, 나머지 `duplicate file in this source (040-R20): same file as global index <n>`. 파트마다 출처 전체 크기 목록을 읽음. 일부 파트만 돌리면 원본이 안 돌린 파트에 있는 리플레이는 빠짐.
   - `config/map_exclude.toml` 맵(디싱크 10% 초과, [040-R16](../spec/2026_10_15_22_24_040-replay-dataset.md))은 재생 전 제외. 대상 맵은 넣을 수 없음.
   - 브리지와 `uranium-replay`는 같은 커밋([011-R10](../spec/2026_10_15_22_24_011-bridge-openbw.md)).
+- 자동화 의심 계정 명단([040-R28](../spec/2026_10_15_22_24_040-replay-dataset.md), 사람 출처 build 전 필수): `python -m uranium.shard.automation [--root <shared>] [--jobs N] [--sources <출처>...] [--limit N]` → `datasets/replays/build/hashes/automation_accounts.txt`, 근거 `datasets/replays/build/automation/`. 다시 돌리면 이미 훑은 파일은 건너뜀(새 래더 원본은 build 전에 다시 돌림).
 - 교사·DAgger·증류·분기 build 옵션: [4](#4-교사dagger증류-데이터), [5](#5-분기-게임경로-측정).
 
 ## 7. BC
