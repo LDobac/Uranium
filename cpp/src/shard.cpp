@@ -129,12 +129,22 @@ void put(std::vector<uint8_t>& out, const uint8_t* cur, const uint8_t* ref, uint
     }
 }
 
+using Outs = std::vector<std::vector<uint8_t>*>;
+
+template <size_t N>
+Outs outs(Columns& c, const std::string& p, const Field (&fs)[N]) {
+    Outs o;
+    for (const Field& f : fs) o.push_back(&c.col(p + f.name));
+    return o;
+}
+
 template <class T, size_t N>
-void put_rec(Columns& c, const std::string& p, const Field (&fs)[N], const T& cur, const T* ref) {
-    for (const Field& f : fs) {
+void put_rec(const Outs& o, const Field (&fs)[N], const T& cur, const T* ref) {
+    for (size_t i = 0; i < N; ++i) {
+        const Field& f = fs[i];
         const uint8_t* a = reinterpret_cast<const uint8_t*>(&cur) + f.offset;
         const uint8_t* b = ref ? reinterpret_cast<const uint8_t*>(ref) + f.offset : nullptr;
-        put(c.col(p + f.name), a, b, f.elem, f.count);
+        put(*o[i], a, b, f.elem, f.count);
     }
 }
 
@@ -155,19 +165,10 @@ void put_bits(std::vector<uint8_t>& out, const std::vector<uint8_t>& cur, const 
 class Reader {
 public:
     explicit Reader(const std::vector<Column>& cols) {
-        for (const Column& c : cols) m_[c.name] = Cur{&c.data, 0};
+        for (const Column& c : cols) m_[c.name] = Cur{&c.data, 0, c.name};
     }
     bool get(const std::string& name, uint8_t* dst, const uint8_t* ref, uint32_t elem, uint32_t count) {
-        Cur& c = cur(name);
-        size_t n = size_t(elem) * count;
-        if (!c.data || c.pos + n > c.data->size()) return fail(name);
-        for (uint32_t i = 0; i < count; ++i) {
-            uint64_t v = load(c.data->data() + c.pos + size_t(i) * elem, elem);
-            if (ref) v += load(ref + size_t(i) * elem, elem);
-            store(dst + size_t(i) * elem, v, elem);
-        }
-        c.pos += n;
-        return true;
+        return get(cur(name), dst, ref, elem, count);
     }
     bool bits(const std::string& name, std::vector<uint8_t>& dst, size_t n, const std::vector<uint8_t>* ref) {
         Cur& c = cur(name);
@@ -178,14 +179,43 @@ public:
         c.pos += n;
         return true;
     }
+    struct Cur {
+        const std::vector<uint8_t>* data = nullptr;
+        size_t pos = 0;
+        std::string name;
+    };
+    using Curs = std::vector<Cur*>;
+    template <size_t N>
+    Curs curs(const std::string& p, const Field (&fs)[N]) {
+        Curs o;
+        for (const Field& f : fs) o.push_back(&cur(p + f.name));
+        return o;
+    }
+    bool get(Cur& c, uint8_t* dst, const uint8_t* ref, uint32_t elem, uint32_t count) {
+        size_t n = size_t(elem) * count;
+        if (!c.data || c.pos + n > c.data->size()) return fail(c.name);
+        const uint8_t* src = c.data->data() + c.pos;
+        if (!ref) {
+            std::memcpy(dst, src, n);
+        } else {
+            for (uint32_t i = 0; i < count; ++i) store(dst + size_t(i) * elem, load(src + size_t(i) * elem, elem) + load(ref + size_t(i) * elem, elem), elem);
+        }
+        c.pos += n;
+        return true;
+    }
     template <class T, size_t N>
-    bool rec(const std::string& p, const Field (&fs)[N], T& out, const T* ref) {
-        for (const Field& f : fs) {
+    bool rec(const Curs& cs, const Field (&fs)[N], T& out, const T* ref) {
+        for (size_t i = 0; i < N; ++i) {
+            const Field& f = fs[i];
             uint8_t* a = reinterpret_cast<uint8_t*>(&out) + f.offset;
             const uint8_t* b = ref ? reinterpret_cast<const uint8_t*>(ref) + f.offset : nullptr;
-            if (!get(p + f.name, a, b, f.elem, f.count)) return false;
+            if (!get(*cs[i], a, b, f.elem, f.count)) return false;
         }
         return true;
+    }
+    template <class T, size_t N>
+    bool rec(const std::string& p, const Field (&fs)[N], T& out, const T* ref) {
+        return rec(curs(p, fs), fs, out, ref);
     }
     bool u(const std::string& name, uint64_t& v, const uint64_t* ref, uint32_t w) {
         uint8_t b[8] = {};
@@ -205,12 +235,13 @@ public:
     }
     std::string missing;
 
+    Cur& cur(const std::string& name) {
+        Cur& c = m_[name];
+        if (c.name.empty()) c.name = name;
+        return c;
+    }
+
 private:
-    struct Cur {
-        const std::vector<uint8_t>* data = nullptr;
-        size_t pos = 0;
-    };
-    Cur& cur(const std::string& name) { return m_[name]; }
     bool fail(const std::string& name) {
         missing = name;
         return false;
@@ -219,7 +250,7 @@ private:
 };
 
 bool decode_obs(Reader& r, const std::string& p, const Obs* ref, size_t grid_bytes, Obs& o) {
-    uint64_t frame, nu, ne;
+    uint64_t frame = 0, nu = 0, ne = 0;
     uint64_t rf = ref ? ref->frame : 0, ru = ref ? ref->units.size() : 0, re = ref ? ref->effects.size() : 0;
     if (!r.u(p + "f.frame", frame, ref ? &rf : nullptr, 4) || !r.u(p + "f.n_units", nu, ref ? &ru : nullptr, 2) ||
         !r.u(p + "f.n_effects", ne, ref ? &re : nullptr, 2))
@@ -243,9 +274,14 @@ bool decode_obs(Reader& r, const std::string& p, const Obs* ref, size_t grid_byt
     o.units.resize(nu);
     uint64_t prev = 0;
     size_t j = 0;
+    Reader::Curs uc = r.curs(p + "u.", kUnit), xc = r.curs(p + "x.", kEffect);
+    Reader::Cur& idc = r.cur(p + "u.id");
     for (UrUnitRec& u : o.units) {
-        uint64_t id;
-        if (!r.u(p + "u.id", id, &prev, 4)) return false;
+        uint8_t ib[4];
+        if (!r.get(idc, ib, nullptr, 4, 1)) return false;
+        uint32_t d;
+        std::memcpy(&d, ib, 4);
+        uint64_t id = (prev + d) & 0xFFFFFFFFull;
         prev = id;
         u.id = static_cast<uint32_t>(id);
         const UrUnitRec* ru2 = nullptr;
@@ -253,20 +289,21 @@ bool decode_obs(Reader& r, const std::string& p, const Obs* ref, size_t grid_byt
             while (j < ref->units.size() && ref->units[j].id < u.id) ++j;
             if (j < ref->units.size() && ref->units[j].id == u.id) ru2 = &ref->units[j];
         }
-        if (!r.rec(p + "u.", kUnit, u, ru2)) return false;
+        if (!r.rec(uc, kUnit, u, ru2)) return false;
     }
     o.effects.resize(ne);
     for (UrEffectRec& e : o.effects)
-        if (!r.rec(p + "x.", kEffect, e, static_cast<const UrEffectRec*>(nullptr))) return false;
+        if (!r.rec(xc, kEffect, e, static_cast<const UrEffectRec*>(nullptr))) return false;
     if (!r.rec(p + "p.", kState, o.priv, ref ? &ref->priv : nullptr)) return false;
-    uint64_t nc, nq, rc = ref ? ref->completed.size() : 0, rq = ref ? ref->producing.size() : 0;
+    uint64_t nc = 0, nq = 0, rc = ref ? ref->completed.size() : 0, rq = ref ? ref->producing.size() : 0;
     if (!r.u(p + "p.n_completed", nc, ref ? &rc : nullptr, 2) || !r.u(p + "p.n_producing", nq, ref ? &rq : nullptr, 2)) return false;
     o.completed.resize(nc);
     o.producing.resize(nq);
+    Reader::Curs cc = r.curs(p + "p.c.", kTypeCount), qc = r.curs(p + "p.q.", kTypeCount);
     for (UrTypeCountRec& t : o.completed)
-        if (!r.rec(p + "p.c.", kTypeCount, t, static_cast<const UrTypeCountRec*>(nullptr))) return false;
+        if (!r.rec(cc, kTypeCount, t, static_cast<const UrTypeCountRec*>(nullptr))) return false;
     for (UrTypeCountRec& t : o.producing)
-        if (!r.rec(p + "p.q.", kTypeCount, t, static_cast<const UrTypeCountRec*>(nullptr))) return false;
+        if (!r.rec(qc, kTypeCount, t, static_cast<const UrTypeCountRec*>(nullptr))) return false;
     return true;
 }
 
@@ -445,8 +482,8 @@ void encode_obs(Columns& c, const std::string& p, const Obs& o, const Obs* ref) 
     put_u(c.col(p + "f.frame"), o.frame, ref ? &rf : nullptr, 4);
     put_u(c.col(p + "f.n_units"), o.units.size(), ref ? &ru : nullptr, 2);
     put_u(c.col(p + "f.n_effects"), o.effects.size(), ref ? &re : nullptr, 2);
-    put_rec(c, p + "f.", kState, o.state, ref ? &ref->state : nullptr);
-    put_rec(c, p + "f.", kScore, o.score, ref ? &ref->score : nullptr);
+    put_rec(outs(c, p + "f.", kState), kState, o.state, ref ? &ref->state : nullptr);
+    put_rec(outs(c, p + "f.", kScore), kScore, o.score, ref ? &ref->score : nullptr);
     bool kref = ref && ref->killed.size() == o.killed.size() && ref->dead.size() == o.dead.size();
     put(c.col(p + "k.killed"), reinterpret_cast<const uint8_t*>(o.killed.data()),
         kref ? reinterpret_cast<const uint8_t*>(ref->killed.data()) : nullptr, 2, static_cast<uint32_t>(o.killed.size()));
@@ -455,25 +492,28 @@ void encode_obs(Columns& c, const std::string& p, const Obs& o, const Obs* ref) 
     put_bits(c.col(p + "g.vis"), o.vis, ref ? &ref->vis : nullptr);
     put_bits(c.col(p + "g.explored"), o.explored, ref ? &ref->explored : nullptr);
     put_bits(c.col(p + "g.creep"), o.creep, ref ? &ref->creep : nullptr);
+    std::vector<uint8_t>& idc = c.col(p + "u.id");
+    Outs uo = outs(c, p + "u.", kUnit), xo = outs(c, p + "x.", kEffect);
     uint64_t prev = 0;
     size_t j = 0;
     for (const UrUnitRec& u : o.units) {
-        put_u(c.col(p + "u.id"), u.id, &prev, 4);
+        put_u(idc, u.id, &prev, 4);
         prev = u.id;
         const UrUnitRec* ru2 = nullptr;
         if (ref) {
             while (j < ref->units.size() && ref->units[j].id < u.id) ++j;
             if (j < ref->units.size() && ref->units[j].id == u.id) ru2 = &ref->units[j];
         }
-        put_rec(c, p + "u.", kUnit, u, ru2);
+        put_rec(uo, kUnit, u, ru2);
     }
-    for (const UrEffectRec& e : o.effects) put_rec(c, p + "x.", kEffect, e, static_cast<const UrEffectRec*>(nullptr));
-    put_rec(c, p + "p.", kState, o.priv, ref ? &ref->priv : nullptr);
+    for (const UrEffectRec& e : o.effects) put_rec(xo, kEffect, e, static_cast<const UrEffectRec*>(nullptr));
+    put_rec(outs(c, p + "p.", kState), kState, o.priv, ref ? &ref->priv : nullptr);
     uint64_t rc = ref ? ref->completed.size() : 0, rq = ref ? ref->producing.size() : 0;
     put_u(c.col(p + "p.n_completed"), o.completed.size(), ref ? &rc : nullptr, 2);
     put_u(c.col(p + "p.n_producing"), o.producing.size(), ref ? &rq : nullptr, 2);
-    for (const UrTypeCountRec& t : o.completed) put_rec(c, p + "p.c.", kTypeCount, t, static_cast<const UrTypeCountRec*>(nullptr));
-    for (const UrTypeCountRec& t : o.producing) put_rec(c, p + "p.q.", kTypeCount, t, static_cast<const UrTypeCountRec*>(nullptr));
+    Outs co = outs(c, p + "p.c.", kTypeCount), qo = outs(c, p + "p.q.", kTypeCount);
+    for (const UrTypeCountRec& t : o.completed) put_rec(co, kTypeCount, t, static_cast<const UrTypeCountRec*>(nullptr));
+    for (const UrTypeCountRec& t : o.producing) put_rec(qo, kTypeCount, t, static_cast<const UrTypeCountRec*>(nullptr));
 }
 
 std::string PerspectiveEncoder::push(const Obs& self, const Obs& opp) {

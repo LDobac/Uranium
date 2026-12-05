@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <map>
 #include <string>
 #include <vector>
@@ -44,12 +45,12 @@ struct Column {
 class Columns {
 public:
     std::vector<uint8_t>& col(const std::string& name);
-    const std::vector<Column>& all() const { return cols_; }
+    std::vector<Column> all() const { return {cols_.begin(), cols_.end()}; }
     bool empty() const { return cols_.empty(); }
     void clear();
 
 private:
-    std::vector<Column> cols_;
+    std::deque<Column> cols_;
     std::map<std::string, size_t> idx_;
 };
 
