@@ -50,6 +50,10 @@ class Replay:
     def active_players(self) -> list[tuple[Player, PlayerStats]]:
         return [(p, s) for p, s in zip(self.header.players, self.player_stats()) if p.kind == header.KIND_HUMAN and s.train_build > 0]
 
+    def cmddump(self, rep: str) -> dict:
+        return {"rep": rep, "frames": self.header.frames, "players": [{"id": p.id, "race": p.race} for p in self.header.players],
+                "cmds": [[c.frame, c.player, c.op, bytes(c.data).hex()] for c in self.cmds()]}
+
     def _legacy_cmds(self) -> list[cmd.Cmd]:
         ids = {p.id for p in self.header.players}
         return [cmd.to_legacy(c, self.unit_limit) for c in self.cmds() if c.player in ids]

@@ -196,9 +196,9 @@ def test_teacher_mode_table_050_r10(tmp_path, monkeypatch, capsys):
     assert "teacher_mode" not in tables.job_tables(tvz, tmp_path / "cache", lin=LIN, ops="off")["tvz_bc/tvz_bc"]
     (job / "t0_tp" / "replays").mkdir(parents=True)
     (job / "t0_tp" / "replays" / "g5.rep").write_bytes(b"rep")
-    monkeypatch.setenv("URANIUM_REPLAY_BIN", str(tmp_path / "missing-uranium-replay"))
     t2 = tables.job_tables(job, tmp_path / "cache", lin=LIN, ops="off")["t0_tp/t0_tp"]
-    assert "cargo build" in t2["teacher_mode"]["error"] and t2["table"] == t["table"]
+    assert "error" not in t2["teacher_mode"] and t2["table"] == t["table"]
+    assert not (tmp_path / "cache" / "t0_tp" / "g5.json").exists()
     tables.print_tables({"t0_tp/t0_tp": t2})
 
 

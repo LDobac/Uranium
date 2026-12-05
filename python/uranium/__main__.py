@@ -38,6 +38,16 @@ def main(argv: list[str] | None = None) -> int:
         from uranium.runner import calibrate
 
         return calibrate.main(args[1:])
+    if args[:1] == ["cmddump"]:
+        from uranium.measure import eval_common
+        from pathlib import Path
+
+        bad = 0
+        for rep in args[1:]:
+            text = eval_common.cmddump(Path(rep))
+            bad += text is None
+            print(text if text is not None else f'{{"rep": "{rep}", "error": "unreadable replay"}}', flush=True)
+        return 1 if bad or not args[1:] else 0
     if args[:1] == ["opsdump"]:
         from uranium.measure import opsdump
 
@@ -56,6 +66,7 @@ def main(argv: list[str] | None = None) -> int:
     worker_cli.add_parsers(sub)
     sub.add_parser("plan-check", help="plan seed range check (050-R19)", add_help=False)
     sub.add_parser("run", help="run a matchup plan on hostd hosts (020)", add_help=False)
+    sub.add_parser("cmddump", help="replay command stream as JSON (050-R9)", add_help=False)
     sub.add_parser("opsdump", help="052 ops metrics from 048 shards", add_help=False)
     sub.add_parser("calibrate", help="measure concurrent games for hostd (020-R10)", add_help=False)
     a = p.parse_args(args)

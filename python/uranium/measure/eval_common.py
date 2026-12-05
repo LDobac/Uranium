@@ -11,6 +11,7 @@ import tomllib
 from pathlib import Path
 
 from uranium import env
+from uranium.fsutil import write_durable
 
 ROOT = Path(__file__).resolve().parents[3]
 ACTIONS_TOML = ROOT / "tables" / "actions.toml"
@@ -300,19 +301,25 @@ def teacher_mode(path: Path, slot: int) -> dict | None:
             "tp_style": cmds < TP_STYLE_CMDS_PER_MIN * TEACHER_MODE_CMD_MINUTES and not zerg_build}
 
 
-def dump_stage(stage_dir: Path, games: list[int], out: Path, binary: Path | None = None) -> dict[int, Path]:
+def cmddump(rep: Path) -> str | None:
+    from uranium import replay
+
+    try:
+        return json.dumps(replay.parse(rep.read_bytes()).cmddump(str(rep)), separators=(",", ":"))
+    except (OSError, replay.ReplayError):
+        return None
+
+
+def dump_stage(stage_dir: Path, games: list[int], out: Path) -> dict[int, Path]:
     out.mkdir(parents=True, exist_ok=True)
-    binary = binary or replay_bin()
     got = {}
     for n in games:
         j = out / f"g{n}.json"
         rep = stage_dir / "replays" / f"g{n}.rep"
         if not j.exists() and rep.exists():
-            if not binary.exists():
-                raise SystemExit(f"no {binary}: cargo build --release -p uranium-replay (or set URANIUM_REPLAY_BIN)")
-            p = subprocess.run([str(binary), "cmddump", str(rep)], capture_output=True, text=True)
-            if p.returncode == 0:
-                j.write_text(p.stdout, encoding="utf-8")
+            text = cmddump(rep)
+            if text is not None:
+                write_durable(j, (text + "\n").encode("utf-8"))
         if j.exists():
             got[n] = j
     return got

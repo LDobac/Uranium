@@ -211,3 +211,18 @@ def test_legacy_implode_chunks_040_r1():
     body = struct.pack("<II", container.crc32(b"AIAIAIAIAIAIA"), 1) + struct.pack("<I", len(aiai)) + aiai
     r = container._Reader(body, container.Format.LEGACY)
     assert r.section(13, "t") == b"AIAIAIAIAIAIA"
+
+
+def test_cmddump_json_050_r9():
+    from uranium import replay
+    from uranium.replay import cmd, container, header
+
+    h = bytearray(container.HEADER_SIZE)
+    h[1:5] = (100).to_bytes(4, "little")
+    h[0xA1 + 4] = 0
+    h[0xA1 + 8] = 2
+    h[0xA1 + 9] = header.RACE_TERRAN
+    h[0xA1 + 11] = ord("p")
+    blocks = [cmd.Block(3, (cmd.Cmd(3, 0, cmd.BUILD, bytes([0x1E, 0x10, 0x00, 0x20, 0x00, 0x7D, 0x00])),))]
+    rep = replay.Replay(container.Format.LEGACY, header.parse(bytes(h)), bytes(h), blocks, b"", None)
+    assert rep.cmddump("g1.rep") == {"rep": "g1.rep", "frames": 100, "players": [{"id": 0, "race": 1}], "cmds": [[3, 0, cmd.BUILD, "1e100020007d00"]]}
