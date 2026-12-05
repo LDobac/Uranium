@@ -26,10 +26,15 @@ def main(argv: list[str] | None = None) -> int:
         return ladder_cli.main(args[1:])
     if args[:1] == ["hostd"]:
         return hostd_server.main(args[1:])
+    if args[:1] == ["plan-check"]:
+        from uranium.runner import seeds
+
+        return seeds.main(args[1:])
     p = argparse.ArgumentParser(prog="python -m uranium", description="Uranium")
     sub = p.add_subparsers(dest="cmd", required=True)
     ladder_cli.add_parser(sub)
     hostd_server.add_parser(sub)
+    sub.add_parser("plan-check", help="plan seed range check (050-R19)", add_help=False)
     a = p.parse_args(args)
     return a.fn(a)
 

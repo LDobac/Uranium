@@ -1,0 +1,116 @@
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+from uranium.runner import plan as P
+from uranium.runner import seeds as S
+
+ROOT = Path(__file__).resolve().parents[2]
+
+BASE = {"name": "t", "matchup": [{"map": "both", "games": 3, "p0": {"kind": "t0", "race": "terran"}, "p1": {"kind": "oss", "name": "ub", "race": "zerg"}},
+                                 {"map": "circuit_breaker", "games": 2, "p0": {"kind": "model", "checkpoint": "runs/core-x/ckpt-9", "sample": "stochastic"},
+                                  "p1": {"kind": "t0", "race": "zerg", "build": "zerg_rush"}}]}
+
+
+def test_020_r20_seeds_and_expand():
+    pl = P.parse_plan(dict(BASE))
+    assert pl.games() == 5 and pl.all_seeds() == [1001, 1002, 1003, 1004, 1005]
+    jobs = P.expand(pl, "127.0.0.1:7600")
+    assert [j.spec.map for j in jobs] == ["FightingSpirit", "CircuitBreaker", "FightingSpirit", "CircuitBreaker", "CircuitBreaker"]
+    assert [j.spec.game_id for j in jobs] == [1, 2, 3, 4, 5]
+    s = jobs[0].spec
+    assert s.players[0].kind == "bridge" and s.players[0].agent_addr == "127.0.0.1:7600" and s.players[0].name == "T0-terran"
+    assert s.players[1].kind == "oss" and s.players[1].bot == "ub" and s.players[1].race == "Zerg" and s.players[1].name == "ub"
+    s = jobs[3].spec
+    assert s.players[0].race == "Terran" and s.players[0].name == "core-x" and s.players[1].name == "T0-zerg-zerg_rush"
+    assert jobs[3].models == (("runs/core-x/ckpt-9", "stochastic"), None) and jobs[3].t0_builds == ("standard", "zerg_rush")
+    pl = P.parse_plan({**BASE, "same_seed": True, "seed_base": 7})
+    assert set(pl.all_seeds()) == {7}
+    pl = P.parse_plan({**BASE, "seeds": [9, 8, 7, 6, 5]})
+    assert pl.all_seeds() == [9, 8, 7, 6, 5] and P.expand(pl, "x")[4].spec.seed == 5
+    with pytest.raises(P.PlanError, match="020-R20"):
+        P.parse_plan({**BASE, "seeds": [1, 2]})
+    with pytest.raises(P.PlanError, match="020-R20"):
+        P.parse_plan({**BASE, "seeds": [1, 2, 3, 4, 5], "same_seed": True})
+
+
+def test_020_r11_plan_errors():
+    bad = [
+        {**BASE, "surrender": "off"},
+        {**BASE, "matchup": []},
+        {**BASE, "matchup": [{**BASE["matchup"][0], "p0": {"kind": "t0", "race": "protoss", "build": "zerg_rush"}}]},
+        {**BASE, "matchup": [{**BASE["matchup"][0], "map": "lost_temple"}]},
+        {**BASE, "matchup": [{**BASE["matchup"][0], "p1": {"kind": "t0", "race": "zerg", "build": "zerg_rush"}, "p1_random_ratio": 0.5}]},
+        {**BASE, "verify_state": True},
+        {**BASE, "branches": "b.jsonl", "snapshots": [{}]},
+    ]
+    for d in bad:
+        with pytest.raises(P.PlanError):
+            P.parse_plan(d)
+
+
+def test_020_r11_run_name_and_random_ratio():
+    assert P.run_name("runs/core-abl-gtrxl-pt/ckpt-100") == "core-abl-gtrxl-pt"
+    assert P.run_name("runs\\core\\last") == "core" and P.run_name("ckpt/only") == "only"
+    pl = P.parse_plan({**BASE, "matchup": [{**BASE["matchup"][0], "games": 400, "p1_random_ratio": 0.25}]})
+    rnd = sum(j.spec.players[1].race == "Random" for j in P.expand(pl, "x"))
+    assert 60 < rnd < 140
+    assert P.unit_hash(0) == P.unit_hash(0) and 0 <= P.unit_hash(12345) < 1
+
+
+def test_020_r11_all_committed_plans_load():
+    plans = sorted((ROOT / "config" / "plans").glob("*.toml"))
+    assert plans
+    for p in plans:
+        pl = P.load_plan(p)
+        assert len(P.expand(pl, "127.0.0.1:7600")) == pl.games()
+
+
+def test_020_r6_hosts_file(tmp_path):
+    f = tmp_path / "hosts.toml"
+    f.write_text('[[host]]\naddr = "h:7700"\nmax_games = 3\n[[host]]\naddr = "g:7700"\n', encoding="utf-8")
+    assert P.load_hosts(f) == [P.HostEntry("h:7700", 3), P.HostEntry("g:7700", None)]
+    assert P.load_hosts(ROOT / "config" / "hosts.example.toml")[0].addr
+
+
+RANGES = {"range": [{"purpose": "eval", "first": 100, "last": 199}, {"purpose": "ab", "first": 200, "last": 299},
+                    {"purpose": "g1", "first": 300, "last": 399}]}
+
+
+def test_050_r19_seed_ranges():
+    r = S.parse_ranges(RANGES)
+    assert S.check_seeds([100, 150, 199], "eval", r) == []
+    assert "outside the eval range" in S.check_seeds([100, 200], "eval", r)[0]
+    assert S.check_seeds([1, 400, 2 ** 32 - 1], "league", r) == []
+    assert "inside reserved ranges" in S.check_seeds([1, 250], "dagger", r)[0]
+    assert S.check_seeds([150, 150], "eval", r) == ["duplicate seeds"]
+    for bad in ({"range": RANGES["range"][:2]}, {"range": [*RANGES["range"], {"purpose": "eval", "first": 150, "last": 160}]},
+                {"range": [{"purpose": "eval", "first": 5, "last": 1}, *RANGES["range"][1:]]}):
+        with pytest.raises(S.SeedRangeError):
+            S.parse_ranges(bad)
+    wide = S.parse_ranges({"range": [{"purpose": "eval", "first": 0, "last": 2 ** 31}, {"purpose": "ab", "first": 2 ** 31 + 1, "last": 2 ** 31 + 10},
+                                     {"purpose": "g1", "first": 2 ** 31 + 11, "last": 2 ** 31 + 20}]})
+    gen = [S.generator_seed(k, wide) for k in range(200)]
+    assert all(S.reserved(s, wide) is None for s in gen) and gen == [S.generator_seed(k, wide) for k in range(200)]
+
+
+def test_050_r19_plan_check_cli(tmp_path):
+    rf = tmp_path / "ranges.toml"
+    rf.write_text("".join(f'[[range]]\npurpose = "{r["purpose"]}"\nfirst = {r["first"]}\nlast = {r["last"]}\n' for r in RANGES["range"]), encoding="utf-8")
+    ok = tmp_path / "ok.toml"
+    ok.write_text('name = "e"\nseed_base = 99\n[[matchup]]\nmap = "both"\ngames = 4\np0 = { kind = "t0", race = "terran" }\np1 = { kind = "oss", name = "ub", race = "zerg" }\n',
+                  encoding="utf-8")
+    bad = tmp_path / "bad.toml"
+    bad.write_text(ok.read_text(encoding="utf-8").replace("seed_base = 99", "seed_base = 198"), encoding="utf-8")
+    env = {**os.environ, "URANIUM_ENV_FILE": os.devnull, "PYTHONPATH": str(ROOT / "python")}
+    run = lambda *a: subprocess.run([sys.executable, "-m", "uranium", "plan-check", *a, "--ranges", str(rf)], env=env, capture_output=True, text=True,
+                                    timeout=120)
+    r = run("--plan", str(ok), "--purpose", "eval")
+    assert r.returncode == 0 and "ok" in r.stdout
+    r = run("--plan", str(bad), "--purpose", "eval")
+    assert r.returncode == 1 and "REFUSED" in r.stdout
+    r = run("--plan", str(ok), "--purpose", "league")
+    assert r.returncode == 1 and "inside reserved" in r.stdout
