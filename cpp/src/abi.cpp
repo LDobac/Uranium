@@ -1,6 +1,7 @@
 #include "uranium/abi.h"
 #include "layout.hpp"
 #include "uranium/proto.h"
+#include "uranium/agent.h"
 
 namespace {
 
@@ -10,6 +11,25 @@ constexpr UrLayoutEntry kLayouts[] = {
     UR_LAYOUT(UrBuildInfo, compiler),
     UR_LAYOUT(UrBuildInfo, compiler_version),
     UR_LAYOUT(UrBuildInfo, pointer_size),
+    UR_LAYOUT(UrAgentEvent, session),
+    UR_LAYOUT(UrAgentEvent, game_id),
+    UR_LAYOUT(UrAgentEvent, kind),
+    UR_LAYOUT(UrAgentEvent, frame),
+    UR_LAYOUT(UrAgentEvent, error),
+    UR_LAYOUT(UrAgentEvent, slot),
+    UR_LAYOUT(UrAgentEvent, mode),
+    UR_LAYOUT(UrAgentEvent, backend),
+    UR_LAYOUT(UrAgentEvent, has_priv),
+    UR_LAYOUT(UrAgentEvent, msg_len),
+    UR_LAYOUT(UrAgentEvent, priv_len),
+    UR_LAYOUT(UrAgentStats, accepted),
+    UR_LAYOUT(UrAgentStats, rejected),
+    UR_LAYOUT(UrAgentStats, frames),
+    UR_LAYOUT(UrAgentStats, replies),
+    UR_LAYOUT(UrAgentStats, polls),
+    UR_LAYOUT(UrAgentStats, batched_frames),
+    UR_LAYOUT(UrAgentStats, live_sessions),
+    UR_LAYOUT(UrAgentStats, max_batch),
     UR_LAYOUT(UrLayoutEntry, type_name),
     UR_LAYOUT(UrLayoutEntry, field_name),
     UR_LAYOUT(UrLayoutEntry, type_size),

@@ -24,6 +24,16 @@ DTYPES = {
         [("type_name", "<u8"), ("field_name", "<u8"), ("type_size", "<u8"), ("offset", "<u8"), ("size", "<u8")],
         align=True,
     ),
+    "UrAgentEvent": np.dtype(
+        [("session", "<u8"), ("game_id", "<u8"), ("kind", "<u4"), ("frame", "<u4"), ("error", "<i4"), ("slot", "u1"), ("mode", "u1"),
+         ("backend", "u1"), ("has_priv", "u1"), ("msg_len", "<u4"), ("priv_len", "<u4")],
+        align=True,
+    ),
+    "UrAgentStats": np.dtype(
+        [("accepted", "<u8"), ("rejected", "<u8"), ("frames", "<u8"), ("replies", "<u8"), ("polls", "<u8"), ("batched_frames", "<u8"),
+         ("live_sessions", "<u4"), ("max_batch", "<u4")],
+        align=True,
+    ),
 }
 
 

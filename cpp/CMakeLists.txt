@@ -47,10 +47,14 @@ if(WIN32)
   target_link_libraries(uranium_proto PUBLIC ws2_32)
 endif()
 
+file(GLOB URANIUM_T0_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_LIST_DIR}/src/t0/*.cpp")
+file(GLOB URANIUM_AGENT_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_LIST_DIR}/src/agent/*.cpp")
 add_library(uranium_cpp SHARED
   src/abi.cpp
   src/pkware.cpp
-  src/zstd_codec.cpp)
+  src/zstd_codec.cpp
+  ${URANIUM_T0_SOURCES}
+  ${URANIUM_AGENT_SOURCES})
 target_include_directories(uranium_cpp PUBLIC include)
 target_compile_definitions(uranium_cpp PRIVATE URANIUM_CPP_BUILD URANIUM_ZSTD_VERSION=${URANIUM_ZSTD_VERSION})
 target_link_libraries(uranium_cpp PRIVATE uranium_zstd "$<LINK_LIBRARY:WHOLE_ARCHIVE,uranium_proto>")

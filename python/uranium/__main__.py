@@ -19,6 +19,7 @@ def main(argv: list[str] | None = None) -> int:
     env.apply_malloc()
     env.apply_malloc_arenas()
     args = sys.argv[1:] if argv is None else argv
+    from uranium.agent import cli as agent_cli
     from uranium.hostd import server as hostd_server
     from uranium.ladder import cli as ladder_cli
 
@@ -38,6 +39,7 @@ def main(argv: list[str] | None = None) -> int:
     sub = p.add_subparsers(dest="cmd", required=True)
     ladder_cli.add_parser(sub)
     hostd_server.add_parser(sub)
+    agent_cli.add_parser(sub)
     sub.add_parser("plan-check", help="plan seed range check (050-R19)", add_help=False)
     sub.add_parser("run", help="run a matchup plan on hostd hosts (020)", add_help=False)
     a = p.parse_args(args)

@@ -1,0 +1,206 @@
+import itertools
+import os
+import threading
+
+import numpy as np
+import pytest
+
+from uranium import proto
+from uranium import transport as tr
+from uranium.agent import server as sv
+from uranium.agent.policies import RandomPolicy, act_msg
+
+pytestmark = pytest.mark.cpp
+
+_names = itertools.count()
+
+
+def _addr(kind: str) -> str:
+    return "127.0.0.1:0" if kind == "tcp" else f"ag{os.getpid()}_{next(_names)}"
+
+
+def _info(self_player: int) -> bytes:
+    body = np.zeros(1, proto.GAME_INFO)
+    body[0]["width_tiles"], body[0]["height_tiles"], body[0]["self_player"] = 64, 64, self_player
+    players = np.zeros(2, proto.PLAYER)
+    players["id"] = [0, 1]
+    players["is_self"] = [self_player == 0, self_player == 1]
+    players["is_enemy"] = [self_player != 0, self_player != 1]
+    return proto.encode(proto.MSG_GAME_INFO, body, {"players": players})
+
+
+def _frame(frame: int, owner: int, n_units: int = 5) -> bytes:
+    body = np.zeros(1, proto.RAW_FRAME)
+    body[0]["frame"], body[0]["width_tiles"], body[0]["height_tiles"] = frame, 64, 64
+    units = np.zeros(n_units, proto.UNIT)
+    units["id"] = np.arange(n_units) + 10
+    units["owner"] = owner
+    units["x"], units["y"] = 100, 200
+    return proto.encode(proto.MSG_RAW_FRAME, body, {"units": units})
+
+
+def _priv(frame: int) -> bytes:
+    body = np.zeros(1, proto.PRIVILEGED)
+    body[0]["frame"] = frame
+    return proto.encode(proto.MSG_PRIVILEGED, body)
+
+
+def _end(frame: int, winner: int) -> bytes:
+    body = np.zeros(1, proto.GAME_END)
+    body[0]["frame"], body[0]["winner"], body[0]["reason"] = frame, winner, 0
+    return proto.encode(proto.MSG_GAME_END, body)
+
+
+def _bridge(addr: str, game_id: int, slot: int, steps: int, out: dict, priv: bool = False, end: bool = True, version: int | None = None):
+    acts = []
+    with tr.connect(addr, 5000) as c:
+        kw = {} if version is None else {"protocol_version": version}
+        c.send(tr.hello(game_id, slot, **kw))
+        if version is not None:
+            try:
+                c.recv(3000)
+            except tr.TransportError as e:
+                out[(game_id, slot)] = e.code
+            return
+        c.send(_info(slot))
+        f = 0
+        for _ in range(steps):
+            if priv:
+                c.send(_priv(f))
+            c.send(_frame(f, slot))
+            a = c.recv(5000)
+            kind, body, arrays = proto.decode(a)
+            assert kind == proto.MSG_ACT
+            acts.append(a)
+            f += int(body["advance_frames"])
+        if end:
+            c.send(_end(f, slot))
+    out[(game_id, slot)] = acts
+
+
+def _serve(kind: str, n_games: int, steps: int, policy=None, **kw):
+    with sv.Server() as s:
+        addr = s.listen(_addr(kind))
+        out = {}
+        threads = [threading.Thread(target=_bridge, args=(addr, 7, slot, steps, out), kwargs=kw) for slot in range(n_games)]
+        for t in threads:
+            t.start()
+        results = sv.Serve(s, policy or RandomPolicy(seed=3)).run(games=n_games)
+        for t in threads:
+            t.join()
+        return out, results, s.stats()
+
+
+@pytest.mark.parametrize("kind", ["tcp", "shm"])
+def test_round_trip_many_games_062_r2_010_r9(kind):
+    out, results, stats = _serve(kind, 3, 20)
+    assert sorted((r.game_id, r.slot) for r in results) == [(7, 0), (7, 1), (7, 2)]
+    assert all(r.ended and r.frames == 20 for r in results)
+    for r in results:
+        _, body, _ = proto.decode(r.end)
+        assert int(body["winner"]) == r.slot
+    assert all(len(v) == 20 for v in out.values())
+    assert stats["frames"] == stats["replies"] == 60 and stats["accepted"] == 3 and stats["live_sessions"] == 0
+
+
+def test_tcp_and_shm_listeners_together_010_r1():
+    with sv.Server() as s:
+        a_tcp, a_shm = s.listen(_addr("tcp")), s.listen(_addr("shm"))
+        out = {}
+        ts = [threading.Thread(target=_bridge, args=(a, 1, i, 5, out)) for i, a in enumerate((a_tcp, a_shm))]
+        for t in ts:
+            t.start()
+        results = sv.Serve(s, RandomPolicy()).run(games=2)
+        for t in ts:
+            t.join()
+    assert len(results) == 2 and all(r.ended for r in results)
+
+
+class _Record:
+    def __init__(self):
+        self.batches = []
+        self.privs = []
+
+    def start(self, game):
+        pass
+
+    def end(self, game, result):
+        pass
+
+    def act(self, batch):
+        self.batches.append(len(batch))
+        self.privs += [f.priv is not None and proto.decode(f.priv)[1]["frame"] == f.frame for f in batch]
+        return [act_msg(8) for _ in batch]
+
+
+def test_batches_frames_from_games_062_r2():
+    rec = _Record()
+    with sv.Server() as s:
+        addr = s.listen(_addr("shm"))
+        out = {}
+        ts = [threading.Thread(target=_bridge, args=(addr, 2, i, 10, out)) for i in range(4)]
+        for t in ts:
+            t.start()
+        results = sv.Serve(s, rec, min_frames=4, wait_ms=3000).run(games=4)
+        for t in ts:
+            t.join()
+        stats = s.stats()
+    assert len(results) == 4
+    assert max(rec.batches) == 4 and stats["max_batch"] == 4
+    assert sum(rec.batches) == 40
+
+
+def test_privileged_attached_to_its_frame_010_r10():
+    rec = _Record()
+    with sv.Server() as s:
+        addr = s.listen(_addr("tcp"))
+        out = {}
+        t = threading.Thread(target=_bridge, args=(addr, 3, 0, 6, out), kwargs={"priv": True})
+        t.start()
+        sv.Serve(s, rec).run(games=1)
+        t.join()
+    assert rec.privs == [True] * 6
+
+
+def test_rejects_old_protocol_version_010_r2():
+    with sv.Server() as s:
+        addr = s.listen(_addr("tcp"))
+        out = {}
+        t = threading.Thread(target=_bridge, args=(addr, 4, 0, 0, out), kwargs={"version": tr.PROTOCOL_VERSION - 1})
+        t.start()
+        results = sv.Serve(s, RandomPolicy()).run(games=1)
+        t.join()
+        stats = s.stats()
+    assert results[0].ended is False and results[0].error == tr.ProtocolError(-3).code
+    assert stats["rejected"] == 1
+    assert out[(4, 0)] in (tr.PEER_GONE, tr.IO)
+
+
+@pytest.mark.parametrize("kind", ["tcp", "shm"])
+def test_peer_gone_without_game_end_010_r12(kind):
+    with sv.Server() as s:
+        addr = s.listen(_addr(kind))
+        out = {}
+        t = threading.Thread(target=_bridge, args=(addr, 5, 0, 3, out), kwargs={"end": False})
+        t.start()
+        results = sv.Serve(s, RandomPolicy()).run(games=1)
+        t.join()
+    assert results[0].ended is False and results[0].frames == 3
+    assert results[0].error in (tr.PEER_GONE, tr.IO)
+
+
+def test_random_policy_same_seed_same_acts_062_r2():
+    a, _, _ = _serve("shm", 2, 30, RandomPolicy(seed=11))
+    b, _, _ = _serve("tcp", 2, 30, RandomPolicy(seed=11))
+    c, _, _ = _serve("shm", 2, 30, RandomPolicy(seed=12))
+    assert a == b
+    assert a != c
+    n_cmds = sum(len(proto.decode(m)[2]["cmds"]) for v in a.values() for m in v)
+    assert 0 < n_cmds < 60
+    for v in a.values():
+        for m in v:
+            _, body, arr = proto.decode(m)
+            assert int(body["advance_frames"]) == 8
+            for cmd in arr["cmds"]:
+                ids = arr["unit_pool"][cmd["units_offset"]:cmd["units_offset"] + cmd["n_units"]]
+                assert 1 <= len(ids) <= 12 and set(ids["v"] if ids.dtype.names else ids) <= set(range(10, 15))

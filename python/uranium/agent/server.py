@@ -1,0 +1,193 @@
+import ctypes
+from dataclasses import dataclass, field
+from functools import cache
+from typing import Callable, Protocol
+
+import numpy as np
+
+from uranium import cpp
+from uranium.transport import TransportError
+
+EV_START, EV_FRAME, EV_END, EV_GONE = 1, 2, 3, 4
+MSG_INFO, MSG_FRAME, MSG_PRIV, MSG_END, MSG_HELLO = 0, 1, 2, 3, 4
+ERR_SESSION, ERR_STATE, ERR_EMPTY, ERR_CLOSED = -20, -21, -22, -23
+AGENT_ERRORS = {ERR_SESSION: "no such session", ERR_STATE: "wrong session state", ERR_EMPTY: "no message", ERR_CLOSED: "connection closed"}
+EVENT = cpp.DTYPES["UrAgentEvent"]
+STATS = cpp.DTYPES["UrAgentStats"]
+
+
+class AgentError(RuntimeError):
+    def __init__(self, code: int, what: str):
+        super().__init__(f"{what}: {AGENT_ERRORS.get(code, code)}")
+        self.code = code
+
+
+@cache
+def _lib() -> ctypes.CDLL:
+    lib = cpp.load()
+    u32, i32, u64, i64, vp = ctypes.c_uint32, ctypes.c_int32, ctypes.c_uint64, ctypes.c_int64, ctypes.c_void_p
+    sigs = {
+        "ur_agent_server_new": (i32, [ctypes.POINTER(vp)]),
+        "ur_agent_listen": (i32, [vp, ctypes.c_char_p, u64, ctypes.c_char_p, u64]),
+        "ur_agent_poll": (i32, [vp, vp, u32, u32, i32, i32]),
+        "ur_agent_msg": (i64, [vp, u64, u32, vp, u64]),
+        "ur_agent_reply": (i32, [vp, u64, vp, u64, i32]),
+        "ur_agent_release": (i32, [vp, u64]),
+        "ur_agent_stats": (None, [vp, vp]),
+        "ur_agent_server_free": (None, [vp]),
+    }
+    for name, (res, args) in sigs.items():
+        f = getattr(lib, name)
+        f.restype = res
+        f.argtypes = args
+    return lib
+
+
+def _check(code: int, what: str) -> None:
+    if code == 0:
+        return
+    if code <= ERR_SESSION:
+        raise AgentError(code, what)
+    raise TransportError(code, what)
+
+
+class Server:
+    def __init__(self):
+        self._h = None
+        h = ctypes.c_void_p()
+        _check(_lib().ur_agent_server_new(ctypes.byref(h)), "agent server")
+        self._h = h
+        self._buf = np.empty(1 << 16, np.uint8)
+
+    def listen(self, addr: str, ring_bytes: int = 0) -> str:
+        buf = ctypes.create_string_buffer(256)
+        _check(_lib().ur_agent_listen(self._h, addr.encode(), ring_bytes, buf, len(buf)), f"listen {addr}")
+        return buf.value.decode()
+
+    def poll(self, cap: int = 256, min_frames: int = 1, wait_ms: int = 0, timeout_ms: int = -1) -> np.ndarray:
+        ev = np.zeros(cap, EVENT)
+        n = _lib().ur_agent_poll(self._h, cpp._ptr(ev), cap, min_frames, wait_ms, timeout_ms)
+        _check(min(n, 0), "poll")
+        return ev[:n]
+
+    def msg(self, session: int, which: int) -> bytes:
+        lib = _lib()
+        for _ in range(2):
+            n = lib.ur_agent_msg(self._h, session, which, cpp._ptr(self._buf), self._buf.size)
+            _check(min(n, 0), "message")
+            if n <= self._buf.size:
+                return self._buf[:n].tobytes()
+            self._buf = np.empty(n, np.uint8)
+        raise AgentError(ERR_STATE, "message")
+
+    def reply(self, session: int, act: bytes, timeout_ms: int = 60000) -> None:
+        src = np.frombuffer(act, np.uint8)
+        _check(_lib().ur_agent_reply(self._h, session, cpp._ptr(src), src.size, timeout_ms), "reply")
+
+    def release(self, session: int) -> None:
+        _check(_lib().ur_agent_release(self._h, session), "release")
+
+    def stats(self) -> dict:
+        a = np.zeros(1, STATS)
+        _lib().ur_agent_stats(self._h, cpp._ptr(a))
+        return {k: int(a[0][k]) for k in STATS.names}
+
+    def close(self) -> None:
+        if self._h:
+            _lib().ur_agent_server_free(self._h)
+            self._h = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+
+    def __del__(self):
+        self.close()
+
+
+@dataclass
+class Game:
+    session: int
+    game_id: int
+    slot: int
+    mode: int
+    info: bytes
+
+
+@dataclass
+class Frame:
+    game: Game
+    frame: int
+    msg: bytes
+    priv: bytes | None
+
+
+@dataclass
+class Result:
+    game_id: int
+    slot: int
+    ended: bool
+    end: bytes | None = None
+    error: int = 0
+    frames: int = 0
+
+
+class Policy(Protocol):
+    def start(self, game: Game) -> None: ...
+
+    def act(self, batch: list[Frame]) -> list[bytes]: ...
+
+    def end(self, game: Game, result: Result) -> None: ...
+
+
+@dataclass
+class Serve:
+    server: Server
+    policy: Policy
+    batch: int = 256
+    min_frames: int = 1
+    wait_ms: int = 0
+    games: dict = field(default_factory=dict)
+    counts: dict = field(default_factory=dict)
+
+    def step(self, timeout_ms: int = -1) -> list[Result]:
+        done = []
+        frames = []
+        for e in self.server.poll(self.batch, self.min_frames, self.wait_ms, timeout_ms):
+            s, kind = int(e["session"]), int(e["kind"])
+            if kind == EV_START:
+                g = Game(s, int(e["game_id"]), int(e["slot"]), int(e["mode"]), self.server.msg(s, MSG_INFO))
+                self.games[s] = g
+                self.counts[s] = 0
+                self.policy.start(g)
+            elif kind == EV_FRAME:
+                priv = self.server.msg(s, MSG_PRIV) if e["has_priv"] else None
+                frames.append(Frame(self.games[s], int(e["frame"]), self.server.msg(s, MSG_FRAME), priv))
+            else:
+                g = self.games.pop(s, None)
+                r = Result(int(e["game_id"]), int(e["slot"]), kind == EV_END, self.server.msg(s, MSG_END) if kind == EV_END else None,
+                           int(e["error"]), self.counts.pop(s, 0))
+                if g is not None:
+                    self.policy.end(g, r)
+                self.server.release(s)
+                done.append(r)
+        if frames:
+            acts = self.policy.act(frames)
+            for f, a in zip(frames, acts, strict=True):
+                self.counts[f.game.session] += 1
+                try:
+                    self.server.reply(f.game.session, a)
+                except (AgentError, TransportError):
+                    pass
+        return done
+
+    def run(self, games: int | None = None, stop: Callable[[], bool] | None = None, idle_ms: int = 500) -> list[Result]:
+        out = []
+        while games is None or len(out) < games:
+            if stop is not None and stop():
+                break
+            out += self.step(idle_ms)
+        return out
+
