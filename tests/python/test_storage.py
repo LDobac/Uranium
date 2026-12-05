@@ -153,7 +153,7 @@ def test_keep_checkpoints_sets_retention_and_zero_keeps_all_061_r6(tmp_path, kee
     run = Run.acquire(cfg(tmp_path, "pc-a", keep_latest=keep), "run1")
     for step in range(1, 5):
         write_ckpt(run, step)
-        run.push(step)
+        assert run.push(step) == Pushed()
     assert run.prune() == 0
     assert ckpt_names(run.shared_dir()) == want
     assert ckpt_names(run.cache_dir()) == ["ckpt-4"]
@@ -308,11 +308,18 @@ def test_device_spans_follow_the_line_format_061_r15():
 
 def test_device_log_lines_061_r15(tmp_path):
     c = cfg(tmp_path, "pc-a")
+    c.shared.mkdir()
     status.log_device(c, "r", {"event": "start", "step": 0, "backend": "cpu"})
     status.log_device(c, "r", {"event": "stop", "step": 3, "reason": "done"})
     lines = status.read_devices(c, "r")
     assert [(l["event"], l["host"], l["step"]) for l in lines] == [("start", "pc-a", 0), ("stop", "pc-a", 3)]
     assert all(isinstance(l["time"], int) for l in lines)
+
+
+def test_device_log_does_not_create_a_missing_share_root_061_r11(tmp_path):
+    c = cfg(tmp_path, "pc-a")
+    status.log_device(c, "r", {"event": "checkpoint", "step": 8})
+    assert not c.shared.exists()
 
 
 def test_disk_usage_like_df_061_r8(tmp_path):
@@ -340,3 +347,25 @@ def test_logging_survives_a_closed_stderr_060_r6(tmp_path):
     p.stderr.close()
     assert p.wait(timeout=60) == 0
     assert marker.read_text() == "saved"
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows SMB client")
+def test_share_rename_retries_a_brief_access_denied_061_r11(tmp_path, monkeypatch):
+    real, calls, deny = os.replace, [], [2]
+
+    def flaky(src, dst):
+        calls.append(src)
+        if len(calls) <= deny[0]:
+            raise PermissionError(5, "denied")
+        real(src, dst)
+
+    (tmp_path / "a").write_text("x")
+    monkeypatch.setattr(share_io.os, "replace", flaky)
+    share_io.replace(tmp_path / "a", tmp_path / "b")
+    assert len(calls) == 3 and (tmp_path / "b").read_text() == "x"
+    monkeypatch.setattr(share_io, "DENIED_RETRY_SECS", 0.2)
+    calls.clear()
+    deny[0] = 10 ** 6
+    with pytest.raises(PermissionError):
+        share_io.replace(tmp_path / "b", tmp_path / "c")
+    assert len(calls) > 1 and (tmp_path / "b").exists()

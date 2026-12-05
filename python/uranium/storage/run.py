@@ -6,6 +6,7 @@ import shutil
 from dataclasses import dataclass
 from pathlib import Path
 
+from uranium.storage import share_io
 from uranium.storage.config import StorageConfig, check_name, elog
 from uranium.storage.lock import NO_TAKE_OVER, Held, Lease, LockInfo, Lost, TakeOver, Unreachable
 from uranium.storage.manifest import Manifest, copy_tree, pull_tree, verify_dir, write_atomic
@@ -82,7 +83,7 @@ def read_lineage(d: Path) -> list[str]:
 
 
 def _rmtree(p: Path) -> None:
-    shutil.rmtree(p)
+    share_io.rmtree(p)
 
 
 class Run(Lease):
@@ -219,7 +220,7 @@ class Run(Lease):
         if not done.exists():
             tmp = self.shared_dir() / self.stage_name(step)
             if tmp.exists():
-                shutil.rmtree(tmp)
+                share_io.rmtree(tmp)
             for rel in m.files:
                 to = tmp / rel
                 to.parent.mkdir(parents=True, exist_ok=True)
@@ -230,7 +231,7 @@ class Run(Lease):
             m.verify_on_server(tmp)
             if stage == PushStage.MANIFESTED:
                 return
-            os.replace(tmp, done)
+            share_io.replace(tmp, done)
             if stage == PushStage.RENAMED:
                 return
         elif Manifest.read(done) != m:
@@ -304,11 +305,11 @@ class Run(Lease):
             raise FileExistsError(f"{dst} already exists")
         tmp = parent / f"{name}.tmp-{self.cfg.host}"
         if tmp.exists():
-            shutil.rmtree(tmp)
+            share_io.rmtree(tmp)
         try:
             copy_tree(src, tmp)
             verify_dir(tmp)
-            os.replace(tmp, dst)
+            share_io.replace(tmp, dst)
         except BaseException:
             shutil.rmtree(tmp, ignore_errors=True)
             raise

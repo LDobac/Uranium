@@ -35,7 +35,8 @@ def log_device(cfg: StorageConfig, run_id: str, line: dict) -> None:
     v["time"] = now_secs()
     d = cfg.shared / "runs" / run_id
     try:
-        d.mkdir(parents=True, exist_ok=True)
+        d.parent.mkdir(exist_ok=True)
+        d.mkdir(exist_ok=True)
         with open(d / "devices.jsonl", "a", encoding="utf-8", newline="\n") as f:
             f.write(json.dumps(v, sort_keys=True, separators=(",", ":"), ensure_ascii=False) + "\n")
     except OSError as e:

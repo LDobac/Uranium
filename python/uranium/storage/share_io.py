@@ -1,10 +1,36 @@
 import os
+import shutil
 import sys
+import time
 from pathlib import Path
 
 ALIGN = 4096
 CHUNK = 4 << 20
+DENIED_RETRY_SECS = 2.0
 _warned = False
+
+
+def retry_denied(f, *args):
+    end = time.monotonic() + DENIED_RETRY_SECS
+    while True:
+        try:
+            return f(*args)
+        except PermissionError:
+            if sys.platform != "win32" or time.monotonic() >= end:
+                raise
+            time.sleep(0.05)
+
+
+def replace(src: Path, dst: Path) -> None:
+    retry_denied(os.replace, src, dst)
+
+
+def rmtree(p: Path) -> None:
+    retry_denied(shutil.rmtree, p)
+
+
+def unlink(p: Path, missing_ok: bool = False) -> None:
+    retry_denied(Path(p).unlink, missing_ok)
 
 
 def sync_file(path: Path) -> None:

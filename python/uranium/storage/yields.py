@@ -2,6 +2,7 @@ import json
 from dataclasses import dataclass
 from pathlib import Path
 
+from uranium.storage import share_io
 from uranium.storage.config import StorageConfig, now_secs, share_subdir
 from uranium.storage.manifest import write_atomic
 
@@ -48,7 +49,7 @@ def remove_yield_if(cfg: StorageConfig, name: str, seen: YieldRequest) -> bool:
     if read_yield(cfg, name) != seen:
         return False
     try:
-        yield_path(cfg, name).unlink()
+        share_io.unlink(yield_path(cfg, name))
     except FileNotFoundError:
         return False
     return True
@@ -79,4 +80,4 @@ def clear_yield(cfg: StorageConfig, name: str) -> None:
     except ValueError:
         mine = False
     if mine:
-        p.unlink(missing_ok=True)
+        share_io.unlink(p, missing_ok=True)

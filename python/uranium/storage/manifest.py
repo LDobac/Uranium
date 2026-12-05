@@ -46,7 +46,7 @@ def sha256_file(path: Path) -> FileEntry:
 
 
 def write_atomic(path: Path, data: bytes) -> None:
-    write_durable(Path(path), data)
+    share_io.retry_denied(write_durable, Path(path), data)
 
 
 def _walk(root: Path, d: Path, out: list[str]) -> None:

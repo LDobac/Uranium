@@ -3,6 +3,7 @@ import os
 from dataclasses import dataclass
 from pathlib import Path
 
+from uranium.storage import share_io
 from uranium.storage.config import StorageConfig, check_name, elog, now_secs
 from uranium.storage.manifest import write_atomic
 
@@ -163,7 +164,7 @@ class Lease:
         except (OSError, ValueError):
             return
         if self.owns(held):
-            self.path().unlink()
+            share_io.unlink(self.path())
 
 
 def peek_lock(cfg: StorageConfig, name: str) -> LockInfo | None:

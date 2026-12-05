@@ -31,7 +31,12 @@ def wargs(queue: Path, priority: int) -> wq.WorkerArgs:
 
 def wait_for(what: str, secs: float, f) -> None:
     end = time.monotonic() + secs
-    while not f():
+    while True:
+        try:
+            if f():
+                return
+        except OSError:
+            pass
         assert time.monotonic() < end, f"timed out waiting for {what}"
         time.sleep(0.02)
 
