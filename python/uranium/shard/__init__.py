@@ -8,6 +8,7 @@ from pathlib import Path
 import numpy as np
 
 from uranium import proto
+from uranium.replay.select import UNKNOWN_ACTION  # noqa: F401
 
 STEP_FRAMES = 6
 BUNDLE_STEPS = 256
@@ -22,7 +23,6 @@ META = "meta.jsonl"
 DATA_FILES = (GRID, MID, CMD, EVENT, META)
 INDEX_MAGIC = b"URIX"
 INDEX_VERSION = 1
-UNKNOWN_ACTION = 65535
 FORMAT_TAG = "048-v1"
 
 
@@ -192,6 +192,48 @@ def _fsync(f) -> None:
     os.fsync(f.fileno())
 
 
+LOCK = ".writer.lock"
+_held: dict[str, list] = {}
+
+
+def _lock_file(fh) -> bool:
+    try:
+        if os.name == "nt":
+            import msvcrt
+
+            msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return True
+    except OSError:
+        return False
+
+
+def acquire_folder(folder: Path) -> str:
+    key = str(Path(folder).resolve())
+    if key in _held:
+        _held[key][1] += 1
+        return key
+    fh = open(Path(folder) / LOCK, "a+b")
+    if not _lock_file(fh):
+        fh.close()
+        raise ShardError(f"{folder}: another process is writing this bundle folder (048-R15)")
+    _held[key] = [fh, 1]
+    return key
+
+
+def release_folder(key: str) -> None:
+    h = _held.get(key)
+    if h is None:
+        return
+    h[1] -= 1
+    if h[1] == 0:
+        h[0].close()
+        del _held[key]
+
+
 @dataclass
 class PerspectiveData:
     rep_sha256: bytes
@@ -208,6 +250,7 @@ class BundleFolder:
     def __init__(self, folder: Path):
         self.folder = Path(folder)
         self.folder.mkdir(parents=True, exist_ok=True)
+        self._lock = acquire_folder(self.folder)
         self.entries, valid = read_index(self.folder)
         ends = {k: 0 for k in DATA_FILES}
         for e in self.entries:
@@ -231,6 +274,20 @@ class BundleFolder:
                     f.truncate(end)
                     _fsync(f)
         self.ends = ends
+
+    def close(self) -> None:
+        if getattr(self, "_lock", ""):
+            release_folder(self._lock)
+            self._lock = ""
+
+    def __del__(self):
+        self.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
 
     def done(self) -> set[tuple[str, int]]:
         return {e.key for e in self.entries}
@@ -288,7 +345,11 @@ class BundleFolder:
 
 def rewrite_meta(folder: Path, fn) -> int:
     folder = Path(folder)
-    f = BundleFolder(folder)
+    with BundleFolder(folder) as f:
+        return _rewrite_meta(folder, f, fn)
+
+
+def _rewrite_meta(folder: Path, f: BundleFolder, fn) -> int:
     r = Reader(folder)
     changed = 0
     new = []

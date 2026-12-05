@@ -163,8 +163,8 @@ def test_publish_verified_copy_040_r17(tmp_path):
     from uranium.shard import publish
 
     local, shared = tmp_path / "local", tmp_path / "shared"
-    f = sh.BundleFolder(local)
-    f.append(_perspective(5, 20)[0])
+    with sh.BundleFolder(local) as f:
+        f.append(_perspective(5, 20)[0])
     want = _snapshot(local)
     (shared).mkdir()
     (shared / sh.GRID).write_bytes(b"\0" * 10)
@@ -230,3 +230,47 @@ def test_unpack_rejects_size_mismatch_048_r8():
     blob[at] = 99
     with pytest.raises(cpp.NativeError, match="content size"):
         cpp.shard_unpack(bytes(blob))
+
+
+def test_one_writer_per_folder_048_r15(tmp_path):
+    import subprocess
+    import sys
+
+    code = "import sys; from uranium import shard; f = shard.BundleFolder(sys.argv[1]); print('held', flush=True); sys.stdin.read()"
+    child = subprocess.Popen([sys.executable, "-c", code, str(tmp_path)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+    try:
+        assert child.stdout.readline().strip() == "held"
+        with pytest.raises(sh.ShardError, match="another process"):
+            sh.BundleFolder(tmp_path)
+        with pytest.raises(sh.ShardError, match="another process"):
+            sh.rewrite_meta(tmp_path, lambda m: m)
+    finally:
+        child.stdin.close()
+        child.wait(30)
+    with sh.BundleFolder(tmp_path) as a, sh.BundleFolder(tmp_path) as b:
+        a.append(_perspective(1, 10)[0])
+        assert b.folder == a.folder
+
+
+def test_remeta_only_listed_and_no_lifting_040_r21(tmp_path):
+    from uranium.shard import remeta
+
+    def sha(seed):
+        return (bytes([seed]) * 32).hex()
+
+    folder = tmp_path / "f"
+    with sh.BundleFolder(folder) as f:
+        for seed, frames, limit, end in ((1, 20000, None, "natural"), (2, 30000, None, "natural"), (3, 20000, 14400, "time_limit")):
+            d = _perspective(seed, 10)[0]
+            d.meta = {"rep_sha256": sha(seed), "frames": frames, "time_limit": limit, "end_reason": end, "result": 1, "result_source": "bridge"}
+            f.append(d)
+    man = tmp_path / "m.tsv"
+    man.write_text("\t".join(["x", "a", sha(1), "0", "14400"]) + "\n", encoding="utf-8")
+    assert remeta.main(["--manifest", str(man), str(folder)]) == 0
+    r = sh.Reader(folder)
+    got = [(m["time_limit"], m["end_reason"], m["result"]) for m in (r.meta(e) for e in r.entries)]
+    assert got == [(14400, "time_limit", 0), (None, "natural", 1), (14400, "time_limit", 1)]
+    man.write_text("\t".join(["x", "a", sha(3), "0", ""]) + "\n", encoding="utf-8")
+    with pytest.raises(sh.ShardError, match="040-R21"):
+        remeta.main(["--manifest", str(man), str(folder)])
+    assert [r.meta(e)["time_limit"] for e in sh.Reader(folder).entries] == [14400, None, 14400]

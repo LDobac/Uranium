@@ -52,3 +52,51 @@ def test_automation_definition_a_040_ac13():
     assert single_select_ratio([_c(1, 0x09, [2, 1, 0, 2, 0]), _c(1, 0x14, [0] * 9)]) == 0.0
     assert all(_is(s, BOT_SOURCES) for s in ("bot", "botgen", "dagger_m2b", "distill", "iron", "branch", "probe", "self_m2b"))
     assert all(_is(s, HUMAN_SOURCES) and not _is(s, BOT_SOURCES) for s in ("stardata", "scr_ladder", "user", "personal"))
+
+
+def test_trunk_column_and_branch_needs_it_048_r13():
+    import pytest
+
+    from uranium.shard import ShardError
+    from uranium.shard.build import Row, build_perspective
+
+    r = Row.parse("\t".join(["branch_b1", "r/a.rep", "ab", "0", "", "", "", "", "g12"]) + "\n")
+    assert (r.src, r.player_id, r.time_limit, r.trunk) == ("branch_b1", 0, None, "g12")
+    assert Row.parse("\t".join(["stardata", "r/b.rep", "cd", "1"])).trunk == ""
+    with pytest.raises(ShardError, match="trunk"):
+        build_perspective(b"", "branch_b1", 0, None, None, None, False)
+
+
+def test_duplicates_logged_and_shared_040_r20(tmp_path, monkeypatch):
+    import json
+    from pathlib import Path
+
+    from uranium.shard.build import Row, duplicates, logged_final, on_shared
+
+    rows = [Row.parse("\t".join(x)) for x in (("a", "p/1.rep", "h1", "0"), ("a", "p/1.rep", "h1", "1"), ("a", "q/1.rep", "h1", "0"),
+                                               ("b", "q/1.rep", "h1", "0"), ("a", "p/2.rep", "h2", "0"))]
+    assert duplicates(rows) == {2: 0}
+    log = tmp_path / "build_log.jsonl"
+    lines = [{"rel": "p/1.rep", "perspective_player_id": 0, "status": "desync"},
+             {"rel": "p/2.rep", "perspective_player_id": 0, "status": "filtered", "why": "excluded map (040-R16)"},
+             {"rel": "q/1.rep", "perspective_player_id": 0, "status": "filtered", "why": "duplicate file in this source (040-R20): x"},
+             {"rel": "p/1.rep", "perspective_player_id": 1, "status": "error"}]
+    log.write_text("\n".join(json.dumps(x) for x in lines) + "\npartial", encoding="utf-8")
+    assert logged_final(log) == {("p/1.rep", 0): "desync", ("p/2.rep", 0): "filtered"}
+    monkeypatch.setenv("URANIUM_SHARED_DIR", str(tmp_path / "shared"))
+    assert on_shared(tmp_path / "shared" / "x") and on_shared(Path("//server/share/x")) and not on_shared(tmp_path / "local")
+
+
+def test_map_exclude_and_source_tags_040_r16(tmp_path, monkeypatch):
+    from uranium.shard import build as B
+
+    assert B.map_excluded("00", "Radeon 1.2") and not B.map_excluded("00", "Fighting Spirit 1.3")
+    for name, text in (("lf", b"a\nb\n"), ("crlf", b"a\r\nb\r\n")):
+        d = tmp_path / name / "t"
+        d.mkdir(parents=True)
+        (d / "x.toml").write_bytes(text)
+    monkeypatch.setattr(B, "ROOT", tmp_path / "lf")
+    lf = B.tree_tag.__wrapped__(("t",))
+    monkeypatch.setattr(B, "ROOT", tmp_path / "crlf")
+    assert B.tree_tag.__wrapped__(("t",)) == lf
+    assert set(B.SOURCE_TAGS) == {"src_build", "src_bridge", "src_openbw"}

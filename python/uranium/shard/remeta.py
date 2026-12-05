@@ -5,7 +5,7 @@ import sys
 from pathlib import Path
 
 from . import rewrite_meta
-from .build import retime
+from .build import Row, retime
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -15,11 +15,11 @@ def main(argv: list[str] | None = None) -> int:
     a = p.parse_args(argv)
     limits = {}
     for ln in a.manifest.read_text(encoding="utf-8").splitlines():
-        row = ln.split("\t")
-        if len(row) > 4 and row[4].strip():
-            limits[row[2]] = int(row[4])
+        if ln.strip():
+            row = Row.parse(ln)
+            limits[row.sha256] = row.time_limit
     for f in a.folders:
-        n = rewrite_meta(f, lambda m: retime(m, limits.get(m["rep_sha256"])))
+        n = rewrite_meta(f, lambda m: retime(m, limits[m["rep_sha256"]]) if m["rep_sha256"] in limits else m)
         print(f"{f}: {n} meta rewritten", flush=True)
     return 0
 
