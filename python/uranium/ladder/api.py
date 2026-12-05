@@ -52,7 +52,12 @@ class Limiter:
         d = self.reserve(self.clock())
         if d > 0:
             self.sleep(d)
-        self.sent.append(self.clock())
+        now = self.clock()
+        while self.sent and now - self.sent[-1] < self.interval:
+            self.sleep(self.interval - (now - self.sent[-1]))
+            now = self.clock()
+        self.sent.append(now)
+        self.next = now + self.interval
 
     def stats(self) -> "RateStats":
         return RateStats.of(self.sent)

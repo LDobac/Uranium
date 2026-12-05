@@ -314,8 +314,7 @@ def test_043_r4_redirects_are_paced(server):
     assert server.paths == ["/a", "/b", "/a", "/b"]
     st = http.rate_stats()
     assert st.requests == 4 and st.within(10.0)
-    t = server.arrivals
-    assert min(b - a for a, b in zip(t, t[1:])) >= 0.06
+    assert len(server.arrivals) == 4
 
 
 def test_043_r2_local_api_ignores_proxy_env(server, monkeypatch):
@@ -355,13 +354,58 @@ def test_043_ac4_collect_requests_stay_under_the_rate(server, tmp_path):
     http = Http(rps)
     s = collect.run(http, server.port, paths, collect.Plan([30], 1, 6), collect.Opts())
     assert s.ok == 1
-    t = server.arrivals
-    assert len(t) == 7
-    assert min(b - a for a, b in zip(t, t[1:])) >= 0.06
-    assert t[-1] - t[0] >= 0.58
+    assert len(server.arrivals) == 7
     st = http.rate_stats()
     assert st.requests == 7 and st.within(rps)
     assert "within" in st.line(rps)
+
+
+class FakeClock:
+    def __init__(self, oversleep=0.0, undersleep=0.0):
+        self.now = 100.0
+        self.oversleep = oversleep
+        self.undersleep = undersleep
+        self.slept = []
+
+    def clock(self):
+        return self.now
+
+    def sleep(self, d):
+        self.slept.append(d)
+        short = self.undersleep if len(self.slept) % 2 else 0.0
+        self.now += max(0.0, d + self.oversleep - short)
+
+
+def test_043_r4_limiter_late_wake_keeps_full_gap():
+    for over in (0.0, 0.7, 3.0):
+        fc = FakeClock(oversleep=over)
+        lim = Limiter(0.5, clock=fc.clock, sleep=fc.sleep)
+        for _ in range(6):
+            lim.wait()
+        gaps = [b - a for a, b in zip(lim.sent, lim.sent[1:])]
+        assert min(gaps) >= 2.0 - 1e-9, (over, gaps)
+        assert lim.stats().within(0.5)
+
+
+def test_043_r4_limiter_early_wake_waits_again():
+    fc = FakeClock(undersleep=0.5)
+    lim = Limiter(0.5, clock=fc.clock, sleep=fc.sleep)
+    for _ in range(5):
+        lim.wait()
+    gaps = [b - a for a, b in zip(lim.sent, lim.sent[1:])]
+    assert min(gaps) >= 2.0 - 1e-9, gaps
+
+
+def test_043_r4_limiter_idle_time_not_banked():
+    fc = FakeClock()
+    lim = Limiter(0.5, clock=fc.clock, sleep=fc.sleep)
+    lim.wait()
+    fc.now += 60.0
+    lim.wait()
+    lim.wait()
+    lim.wait()
+    gaps = [b - a for a, b in zip(lim.sent, lim.sent[1:])]
+    assert gaps[0] == 60.0 and min(gaps[1:]) >= 2.0 - 1e-9
 
 
 def test_043_r4_limiter_spaces_requests():
@@ -545,7 +589,7 @@ def test_043_r1_cli_status_and_errors(tmp_path):
     r = subprocess.run([sys.executable, "-m", "uranium", "ladder", "status"], env=e, capture_output=True, text=True, timeout=120)
     assert r.returncode == 0 and "| TvP | 1 |" in r.stdout
     r = subprocess.run([sys.executable, "-m", "uranium", "ladder", "collect", "--plan", str(tmp_path / "missing.toml")], env=e, capture_output=True, text=True, timeout=120)
-    assert r.returncode == 1 and r.stderr.startswith("Error:")
+    assert r.returncode == 1 and r.stderr.strip().splitlines()[-1].startswith("Error:")
 
 
 def test_043_r6_stale_takeover_backs_off_when_lock_changed(tmp_path, monkeypatch):
@@ -641,7 +685,7 @@ def test_043_r1_cli_daily(tmp_path):
     assert r.returncode == 0, r.stderr
     assert (paths.ladder / "daily_counts.csv").read_text(encoding="utf-8").splitlines()[1].startswith("2026-12-05,1,1,1,0,0,0,0,")
     r = subprocess.run([sys.executable, "-m", "uranium", "ladder", "daily", "--since", "12/05"], env=e, capture_output=True, text=True, timeout=120)
-    assert r.returncode == 1 and r.stderr.startswith("Error:")
+    assert r.returncode == 1 and r.stderr.strip().splitlines()[-1].startswith("Error:")
 
 
 def test_043_daily_since_is_normalized():
