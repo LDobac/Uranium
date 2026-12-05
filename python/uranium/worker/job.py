@@ -73,22 +73,22 @@ class Job:
         info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
         self.handle = self.kernel.CreateJobObjectW(None, None)
         if not self.handle:
-            raise ctypes.WinError()
+            raise ctypes.WinError(ctypes.get_last_error())
         if not self.kernel.SetInformationJobObject(
             self.handle, JOB_OBJECT_EXTENDED_LIMIT_INFORMATION, ctypes.byref(info), ctypes.sizeof(info)
         ):
-            error = ctypes.WinError()
+            error = ctypes.WinError(ctypes.get_last_error())
             self.close()
             raise error
 
     def assign(self, process_handle: int) -> None:
         if not self.kernel.AssignProcessToJobObject(self.handle, process_handle):
-            raise ctypes.WinError()
+            raise ctypes.WinError(ctypes.get_last_error())
 
     def close(self) -> None:
         if self.handle is not None:
             if not self.kernel.CloseHandle(self.handle):
-                raise ctypes.WinError()
+                raise ctypes.WinError(ctypes.get_last_error())
             self.handle = None
 
 
@@ -104,10 +104,12 @@ def spawn(cmd: list[str], *, env: dict[str, str]) -> tuple[subprocess.Popen, Job
         if status != 0:
             raise OSError(f"NtResumeProcess failed (0x{status & 0xffffffff:08x})")
     except BaseException:
-        job.close()
-        if child is not None:
-            child.kill()
-            child.wait()
-            child.stderr.close()
+        try:
+            if child is not None:
+                child.kill()
+                child.wait()
+                child.stderr.close()
+        finally:
+            job.close()
         raise
     return child, job

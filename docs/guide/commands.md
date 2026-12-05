@@ -487,32 +487,33 @@ stage = "ablation-a"
 - 작업자 실행(자식 `URANIUM_PYTHON -m uranium bc --run ...`):
 ```bash
 # Linux ROCm 호스트: 터미널을 닫아도 계속 돌게 (포그라운드 터미널에서 돌리지 않는다)
-setsid nohup target/release/uranium-train worker --queue <shared>/queue/bc.toml \
+setsid nohup <venv python> -m uranium worker --queue <shared>/queue/bc.toml \
   --backend rocm --priority 1 --log runs/worker.log > runs/worker.out 2>&1 &
 # 멈출 때: kill -INT <worker pid>
 ```
 ```powershell
 # CUDA 호스트: 쉬는 동안 실행, 쓸 때 Ctrl+C
-target\release\uranium-train worker --queue <shared>/queue/bc.toml --backend cuda --priority 10 --log runs/worker.log
+<venv python> -m uranium worker --queue <shared>/queue/bc.toml --backend cuda --priority 10 --log runs/worker.log
 ```
-- 진행 확인: `<shared>/workers/<host>.json`(1분마다), `uranium-train devices --run bc-s1-pt`(장비별 update 수·비율), `<shared>/checkpoints/<run>/`(1시간마다, 끝나면 `DONE`).
+- 진행 확인: `<shared>/workers/<host>.json`(1분마다), `python -m uranium devices --run bc-s1-pt`(장비별 update 수·비율), `<shared>/checkpoints/<run>/`(1시간마다, 끝나면 `DONE`).
 - 속도(모두 켬 모델, 32레인 × T64, 데이터 대기 포함): Linux ROCm 호스트 약 12~13 s/update, CUDA 호스트 약 1.3 s/update([pytorch_opt](../report/bench/2026_10_24_07_03_pytorch_opt.md) 6절).
 
 ## 8. 감시·작업자
 ([060-R6](../spec/2026_10_15_22_24_060-infra.md), [061-R13](../spec/2026_10_15_22_24_061-shared-storage.md)~R15)
 
 ### supervise
-`uranium-train supervise [--hang-minutes 30 --max-restarts 5 --window-minutes 60 --delay-seconds 60 --progress-file <file> --fatal-pattern <regex>... --log <file>] -- <bc|rl 인자>`
+`python -m uranium supervise [--hang-minutes 30 --max-restarts 5 --window-minutes 60 --delay-seconds 60 --progress-file <file> --fatal-pattern <regex>... --log <file>] -- <bc|rl 인자>`
 - 자식 `URANIUM_PYTHON -m uranium <bc|rl 인자>`(`.env`에 없으면 시작 안 함). 비정상 종료·멈춤이면 같은 run 재시작.
 - 재시작 안 함: 종료 코드 0·130·75(잠금 못 얻음: 다른 호스트 잠금, 획득 경쟁 패배, 양보 예약)·76(양보). 재시작: 70(장치 치명 오류, 저장 없음, [042-R20](../spec/2026_10_15_22_24_042-rl-training.md)).
 - 멈춤 판정([AMB-042-20](../spec/README.md)): `--progress-file`이 있으면 그 파일 변경만 진행(stderr 줄 아님), 없으면 stderr 줄. RL은 `--progress-file <logs>/train.csv` + `--hang-minutes` **60** 권장(train.csv 갱신 간격 최대 약 26분 관찰).
 - `--fatal-pattern <regex>`(여러 번): 자식 stderr 줄이 맞으면 죽이고 비정상 종료처럼 재시작(횟수 제한 그대로). 예: `--fatal-pattern "illegal memory access" --fatal-pattern "Sticky error"`.
 - Linux: 자식은 별도 프로세스 그룹 + `PR_SET_PDEATHSIG`(SIGINT). 포그라운드 Ctrl+C는 감시가 한 번만 전달 → 저장 후 종료. 감시가 강제 종료돼도 자식은 SIGINT로 저장·push·잠금 해제(그 뒤 stderr 로그는 남지 않음).
+- Windows 강제 종료: 자식은 `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` Job Object 안(일시 정지로 시작 → Job 할당 → 재개). 감시가 강제 종료되면 자식 트리도 바로 끝남(저장·push 없음, 잠금은 남아 같은 호스트 재시작이 넘겨받음, [060](../spec/2026_10_15_22_24_060-infra.md) 위험 절).
 - `bc`·`rl`의 Ctrl+C 처리는 pull·모델 로드보다 먼저 설치 → 시작 중 Ctrl+C도 잠금이 있으면 해제(pull은 다음에 이어 받음).
 - Windows: 같은 콘솔이라 Ctrl+C가 자식에게 직접. 감시·자식은 물려받은 "Ctrl+C 무시" 설정을 시작 때 지움([042-R10](../spec/2026_10_15_22_24_042-rl-training.md)).
 
 ### worker
-`uranium-train worker --queue <shared>/queue/<이름>.toml --backend <cuda|rocm|cpu> --priority <n> [--poll-seconds 60] [--log <file>]`(자식 `URANIUM_PYTHON -m uranium bc --run ...`)
+`python -m uranium worker --queue <shared>/queue/<이름>.toml --backend <cuda|rocm|cpu> --priority <n> [--poll-seconds 60] [--log <file>]`(자식 `URANIUM_PYTHON -m uranium bc --run ...`)
 - 큐: `[defaults] datasets=[...] config="..."`, `[[run]] id, config, core, stage(s1|s2|ablation-a), init_run, datasets, steps`. 예시는 [7](#큐-운영-060-r8).
 - `checkpoints/<id>/DONE` 없는 run을 순서대로. `init_run`이 있으면 그 run에 `DONE`이 생긴 뒤에만(061-R13).
 - 양보([061-R14](../spec/2026_10_15_22_24_061-shared-storage.md)): 빈 run이 없으면 우선순위 낮은 작업자의 run에 `locks/<id>.yield`. 다른 run을 잡거나 작업자가 끝나면 자기 요청 삭제. 직접 실행한 `bc --run`에는 안 씀.
@@ -521,7 +522,7 @@ target\release\uranium-train worker --queue <shared>/queue/bc.toml --backend cud
 - 같은 호스트에서 큐의 run을 수동(`bc --run`)으로 돌리지 않음(같은 host 잠금은 작업자가 자기 것으로 보고 다시 잡음).
 - 강제 종료(kill -9, 전원 차단) 뒤 `workers/<host>.json`이 `run=X`로 남음 → 그 host에서 X를 수동 실행하면 양보 요청을 받을 수 있음. 수동 실행 전 상태 파일 삭제 또는 작업자 재기동.
 - 공용 드라이브 접근 실패: "모름"으로 보고 종료하지 않고 `--poll-seconds`마다 재확인. run 단위(잠금·`DONE`·양보 요청을 못 읽은 run만 건너뜀, 큐·`checkpoints/` 자체가 안 되면 아무것도 안 잡음). 그동안 자식 실패는 재시작 횟수에 안 넣음(061-R13).
-- 상태 `workers/<host>.json` 1분마다(학습 중에도). 장비 구간 `runs/<id>/devices.jsonl`, 집계 `uranium-train devices --run <id>`([061-R15](../spec/2026_10_15_22_24_061-shared-storage.md)).
+- 상태 `workers/<host>.json` 1분마다(학습 중에도). 장비 구간 `runs/<id>/devices.jsonl`, 집계 `python -m uranium devices --run <id>`([061-R15](../spec/2026_10_15_22_24_061-shared-storage.md)).
 - Windows CUDA 호스트(우선순위 10): 사용자가 직접 실행, Ctrl+C로 멈춤(저장·push·잠금 해제 약 30초). 자동 시작 없음.
 - Linux ROCm 호스트(ROCm f32, 우선순위 1): `tools/worker/uranium-worker.service`(systemd user, `KillSignal=SIGINT`, `TimeoutStopSec=900`, `<shared>/queue/bc.toml` 사용) 또는 `setsid nohup ... &`, 멈출 때 `kill -INT <pid>`. learner로 정하지 않은 호스트에서는 띄우지 않음.
 - 코드 교체: 작업자를 먼저 멈추고(Ctrl+C, 서비스는 `systemctl --user stop uranium-worker`) 빌드·설치(`uv pip install -e .`) 뒤 띄움. 도는 중에 바꾸면 옛·새 코드가 섞임.

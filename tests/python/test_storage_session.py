@@ -19,6 +19,7 @@ SCRIPT = Path(__file__).with_name("storage_fake_train.py")
 
 
 def cfg(root: Path, host: str, **kw) -> StorageConfig:
+    (root / "shared" / "checkpoints").mkdir(parents=True, exist_ok=True)
     return StorageConfig(root / "shared", root / f"cache-{host}", host, **kw)
 
 

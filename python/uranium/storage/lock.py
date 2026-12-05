@@ -3,6 +3,7 @@ import os
 from dataclasses import dataclass
 from pathlib import Path
 
+from uranium.fsutil import write_durable
 from uranium.storage import share_io
 from uranium.storage.config import StorageConfig, check_name, elog, now_secs
 from uranium.storage.manifest import write_atomic
@@ -86,7 +87,7 @@ def lock_path(cfg: StorageConfig, name: str) -> Path:
 
 def take_lock(cfg: StorageConfig, name: str, take: TakeOver) -> tuple[LockInfo, LockInfo | None]:
     locks = cfg.shared / "locks"
-    locks.mkdir(parents=True, exist_ok=True)
+    locks.mkdir(exist_ok=True)
     now = now_secs()
     me = LockInfo(cfg.host, os.getpid(), now, now)
     path = locks / f"{name}.json"
@@ -152,7 +153,7 @@ class Lease:
             return Lost(held)
         me = LockInfo(self.me.host, self.me.pid, self.me.started, now_secs())
         try:
-            write_atomic(self.path(), me.pretty())
+            write_durable(self.path(), me.pretty())
         except OSError as e:
             return Unreachable(str(e))
         self.me = me

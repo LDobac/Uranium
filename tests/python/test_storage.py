@@ -16,6 +16,7 @@ from uranium.storage.run import Deferred, LockLost, PushStage, Pushed, Run, ckpt
 
 
 def cfg(root: Path, host: str, **kw) -> StorageConfig:
+    (root / "shared" / "checkpoints").mkdir(parents=True, exist_ok=True)
     return StorageConfig(root / "shared", root / f"cache-{host}", host, **kw)
 
 
@@ -308,7 +309,6 @@ def test_device_spans_follow_the_line_format_061_r15():
 
 def test_device_log_lines_061_r15(tmp_path):
     c = cfg(tmp_path, "pc-a")
-    c.shared.mkdir()
     status.log_device(c, "r", {"event": "start", "step": 0, "backend": "cpu"})
     status.log_device(c, "r", {"event": "stop", "step": 3, "reason": "done"})
     lines = status.read_devices(c, "r")
@@ -317,9 +317,17 @@ def test_device_log_lines_061_r15(tmp_path):
 
 
 def test_device_log_does_not_create_a_missing_share_root_061_r11(tmp_path):
-    c = cfg(tmp_path, "pc-a")
+    c = StorageConfig(tmp_path / "shared", tmp_path / "cache", "pc-a")
     status.log_device(c, "r", {"event": "checkpoint", "step": 8})
     assert not c.shared.exists()
+
+
+def test_run_does_not_create_share_folders_on_an_empty_mount_point_061_r11(tmp_path):
+    c = StorageConfig(tmp_path / "mnt", tmp_path / "cache", "pc-a")
+    c.shared.mkdir()
+    with pytest.raises(OSError):
+        Run.acquire(c, "run1")
+    assert list(c.shared.iterdir()) == []
 
 
 def test_disk_usage_like_df_061_r8(tmp_path):

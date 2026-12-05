@@ -4,7 +4,7 @@ After=network-online.target
 
 [Service]
 WorkingDirectory=<repo>
-ExecStart=<repo>/target/release/uranium-train worker --queue <shared>/queue/bc.toml --backend rocm --priority 1 --log <repo>/runs/worker.log
+ExecStart=<repo>/.venv/bin/python -m uranium worker --queue <shared>/queue/bc.toml --backend rocm --priority 1 --log <repo>/runs/worker.log
 KillSignal=SIGINT
 KillMode=process
 TimeoutStopSec=900

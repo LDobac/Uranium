@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from uranium.storage import share_io
-from uranium.storage.config import StorageConfig, check_name, elog
+from uranium.storage.config import StorageConfig, check_name, elog, probe_share
 from uranium.storage.lock import NO_TAKE_OVER, Held, Lease, LockInfo, Lost, TakeOver, Unreachable
 from uranium.storage.manifest import Manifest, copy_tree, pull_tree, verify_dir, write_atomic
 from uranium.storage.status import CKPT_PREFIX, ckpt_name
@@ -90,7 +90,8 @@ class Run(Lease):
     def __init__(self, cfg: StorageConfig, run_id: str, take: TakeOver = NO_TAKE_OVER):
         check_name(run_id)
         check_name(cfg.host)
-        (cfg.shared / "checkpoints" / run_id).mkdir(parents=True, exist_ok=True)
+        probe_share(cfg)
+        (cfg.shared / "checkpoints" / run_id).mkdir(exist_ok=True)
         super().__init__(cfg, run_id, take)
         self.run_id = run_id
         self.lineage: list[str] = []
