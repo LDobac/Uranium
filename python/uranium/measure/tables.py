@@ -340,7 +340,7 @@ def subset_tables(job: Path, plan_id: str, lin: dict | None = None, cache: Path 
                "games_planned": len(want), "rows": len(rows), "invalid_games": sorted(bad),
                "skipped_lines": skipped,
                "checkpoints": sorted({r["model"].get("checkpoint") for r in rows.values()}),
-               "zero_last_failed": sorted({r["model"].get("zero_last_failed") for r in rows.values()}),
+               "zero_last_failed": sorted({r["model"].get("zero_last_failed") for r in rows.values()}, key=str),
                "sample": sorted({r["model"].get("sample") for r in rows.values()}), "inference": {}}
         res["table"] = winrate_table(1, target, rows, bad)
         res["counts"] = {r: {"won": [v["won"], v["n"]]} for r, v in {**res["table"]["by_race"], "total": res["table"]["total"]}.items()}
