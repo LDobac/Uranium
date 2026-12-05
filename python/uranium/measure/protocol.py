@@ -407,7 +407,7 @@ def cmd_tables(a) -> None:
     no_counterpart(a.lineage, pt)
     ec.load_env()
     cache = Path(a.cache) if a.cache else ec.cache_dir() / "eval_cmddump"
-    res = ck1_game_tables(lin, pt, ec.shared_dir(), cache, a.ops, a.ops_jobs)
+    res = ck1_game_tables(lin, pt, ec.shared_dir(), cache, a.ops)
     tables.print_tables(res)
     if a.json:
         Path(a.json).write_text(json.dumps(res, indent=1), encoding="utf-8")
@@ -419,7 +419,7 @@ def output_entries(out) -> list[dict]:
     return [{"job": o} if isinstance(o, str) else dict(o) for o in items]
 
 
-def ck1_game_tables(lin: dict, pt: dict, shared: Path, cache: Path, ops: str = "replay", ops_jobs: int = 1) -> dict:
+def ck1_game_tables(lin: dict, pt: dict, shared: Path, cache: Path, ops: str = "live") -> dict:
     res: dict = {}
     seen = set()
     for m, out in pt.get("ck1_outputs", {}).items():
@@ -432,9 +432,9 @@ def ck1_game_tables(lin: dict, pt: dict, shared: Path, cache: Path, ops: str = "
             seen.add(key)
             job = shared / e["job"]
             if e.get("as_plan"):
-                res.update(tables.subset_tables(job, e["as_plan"], lin, cache, ops, ops_jobs))
+                res.update(tables.subset_tables(job, e["as_plan"], lin, cache, ops))
             else:
-                res.update(tables.job_tables(job, cache, lin=lin, stages={e["stage"]} if e.get("stage") else None, ops=ops, ops_jobs=ops_jobs))
+                res.update(tables.job_tables(job, cache, lin=lin, stages={e["stage"]} if e.get("stage") else None, ops=ops))
     if not res:
         raise Refused(f"point {pt['id']} has no Checkpoint 1 game outputs")
     return res
@@ -512,8 +512,7 @@ def main(argv=None) -> None:
     s.add_argument("--point", required=True)
     s.add_argument("--json", default=None)
     s.add_argument("--cache", default=None)
-    s.add_argument("--ops", choices=("replay", "live", "off"), default="replay", help="ops tables: opsdump replay values (the path comparison's), live row values, or none")
-    s.add_argument("--ops-jobs", type=int, default=1, help="parallel opsdump processes")
+    s.add_argument("--ops", default="live", help="ops tables: live row values (default) or off")
     s.set_defaults(f=cmd_tables)
     s = sub.add_parser("render", help="one measurement plan from its template")
     s.add_argument("--plan", required=True)

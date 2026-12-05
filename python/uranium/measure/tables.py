@@ -212,7 +212,7 @@ OPS_KEYS = ("end_s", "mined", "gas", "inc_4m", "inc_6m", "inc_8m", "inc_10m", "i
             "mline_bldg_n", "mline_bldg_s", "cc_lift_s", "stranded_scv_s", "idle_scv_s", "oversat_scv_s", "sblock_s", "sblock_n",
             "sblock_first_s", "float_min_rs", "float_gas_rs")
 OPS_INTEGRALS = ("mline_bldg_s", "cc_lift_s", "stranded_scv_s", "idle_scv_s", "oversat_scv_s", "sblock_s", "float_min_rs", "float_gas_rs")
-OPS_SOURCES = ("replay", "live", "off")
+OPS_SOURCES = ("live", "off")
 
 
 def _matchup(r: dict) -> str:
@@ -263,22 +263,16 @@ def ops_tables(rows: dict[int, dict], values: dict[int, dict]) -> tuple[dict, di
     return ops, rush
 
 
-def stage_ops(stage_dir: Path, rows: dict[int, dict], cache: Path, source: str, jobs: int = 1, games: dict[int, int] | None = None) -> dict:
+def stage_ops(rows: dict[int, dict], source: str) -> dict:
+    if source == "replay":
+        raise UnknownPlan("--ops replay: the old replay opsdump was removed (062-R9); build the job's replays into 048 shards, then python -m uranium opsdump")
     if source not in OPS_SOURCES:
         raise UnknownPlan(f"--ops {source}: one of {', '.join(OPS_SOURCES)}")
     if source == "off":
         return {}
-    failed: dict[int, str] = {}
-    if source == "replay":
-        src = games or {n: n for n in rows}
-        got, bad = ec.ops_stage(stage_dir, {src[n]: rows[n].get("slot", 0) for n in rows}, cache, jobs=jobs)
-        back = {g: n for n, g in src.items()}
-        values = {back[g]: d for g, d in got.items()}
-        failed = {back[g]: e for g, e in bad.items()}
-    else:
-        values = {n: {"ops": r["model"].get("ops"), "rush_combat": r["model"].get("rush_combat")} for n, r in rows.items() if r["model"].get("ops") is not None}
+    values = {n: {"ops": r["model"].get("ops"), "rush_combat": r["model"].get("rush_combat")} for n, r in rows.items() if r["model"].get("ops") is not None}
     ops, rush = ops_tables(rows, values)
-    return {"ops_source": source, "ops_failed": {str(n): e for n, e in sorted(failed.items())}, "ops": ops, "rush_combat": rush}
+    return {"ops_source": source, "ops": ops, "rush_combat": rush}
 
 
 KINDS = ("rush", "macro", "t1", "winrate")
@@ -313,7 +307,7 @@ def game_keys(plan: dict) -> dict[tuple, int]:
     return out
 
 
-def subset_tables(job: Path, plan_id: str, lin: dict | None = None, cache: Path | None = None, ops: str = "replay", ops_jobs: int = 1) -> dict:
+def subset_tables(job: Path, plan_id: str, lin: dict | None = None, cache: Path | None = None, ops: str = "live") -> dict:
     lin = lin or lineage.load_lineage()
     target = tomllib.loads(lineage.render(lin, plan_id, "checkpoints/subset/ckpt-0", plan_id))
     want = game_keys(target)
@@ -346,7 +340,7 @@ def subset_tables(job: Path, plan_id: str, lin: dict | None = None, cache: Path 
         res["counts"] = {r: {"won": [v["won"], v["n"]]} for r, v in {**res["table"]["by_race"], "total": res["table"]["total"]}.items()}
         if cache is not None:
             valid = {m: r for m, r in rows.items() if ec.STAGE_BASE + m not in bad}
-            res.update(stage_ops(job / plan["name"], valid, cache / job.name / plan["name"], ops, ops_jobs, {m: have[key] for key, m in want.items() if m in valid}))
+            res.update(stage_ops(valid, ops))
             res.update(stage_teacher_mode(job / plan["name"], 1, target, rows, bad, cache / job.name / plan["name"],
                                           {m: have[key] for key, m in want.items() if m in rows}))
             add_teacher_mode_counts(res)
@@ -355,7 +349,7 @@ def subset_tables(job: Path, plan_id: str, lin: dict | None = None, cache: Path 
 
 
 def job_tables(job: Path, cache: Path, override: dict[str, str] | None = None, lin: dict | None = None,
-               stages: set[str] | None = None, ops: str = "replay", ops_jobs: int = 1) -> dict:
+               stages: set[str] | None = None, ops: str = "live") -> dict:
     lin = lin or lineage.load_lineage()
     rows_all = ec.read_results(job)
     ledger = ec.read_ledger(job)
@@ -402,7 +396,7 @@ def job_tables(job: Path, cache: Path, override: dict[str, str] | None = None, l
             res.update(stage_teacher_mode(job / plan["name"], k, plan, rows, invalid, cache / job.name / plan["name"]))
             add_teacher_mode_counts(res)
         valid = {n: r for n, r in rows.items() if k * ec.STAGE_BASE + n not in invalid}
-        res.update(stage_ops(job / plan["name"], valid, cache / job.name / plan["name"], ops, ops_jobs))
+        res.update(stage_ops(valid, ops))
         out[f"{job.name}/{plan['name']}"] = res
     return out
 
@@ -419,8 +413,7 @@ def _num(x) -> str:
 
 
 def print_ops(s: dict) -> None:
-    failed = s.get("ops_failed") or {}
-    print(f"052 ops ({s['ops_source']} values" + (f", {len(failed)} replay(s) failed: games {', '.join(failed)}" if failed else "") + ")")
+    print(f"052 ops ({s['ops_source']} values)")
     keys = ["mined", "gas", "inc_4m", "inc_6m", "inc_8m", "inc_10m", "inc_scv_4m", "inc_scv_6m", "inc_scv_8m", "inc_scv_10m",
             "mline_bldg_n", "sblock_n", "sblock_first_s"] + [k for k in OPS_INTEGRALS] + [f"{k}_per_s" for k in OPS_INTEGRALS]
     print("matchup | n | missing | " + " | ".join(f"{k} p50 (mean)" for k in keys))
@@ -493,8 +486,7 @@ def main(argv=None) -> None:
     ap.add_argument("--json", type=Path, default=None, help="write every stage's numbers (input of protocol.py compare)")
     ap.add_argument("--cache", type=Path, default=None, help="command stream cache (default <URANIUM_CACHE_DIR or runs>/eval_cmddump)")
     ap.add_argument("--kind", action="append", default=[], help="<stage name>=<rush|macro|t1|winrate> for a plan outside the protocol")
-    ap.add_argument("--ops", choices=OPS_SOURCES, default="replay", help="ops tables from opsdump replay values (default), the session rows' live values, or none")
-    ap.add_argument("--ops-jobs", type=int, default=1, help="parallel opsdump processes (OpenBW playbacks: not on a training host)")
+    ap.add_argument("--ops", default="live", help="ops tables from the session rows' live values (default) or off")
     a = ap.parse_args(argv)
     ec.load_env()
     cache = a.cache or ec.cache_dir() / "eval_cmddump"
@@ -503,7 +495,7 @@ def main(argv=None) -> None:
     res = {}
     try:
         for j in a.jobs:
-            res.update(job_tables(j, cache, override, lin, ops=a.ops, ops_jobs=a.ops_jobs))
+            res.update(job_tables(j, cache, override, lin, ops=a.ops))
     except UnknownPlan as e:
         raise SystemExit(f"REFUSED: {e}")
     print_tables(res)

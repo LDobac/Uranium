@@ -29,7 +29,6 @@ READ_FRAMES = ibp.replay_frames
 @pytest.fixture(autouse=True)
 def _frames(monkeypatch, tmp_path_factory):
     monkeypatch.setattr(ibp, "replay_frames", lambda rep: IN_LIMIT)
-    monkeypatch.setenv("URANIUM_REPLAY_BIN", str(_fake_replay_bin(tmp_path_factory.mktemp("replay_bin"), IN_LIMIT)))
 
 
 def _load(p: Path) -> dict:
@@ -42,7 +41,7 @@ def _plans(root: Path) -> Path:
     return d
 
 
-def _run(root: Path, name: str, plan_text: str, outcome, done: bool = True) -> Path:
+def _run(root: Path, name: str, plan_text: str, outcome, done: bool = True, frames: int = IN_LIMIT) -> Path:
     run = root / "runs" / name
     (run / "replays").mkdir(parents=True)
     (run / "plan.toml").write_text(plan_text, encoding="utf-8")
@@ -56,7 +55,7 @@ def _run(root: Path, name: str, plan_text: str, outcome, done: bool = True) -> P
         kind, replay, *detail = o
         rows.append(json.dumps({"game_id": n, "matchup": 0, "map": m["map"], "outcome": kind, "detail": detail[0] if detail else None, "wall_s": 1}))
         if replay:
-            (run / "replays" / f"g{n}.rep").write_bytes(b"rep")
+            (run / "replays" / f"g{n}.rep").write_bytes(_rep(frames))
     (run / "games.jsonl").write_text("\n".join(rows) + ("\n" if rows else ""), encoding="utf-8")
     if done:
         (run / "summary.md").write_text("done\n", encoding="utf-8")
@@ -67,22 +66,16 @@ def _ok(n, m):
     return ("Finished", True)
 
 
-def _fake_replay_bin(root: Path, frames: int | None, out: str | None = None) -> Path:
-    line = out if out is not None else f'{{"frames": {frames}}}'
-    code = 1 if frames is None and out is None else 0
-    if os.name == "nt":
-        b = root / "fake_replay.cmd"
-        b.write_text(f"@echo {line}\r\n@exit /b {code}\r\n", encoding="utf-8")
-    else:
-        b = root / "fake_replay"
-        b.write_text(f"#!/bin/sh\necho '{line}'\nexit {code}\n", encoding="utf-8")
-        b.chmod(0o755)
-    return b
+def _rep(frames: int) -> bytes:
+    from uranium.replay import container
+
+    h = bytearray(container.HEADER_SIZE)
+    h[1:5] = frames.to_bytes(4, "little")
+    return container.write_legacy(bytes(h), b"", b"")
 
 
-def _cli(*a, replay_bin: Path | None = None):
-    env = dict(os.environ, URANIUM_REPLAY_BIN=str(replay_bin)) if replay_bin else None
-    return subprocess.run([sys.executable, str(SCRIPT), *map(str, a)], capture_output=True, text=True, env=env)
+def _cli(*a):
+    return subprocess.run([sys.executable, str(SCRIPT), *map(str, a)], capture_output=True, text=True)
 
 
 def _slot_counter(plan: dict) -> Counter:
@@ -289,7 +282,7 @@ def test_iron_cli_047_r6(tmp_path):
     assert (tmp_path / "plans" / "iron_botgen.toml").read_text(encoding="utf-8") == TRACKED.read_text(encoding="utf-8")
     text, _ = ibp.render_main()
     run = _run(tmp_path, "main", text, lambda n, m: ("Aborted", False) if n == 21 else _ok(n, m) if n <= 20 else None)
-    r = _cli("topup", "--runs", run, "--part", "1", "--out-dir", _plans(tmp_path), replay_bin=_fake_replay_bin(tmp_path, IN_LIMIT))
+    r = _cli("topup", "--runs", run, "--part", "1", "--out-dir", _plans(tmp_path))
     assert r.returncode == 0, r.stderr
     seeds = _load(tmp_path / "plans" / "iron_botgen_extra1.toml")["seeds"]
     assert len(seeds) == 420 and seeds[:20] == [ibp.seed(0, 1, k) for k in range(21, 41)]
@@ -312,29 +305,22 @@ def test_iron_replay_longer_than_max_frames_is_invalid_047_r6(tmp_path, monkeypa
 
 def test_iron_status_cli_reads_replay_frames_047_r6(tmp_path):
     text, _ = ibp.render_main()
-    few = _run(tmp_path, "few", text, lambda n, m: _ok(n, m) if n <= 20 else None)
-    ok = _cli("status", "--runs", few, replay_bin=_fake_replay_bin(tmp_path, ibp.MAX_FRAMES))
+    few = _run(tmp_path, "few", text, lambda n, m: _ok(n, m) if n <= 20 else None, frames=ibp.MAX_FRAMES)
+    ok = _cli("status", "--runs", few)
     assert ok.returncode == 0 and "(valid 20, invalid 0," in ok.stdout, ok.stdout + ok.stderr
-    run = _run(tmp_path, "main", text, _ok)
-    over = tmp_path / "over"
-    over.mkdir()
-    bad = _cli("status", "--runs", run, replay_bin=_fake_replay_bin(over, ibp.MAX_FRAMES + 1))
+    run = _run(tmp_path, "main", text, _ok, frames=ibp.MAX_FRAMES + 1)
+    bad = _cli("status", "--runs", run)
     assert bad.returncode == ibp.EXIT_STOP and "invalid 440" in bad.stdout, bad.stdout + bad.stderr
 
 
-def test_iron_unreadable_replay_stops_status_047_r6(tmp_path, monkeypatch):
+def test_iron_unreadable_replay_stops_status_047_r6(tmp_path):
     rep = tmp_path / "g1.rep"
     rep.write_bytes(b"rep")
-    monkeypatch.setenv("URANIUM_REPLAY_BIN", str(tmp_path / "missing" / "uranium-replay"))
-    with pytest.raises(SystemExit, match="cargo build --release -p uranium-replay"):
+    with pytest.raises(SystemExit, match="unreadable replay"):
         READ_FRAMES(rep)
-    for name, frames, out, why in (("fail", None, None, "inspect failed"), ("junk", None, "{}", "printed no frames")):
-        d = tmp_path / name
-        d.mkdir()
-        monkeypatch.setenv("URANIUM_REPLAY_BIN", str(_fake_replay_bin(d, frames, out)))
-        with pytest.raises(SystemExit, match=why):
-            READ_FRAMES(rep)
-    monkeypatch.setenv("URANIUM_REPLAY_BIN", str(_fake_replay_bin(tmp_path, ibp.MAX_FRAMES)))
+    with pytest.raises(SystemExit, match="unreadable replay"):
+        READ_FRAMES(tmp_path / "missing.rep")
+    rep.write_bytes(_rep(ibp.MAX_FRAMES))
     assert READ_FRAMES(rep) == ibp.MAX_FRAMES
 
 
@@ -406,7 +392,7 @@ def test_iron_existing_plans_unchanged_047_ac13(tmp_path):
 
 
 def test_iron_mass_part_plans_047_r15_ac13():
-    from uranium import _core
+    from uranium.runner.plan import load_plan
 
     all_seeds, per_slot = [], Counter()
     table = ibp.seed_table(ibp.MASS)
@@ -430,7 +416,7 @@ def test_iron_mass_part_plans_047_r15_ac13():
             assert (*ibp.MASS_CELLS[c], ibp.MAPS[mi]) == slot and (p - 1) * 43 < k <= p * 43
         per_slot.update(slots)
         all_seeds += plan["seeds"]
-        assert _core.plan_models(str(path)) == [], "the runner reads the plan (no model player)"
+        assert [s for m in load_plan(path).matchups for s in (m.p0, m.p1) if s.model()] == [], "the runner reads the plan (no model player)"
     assert len(all_seeds) == len(set(all_seeds)) == 6020 and set(per_slot.values()) == {430}
     assert set(all_seeds) <= rcp.iron_mass_block()
     others = set()

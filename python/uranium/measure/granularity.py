@@ -1,10 +1,6 @@
 """Decision-granularity tables of rush defence 2:30-4:30: people, teacher and model games.
 
-    # dumps (CPU; replays need the OpenBW launcher and bridge from .env)
-    uranium-replay granularity <shard dirs> --matchup TvZ --stage S2 \\
-        --families fighting_spirit,circuit_breaker --lo 2400 --out <out>/human_s2_tvz.jsonl.gz
-    uranium-replay granularity --replays --list <list> --source <tag> --lo 2400 --out <out>/<tag>.jsonl.gz
-    # report
+    # dumps: existing *.jsonl.gz only (their old replay dump command was removed, 062-R1)
     python tools/eval/granularity.py --human <out>/human_s2_tvz.jsonl.gz \\
         --teacher <out>/teacher_botgen.jsonl.gz <plan.toml> \\
         --model <out>/model_check.jsonl.gz <job>/plans/01-rush5check.toml <job> 1 ... \\

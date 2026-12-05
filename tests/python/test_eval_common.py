@@ -4,7 +4,7 @@ import subprocess
 
 import pytest
 
-from eval_helpers import build, cmds, dump, ops_value, order, rclick, write_ops
+from eval_helpers import build, cmds, dump, ops_value, order, rclick
 
 from uranium.measure import eval_common as ec
 
@@ -142,38 +142,6 @@ def test_teacher_mode_model_player_050_r10(tmp_path):
     assert ec.model_player({"players": [{"id": 4, "race": 2}, {"id": 5, "race": 1}]}, 0) == 5
     assert ec.model_player({"players": [{"id": 4, "race": 2}, {"id": 5, "race": 0}]}, 0) is None
     assert ec.model_player({"players": [{"id": 2, "race": 1}, {"id": 3, "race": 1}]}, 2) is None
-
-
-def test_ops_stage_runs_opsdump_from_our_slot_052_r7(tmp_path, monkeypatch):
-    stage = tmp_path / "stage"
-    (stage / "replays").mkdir(parents=True)
-    for n in (1, 2, 3, 5):
-        (stage / "replays" / f"g{n}.rep").write_bytes(b"rep")
-    binary = tmp_path / "uranium-replay"
-    binary.write_bytes(b"")
-    calls = []
-
-    def fake(b, rep, slot):
-        calls.append((rep.name, slot))
-        return {"rep": rep.name, "error": "desync"} if rep.name == "g3.rep" else {"rep": rep.name, "perspective": slot, "frames": 1, **ops_value(8)}
-
-    monkeypatch.setattr(ec, "_opsdump", fake)
-    cache = tmp_path / "cache"
-    write_ops(cache, 2, ops_value(16), slot=0)
-    write_ops(cache, 5, ops_value(16), version=ec.OPS_CACHE_VERSION - 1)
-    got, failed = ec.ops_stage(stage, {1: 0, 2: 1, 3: 0, 4: 1, 5: 0}, cache, binary=binary, jobs=2)
-    assert sorted(calls) == [("g1.rep", 0), ("g2.rep", 1), ("g3.rep", 0), ("g5.rep", 0)]
-    assert sorted(got) == [1, 2, 5] and got[2]["perspective"] == 1 and got[5]["ops"]["mined"] == 8 and failed == {3: "desync"}
-    assert json.loads((cache / "g5.ops.json").read_text(encoding="utf-8"))["cache_version"] == ec.OPS_CACHE_VERSION
-    assert not (cache / "g3.ops.json").exists() and json.loads((cache / "g2.ops.json").read_text(encoding="utf-8"))["perspective"] == 1
-    calls.clear()
-    got, failed = ec.ops_stage(stage, {1: 0, 2: 1, 3: 0}, cache, binary=binary)
-    assert calls == [("g3.rep", 0)] and sorted(got) == [1, 2], "cached lines reused, the failure tried again"
-    monkeypatch.undo()
-    monkeypatch.setattr(subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(a, 0, stdout="{broken\n", stderr=""))
-    assert "unreadable opsdump line" in ec._opsdump(binary, stage / "replays" / "g1.rep", 0)["error"]
-    with pytest.raises(SystemExit, match="cargo build"):
-        ec.ops_stage(stage, {3: 0}, tmp_path / "c2", binary=tmp_path / "missing")
 
 
 @pytest.mark.parametrize("package", [True], ids=["uranium"])

@@ -3,7 +3,7 @@ import tomllib
 
 import pytest
 
-from eval_helpers import LIN, build, cmds, dump, make_job, ops_value, rclick, row, rush_value, write_ops
+from eval_helpers import LIN, build, cmds, dump, make_job, ops_value, rclick, row, rush_value
 
 from uranium.measure import eval_common as ec
 from uranium.measure import protocol
@@ -216,27 +216,26 @@ def test_teacher_mode_in_subset_tables_050_r10(tmp_path):
     assert t["teacher_mode"]["protoss"]["teacher"] == 1 and t["teacher_mode"]["protoss"]["teacher_mode"]["lost"] == 1
 
 
-def test_ops_tables_from_replay_values_052_ac3(tmp_path):
+def test_ops_tables_from_live_values_052_ac3(tmp_path):
     zerg, terran = {"self_race": "Terran", "enemy_race": "Zerg"}, {"self_race": "Terran", "enemy_race": "Terran"}
+    values = {1: ops_value(4000, sblock_first_s=90.0, cc_lift_s=60.0, rush=rush_value(pull_s=4.0, scv_lost=2, kills=3, bunker_load_s=0.0, focus_hhi=1.0)),
+              2: ops_value(2000, end_s=300.0, rush=rush_value(scv_lost=9, kills=1, focus_hhi=0.5)),
+              3: ops_value(6000, cc_lift_s=30.0),
+              4: ops_value(5000, sblock_first_s=120.0, rush=rush_value(pull_s=10.0, bunker_load_s=12.0)),
+              7: ops_value(1)}
     rows = [{**row(1, True, scv_min_1m=6, scv_8m=12), **zerg}, {**row(2, False, scv_min_1m=2, scv_8m=3), **zerg},
             {**row(3, True, scv_min_1m=8, scv_8m=None), **zerg}, {**row(4, None, scv_min_1m=5, scv_8m=9), **terran},
             {**row(5, False), **terran}, {**row(6, True), **zerg}, {**row(7, True), **zerg}]
+    rows = [{**r, "model": {**r["model"], **values[i + 1]}} if i + 1 in values else r for i, r in enumerate(rows)]
     ledger = [{"game_id": 100007, "outcome": "Aborted", "detail": "launcher exit codes [Some(0), None]"}]
     job = make_job(tmp_path, "tvz_bc", rows, ledger)
-    cache = tmp_path / "cache" / job.name / "tvz_bc"
-    write_ops(cache, 1, ops_value(4000, sblock_first_s=90.0, cc_lift_s=60.0, rush=rush_value(pull_s=4.0, scv_lost=2, kills=3, bunker_load_s=0.0, focus_hhi=1.0)))
-    write_ops(cache, 2, ops_value(2000, end_s=300.0, rush=rush_value(scv_lost=9, kills=1, focus_hhi=0.5)))
-    write_ops(cache, 3, ops_value(6000, cc_lift_s=30.0))
-    write_ops(cache, 4, ops_value(5000, sblock_first_s=120.0, rush=rush_value(pull_s=10.0, bunker_load_s=12.0)))
-    write_ops(cache, 6, ops_value(1, end_s=60.0), slot=1)
-    write_ops(cache, 7, ops_value(1))
     res = tables.job_tables(job, tmp_path / "cache", lin=LIN)
     t = res[f"{job.name}/tvz_bc"]
-    assert t["table"]["total"]["n"] == 6 and t["ops_source"] == "replay" and t["ops_failed"] == {}
+    assert t["table"]["total"]["n"] == 6 and t["ops_source"] == "live"
     ops, rush = t["ops"], t["rush_combat"]
     assert sorted(ops) == ["TvT", "TvZ", "all"]
     a = ops["all"]
-    assert (a["n"], a["missing"]) == (4, 2), "games 5 (no replay) and 6 (another slot) have no value; 7 is invalid"
+    assert (a["n"], a["missing"]) == (4, 2), "games 5 and 6 have no value; 7 is invalid"
     assert a["mined"] == {"n": 4, "median": 4500.0, "mean": 4250.0}
     assert a["sblock_first_s"] == {"n": 2, "median": 105.0, "mean": 105.0}, "empty values left out"
     assert a["inc_10m"]["n"] == 3 and a["cc_lift_s_per_s"]["mean"] == (0.1 + 0.0 + 0.05 + 0.0) / 4
@@ -256,8 +255,5 @@ def test_ops_tables_from_replay_values_052_ac3(tmp_path):
     j = json.loads(out.read_text(encoding="utf-8"))[f"{job.name}/tvz_bc"]
     assert j["ops"]["all"]["mined"]["median"] == 4500.0 and j["rush_combat"]["all"]["all"]["entered"] == 3
     assert "ops" not in tables.job_tables(job, tmp_path / "cache", lin=LIN, ops="off")[f"{job.name}/tvz_bc"]
-    live_rows = [{**rows[0], "model": {**rows[0]["model"], **ops_value(777, rush=rush_value(pull_s=1.0))}}, rows[1]]
-    live = tables.job_tables(make_job(tmp_path / "l", "tvz_bc", live_rows), tmp_path / "cache", lin=LIN, ops="live")
-    (lt,) = live.values()
-    assert lt["ops_source"] == "live" and lt["ops"]["all"]["n"] == 1 and lt["ops"]["all"]["missing"] == 1
-    assert lt["ops"]["all"]["mined"]["median"] == 777 and lt["rush_combat"]["all"]["all"]["pull_s_p50"] == 1.0
+    with pytest.raises(tables.UnknownPlan, match="048 shards, then python -m uranium opsdump"):
+        tables.job_tables(job, tmp_path / "cache", lin=LIN, ops="replay")

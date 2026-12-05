@@ -2,14 +2,12 @@
 
 import argparse
 import json
-import subprocess
 import sys
 import tomllib
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from uranium.measure import eval_common
 from uranium.measure import rush_check_plan as rcp
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -33,7 +31,6 @@ WALL_TIMEOUT_S = 7200
 DONE_MARK = "summary.md"
 EXIT_STOP = 2
 EXIT_SHORT = 3
-INSPECT_TIMEOUT_S = 300
 RETRY_DETAILS = ("bridge never connected", "hostd connection lost")
 QUARANTINE_DETAIL = "configuration quarantined"
 N_SLOTS = len(CELLS) * len(MAPS)
@@ -252,19 +249,12 @@ def read_rows(path: Path) -> dict[int, dict]:
 
 
 def replay_frames(rep: Path) -> int:
-    binary = eval_common.replay_bin()
-    if not binary.exists():
-        raise SystemExit(f"no {binary}: cargo build --release -p uranium-replay (or set URANIUM_REPLAY_BIN); status reads each replay's frames (047-R6 3)")
+    from uranium import replay
+
     try:
-        p = subprocess.run([str(binary), "inspect", str(rep)], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=INSPECT_TIMEOUT_S)
-    except subprocess.TimeoutExpired:
-        raise SystemExit(f"{rep}: uranium-replay inspect did not end within {INSPECT_TIMEOUT_S} s")
-    if p.returncode != 0:
-        raise SystemExit(f"{rep}: uranium-replay inspect failed (exit {p.returncode}): {p.stderr.strip()}")
-    try:
-        return int(json.loads(p.stdout)["frames"])
-    except (ValueError, KeyError, TypeError) as e:
-        raise SystemExit(f"{rep}: uranium-replay inspect printed no frames ({e}): {p.stdout.strip()[:200]} {p.stderr.strip()}")
+        return replay.parse(rep.read_bytes()).header.frames
+    except (OSError, replay.ReplayError) as e:
+        raise SystemExit(f"{rep}: unreadable replay ({e}); status reads each replay's frames (047-R6 3)")
 
 
 def within_limit(rep: Path) -> bool:

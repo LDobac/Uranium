@@ -80,11 +80,5 @@ def rush_value(pull_s=None, scv_lost: int = 0, kills: int = 0, bunker_load_s=Non
             "bunker_marines_max": 0, "bunker_load_s": bunker_load_s, "bunker_empty_s": 0.0, "focus_hhi": focus_hhi, "focus_obs": 1}
 
 
-def write_ops(cache: Path, n: int, value: dict, slot: int = 0, version: int = ec.OPS_CACHE_VERSION) -> None:
-    cache.mkdir(parents=True, exist_ok=True)
-    line = {"rep": f"g{n}.rep", "perspective": slot, "frames": 20000, **value, "cache_version": version}
-    (cache / f"g{n}.ops.json").write_text(json.dumps(line) + "\n", encoding="utf-8")
-
-
 def opponent(p1: dict) -> tuple[str, str, str]:
     return (p1["kind"], p1.get("build", "standard") if p1["kind"] == "t0" else p1["name"], p1["race"])
