@@ -81,8 +81,10 @@ def _bind(lib: ctypes.CDLL) -> ctypes.CDLL:
         "ur_conn_close": (None, [vp]),
         "ur_shard_last_error": (i32, [ctypes.c_char_p, u64]),
         "ur_shard_pack": (i64, [vp, vp, vp, u32, i32, vp, u64]),
-        "ur_shard_unpack_count": (i32, [vp, u64]),
-        "ur_shard_unpack_col": (i64, [vp, u64, u32, ctypes.c_char_p, u64, vp, u64]),
+        "ur_shard_unpack_open": (i32, [vp, u64, ctypes.POINTER(vp)]),
+        "ur_shard_unpack_count": (i32, [vp]),
+        "ur_shard_unpack_col": (i64, [vp, u32, ctypes.c_char_p, u64, vp, u64]),
+        "ur_shard_unpack_free": (None, [vp]),
         "ur_shard_enc_new": (vp, [i32]),
         "ur_shard_enc_push": (i32, [vp, vp, u64, vp, u64]),
         "ur_shard_enc_finish": (i32, [vp]),
@@ -90,7 +92,9 @@ def _bind(lib: ctypes.CDLL) -> ctypes.CDLL:
         "ur_shard_enc_bundle_steps": (i32, [vp, u32, ctypes.POINTER(u32), ctypes.POINTER(u32)]),
         "ur_shard_enc_bundle": (i64, [vp, u32, u32, vp, u64]),
         "ur_shard_enc_free": (None, [vp]),
-        "ur_shard_decode": (i64, [vp, u64, vp, u64, u32, vp, u64, ctypes.POINTER(u32)]),
+        "ur_shard_dec_open": (i32, [vp, u64, vp, u64, ctypes.POINTER(vp)]),
+        "ur_shard_dec_view": (i64, [vp, u32, vp, u64, ctypes.POINTER(u32)]),
+        "ur_shard_dec_free": (None, [vp]),
     }
     for name, (res, args) in sigs.items():
         f = getattr(lib, name)
@@ -234,15 +238,19 @@ def shard_pack(cols: dict[str, bytes], level: int = 9) -> bytes:
 def shard_unpack(blob: bytes) -> dict[str, bytes]:
     lib = load()
     src = _buf(blob)
-    n = _shard_check(lib.ur_shard_unpack_count(_ptr(src), len(blob)), "shard unpack")
-    out = {}
-    name = ctypes.create_string_buffer(256)
-    for i in range(n):
-        size = _shard_check(lib.ur_shard_unpack_col(_ptr(src), len(blob), i, name, 256, None, 0), "shard unpack")
-        dst = np.empty(max(size, 1), np.uint8)
-        _shard_check(lib.ur_shard_unpack_col(_ptr(src), len(blob), i, name, 256, _ptr(dst), dst.size), "shard unpack")
-        out[name.value.decode()] = dst[:size].tobytes()
-    return out
+    h = ctypes.c_void_p()
+    _shard_check(lib.ur_shard_unpack_open(_ptr(src), len(blob), ctypes.byref(h)), "shard unpack")
+    try:
+        out = {}
+        name = ctypes.create_string_buffer(256)
+        for i in range(_shard_check(lib.ur_shard_unpack_count(h), "shard unpack")):
+            size = _shard_check(lib.ur_shard_unpack_col(h, i, name, 256, None, 0), "shard unpack")
+            dst = np.empty(max(size, 1), np.uint8)
+            _shard_check(lib.ur_shard_unpack_col(h, i, None, 0, _ptr(dst), dst.size), "shard unpack")
+            out[name.value.decode()] = dst[:size].tobytes()
+        return out
+    finally:
+        lib.ur_shard_unpack_free(h)
 
 
 class ShardEncoder:
@@ -279,14 +287,25 @@ class ShardEncoder:
         self.close()
 
 
-def shard_decode(grid: bytes, mid: bytes | None, view: int) -> tuple[bytes, int]:
+def shard_decode_both(grid: bytes, mid: bytes | None) -> list[tuple[bytes, int]]:
     lib = load()
     g = _buf(grid)
     m = _buf(mid) if mid is not None else None
-    mp = _ptr(m) if m is not None else None
-    ml = len(mid) if mid is not None else 0
-    n = ctypes.c_uint32()
-    size = _shard_check(lib.ur_shard_decode(_ptr(g), len(grid), mp, ml, view, None, 0, ctypes.byref(n)), "shard decode")
-    dst = np.empty(max(size, 1), np.uint8)
-    _shard_check(lib.ur_shard_decode(_ptr(g), len(grid), mp, ml, view, _ptr(dst), dst.size, ctypes.byref(n)), "shard decode")
-    return dst[:size].tobytes(), n.value
+    h = ctypes.c_void_p()
+    _shard_check(lib.ur_shard_dec_open(_ptr(g), len(grid), _ptr(m) if m is not None else None, len(mid) if mid is not None else 0,
+                                       ctypes.byref(h)), "shard decode")
+    try:
+        out = []
+        for v in (0, 1):
+            n = ctypes.c_uint32()
+            size = _shard_check(lib.ur_shard_dec_view(h, v, None, 0, ctypes.byref(n)), "shard decode")
+            dst = np.empty(max(size, 1), np.uint8)
+            _shard_check(lib.ur_shard_dec_view(h, v, _ptr(dst), dst.size, ctypes.byref(n)), "shard decode")
+            out.append((dst[:size].tobytes(), n.value))
+        return out
+    finally:
+        lib.ur_shard_dec_free(h)
+
+
+def shard_decode(grid: bytes, mid: bytes | None, view: int) -> tuple[bytes, int]:
+    return shard_decode_both(grid, mid)[view]

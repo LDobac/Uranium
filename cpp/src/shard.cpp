@@ -262,9 +262,9 @@ bool decode_obs(Reader& r, const std::string& p, const Obs* ref, size_t grid_byt
     o.killed.assign(UR_UNIT_TYPE_COUNT, 0);
     o.dead.assign(UR_UNIT_TYPE_COUNT, 0);
     bool kref = ref && ref->killed.size() == UR_UNIT_TYPE_COUNT && ref->dead.size() == UR_UNIT_TYPE_COUNT;
-    if (!r.get(p + "k.killed", reinterpret_cast<uint8_t*>(o.killed.data()), kref ? reinterpret_cast<const uint8_t*>(ref->killed.data()) : nullptr,
+    if (!r.get(p + "k.killed_counts", reinterpret_cast<uint8_t*>(o.killed.data()), kref ? reinterpret_cast<const uint8_t*>(ref->killed.data()) : nullptr,
                2, UR_UNIT_TYPE_COUNT) ||
-        !r.get(p + "k.dead", reinterpret_cast<uint8_t*>(o.dead.data()), kref ? reinterpret_cast<const uint8_t*>(ref->dead.data()) : nullptr, 2,
+        !r.get(p + "k.dead_counts", reinterpret_cast<uint8_t*>(o.dead.data()), kref ? reinterpret_cast<const uint8_t*>(ref->dead.data()) : nullptr, 2,
                UR_UNIT_TYPE_COUNT))
         return false;
     if (!r.bits(p + "g.vis", o.vis, grid_bytes, ref ? &ref->vis : nullptr) ||
@@ -296,7 +296,7 @@ bool decode_obs(Reader& r, const std::string& p, const Obs* ref, size_t grid_byt
         if (!r.rec(xc, kEffect, e, static_cast<const UrEffectRec*>(nullptr))) return false;
     if (!r.rec(p + "p.", kState, o.priv, ref ? &ref->priv : nullptr)) return false;
     uint64_t nc = 0, nq = 0, rc = ref ? ref->completed.size() : 0, rq = ref ? ref->producing.size() : 0;
-    if (!r.u(p + "p.n_completed", nc, ref ? &rc : nullptr, 2) || !r.u(p + "p.n_producing", nq, ref ? &rq : nullptr, 2)) return false;
+    if (!r.u(p + "p.n_completed", nc, ref ? &rc : nullptr, 2) || !r.u(p + "p.n_in_production", nq, ref ? &rq : nullptr, 2)) return false;
     o.completed.resize(nc);
     o.producing.resize(nq);
     Reader::Curs cc = r.curs(p + "p.c.", kTypeCount), qc = r.curs(p + "p.q.", kTypeCount);
@@ -371,6 +371,9 @@ bool parse_canonical(const uint8_t* p, size_t n, Obs& o, size_t* used) {
     const uint8_t* end = p + n;
     uint32_t h[6];
     if (!take(p, end, h, 6)) return false;
+    uint64_t need = sizeof o.state + sizeof o.score + 4ull * UR_UNIT_TYPE_COUNT + sizeof(UrUnitRec) * uint64_t(h[1]) +
+                    sizeof(UrEffectRec) * uint64_t(h[2]) + sizeof(UrTypeCountRec) * (uint64_t(h[3]) + h[4]) + 3ull * h[5] + sizeof o.priv;
+    if (need > uint64_t(end - p)) return false;
     o = Obs{};
     o.frame = h[0];
     o.units.resize(h[1]);
@@ -453,7 +456,7 @@ bool unpack(const uint8_t* p, size_t n, std::vector<Column>& cols, std::string* 
     if (magic != kMagic) return fail("bad magic");
     if (version != kFormatVersion) return fail("format version " + std::to_string(version));
     cols.assign(nc, Column{});
-    std::vector<uint64_t> comp(nc);
+    std::vector<uint64_t> comp(nc), raws(nc);
     for (uint16_t i = 0; i < nc; ++i) {
         uint8_t nl;
         if (!take(p, end, &nl, 1) || size_t(end - p) < nl) return fail("short column table");
@@ -461,14 +464,17 @@ bool unpack(const uint8_t* p, size_t n, std::vector<Column>& cols, std::string* 
         p += nl;
         uint64_t raw;
         if (!take(p, end, &raw, 1) || !take(p, end, &comp[i], 1)) return fail("short column table");
-        cols[i].data.resize(raw);
+        raws[i] = raw;
     }
     for (uint16_t i = 0; i < nc; ++i) {
         if (uint64_t(end - p) < comp[i]) return fail("short column " + cols[i].name);
         if (comp[i]) {
+            unsigned long long fs = ZSTD_getFrameContentSize(p, comp[i]);
+            if (fs != raws[i]) return fail("column " + cols[i].name + ": frame content size differs from table");
+            cols[i].data.resize(raws[i]);
             size_t r = ZSTD_decompress(cols[i].data.data(), cols[i].data.size(), p, comp[i]);
             if (ZSTD_isError(r) || r != cols[i].data.size()) return fail("column " + cols[i].name + ": " + ZSTD_getErrorName(r));
-        } else if (!cols[i].data.empty()) {
+        } else if (raws[i]) {
             return fail("column " + cols[i].name + " has no data");
         }
         p += comp[i];
@@ -485,9 +491,9 @@ void encode_obs(Columns& c, const std::string& p, const Obs& o, const Obs* ref) 
     put_rec(outs(c, p + "f.", kState), kState, o.state, ref ? &ref->state : nullptr);
     put_rec(outs(c, p + "f.", kScore), kScore, o.score, ref ? &ref->score : nullptr);
     bool kref = ref && ref->killed.size() == o.killed.size() && ref->dead.size() == o.dead.size();
-    put(c.col(p + "k.killed"), reinterpret_cast<const uint8_t*>(o.killed.data()),
+    put(c.col(p + "k.killed_counts"), reinterpret_cast<const uint8_t*>(o.killed.data()),
         kref ? reinterpret_cast<const uint8_t*>(ref->killed.data()) : nullptr, 2, static_cast<uint32_t>(o.killed.size()));
-    put(c.col(p + "k.dead"), reinterpret_cast<const uint8_t*>(o.dead.data()),
+    put(c.col(p + "k.dead_counts"), reinterpret_cast<const uint8_t*>(o.dead.data()),
         kref ? reinterpret_cast<const uint8_t*>(ref->dead.data()) : nullptr, 2, static_cast<uint32_t>(o.dead.size()));
     put_bits(c.col(p + "g.vis"), o.vis, ref ? &ref->vis : nullptr);
     put_bits(c.col(p + "g.explored"), o.explored, ref ? &ref->explored : nullptr);
@@ -510,7 +516,7 @@ void encode_obs(Columns& c, const std::string& p, const Obs& o, const Obs* ref) 
     put_rec(outs(c, p + "p.", kState), kState, o.priv, ref ? &ref->priv : nullptr);
     uint64_t rc = ref ? ref->completed.size() : 0, rq = ref ? ref->producing.size() : 0;
     put_u(c.col(p + "p.n_completed"), o.completed.size(), ref ? &rc : nullptr, 2);
-    put_u(c.col(p + "p.n_producing"), o.producing.size(), ref ? &rq : nullptr, 2);
+    put_u(c.col(p + "p.n_in_production"), o.producing.size(), ref ? &rq : nullptr, 2);
     Outs co = outs(c, p + "p.c.", kTypeCount), qo = outs(c, p + "p.q.", kTypeCount);
     for (const UrTypeCountRec& t : o.completed) put_rec(co, kTypeCount, t, static_cast<const UrTypeCountRec*>(nullptr));
     for (const UrTypeCountRec& t : o.producing) put_rec(qo, kTypeCount, t, static_cast<const UrTypeCountRec*>(nullptr));

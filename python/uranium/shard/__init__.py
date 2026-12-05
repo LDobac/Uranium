@@ -179,6 +179,8 @@ def read_index(folder: Path) -> tuple[list[Entry], int]:
         payload = b[at + 4:at + 4 + n]
         (crc,) = struct.unpack_from("<I", b, at + 4 + n)
         if zlib.crc32(payload) != crc:
+            if end < len(b):
+                raise ShardError(f"{p}: index record at {at} fails its checksum before the end of the file")
             break
         out.append(Entry.decode(payload))
         at = end
@@ -234,6 +236,20 @@ class BundleFolder:
         return {e.key for e in self.entries}
 
     def append(self, d: PerspectiveData, after_data=None) -> Entry:
+        start = dict(self.ends)
+        start[INDEX] = (self.folder / INDEX).stat().st_size
+        try:
+            return self._append(d, after_data)
+        except BaseException:
+            for k, end in start.items():
+                with open(self.folder / k, "r+b") as f:
+                    f.truncate(end)
+                    _fsync(f)
+            del start[INDEX]
+            self.ends = start
+            raise
+
+    def _append(self, d: PerspectiveData, after_data=None) -> Entry:
         files = {k: open(self.folder / k, "r+b") for k in DATA_FILES}
         try:
             for f in files.values():

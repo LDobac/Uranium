@@ -11,31 +11,30 @@ TILE_BYTES = 64 * 64 // 8
 
 def _obs(rng, frame: int, ids: list[int], view: int) -> sh.Obs:
     units = np.zeros(len(ids), proto.UNIT)
+    raw = rng.integers(0, 256, (len(ids), proto.UNIT.itemsize), dtype=np.uint8)
+    units = raw.view(proto.UNIT).reshape(len(ids)).copy()
+    for f in ("reserved", "reserved2", "reserved3"):
+        units[f] = 0
     units["id"] = sorted(ids)
-    for f in ("x", "y", "hp", "order", "type"):
-        units[f] = rng.integers(0, 4000, len(ids))
-    units["vx"] = rng.integers(-500, 500, len(ids))
-    units["order_target"] = rng.integers(-1, 300, len(ids))
-    units["flags"] = rng.integers(0, 1 << 19, len(ids))
-    units["build_queue"] = 228
-    units["timers"] = rng.integers(0, 10, (len(ids), 8))
-    units["power_up"] = -1
-    effects = np.zeros(rng.integers(0, 4), proto.EFFECT)
-    effects["bullet_type"] = rng.integers(0, 200, len(effects))
-    effects["remaining"] = rng.integers(-1, 50, len(effects))
-    state = np.zeros(1, proto.PLAYER_STATE)
+    ne = int(rng.integers(0, 4))
+    effects = rng.integers(0, 256, (ne, proto.EFFECT.itemsize), dtype=np.uint8).view(proto.EFFECT).reshape(ne).copy()
+    effects["reserved"] = 0
+    effects["reserved2"] = 0
+    state = rng.integers(0, 256, (1, proto.PLAYER_STATE.itemsize), dtype=np.uint8).view(proto.PLAYER_STATE).reshape(1).copy()
+    state["reserved"] = 0
     state["minerals"] = 50 + frame + view
     state["upgrades"] = rng.integers(0, 3, (1, 63))
     state["tech"] = int(rng.integers(0, 1 << 40))
-    score = np.zeros(1, proto.PLAYER_SCORE)
-    score["gathered_minerals"] = frame * 3
-    priv = np.zeros(1, proto.PLAYER_STATE)
-    priv["gas"] = frame // 2
+    score = rng.integers(0, 256, (1, proto.PLAYER_SCORE.itemsize), dtype=np.uint8).view(proto.PLAYER_SCORE).reshape(1).copy()
+    priv = rng.integers(0, 256, (1, proto.PLAYER_STATE.itemsize), dtype=np.uint8).view(proto.PLAYER_STATE).reshape(1).copy()
+    priv["reserved"] = 0
     comp = np.zeros(rng.integers(0, 3), proto.TYPE_COUNT)
     comp["type"] = np.arange(len(comp))
     comp["count"] = rng.integers(1, 9, len(comp))
     prod = np.zeros(rng.integers(0, 2), proto.TYPE_COUNT)
-    killed = rng.integers(0, 3, sh.UNIT_TYPES).astype("<u2")
+    prod["type"] = rng.integers(0, 234, len(prod))
+    prod["count"] = rng.integers(0, 65536, len(prod))
+    killed = rng.integers(0, 65536, sh.UNIT_TYPES).astype("<u2")
     grid = lambda: rng.integers(0, 256, TILE_BYTES, dtype=np.uint8).tobytes()
     return sh.Obs(frame, state, score, killed, killed[::-1].copy(), units, effects, grid(), grid(), grid(), priv, comp, prod)
 
@@ -147,11 +146,9 @@ def test_resume_after_kill_048_ac7(tmp_path):
     f = sh.BundleFolder(cut)
     f.append(data[0])
 
-    def die():
-        raise KeyboardInterrupt
-
-    with pytest.raises(KeyboardInterrupt):
-        f.append(data[1], after_data=die)
+    for name in (sh.GRID, sh.MID, sh.CMD, sh.META):
+        with open(cut / name, "ab") as x:
+            x.write(b"half written perspective")
     with open(cut / sh.INDEX, "ab") as x:
         x.write(b"\x10\x00\x00\x00partial")
     f = sh.BundleFolder(cut)
@@ -201,3 +198,35 @@ def test_rewrite_meta_keeps_data_and_resumes_048_r13(tmp_path):
         x.write(b"partial")
     sh.BundleFolder(tmp_path)
     assert (tmp_path / sh.META).read_bytes() == after[sh.META]
+
+
+def test_index_checksum_in_middle_is_an_error_048_r15(tmp_path):
+    f = sh.BundleFolder(tmp_path)
+    for s_, n in ((1, 10), (2, 10)):
+        f.append(_perspective(s_, n)[0])
+    b = bytearray((tmp_path / sh.INDEX).read_bytes())
+    b[12] ^= 0xFF
+    (tmp_path / sh.INDEX).write_bytes(bytes(b))
+    with pytest.raises(sh.ShardError, match="checksum"):
+        sh.read_index(tmp_path)
+
+
+def test_append_failure_rolls_back_048_r15(tmp_path):
+    f = sh.BundleFolder(tmp_path)
+    f.append(_perspective(1, 10)[0])
+    before = _snapshot(tmp_path)
+
+    def die():
+        raise RuntimeError("stop")
+
+    with pytest.raises(RuntimeError):
+        f.append(_perspective(2, 10)[0], after_data=die)
+    assert _snapshot(tmp_path) == before
+
+
+def test_unpack_rejects_size_mismatch_048_r8():
+    blob = bytearray(cpp.shard_pack({"a": bytes(100)}, 9))
+    at = 8 + 1 + 1
+    blob[at] = 99
+    with pytest.raises(cpp.NativeError, match="content size"):
+        cpp.shard_unpack(bytes(blob))

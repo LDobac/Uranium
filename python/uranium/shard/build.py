@@ -29,9 +29,9 @@ ROOT = Path(__file__).resolve().parents[3]
 MAX_INVALID_SELECT = 0.15
 LEAVER_AHEAD_RATIO = 1.5
 FRAMES_PER_MINUTE = 60000.0 / rp.MS_PER_FRAME
-BOT_SOURCES = ("bot", "botgen", "dagger", "distill", "iron", "self")
+BOT_SOURCES = ("bot", "botgen", "dagger", "distill", "iron", "branch", "probe", "self")
 LENGTH_EXEMPT = ("dagger", "distill", "iron")
-HUMAN_SOURCES = ("stardata", "community", "personal", "scr_ladder", "scr_public")
+HUMAN_SOURCES = ("stardata", "community", "personal", "scr_ladder", "scr_public", "user")
 RACES = {rheader.RACE_ZERG: "Z", rheader.RACE_TERRAN: "T", rheader.RACE_PROTOSS: "P"}
 CHECK_RATE_FULL = 0.05
 
@@ -62,7 +62,8 @@ class PlayConfig:
     def versions(self) -> dict:
         bwapi = self.launcher.parent
         lib = next((bwapi / n for n in ("BWAPI.dll", "libBWAPILIB.so", "../lib/libBWAPILIB.so") if (bwapi / n).is_file()), self.launcher)
-        return {"bridge": file_tag(self.bridge_lib), "openbw": file_tag(lib), "tool": FORMAT_TAG}
+        return {"bridge": file_tag(self.bridge_lib), "openbw": file_tag(lib), "tool": FORMAT_TAG,
+                "actions": file_tag(ROOT / "tables" / "actions.toml"), "replay_orders": file_tag(ROOT / "tables" / "replay_orders.toml")}
 
 
 @functools.cache
@@ -229,6 +230,20 @@ def automation_frames(cmds: list) -> int:
     return hits
 
 
+def single_select_ratio(cmds: list) -> float:
+    acts = single = 0
+    last = None
+    for c in cmds:
+        if c.op == rcmd.SELECT:
+            last = c.data[0]
+        elif c.op in (rcmd.SELECT_ADD, rcmd.SELECT_REMOVE, rcmd.HOTKEY):
+            last = None
+        elif c.op != rcmd.LEAVE_GAME and last is not None:
+            acts += 1
+            single += int(last == 1)
+    return single / acts if acts else 0.0
+
+
 @functools.cache
 def _families() -> list:
     return tomllib.loads((ROOT / "config" / "map_families.toml").read_text(encoding="utf-8"))["family"]
@@ -277,17 +292,39 @@ def judge(rep: rp.Replay, r: dict, me_id: int, enemy_id: int, slot: int, enemy_s
     result, source = (0, "none") if decided is None else (1 if decided[0] == slot else -1, decided[1])
     if timed:
         end = "time_limit"
-    elif winner is not None:
-        end = "natural"
     elif leaver is not None:
         end = "surrender"
+    elif winner is not None:
+        end = "natural"
     else:
         end = "unknown"
     return {"result": result, "result_source": source, "end_reason": end, "time_limit": time_limit}, why
 
 
+@dataclass
+class Row:
+    src: str
+    rel: str
+    sha256: str
+    player_id: int
+    time_limit: int | None = None
+    recorded_winner_id: int | None = None
+    teacher: str = ""
+    plan: str = ""
+
+    @staticmethod
+    def parse(line: str) -> "Row":
+        c = line.rstrip("\r\n").split("\t") + [""] * 4
+
+        def opt(x):
+            return int(x) if x.strip() else None
+
+        return Row(c[0], c[1], c[2], int(c[3]), opt(c[4]), opt(c[5]), c[6].strip(), c[7].strip())
+
+
 def build_perspective(rep_bytes: bytes, src: str, player_id: int, folder: BundleFolder, cfg: PlayConfig, work: Path,
-                      check: bool, time_limit: int | None = None, recorded_winner: int | None = None, after_data=None) -> dict:
+                      check: bool, time_limit: int | None = None, recorded_winner_id: int | None = None, after_data=None,
+                      teacher: str = "", plan: dict | None = None) -> dict:
     sha = hashlib.sha256(rep_bytes).digest()
     rep = rp.parse(rep_bytes)
     slot = slot_of(rep, player_id)
@@ -320,7 +357,8 @@ def build_perspective(rep_bytes: bytes, src: str, player_id: int, folder: Bundle
         raise ShardError(f"player slots do not match the header: {names} vs {me.name!r}/{enemy.name!r}")
     units_at = read_units(run / "units.bin")
     tracker = track(cmds, units_at, slot)
-    res, why = judge(rep, r, player_id, enemy.id, slot, enemy_slot, units_at, leave, tracker.cov, time_limit, recorded_winner)
+    recorded = slot_of(rep, recorded_winner_id) if recorded_winner_id is not None else None
+    res, why = judge(rep, r, player_id, enemy.id, slot, enemy_slot, units_at, leave, tracker.cov, time_limit, recorded)
     det = {"checked": check, "equal": None}
     if check:
         r2 = play(rep_file, slot, enemy_slot, rep.header.frames, work / "check", cfg, encode=False)
@@ -336,7 +374,9 @@ def build_perspective(rep_bytes: bytes, src: str, player_id: int, folder: Bundle
     minutes = rep.header.frames / FRAMES_PER_MINUTE
     bot = _is(src, BOT_SOURCES)
     stage = "B" if bot else ("S2" if family in ("fighting_spirit", "circuit_breaker") and apm >= 150 else "S1")
-    auto = automation_frames(cmds) if _is(src, HUMAN_SOURCES) else 0
+    human = _is(src, HUMAN_SOURCES)
+    auto = automation_frames(cmds) if human else 0
+    single = single_select_ratio(cmds) if human else 0.0
     grid_all = (run / "grid.bin").read_bytes()
     mid_all = (run / "mid.bin").read_bytes()
     bundles, g, m = [], 0, 0
@@ -353,7 +393,8 @@ def build_perspective(rep_bytes: bytes, src: str, player_id: int, folder: Bundle
         "apm": apm, "enemy_apm": enemy_apm, "frames": rep.header.frames, "game_end_frame": r["game_end_frame"],
         "last_frame": r["end_frame"], "steps": r["steps"], "observations": r["observations"], "stage": stage,
         "bc_apm_low": (not bot) and apm < 80, "bc_short": (not _is(src, LENGTH_EXEMPT)) and minutes < 5.0,
-        "automation_frames": auto, "automation_suspect": auto >= 3, "game_info": gi, "versions": cfg.versions(), "determinism": det,
+        "automation_frames": auto, "automation_suspect": auto >= 3, "single_select_ratio": round(single, 4),
+        "automation_review": human and single >= 0.9, "teacher": teacher, "plan": plan or {}, "recorded_winner": recorded, "game_info": gi, "versions": cfg.versions(), "determinism": det,
         "commands": {"total": tracker.cov.commands, "unknown": tracker.cov.unknown, "select_cmds": tracker.cov.select_cmds,
                      "invalid_select_cmds": tracker.cov.invalid_select_cmds,
                      "unknown_ops": {str(k): v for k, v in sorted(tracker.cov.unknown_ops.items())},
@@ -387,7 +428,8 @@ def main(argv: list[str] | None = None) -> int:
     env.load()
     p = argparse.ArgumentParser(prog="python -m uranium.shard.build", description=__doc__)
     p.add_argument("--manifest", required=True, type=Path,
-                   help="TSV: src, path under --root, sha256, perspective player id, optional time limit frames (040-R21)")
+                   help="TSV: src, path under --root, sha256, perspective player id, then optional: time limit frames (040-R21), "
+                        "recorded winner player id (040-R8), teacher kind (040-R21), plan path under --root")
     p.add_argument("--root", type=Path, default=None, help="root of manifest paths (default URANIUM_SHARED_DIR)")
     p.add_argument("--out", required=True, type=Path, help="bundle folder")
     p.add_argument("--work", required=True, type=Path, help="local work folder")
@@ -400,16 +442,19 @@ def main(argv: list[str] | None = None) -> int:
     log = a.work / "build_log.jsonl"
     a.work = a.work.resolve()
     a.work.mkdir(parents=True, exist_ok=True)
-    rows = [ln.split("\t") for ln in a.manifest.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    rows = [Row.parse(ln) for ln in a.manifest.read_text(encoding="utf-8").splitlines() if ln.strip()]
     for i, row in enumerate(rows[:a.limit]):
-        src, rel, sha_hex, pid = row[0], row[1], row[2], int(row[3])
-        limit = int(row[4]) if len(row) > 4 and row[4].strip() else None
+        src, rel, sha_hex, pid = row.src, row.rel, row.sha256, row.player_id
         t0 = time.monotonic()
         try:
             data = (root / rel).read_bytes()
             if hashlib.sha256(data).hexdigest() != sha_hex:
                 raise ShardError("sha256 differs from manifest")
-            out = build_perspective(data, src, pid, folder, cfg, a.work / "p", check_selected(sha_hex, a.check_rate), limit)
+            plan = {}
+            if row.plan:
+                plan = {"path": row.plan, "sha256": hashlib.sha256((root / row.plan).read_bytes()).hexdigest()}
+            out = build_perspective(data, src, pid, folder, cfg, a.work / "p", check_selected(sha_hex, a.check_rate), row.time_limit,
+                                    row.recorded_winner_id, teacher=row.teacher, plan=plan)
         except (ShardError, rp.ReplayError, OSError, ValueError) as e:
             out = {"status": "error", "why": str(e)}
         out.update({"i": i, "src": src, "rel": rel, "perspective_player_id": pid, "total_s": time.monotonic() - t0})
