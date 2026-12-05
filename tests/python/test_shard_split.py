@@ -158,7 +158,7 @@ def test_test_trunks_cli_k399_040_r5(tmp_path):
     assert sp.read_hash_list(root / sp.TEST_ONLY_PROBE_TRUNKS) == {trunk}
 
 
-def test_select_split_k379_k382(tmp_path):
+def test_select_split_k379_k382_040_r5(tmp_path):
     metas = [_meta(i, "scr_ladder") for i in range(2000)]
     items = [SimpleNamespace(meta=m) for m in metas]
     root = _root(tmp_path)

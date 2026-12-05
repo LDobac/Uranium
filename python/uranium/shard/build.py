@@ -536,12 +536,12 @@ def main(argv: list[str] | None = None) -> int:
     a.work.mkdir(parents=True, exist_ok=True)
     log = a.work / "build_log.jsonl"
     rows = [Row.parse(ln) for ln in a.manifest.read_text(encoding="utf-8").splitlines() if ln.strip()]
-    accounts = None
+    accounts = scanned = None
     if any(is_source(r.src, HUMAN_SOURCES) for r in rows):
-        lst = root / automation.ACCOUNT_LIST
-        if not lst.is_file():
-            p.error(f"{lst} not found: human sources need the automation account list, run python -m uranium.shard.automation (040-R28)")
-        accounts = read_hash_list(lst)
+        for lst in (automation.ACCOUNT_LIST, automation.SCANNED_LIST):
+            if not (root / lst).is_file():
+                p.error(f"{root / lst} not found: human sources need the automation lists, run python -m uranium.shard.automation (040-R28)")
+        accounts, scanned = read_hash_list(root / automation.ACCOUNT_LIST), read_hash_list(root / automation.SCANNED_LIST)
     dup = duplicates(rows)
     skip = {} if a.retry_skipped else logged_final(log)
     errors: list[dict] = []
@@ -553,6 +553,8 @@ def main(argv: list[str] | None = None) -> int:
             t0 = time.monotonic()
             if i in dup:
                 out = {"status": "filtered", "why": f"duplicate file in this source (040-R20): same file as global index {dup[i]}"}
+            elif scanned is not None and is_source(src, HUMAN_SOURCES) and sha_hex.lower() not in scanned:
+                out = {"status": "error", "why": "replay not in the automation scan: run python -m uranium.shard.automation (040-R28)"}
             elif (rel, pid) in skip:
                 out = {"status": "skipped", "why": f"logged {skip[(rel, pid)]} (--retry-skipped to replay)"}
             else:
