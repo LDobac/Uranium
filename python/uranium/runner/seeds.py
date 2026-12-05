@@ -27,7 +27,12 @@ class SeedRange:
         return self.first <= seed <= self.last
 
 
+DEFAULT_TABLE = Path(__file__).resolve().parents[3] / "config" / "seed_ranges.toml"
+
+
 def parse_ranges(d: dict) -> list[SeedRange]:
+    if not d.get("range"):
+        raise SeedRangeError("seed range table has no [[range]] yet (050-R19 values pending)")
     out = []
     for r in d.get("range", []):
         if not isinstance(r, dict) or set(r) != {"purpose", "first", "last"}:
@@ -89,7 +94,7 @@ def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="python -m uranium plan-check", description=__doc__)
     p.add_argument("--plan", required=True, action="append", type=Path)
     p.add_argument("--purpose", required=True, choices=RESERVED_PURPOSES + GENERATOR_PURPOSES)
-    p.add_argument("--ranges", required=True, type=Path, help="seed range table (TOML [[range]] purpose, first, last)")
+    p.add_argument("--ranges", type=Path, default=DEFAULT_TABLE, help="seed range table (TOML [[range]] purpose, first, last), default config/seed_ranges.toml")
     a = p.parse_args(argv)
     try:
         ranges = load_ranges(a.ranges)

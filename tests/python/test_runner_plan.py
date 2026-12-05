@@ -114,3 +114,14 @@ def test_050_r19_plan_check_cli(tmp_path):
     assert r.returncode == 1 and "REFUSED" in r.stdout
     r = run("--plan", str(ok), "--purpose", "league")
     assert r.returncode == 1 and "inside reserved" in r.stdout
+
+
+def test_050_r19_committed_table():
+    try:
+        r = S.load_ranges(S.DEFAULT_TABLE)
+    except S.SeedRangeError as e:
+        assert "values pending" in str(e)
+        pytest.skip("050-R19 seed range values pending (user decision)")
+    for p in sorted((ROOT / "config" / "plans").glob("*.toml")):
+        assert P.load_plan(p).games() > 0
+    assert {x.purpose for x in r} == set(S.RESERVED_PURPOSES)
