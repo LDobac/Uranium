@@ -944,3 +944,4 @@
 - 17:47 — H(P5.6 C++ feature 추출·마스크·executor) master 반영: MSVC·GCC 교차 해시 18개 일치, 확정 4건을 030·047에 반영 ([근거](spec/2026_10_15_22_24_030-observation.md))
 - 18:20 — E 후속 master 반영: 062-AC5 pinned 배치(배치당 H2D 1회, CUDA 시험), T0 지도 힌트(라이브 맵 사전계산·대상 맵 거부), 세션 기록 필드(calibrate stats·enemy_race) ([근거](spec/2026_12_05_08_06_062-rust-migration-cpp.md))
 - 18:53 — F(P6.5 공용 드라이브 저장소·작업자 Python) master 반영: Windows Job Object(감시 강제 종료 시 자식 종료), SMB 일시 액세스 거부 재시도, 공용 드라이브 3경로(UNC·드라이브 문자·Linux cifs) 시험 통과 ([근거](spec/2026_10_15_22_24_061-shared-storage.md))
+- 18:36 — 재생 build 표본 v2 210관점 전부 기록(관측 2,026 B/step, 디코드 1,717 step/s), 강제 종료 뒤 재개 = 새 build, 두 OS 바이트 같음; 비결정 원인 2건(짓는 유닛 덮어쓰기 순서, BWAPI 유닛 데이터 미초기화 → 패치 0019) 수정 ([근거](report/investigation/2026_12_05_18_36_replay_build_sample.md))
