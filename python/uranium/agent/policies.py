@@ -111,7 +111,7 @@ class T0Policy:
 
 
 class Unrouted(RuntimeError):
-    pass
+    rejected = True
 
 
 class Router:

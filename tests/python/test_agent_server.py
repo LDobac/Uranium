@@ -392,13 +392,20 @@ def test_control_route_and_required_route_020_r11():
             assert c.call({"op": "route", "game_id": 41, "index": 1, "spec": {"bogus": 1}})["ok"] is False
             assert c.call({"op": "nope"})["ok"] is False
             assert c.call({"op": "route"})["ok"] is False
+            assert c.call([1, 2])["ok"] is False
+            assert c.call({"op": "route", "game_id": 41, "index": 1, "spec": {"kind": "model", "seed": "x"}})["ok"] is False
+            assert c.call({"op": "route", "game_id": 41, "index": 1, "spec": {"kind": "model", "surrender": 1}})["ok"] is False
+            assert c.call({"op": "route", "game_id": 41, "index": 1, "spec": "model"})["ok"] is False
         with sv.Server() as s:
             addr = s.listen(_addr("shm"))
             out = {}
             ts = [threading.Thread(target=_bridge_quiet, args=(addr, 41, i, 3, out)) for i in range(2)]
             for t in ts:
                 t.start()
-            results = sv.Serve(s, router).run(games=2)
+            serve = sv.Serve(s, router)
+            results = []
+            while len(results) < 2:
+                results += serve.step(500)
             for t in ts:
                 t.join()
     finally:
@@ -406,5 +413,29 @@ def test_control_route_and_required_route_020_r11():
     by = {r.slot: r.record() for r in results}
     assert b.seen == [(41, 0, "new")] and a.seen == []
     assert by[0]["reason"] == "Elimination" and by[0]["policy"] == "tag6"
-    assert by[1]["reason"] == "Disconnected" and by[1]["start_error"].startswith("Unrouted") and by[1]["error"] == sv.ERR_KICKED
+    assert by[1]["reason"] == "Rejected" and by[1]["start_error"].startswith("Unrouted") and by[1]["error"] == sv.ERR_KICKED
+    assert sum(r.started for r in results) == 1
     assert router.table == {}
+
+
+def test_control_checks_t0_build_names_020_r11():
+    from uranium.agent.control import Client, Control
+    from uranium.agent.policies import PolicySpec, Router
+
+    router = Router({"t0": _Tag(4)})
+    ctl = Control(router, "127.0.0.1:0")
+    try:
+        with Client(ctl.addr) as c:
+            c.route(42, 0, PolicySpec(kind="t0", build="terran_tp"))
+            assert c.call({"op": "route", "game_id": 42, "index": 1, "spec": {"kind": "t0", "build": "nope"}})["ok"] is False
+    finally:
+        ctl.close()
+    assert list(router.table) == [(42, 0)]
+
+
+def test_test_policies_never_surrender_010_r13():
+    out, _, _ = _serve("shm", 2, 30, RandomPolicy(seed=5, p_cmd=1.0))
+    for v in out.values():
+        for m in v:
+            _, body, arr = proto.decode(m)
+            assert int(body["surrender"]) == 0 and len(arr["surrender_chat"]) == 0

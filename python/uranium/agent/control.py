@@ -6,20 +6,36 @@ from dataclasses import asdict, fields
 
 from uranium.agent.policies import PolicySpec, Router
 
+SPEC_TYPES = {"kind": str, "build": str, "seed": int, "name": str, "surrender": bool, "sampling": str}
+
 MAX_LINE = 1 << 16
 
 
 def spec_from(d: dict) -> PolicySpec:
     names = {f.name for f in fields(PolicySpec)}
+    if not isinstance(d, dict):
+        raise ValueError("spec must be an object")
     unknown = set(d) - names
     if unknown:
         raise ValueError(f"unknown spec fields: {sorted(unknown)}")
-    return PolicySpec(**d)
+    for k, v in d.items():
+        t = SPEC_TYPES[k]
+        if not isinstance(v, t) or (t is int and isinstance(v, bool)):
+            raise ValueError(f"spec field {k} must be {t.__name__}")
+    spec = PolicySpec(**d)
+    if spec.kind == "t0":
+        from uranium import t0
+
+        if spec.build not in t0.builds():
+            raise ValueError(f"unknown T0 build {spec.build!r}")
+    return spec
 
 
 def handle(router: Router, line: bytes) -> dict:
     try:
         req = json.loads(line)
+        if not isinstance(req, dict):
+            return {"ok": False, "error": "request must be a JSON object"}
         op = req.get("op")
         if op == "ping":
             return {"ok": True}

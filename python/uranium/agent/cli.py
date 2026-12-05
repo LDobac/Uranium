@@ -27,7 +27,7 @@ def build(p) -> None:
     p.add_argument("--min-frames", type=int, default=1, help="wait for this many frames before answering")
     p.add_argument("--wait-ms", type=int, default=0, help="max extra wait for --min-frames")
     p.add_argument("--results", default=None, help="append one JSON line per finished session (results.jsonl)")
-    p.add_argument("--control", default=None, help="host:port for route registration, one JSON line per request (020-R11)")
+    p.add_argument("--control", default=None, help="host:port for route registration, one JSON line per request (020-R11); 0.0.0.0:<port> for a remote scheduler, 127.0.0.1:<port> for local only")
     p.add_argument("--require-route", action="store_true", help="reject sessions without a registered route (remote inference servers, 020-R11)")
     p.add_argument("--digest", action="store_true", help="sha256 of GameInfo and every RawFrame per session")
 

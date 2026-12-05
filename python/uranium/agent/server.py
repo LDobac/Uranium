@@ -214,7 +214,7 @@ class Serve:
         try:
             self.policy.start(g)
         except Exception as ex:
-            self.failed[s] = f"{type(ex).__name__}: {ex}"
+            self.failed[s] = (f"{type(ex).__name__}: {ex}", getattr(ex, "rejected", False))
             self.server.kick(s)
 
     def _finish(self, e) -> Result:
@@ -228,7 +228,8 @@ class Serve:
         if g is not None and failed is None:
             r.extra = self.policy.end(g, r) or {}
         if failed is not None:
-            r.extra = {"start_error": failed}
+            r.extra = {"start_error": failed[0]}
+            r.started = not failed[1]
         if self.results is not None:
             with open(self.results, "a", encoding="utf-8") as fh:
                 fh.write(json.dumps(r.record()) + "\n")
