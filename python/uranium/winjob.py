@@ -53,6 +53,8 @@ def _kernel32():
     k.SetInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
     k.AssignProcessToJobObject.restype = wintypes.BOOL
     k.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+    k.TerminateJobObject.restype = wintypes.BOOL
+    k.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
     k.CloseHandle.restype = wintypes.BOOL
     k.CloseHandle.argtypes = [wintypes.HANDLE]
     return k
@@ -85,6 +87,10 @@ class Job:
         if not self.kernel.AssignProcessToJobObject(self.handle, process_handle):
             raise ctypes.WinError(ctypes.get_last_error())
 
+    def terminate(self, code: int = 1) -> None:
+        if self.handle is not None and not self.kernel.TerminateJobObject(self.handle, code):
+            raise ctypes.WinError(ctypes.get_last_error())
+
     def close(self) -> None:
         if self.handle is not None:
             if not self.kernel.CloseHandle(self.handle):
@@ -92,12 +98,13 @@ class Job:
             self.handle = None
 
 
-def spawn(cmd: list[str], *, env: dict[str, str]) -> tuple[subprocess.Popen, Job]:
+def spawn(args: list[str], **popen) -> tuple[subprocess.Popen, Job]:
     resume = _resume_process()
     job = Job()
     child = None
     try:
-        child = subprocess.Popen(cmd, creationflags=CREATE_SUSPENDED, stderr=subprocess.PIPE, env=env)
+        popen["creationflags"] = popen.get("creationflags", 0) | CREATE_SUSPENDED
+        child = subprocess.Popen(args, **popen)
         process_handle = int(child._handle)
         job.assign(process_handle)
         status = resume(process_handle)
@@ -108,7 +115,9 @@ def spawn(cmd: list[str], *, env: dict[str, str]) -> tuple[subprocess.Popen, Job
             try:
                 child.kill()
                 child.wait()
-                child.stderr.close()
+                for f in (child.stdin, child.stdout, child.stderr):
+                    if f is not None:
+                        f.close()
             except OSError:
                 pass
         try:

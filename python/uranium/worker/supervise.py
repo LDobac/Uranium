@@ -182,9 +182,9 @@ class Watch:
         env = dict(os.environ)
         env[PARENT_KEY] = str(os.getpid())
         if sys.platform == "win32":
-            from uranium.worker import job as winjob
+            from uranium import winjob
 
-            child, job = winjob.spawn(cmd, env=env)
+            child, job = winjob.spawn(cmd, stderr=subprocess.PIPE, env=env)
         else:
             child, job = subprocess.Popen(cmd, stderr=subprocess.PIPE, env=env, process_group=0), None
         self.child = child

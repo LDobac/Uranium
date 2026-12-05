@@ -31,7 +31,7 @@ class Host:
 
     def capabilities(self) -> dict:
         return {"os": "Windows" if sys.platform == "win32" else "Linux", "cores": os.cpu_count() or 1, "max_concurrent_games": self.cfg.max_games,
-                "max_concurrent_replays": 0, "oss_bots": self.cfg.oss_bots(),
+                "oss_bots": self.cfg.oss_bots(),
                 "maps": [k for k, f in control.MAPS.items() if (self.cfg.maps_dir / f).is_file()]}
 
     def status(self) -> dict:
@@ -143,8 +143,6 @@ class Connection:
             self.owned.add(spec.game_id)
             self.send(Message("started", {"game_id": spec.game_id}))
             threading.Thread(target=self._game, args=(spec,), daemon=True).start()
-        elif m.kind == "start_replay":
-            self.send(Message("unsupported", {"what": "start_replay: replay build tool (048) not available on this hostd yet"}))
         else:
             self.send(Message("unsupported", {"what": m.kind}))
         return True

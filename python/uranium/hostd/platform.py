@@ -9,8 +9,6 @@ from dataclasses import dataclass
 from pathlib import Path
 
 
-CREATE_SUSPENDED = 0x00000004
-
 
 class PlatformError(RuntimeError):
     pass
@@ -104,26 +102,8 @@ class UnixPlatform:
 class WindowsPlatform:
     def __init__(self, port_base: int, max_games: int):
         self.ports = PortPool(port_base, max_games)
-        self.jobs: dict[int, int] = {}
+        self.jobs: dict = {}
         self.lock = threading.Lock()
-        self._k32 = None
-
-    def _kernel32(self):
-        if self._k32 is None:
-            import ctypes
-            from ctypes import wintypes
-
-            k = ctypes.WinDLL("kernel32", use_last_error=True)
-            k.CreateJobObjectW.restype = wintypes.HANDLE
-            k.CreateJobObjectW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p]
-            k.SetInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
-            k.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
-            k.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
-            k.CloseHandle.argtypes = [wintypes.HANDLE]
-            k.OpenProcess.restype = wintypes.HANDLE
-            k.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
-            self._k32 = k
-        return self._k32
 
     @staticmethod
     def listening_ports() -> set[int]:
@@ -149,50 +129,10 @@ class WindowsPlatform:
         return lan.port is None or _wait_until(lambda: lan.port in self.listening_ports(), timeout)
 
     def spawn(self, args, cwd, env, stdout) -> subprocess.Popen:
-        import ctypes
+        from uranium import winjob
 
-        k = self._kernel32()
-
-        class BasicLimit(ctypes.Structure):
-            _fields_ = [("PerProcessUserTimeLimit", ctypes.c_int64), ("PerJobUserTimeLimit", ctypes.c_int64), ("LimitFlags", ctypes.c_uint32),
-                        ("MinimumWorkingSetSize", ctypes.c_size_t), ("MaximumWorkingSetSize", ctypes.c_size_t), ("ActiveProcessLimit", ctypes.c_uint32),
-                        ("Affinity", ctypes.c_size_t), ("PriorityClass", ctypes.c_uint32), ("SchedulingClass", ctypes.c_uint32)]
-
-        class IoCounters(ctypes.Structure):
-            _fields_ = [(n, ctypes.c_uint64) for n in ("r", "w", "o", "rb", "wb", "ob")]
-
-        class ExtendedLimit(ctypes.Structure):
-            _fields_ = [("BasicLimitInformation", BasicLimit), ("IoInfo", IoCounters), ("ProcessMemoryLimit", ctypes.c_size_t),
-                        ("JobMemoryLimit", ctypes.c_size_t), ("PeakProcessMemoryUsed", ctypes.c_size_t), ("PeakJobMemoryUsed", ctypes.c_size_t)]
-
-        job = k.CreateJobObjectW(None, None)
-        if not job:
-            raise PlatformError(f"CreateJobObjectW failed ({ctypes.get_last_error()})")
-        info = ExtendedLimit()
-        info.BasicLimitInformation.LimitFlags = 0x2000
-        if not k.SetInformationJobObject(job, 9, ctypes.byref(info), ctypes.sizeof(info)):
-            err = ctypes.get_last_error()
-            k.CloseHandle(job)
-            raise PlatformError(f"SetInformationJobObject failed ({err})")
-        try:
-            p = subprocess.Popen(args, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=stdout, stderr=subprocess.STDOUT,
-                                 creationflags=subprocess.CREATE_NO_WINDOW | CREATE_SUSPENDED)
-        except OSError:
-            k.CloseHandle(job)
-            raise
-        if not k.AssignProcessToJobObject(job, int(p._handle)):
-            err = ctypes.get_last_error()
-            p.kill()
-            p.wait()
-            k.CloseHandle(job)
-            raise PlatformError(f"AssignProcessToJobObject failed ({err})")
-        try:
-            _resume(p.pid)
-        except PlatformError:
-            k.TerminateJobObject(job, 1)
-            k.CloseHandle(job)
-            p.wait()
-            raise
+        p, job = winjob.spawn(args, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=stdout, stderr=subprocess.STDOUT,
+                              creationflags=subprocess.CREATE_NO_WINDOW)
         with self.lock:
             self.jobs[p.pid] = job
         return p
@@ -203,39 +143,23 @@ class WindowsPlatform:
 
     def kill_tree(self, p: subprocess.Popen) -> None:
         job = self._take_job(p)
-        if job:
-            k = self._kernel32()
-            k.TerminateJobObject(job, 1)
-            k.CloseHandle(job)
-        else:
+        try:
+            if job:
+                job.terminate()
+            else:
+                p.kill()
+        except OSError:
             p.kill()
+        finally:
+            if job:
+                job.close()
         p.wait()
 
     def reap(self, p: subprocess.Popen) -> None:
         p.wait()
         job = self._take_job(p)
         if job:
-            self._kernel32().CloseHandle(job)
-
-
-def _resume(pid: int) -> None:
-    import ctypes
-    from ctypes import wintypes
-
-    ntdll = ctypes.WinDLL("ntdll")
-    k = ctypes.WinDLL("kernel32", use_last_error=True)
-    k.OpenProcess.restype = wintypes.HANDLE
-    k.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
-    k.CloseHandle.argtypes = [wintypes.HANDLE]
-    ntdll.NtResumeProcess.argtypes = [wintypes.HANDLE]
-    h = k.OpenProcess(0x0800, False, pid)
-    if not h:
-        raise PlatformError(f"OpenProcess({pid}) failed ({ctypes.get_last_error()})")
-    try:
-        if ntdll.NtResumeProcess(h) != 0:
-            raise PlatformError(f"NtResumeProcess({pid}) failed")
-    finally:
-        k.CloseHandle(h)
+            job.close()
 
 
 def native(port_base: int, max_games: int):

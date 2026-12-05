@@ -76,7 +76,6 @@ class Config:
     work_dir: Path
     oss_bots_dir: Path | None = None
     port_base: int = DEFAULT_PORT_BASE
-    replay_timeout_s: int = 1800
     replay_dir: Path | None = None
     drop_timeout_ms: int = DEFAULT_DROP_TIMEOUT_MS
 
@@ -99,7 +98,6 @@ class Config:
             work_dir=Path(_var(environ, "URANIUM_HOSTD_WORK_DIR") or Path(tempfile.gettempdir()) / "uranium-hostd"),
             oss_bots_dir=Path(v) if (v := _var(environ, "URANIUM_OSS_BOTS_DIR")) else None,
             port_base=_int(environ, "URANIUM_HOSTD_PORT_BASE", DEFAULT_PORT_BASE),
-            replay_timeout_s=_int(environ, "URANIUM_HOSTD_REPLAY_TIMEOUT_S", 1800),
             replay_dir=Path(v) if (v := _var(environ, "URANIUM_HOSTD_REPLAY_DIR")) else None,
             drop_timeout_ms=_int(environ, "URANIUM_OPENBW_DROP_TIMEOUT_MS", DEFAULT_DROP_TIMEOUT_MS),
         )
