@@ -117,14 +117,11 @@ def test_050_r19_plan_check_cli(tmp_path):
 
 
 def test_050_r19_committed_table():
-    try:
-        r = S.load_ranges(ROOT / "config" / "seed_ranges.toml")
-    except S.SeedRangeError as e:
-        assert "values pending" in str(e)
-        pytest.skip("050-R19 seed range values pending (user decision)")
-    for p in sorted((ROOT / "config" / "plans").glob("*.toml")):
-        assert P.load_plan(p).games() > 0
-    assert {x.purpose for x in r} == set(S.RESERVED_PURPOSES)
+    r = S.load_ranges(ROOT / "config" / "seed_ranges.toml")
+    assert {(x.purpose, x.first, x.last) for x in r} == {("eval", 10_000_000, 19_999_999), ("ab", 20_000_000, 29_999_999),
+                                                         ("g1", 30_000_000, 39_999_999)}
+    assert all(S.reserved(S.generator_seed(k, r), r) is None for k in range(2000))
+    assert S.check_seeds([10_000_000, 19_999_999], "eval", r) == [] and S.check_seeds([39_999_999], "league", r)
 
 
 def test_050_r6_teacher_check_seeds_are_the_generator_list():

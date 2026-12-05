@@ -1,0 +1,14 @@
+[[range]]
+purpose = "eval"
+first = 10000000
+last = 19999999
+
+[[range]]
+purpose = "ab"
+first = 20000000
+last = 29999999
+
+[[range]]
+purpose = "g1"
+first = 30000000
+last = 39999999
