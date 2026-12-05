@@ -157,9 +157,10 @@ URANIUM_BC_FEED_THREADS=2                # 공급 스레드 (이 호스트는 3�
 긴 평가를 추론 장비가 빠졌다 합류하며 이어 감.
 - 공용 드라이브 `eval/<job>/job.toml`: `stages = ["plans/01-<plan>.toml", ...]`(차례대로), `hosts = "hosts.toml"`(둘 다 job 폴더 기준) + plan 사본·hosts 파일.
 - hosts 파일은 모든 작업자가 같이 읽음 → LAN 주소로(127.0.0.1은 작업자마다 다른 PC, 시작 때 경고). 1분마다 다시 읽고 끊긴 호스트도 재확인.
-- 장비마다: `python -m uranium eval-worker --job eval/<job> --priority <n> [--backend cuda|rocm|cpu] [--local-hostd <hosts 파일의 이 PC 주소> [--hostd]] [--log <파일>]`
+- 장비마다: `python -m uranium eval-worker --job eval/<job> --priority <n> --backend cuda|rocm|cpu [--local-hostd <hosts 파일의 이 PC 주소> [--hostd]] [--agent-listen <주소>] [--agent-public <주소>] [--log <파일>]`
+  - 에이전트 주소: 브리지가 접속할 주소. 게임 호스트가 다른 PC면 `--agent-listen`·`--agent-public`에 LAN 주소(loopback이면 시작 때 경고).
   - `--hostd`: 이 PC hostd(`python -m uranium hostd serve`, `--local-hostd` 주소)를 별도 콘솔 창으로 띄워(Ctrl+C 안 닿음) 판을 다 마친 뒤 끔.
-  - 지금은 T0·공개 봇 단계만(모델 플레이어 단계는 시작 때 거부, 모델 추론 이관 전).
+  - 지금은 T0·공개 봇 단계만(모델 플레이어 단계와 020-R22 키(`act_log` 등) 단계는 시작 때 거부, 이관 전).
   - 판 기록 `games/<host>.jsonl`에 `stage`·`host`·`host_games`·`infer_host`·`backend`. plan `host_games`([020-R11](../spec/2026_10_15_22_24_020-env-orchestration.md) plan 키)가 있으면 호스트마다 그 수로 고정.
   - Linux ROCm 호스트 대기 작업자: ROCm 실행 환경(`LD_LIBRARY_PATH`·`HSA_ENABLE_SDMA=0`)으로 `--backend rocm --priority 2`처럼.
 - 판 배정 권한(`locks/eval-<job>.json`, [061-R16](../spec/2026_10_15_22_24_061-shared-storage.md))을 쥔 작업자만 배정·추론, 모델도 그동안만 올림. 더 높은 우선순위가 오면 새 배정을 멈추고 권한을 넘긴 뒤 진행 중 판은 마침(판 도중 추론 장비 안 바뀜).
@@ -168,7 +169,7 @@ URANIUM_BC_FEED_THREADS=2                # 공급 스레드 (이 호스트는 3�
 - `--hostd` 작업자는 끝날 때 그 hostd의 판(다른 작업자 판 포함)이 0이 될 때까지 기다린 뒤 hostd 끔(Linux hostd 출력 `<log>.hostd`).
 - 다시 하는 판: 브리지 미접속([020-R4](../spec/2026_10_15_22_24_020-env-orchestration.md)), hostd 끊김, 강제 정지. 시간 초과·crash는 결과로 남음. hostd 판 번호 `시도 × 10,000,000 + 단계 × 100,000 + 판 번호`. 재시도 시도가 `max_attempts`(`job.toml`, 기본 3, [AMB-020-6](../spec/README.md))에 이르면 결과 없이 끝내고 경고.
 - 기록: `games/<host>.jsonl`(판마다 `infer_host`·`backend`)·`results/<host>.jsonl`, 진행 중 `inflight/<host>.json`, 리플레이 `<stage>/replays/g<판 번호>.rep`, 작업자 상태 `workers/<host>.eval.json`(학습 작업자 파일과 별도).
-- 집계: `python -m uranium eval-status --job eval/<job> [--no-write]` → 단계별 진행 표, `<stage>/games.jsonl`·`results.jsonl`(plan 판 번호, 마지막 시도만)·`summary.md`(추론 backend별 판 수 포함)·`sessions.md` 재작성. 리그전 `tools/ablation/league_table.py --run <job>/<stage> <plan>`.
+- 집계: `python -m uranium eval-status --job eval/<job> [--no-write]` → 단계별 진행 표, `<stage>/games.jsonl`·`results.jsonl`(plan 판 번호, 마지막 시도만)·`summary.md`(추론 backend별 판 수·게임 호스트별 `host_games` 포함) 재작성. 리그전 `tools/ablation/league_table.py --run <job>/<stage> <plan>`.
 
 ### 러시·교사 점검 plan (050-R6, [050-R8](../spec/2026_10_15_22_24_050-evaluation.md))
 - 조건 통제 러시 점검([050-R6](../spec/2026_10_15_22_24_050-evaluation.md), [020-R20](../spec/2026_10_15_22_24_020-env-orchestration.md)·R21): `python tools/eval/rush_check_plan.py` → `config/plans/rush5_check.toml`(128판, 생성기 시드 목록). 점검 job용 모델 교체 plan: `python tools/eval/rush_check_plan.py --checkpoint <ckpt>/agents/main --name <단계 이름> --out eval/<job>/plans/01-rush.toml`(venv python, `uranium._core` 필요).
@@ -344,7 +345,7 @@ URANIUM_BC_FEED_THREADS=2                # 공급 스레드 (이 호스트는 3�
 5. 줄기 shard(Linux CPU 호스트, 저장소 루트, `URANIUM_MAPS_DIR=<S>/datasets/replays/build/maps`, `mkdir -p <O>/build`): 줄기 stage마다 같은 `--out`·records로 `target/release/uranium-replay build <S>/<T>/<stage>/replays --src branch --out <O>/shards/trunks --records <O>/build/branch_build.jsonl --memory-log <S>/<T>/<stage>/acts --time-limit 11568 --jobs 4`. shard는 출처 폴더 아래 한 단계(`<O>/shards/trunks/shard_*.bin.zst`)여야 덤프가 `--shards <O>/shards`로 읽음(`<O>/shards`에 바로 쓰면 [040-R13](../spec/2026_10_15_22_24_040-replay-dataset.md) 깊이 검사로 거부).
 6. 덤프(CPU로 충분): `python -m uranium diag plan-dump --checkpoint <S>/checkpoints/m2-gn-t1e2/ckpt-2844 --shards <O>/shards --splits train,val,test --config config/bc.toml --backend cpu --out <O>/dump`. 기본 `--splits val,test`는 줄기 대부분을 뺌(manifest 없는 줄기 shard는 모두 `train`) → 셋 다 줌. 줄기 4판 CPU 약 2분 반.
 7. 분석: `python -m uranium diag plan-branch --dir <O> --dump <O>/dump --s0 <S>/eval/jepa-plan-feas-<날짜>/s0b`(`--s0` = S0b 예측기 A `models/A_k8.pt`·`A_k32.pt`가 있는 `plan-s0` 출력 폴더, B1 체크포인트 `m2-gn-t1e2/ckpt-2844`로 다시 학습한 것 — 아래 "둘째 실행 S0b" 끝. 11-12 S0b(`m2-s1/ckpt-39096`)는 sha256이 달라 쓰지 않음) → `<O>/analysis/plan-branch.md`·`analysis.json`, 리포트 `docs/report/experiment/<YYYY_MM_DD_HH_mm>_branch_b1.md`([051-AC7](../spec/2026_11_12_12_39_051-branch-games.md)).
-- [051-AC6](../spec/2026_11_12_12_39_051-branch-games.md) 작은 확인(Linux CPU 호스트 하나, CPU 추론): 1번에 `--hit 1 --miss 0`(맵마다 1판), 3번에 `--hit 1 --miss 0 --alts none,force_bunker --repeats 1 --verify-state`, 작업자 `--backend cpu --no-warmup --max-batch 4 --local-hostd <주소> --hostd target/release/uranium-hostd`.
+- [051-AC6](../spec/2026_11_12_12_39_051-branch-games.md) 작은 확인(Linux CPU 호스트 하나, CPU 추론): 1번에 `--hit 1 --miss 0`(맵마다 1판), 3번에 `--hit 1 --miss 0 --alts none,force_bunker --repeats 1 --verify-state`, 작업자 `--backend cpu --local-hostd <주소> --hostd`(모델 단계는 모델 추론 이관 뒤).
   - `--verify-state`는 plan 판 모두에 앞부분 추론을 켬 → B1 본 plan에는 주지 않음(시험은 판 1~2개 stage 따로).
   - 여러 판이 한 배치면 앞부분 추론 배치 구성이 줄기와 달라 `state_check`가 비트 일치 안 할 수 있음(3판 동시 최대 차이 1e-6~1e-5, 혼자 `--max-batch 1`이면 일치).
   - 8:00 판 하나 약 1분(3판 동시, 앞부분 추론 포함 1~1.5분). 확인 기록 `<S>/eval/branch-ac6-20261113/`.

@@ -19,11 +19,14 @@ from uranium.runner.evaljob import (STAGE_BASE, EvalJob, Flights, JobError, Ledg
 from uranium.runner.plan import PlanError, expand, load_hosts
 from uranium.storage.config import StorageConfig, check_name, elog
 from uranium.storage.lock import Held, Lease, LockBusy, Lost, TakeOver, NO_TAKE_OVER, peek_lock
+from uranium.storage.manifest import write_atomic
 from uranium.storage.status import read_worker, write_worker
 from uranium.storage.watch import Absent, ContentObserver, Expired, Fresh, Unknown, attempt
 from uranium.storage.yields import YIELD_EXPIRY, clear_yield, read_yield, remove_yield_if, request_yield, yield_by_other
 
 WAIT_S = 2.0
+RECORD_TRIES = 5
+RECORD_NOT_WRITTEN = "record not written"
 STATUS_SUFFIX = ".eval"
 
 
@@ -60,7 +63,8 @@ class LedgerSource:
             self.known = True
 
     def close(self) -> None:
-        self.stopping.set()
+        with self.lock:
+            self.stopping.set()
 
     def is_open(self) -> bool:
         return not self.stopping.is_set()
@@ -160,6 +164,8 @@ class EvalWorker:
             if ms:
                 raise JobError(f"stage `{s.name}` has model players ({', '.join(c for c, _ in ms)}): model inference is not ported yet (P6.2, area 2); "
                                "this worker plays T0 and OSS stages only")
+            if s.plan.uses_branch_keys():
+                raise JobError(f"stage `{s.name}` uses act_log / snapshots / branches / verify_state (020-R22): not ported yet")
         self.cfg = cfg
         self.priority = priority
         self.backend = backend
@@ -167,6 +173,7 @@ class EvalWorker:
         self.stop = stop
         self.tick = tick
         self.every = every
+        self.record_pause = 2.0
         self.lease: Lease | None = None
         self.lease_lock = threading.Lock()
         self.lost = threading.Event()
@@ -192,11 +199,15 @@ class EvalWorker:
         if local_hostd:
             clear_leaving(self.job, local_hostd)
         try:
-            for h in load_hosts(self.job.hosts_file):
-                if h.addr.startswith("127.") or h.addr.startswith("localhost"):
-                    elog(f"[eval] WARNING: hosts file entry {h.addr} is a loopback address; with workers on several PCs give every host its LAN address (020-R15 ①)")
+            hosts = load_hosts(self.job.hosts_file)
         except (OSError, PlanError, ValueError):
-            pass
+            hosts = []
+        for h in hosts:
+            if loopback(h.addr):
+                elog(f"[eval] WARNING: hosts file entry {h.addr} is a loopback address; with workers on several PCs give every host its LAN address (020-R15 ①)")
+        if self.agent is not None and loopback(self.agent.addr) and any(not loopback(h.addr) for h in hosts):
+            elog(f"[eval] WARNING: the bridges connect to {self.agent.addr}, a loopback address, but the hosts file has LAN hosts: "
+                 "their games never reach this agent (give --agent-listen / --agent-public a LAN address)")
         self.beat = threading.Thread(target=self._heartbeat, daemon=True)
         self.beat.start()
 
@@ -229,8 +240,8 @@ class EvalWorker:
                     self.lease_unknown.set()
                     elog(f"[eval] lease heartbeat failed ({s.error}); no new game until it works again")
                     continue
-            self.lease_unknown.clear()
-            self._status(True)
+                self.lease_unknown.clear()
+                self._status(True)
 
     def _mark_leaving(self) -> None:
         if self.local_hostd and not self.marked:
@@ -329,13 +340,13 @@ class EvalWorker:
     def release(self, why: str) -> None:
         with self.lease_lock:
             lease, self.lease = self.lease, None
-        if lease is not None:
-            try:
-                lease.release()
-                elog(f"[eval] lease released ({why})")
-            except OSError as e:
-                elog(f"[eval] could not remove the lease file ({e}); it expires (061-R5)")
-        self._status(False)
+            if lease is not None:
+                try:
+                    lease.release()
+                    elog(f"[eval] lease released ({why})")
+                except OSError as e:
+                    elog(f"[eval] could not remove the lease file ({e}); it expires (061-R5)")
+            self._status(False)
 
     def dispatch(self) -> str:
         source = LedgerSource(self.job, self.cfg.host, self.agent.addr if self.agent else "")
@@ -376,18 +387,25 @@ class EvalWorker:
 
     def _finish(self, source: LedgerSource, recorder, job, rec: dict, blob: bytes | None) -> None:
         si, g = key_of(job.spec.game_id)
-        if blob and rec["outcome"] == "Finished":
-            try:
-                rn.save_replay(self.job.sub(self.job.stages[si].name) / "replays", g, blob)
-            except OSError as e:
-                elog(f"[eval] could not write the replay of game {g}: {e}")
-        for i in range(5):
+        rec["game_id"] = rec["hostd_id"]
+        if retryable(rec["outcome"], rec.get("detail")):
+            rec["retry"] = True
+        for i in range(RECORD_TRIES):
             try:
                 recorder.write(rec)
                 break
             except OSError as e:
                 elog(f"[eval] could not write the record of game {g} ({e}); retrying")
-                time.sleep(2.0 * (i + 1))
+                time.sleep(self.record_pause * (i + 1))
+        else:
+            elog(f"[eval] WARNING: the record of game {g} of stage `{self.job.stages[si].name}` was not written: played again")
+            source.done(job, "Stopped", RECORD_NOT_WRITTEN)
+            return
+        if blob and rec["outcome"] == "Finished":
+            try:
+                save_replay(self.job.sub(self.job.stages[si].name) / "replays", g, blob)
+            except OSError as e:
+                elog(f"[eval] could not write the replay of game {g}: {e}")
         source.done(job, rec["outcome"], rec.get("detail"))
 
     def _watch(self, source: LedgerSource, sh, end: list, quit_: threading.Event, obs: ContentObserver) -> None:
@@ -406,6 +424,7 @@ class EvalWorker:
                 self._mark_leaving()
             if level >= 1 and source.is_open():
                 source.close()
+                source.write_inflight()
                 set_end("stopped")
                 self.release("Ctrl+C")
                 elog(f"[eval] finishing {len(source.in_flight())} games in flight, then stopping (020-R15 ⑤)")
@@ -422,6 +441,7 @@ class EvalWorker:
                 y = yield_by_other(self.cfg, self.job.lease_id)
                 if y is not None:
                     source.close()
+                    source.write_inflight()
                     set_end("yielded")
                     self.release(f"yield to {y.host} (priority {y.priority})")
                     elog(f"[eval] finishing {len(source.in_flight())} games in flight here; {y.host} plays the next games (061-R14)")
@@ -557,14 +577,23 @@ def job_dir(job: str) -> Path:
     return Path(shared) / p if shared else p
 
 
+def loopback(addr: str) -> bool:
+    return addr.startswith("127.") or addr.startswith("localhost") or addr.startswith("[::1]")
+
+
+def save_replay(d: Path, g: int, data: bytes) -> None:
+    d.mkdir(parents=True, exist_ok=True)
+    write_atomic(d / f"g{g}.rep", data)
+
+
 def start_hostd(listen: str, log: str | None):
     env = dict(os.environ, URANIUM_HOSTD_LISTEN=listen)
     cmd = [sys.executable, "-m", "uranium", "hostd", "serve"]
     if sys.platform == "win32":
         p = subprocess.Popen(cmd, creationflags=subprocess.CREATE_NEW_CONSOLE | subprocess.CREATE_NEW_PROCESS_GROUP, env=env)
     else:
-        out = open(f"{log}.hostd" if log else os.devnull, "ab")
-        p = subprocess.Popen(cmd, start_new_session=True, env=env, stdout=out, stderr=out)
+        with open(f"{log}.hostd" if log else os.devnull, "ab") as out:
+            p = subprocess.Popen(cmd, start_new_session=True, env=env, stdout=out, stderr=out)
     elog(f"[eval] hostd pid {p.pid}")
     return p
 
@@ -605,7 +634,7 @@ def worker_main(argv: list[str]) -> int:
     p = argparse.ArgumentParser(prog="python -m uranium eval-worker", description=__doc__)
     p.add_argument("--job", required=True, help="job folder with job.toml; relative paths are under URANIUM_SHARED_DIR")
     p.add_argument("--priority", type=int, required=True, help="the faster inference host gets the larger number (061-R14)")
-    p.add_argument("--backend", choices=["cuda", "rocm", "cpu"], default="cpu", help="inference backend recorded per game (020-R15 ⑧)")
+    p.add_argument("--backend", choices=["cuda", "rocm", "cpu"], required=True, help="inference backend recorded per game (020-R15 ⑧)")
     p.add_argument("--local-hostd", help="this PC's hostd address in the hosts file: no new game goes there once this worker stops")
     p.add_argument("--hostd", action="store_true", help="start this PC's hostd (`python -m uranium hostd serve` on --local-hostd) in its own console, stopped after its games")
     p.add_argument("--agent-listen", help="built-in agent server listen address (default URANIUM_AGENT_LISTEN, then 127.0.0.1:7600)")

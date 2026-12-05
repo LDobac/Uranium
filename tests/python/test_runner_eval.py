@@ -11,7 +11,8 @@ from uranium.runner import evalworker as W
 from uranium.runner import run
 from uranium.storage.config import StorageConfig
 from uranium.storage.stop import StopState
-from uranium.storage.yields import read_yield
+from uranium.storage.lock import Lease, TakeOver
+from uranium.storage.yields import read_yield, request_yield
 
 
 def stage(name: str, games: int, seed: int, extra: str = "") -> str:
@@ -198,6 +199,8 @@ def test_020_r15_stop_and_resume_equals_uninterrupted(tmp_path):
     J.status(cut, True)
     for s in "ab":
         assert merged(cut, s) == merged(whole, s)
+    again = [r for r in J.read_records(J.EvalJob.load(cut)) if J.split_id(r.id)[0] > 0]
+    assert again and all(r.line["game_id"] == r.id for r in again), "a stopped game is played again as its next attempt"
 
 
 def test_020_r15_061_r14_higher_priority_takes_over(tmp_path):
@@ -270,3 +273,173 @@ def test_020_r15_merge_marks_lost_sessions(tmp_path):
     assert [(r["game_id"], r["outcome"], r.get("no_result")) for r in rows] == [(1, "Finished", None), (2, "Aborted", "session lost")]
     res = [json.loads(x) for x in (d / "a" / "results.jsonl").read_text(encoding="utf-8").splitlines()]
     assert [(r["game_id"], r["hostd_id"]) for r in res] == [(1, 100001)]
+
+
+class FailingRecorder:
+    def write(self, rec):
+        raise OSError("share gone")
+
+
+def test_020_r15_record_not_written_plays_again(tmp_path):
+    d = make_job(tmp_path, "127.0.0.1:1", (2,), ("",))
+    w = worker(tmp_path, d, "h")
+    w.record_pause = 0.0
+    try:
+        src = W.LedgerSource(w.job, "h", "x")
+        src.refresh(J.LedgerState(), J.Flights())
+        job = src.next()
+        rec = run.game_record(job, "a", "Finished", None, 1, {})
+        w._finish(src, FailingRecorder(), job, dict(rec), b"rep")
+        assert (0, 1) not in src.finished and src.queue[0] == (0, 1) and src.failures.get((0, 1), 0) == 0
+        assert not (d / "a" / "replays" / "g1.rep").exists(), "no replay without its record"
+        again = src.next()
+        assert J.key_of(again.spec.game_id) == (0, 1) and again.attempt == 1
+    finally:
+        w.close()
+
+
+def test_020_r15_inflight_written_before_the_lease_is_released(tmp_path, monkeypatch):
+    d = make_job(tmp_path, "127.0.0.1:1", (2,), ("",))
+    w = worker(tmp_path, d, "h")
+    try:
+        assert w.wait_lease() == "lease"
+        src = W.LedgerSource(w.job, "h", "x")
+        src.refresh(J.LedgerState(), J.Flights())
+        real = src.write_inflight
+        src.write_inflight = lambda: None
+        job = src.next()
+        src.write_inflight = real
+        seen = []
+        rel = w.release
+
+        def release(why):
+            seen.append(json.loads(J.inflight_path(w.job, "h").read_text(encoding="utf-8"))["games"])
+            rel(why)
+
+        monkeypatch.setattr(w, "release", release)
+        request_yield(cfg(tmp_path, "other"), w.job.lease_id, 99)
+        sh = run.Shared(src, None, d, {}, threading.Lock(), threading.Event(), [0])
+        end, quit_ = [None], threading.Event()
+        t = threading.Thread(target=w._watch, args=(src, sh, end, quit_, W.ContentObserver()), daemon=True)
+        t.start()
+        deadline = time.monotonic() + 10
+        while end[0] is None and time.monotonic() < deadline:
+            time.sleep(0.02)
+        quit_.set()
+        t.join(5)
+        assert end == ["yielded"] and seen and run.hostd_id(job.spec.game_id, job.attempt) in seen[0]
+        assert src.next() is None, "a closed source hands out nothing"
+    finally:
+        w.close()
+
+
+def test_020_r15_unexpected_error_requeues_the_game(tmp_path):
+    srv, addr = start_hostd(tmp_path, 0.01)
+    plan_jobs = run.expand(run.load_plan(_plan(tmp_path)), "")
+    q = run.Queue(plan_jobs[:1])
+    sh = run.Shared(q, None, tmp_path, {}, threading.Lock(), threading.Event(), [0])
+
+    def tag(job, a):
+        raise ValueError("bad tag")
+
+    sh.tag = tag
+    try:
+        with pytest.raises(ValueError):
+            run.worker(addr, {}, sh)
+        assert q.left() == 1 and not sh.inflight
+    finally:
+        srv.close()
+
+
+def _plan(tmp: Path) -> Path:
+    p = tmp / "p.toml"
+    p.write_text(stage("x", 1, 1), encoding="utf-8")
+    return p
+
+
+def test_020_r15_leaving_host_gets_no_game(tmp_path):
+    d = make_job(tmp_path, "127.0.0.1:1", (1,), ("",))
+    job = J.EvalJob.load(d)
+    J.mark_leaving(job, "10.0.0.1:7700")
+    assert J.read_leaving(job) == {"10.0.0.1:7700"}
+    src = W.LedgerSource(job, "h", "x")
+    src.refresh(J.LedgerState(), J.Flights())
+    src.leaving = J.read_leaving(job)
+    assert src.next("10.0.0.1:7700") is None and list(src.queue) == [(0, 1)]
+    sh = run.Shared(src, None, d, {}, threading.Lock(), threading.Event(), [0], leaving=src.leaving)
+    run.play(None, "10.0.0.1:7700", {}, sh, run._Game(sh, src.next("other")))
+    assert list(src.queue) == [(0, 1)], "a game taken for a leaving host goes back"
+    J.clear_leaving(job, "10.0.0.1:7700")
+    assert J.read_leaving(job) == set()
+
+
+def test_020_r15_lost_lease_stops_handing_out(tmp_path):
+    d = make_job(tmp_path, "127.0.0.1:1", (2,), ("",))
+    w = worker(tmp_path, d, "h")
+    try:
+        assert w.wait_lease() == "lease"
+        Lease(cfg(tmp_path, "thief"), w.job.lease_id, TakeOver.force())
+        deadline = time.monotonic() + 10
+        while not w.lost.is_set() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert w.lost.is_set() and w.lease is None
+        src = W.LedgerSource(w.job, "h", "x")
+        src.refresh(J.LedgerState(), J.Flights())
+        sh = run.Shared(src, None, d, {}, threading.Lock(), threading.Event(), [0])
+        end, quit_ = [None], threading.Event()
+        t = threading.Thread(target=w._watch, args=(src, sh, end, quit_, W.ContentObserver()), daemon=True)
+        t.start()
+        while end[0] is None and time.monotonic() < deadline:
+            time.sleep(0.02)
+        quit_.set()
+        t.join(5)
+        assert end == ["lost"] and not src.is_open()
+    finally:
+        w.close()
+
+
+def test_020_r15_killed_worker_games_come_back_with_the_next_attempt(tmp_path):
+    d = make_job(tmp_path, "127.0.0.1:1", (2,), ("",))
+    job = J.EvalJob.load(d)
+    (d / "inflight").mkdir()
+    (d / "inflight" / "h.json").write_text(json.dumps({"host": "h", "pid": 1, "time": 1, "games": [J.hostd_id(0, 2, 0)]}), encoding="utf-8")
+    fl = J.flights(job, "h", W.ContentObserver(), 600.0)
+    assert fl.busy == set() and fl.attempts == {(0, 2): 1}
+    other = J.flights(job, "o", W.ContentObserver(), 600.0)
+    assert other.busy == {(0, 2)}, "another host sees the game in flight until the file goes stale"
+    src = W.LedgerSource(job, "h", "x")
+    src.refresh(J.LedgerState(), fl)
+    a, b = src.next(), src.next()
+    assert (J.key_of(b.spec.game_id), b.attempt) == ((0, 2), 1) and a.attempt == 0
+
+
+def test_020_r15_max_attempts_gives_up(tmp_path):
+    d = make_job(tmp_path, "127.0.0.1:1", (1,), ("",))
+    src = W.LedgerSource(J.EvalJob.load(d), "h", "x")
+    src.refresh(J.LedgerState(), J.Flights())
+    for n in range(3):
+        j = src.next()
+        assert j.attempt == n
+        src.done(j, "Aborted", "bridge never connected (0 of 1 sessions)")
+    assert (0, 1) in src.finished and not src.queue and src.next() is None
+
+
+def test_050_r9_busy_elsewhere_holds_the_next_stage(tmp_path):
+    d = make_job(tmp_path, "127.0.0.1:1", (1, 1), ("host_games = 1\n", ""))
+    src = W.LedgerSource(J.EvalJob.load(d), "h", "x")
+    src.caps = {"A": 2}
+    src.refresh(J.LedgerState(), J.Flights(busy={(0, 1)}))
+    got = []
+    t = threading.Thread(target=lambda: got.append(src.next("A")), daemon=True)
+    t.start()
+    t.join(0.5)
+    assert t.is_alive(), "stage b waits while another worker plays stage a"
+    src.refresh(J.LedgerState(done={(0, 1): J.hostd_id(0, 1, 0)}), J.Flights())
+    t.join(5)
+    assert J.key_of(got[0].spec.game_id) == (1, 1)
+
+
+def test_020_r22_keys_refused(tmp_path):
+    d = make_job(tmp_path, "127.0.0.1:1", (1,), ("act_log = true\n",))
+    with pytest.raises(J.JobError, match="020-R22"):
+        worker(tmp_path, d, "h")

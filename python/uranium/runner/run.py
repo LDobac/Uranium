@@ -242,6 +242,19 @@ def save_replay(dir_: Path, game_id: int, data: bytes) -> None:
     write_durable(dir_ / f"g{game_id}.rep", data)
 
 
+class _Game:
+    def __init__(self, sh: Shared, job: Job):
+        self.sh, self.job, self.settled = sh, job, False
+
+    def requeue(self) -> None:
+        self.settled = True
+        self.sh.queue.requeue(self.job)
+
+    def end(self, rec: dict, blob: bytes | None) -> None:
+        self.settled = True
+        self.sh.end_game(self.job, rec, blob)
+
+
 def worker(addr: str, oss_ids: dict[str, str], sh: Shared) -> None:
     try:
         conn = HostConn(addr)
@@ -255,74 +268,89 @@ def worker(addr: str, oss_ids: dict[str, str], sh: Shared) -> None:
             job = sh.queue.next(addr)
             if job is None:
                 return
-            if addr in sh.leaving:
-                sh.queue.requeue(job)
-                return
-            hid = hostd_id(job.spec.game_id, job.attempt)
-            want = bridge_players(job)
+            g = _Game(sh, job)
             try:
-                for i in want:
-                    sh.agent.route(hid, i, policy_spec(sh.concede, job, i))
-            except (OSError, RuntimeError, ValueError) as e:
-                sh.queue.requeue(job)
-                log(f"[run] agent route for game {job.spec.game_id} failed: {e}")
-                sh.queue.stopping.set()
-                return
-            try:
-                conn.send(Message("start_game", {"spec": replace(job.spec, game_id=hid).to_json()}))
-                m = conn.recv()
-            except (OSError, EOFError, control.ControlError) as e:
-                sh.queue.requeue(job)
-                log(f"[run] hostd {addr} lost: {e}")
-                return
-            if m.kind == "rejected":
-                reason = m.body.get("reason", "")
-                if "capacity" in reason or "already running" in reason:
-                    sh.queue.requeue(job)
-                    time.sleep(CAPACITY_PAUSE_S)
-                    continue
-                sh.end_game(job, sh.record(job, addr, "Rejected", reason, 0, oss_ids), None)
-                continue
-            if m.kind != "started":
-                sh.queue.requeue(job)
-                log(f"[run] hostd {addr}: unexpected {m.kind}")
-                return
-            gid = job.spec.game_id
-            with sh.lock:
-                sh.inflight[gid] = (conn, hid)
-            if sh.hard_stop.is_set():
-                conn.send(Message("stop_game", {"game_id": hid}))
-            while True:
-                try:
-                    m = conn.recv()
-                except (OSError, EOFError, control.ControlError) as e:
-                    with sh.lock:
-                        sh.inflight.pop(gid, None)
-                    sh.end_game(job, sh.record(job, addr, "Aborted", f"{HOSTD_LOST}: {e}", 0, oss_ids), None)
-                    log(f"[run] game {gid} Aborted: hostd {addr} lost")
+                if not play(conn, addr, oss_ids, sh, g):
                     return
-                if m.kind == "finished" and m.body.get("game_id") == hid:
-                    break
-            with sh.lock:
-                sh.inflight.pop(gid, None)
-            outcome = m.body.get("outcome", "Aborted")
-            detail = m.body.get("reason") or None
-            if want:
-                try:
-                    got = sh.agent.connected(hid, len(want))
-                except (OSError, RuntimeError, ValueError) as e:
-                    log(f"[run] agent session count for game {gid} failed: {e}")
-                    got = None
-                lost = never_connected(got, len(want)) if got is not None and outcome == "Finished" else None
-                if lost is not None:
-                    outcome, detail = "Aborted", lost
-            sh.end_game(job, sh.record(job, addr, outcome, detail, int(m.body.get("wall_s", 0)), oss_ids), m.blob)
-            with sh.lock:
-                sh.done[0] += 1
-                n = sh.done[0]
-            log(f"[run] {n} game {gid} {outcome} ({m.body.get('wall_s', 0)}s)")
+            except BaseException:
+                with sh.lock:
+                    sh.inflight.pop(job.spec.game_id, None)
+                if not g.settled:
+                    g.requeue()
+                raise
     finally:
         conn.close()
+
+
+def play(conn: HostConn, addr: str, oss_ids: dict[str, str], sh: Shared, g: _Game) -> bool:
+    job = g.job
+    if addr in sh.leaving:
+        g.requeue()
+        return False
+    hid = hostd_id(job.spec.game_id, job.attempt)
+    want = bridge_players(job)
+    try:
+        for i in want:
+            sh.agent.route(hid, i, policy_spec(sh.concede, job, i))
+    except (OSError, RuntimeError, ValueError) as e:
+        g.requeue()
+        log(f"[run] agent route for game {job.spec.game_id} failed: {e}")
+        sh.queue.stopping.set()
+        return False
+    try:
+        conn.send(Message("start_game", {"spec": replace(job.spec, game_id=hid).to_json()}))
+        m = conn.recv()
+    except (OSError, EOFError, control.ControlError) as e:
+        g.requeue()
+        log(f"[run] hostd {addr} lost: {e}")
+        return False
+    if m.kind == "rejected":
+        reason = m.body.get("reason", "")
+        if "capacity" in reason or "already running" in reason:
+            g.requeue()
+            time.sleep(CAPACITY_PAUSE_S)
+            return True
+        g.end(sh.record(job, addr, "Rejected", reason, 0, oss_ids), None)
+        return True
+    if m.kind != "started":
+        g.requeue()
+        log(f"[run] hostd {addr}: unexpected {m.kind}")
+        return False
+    gid = job.spec.game_id
+    with sh.lock:
+        sh.inflight[gid] = (conn, hid)
+    if sh.hard_stop.is_set():
+        conn.send(Message("stop_game", {"game_id": hid}))
+    while True:
+        try:
+            m = conn.recv()
+        except (OSError, EOFError, control.ControlError) as e:
+            with sh.lock:
+                sh.inflight.pop(gid, None)
+            g.end(sh.record(job, addr, "Aborted", f"{HOSTD_LOST}: {e}", 0, oss_ids), None)
+            log(f"[run] game {gid} Aborted: hostd {addr} lost")
+            return False
+        if m.kind == "finished" and m.body.get("game_id") == hid:
+            break
+    with sh.lock:
+        sh.inflight.pop(gid, None)
+    outcome = m.body.get("outcome", "Aborted")
+    detail = m.body.get("reason") or None
+    if want:
+        try:
+            got = sh.agent.connected(hid, len(want))
+        except (OSError, RuntimeError, ValueError) as e:
+            log(f"[run] agent session count for game {gid} failed: {e}")
+            got = None
+        lost = never_connected(got, len(want)) if got is not None and outcome == "Finished" else None
+        if lost is not None:
+            outcome, detail = "Aborted", lost
+    g.end(sh.record(job, addr, outcome, detail, int(m.body.get("wall_s", 0)), oss_ids), m.blob)
+    with sh.lock:
+        sh.done[0] += 1
+        n = sh.done[0]
+    log(f"[run] {n} game {gid} {outcome} ({m.body.get('wall_s', 0)}s)")
+    return True
 
 
 def host_slots(h: HostEntry, caps: dict, host_games: int | None, tag: str = "run") -> int | None:

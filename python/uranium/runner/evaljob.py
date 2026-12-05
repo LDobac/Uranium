@@ -5,7 +5,6 @@ import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from uranium.fsutil import write_durable
 from uranium.runner import report
 from uranium.runner.plan import Plan, PlanError, load_plan
 from uranium.runner.run import BRIDGE_NEVER_CONNECTED, HOSTD_LOST
@@ -29,7 +28,7 @@ def hostd_id(stage: int, plan_game: int, attempt: int) -> int:
 
 
 def split_id(i: int) -> tuple[int, int, int]:
-    return i // ATTEMPT_BASE, max((i % ATTEMPT_BASE) // STAGE_BASE - 1, 0), i % STAGE_BASE
+    return i // ATTEMPT_BASE, (i % ATTEMPT_BASE) // STAGE_BASE - 1, i % STAGE_BASE
 
 
 def key_of(i: int) -> tuple[int, int]:
@@ -171,6 +170,8 @@ def read_records(job: EvalJob) -> list[Rec]:
             continue
         stage = v.get("stage")
         si = split_id(i)[1]
+        if not 0 <= si < len(job.stages):
+            raise JobError(f"the record of game {i} is not a game number of this job (020-R15 ⑦)")
         if isinstance(stage, str) and (si >= len(job.stages) or job.stages[si].name != stage):
             raise JobError(f"the record of game {i} names stage `{stage}` but job.toml has another stage there: the stage list changed under the job")
         d = v.get("detail")
@@ -360,10 +361,10 @@ def merge_stage(job: EvalJob, si: int, recs: list[Rec], st: LedgerState) -> None
         games[finals[r.id]] = v
     rows = [games[g] for g in sorted(games)]
     text = "".join(json.dumps(v, ensure_ascii=False, separators=(",", ":")) + "\n" for v in rows)
-    write_durable(d / "games.jsonl", text.encode("utf-8"))
+    write_atomic(d / "games.jsonl", text.encode("utf-8"))
     kept = [v for v in sessions if v["game_id"] not in gave_up and v["game_id"] not in lost]
     out = [json.dumps(dict(v, hostd_id=v["game_id"], game_id=finals[v["game_id"]]), ensure_ascii=False, separators=(",", ":")) + "\n" for v in kept]
-    write_durable(d / "results.jsonl", "".join(out).encode("utf-8"))
+    write_atomic(d / "results.jsonl", "".join(out).encode("utf-8"))
     md = report.markdown(s.plan, report.summarize(s.plan, rows, kept))
     tail = []
     if gave_up:
@@ -382,7 +383,7 @@ def merge_stage(job: EvalJob, si: int, recs: list[Rec], st: LedgerState) -> None
         h = (str(v.get("host", "?")), str(v.get("host_games", "?")))
         hosts[h] = hosts.get(h, 0) + 1
     tail.extend(f"| {h} | {n_} | {n} |\n" for (h, n_), n in sorted(hosts.items()))
-    write_durable(d / "summary.md", (md + "".join(tail)).encode("utf-8"))
+    write_atomic(d / "summary.md", (md + "".join(tail)).encode("utf-8"))
 
 
 def status(job_dir: Path, write: bool, cfg=None) -> str:

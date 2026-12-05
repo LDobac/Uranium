@@ -15,6 +15,11 @@ description = "scale-up B lineage (045: candidate B sizes with the patch spatial
 run_prefix = "m2b-"
 points = ["s2e2b", "t1b", "t2b", "t2b-ctx", "t2b-ctx64", "t2b-iron", "t2b-irononly", "t2b-ironp01", "t2b-iron1k", "t2b-iron3k", "t2b-iron6k", "t2b-irond1"]
 
+[lineage.world_model]
+description = "world model refactor lineage (runs wm1, wm2, ...); gate points are registered at its first checkpoint"
+run_prefix = "wm"
+points = []
+
 [metric.rush]
 kind = "games"
 description = "050-R6 128-game rush check: held_8m / held_s, scout, bunker_order / bunker_unit, scv_4m by start condition"
