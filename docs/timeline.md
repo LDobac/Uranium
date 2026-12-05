@@ -943,3 +943,4 @@
 - 08:15 — spec·AGENTS 개정 반영(세계 모델 개편 영역 ① 첫 단계): Rust 제거·Python + C++, 새 spec [048](spec/2026_12_05_08_06_048-six-frame-shard.md)·[062](spec/2026_12_05_08_06_062-rust-migration-cpp.md), 옛 계보 044~046·053~055 Superseded, 마일스톤 M8~M10 ([근거](spec/README.md))
 - 17:47 — H(P5.6 C++ feature 추출·마스크·executor) master 반영: MSVC·GCC 교차 해시 18개 일치, 확정 4건을 030·047에 반영 ([근거](spec/2026_10_15_22_24_030-observation.md))
 - 18:20 — E 후속 master 반영: 062-AC5 pinned 배치(배치당 H2D 1회, CUDA 시험), T0 지도 힌트(라이브 맵 사전계산·대상 맵 거부), 세션 기록 필드(calibrate stats·enemy_race) ([근거](spec/2026_12_05_08_06_062-rust-migration-cpp.md))
+- 18:53 — F(P6.5 공용 드라이브 저장소·작업자 Python) master 반영: Windows Job Object(감시 강제 종료 시 자식 종료), SMB 일시 액세스 거부 재시도, 공용 드라이브 3경로(UNC·드라이브 문자·Linux cifs) 시험 통과 ([근거](spec/2026_10_15_22_24_061-shared-storage.md))
