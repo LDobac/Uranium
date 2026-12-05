@@ -241,7 +241,7 @@ def decide(root: Path, runs: list[Path], loose: list[str], skip: dict[str, str],
 
 def manifest_line(x: dict) -> str:
     tl = "" if x["time_limit"] is None else str(x["time_limit"])
-    return "\t".join([x["src"], x["rel"], x["sha256"], str(x["player_id"]), tl, "", x["teacher"], x["plan"], ""]) + "\n"
+    return "\t".join([x["src"], x["rel"], x["sha256"], str(x["player_id"]), tl, "", x["teacher"], x["plan"], "", x.get("bc_excluded", "")]) + "\n"
 
 
 def summarize(items: list[dict]) -> dict:
@@ -251,6 +251,8 @@ def summarize(items: list[dict]) -> dict:
             s = out.setdefault(key, {"kept": 0, "left_out": 0, "why": {}})
             if x["keep"]:
                 s["kept"] += 1
+                if x.get("bc_excluded"):
+                    s["bc_excluded"] = s.get("bc_excluded", 0) + 1
             else:
                 s["left_out"] += 1
                 w = next((g for p, g in GROUPS if x["why"].startswith(p)), x["why"])
@@ -266,17 +268,26 @@ def write_atomic(path: Path, text: str) -> None:
 
 
 def build_list(root: Path, out: Path, work: Path, skip: dict[str, str], jobs: int = 1, limit: int | None = None,
-               sources=SOURCES) -> dict | None:
+               sources=SOURCES, bc_exclude: dict[str, str] | None = None) -> dict | None:
+    bc_exclude = bc_exclude or {}
     work.mkdir(parents=True, exist_ok=True)
     runs, loose = find_runs(root, sources)
-    unknown = sorted(set(skip) - {r.relative_to(root).as_posix() for r in runs})
-    if unknown:
-        raise TeacherListError(f"--skip names no run folder: {unknown}")
+    names = {r.relative_to(root).as_posix() for r in runs}
+    for opt, runs_named in (("--skip", skip), ("--bc-exclude", bc_exclude)):
+        unknown = sorted(set(runs_named) - names)
+        if unknown:
+            raise TeacherListError(f"{opt} names no run folder: {unknown}")
+    bad = [w for w in bc_exclude.values() if not w or any(c.isspace() for c in w)]
+    if bad:
+        raise TeacherListError(f"--bc-exclude reasons must be one non-empty token: {bad}")
     files = sorted(f for r in runs if r.relative_to(root).as_posix() not in skip for f in run_files(root, r))
     scans = scan_files(root, files, work, jobs, limit)
     if not all(current(scans.get(f[0]), f) for f in files):
         return None
     items = decide(root, runs, loose, skip, scans)
+    for x in items:
+        if x["keep"]:
+            x["bc_excluded"] = bc_exclude.get(x["run"], "")
     write_atomic(work / DECISIONS, "".join(json.dumps(x, ensure_ascii=False, sort_keys=True) + "\n" for x in items))
     summary = summarize(items)
     write_atomic(work / SUMMARY, json.dumps(summary, indent=1, sort_keys=True, ensure_ascii=False) + "\n")
@@ -295,6 +306,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--sources", nargs="+", default=list(SOURCES), choices=SOURCES, help=f"folders under {RAW.as_posix()}")
     p.add_argument("--skip", nargs=2, action="append", default=[], metavar=("RUN", "WHY"),
                    help="run folder under --root left out with its recorded reason (a user decision)")
+    p.add_argument("--bc-exclude", nargs=2, action="append", default=[], metavar=("RUN", "REASON"),
+                   help="run folder under --root whose kept views get this BC exclusion reason (040-R30, world model only; a user decision)")
     p.add_argument("--jobs", type=int, default=1, help="header reading processes")
     p.add_argument("--limit", type=int, default=None, help="read at most this many new or changed replays; outputs only when all are read")
     a = p.parse_args(argv)
@@ -304,7 +317,7 @@ def main(argv: list[str] | None = None) -> int:
     if a.jobs < 1:
         p.error("--jobs must be >= 1")
     try:
-        summary = build_list(root, a.out, a.work, dict(a.skip), a.jobs, a.limit, tuple(a.sources))
+        summary = build_list(root, a.out, a.work, dict(a.skip), a.jobs, a.limit, tuple(a.sources), dict(a.bc_exclude))
     except TeacherListError as e:
         print(f"error: {e}", file=sys.stderr)
         return 2

@@ -36,6 +36,19 @@ class Item:
         return self.entry.key
 
 
+BC_FLAGS = (("bc_apm_low", "apm_low"), ("bc_short", "short"))
+
+
+def bc_excluded(meta: dict) -> tuple[str, ...]:
+    out = [name for key, name in BC_FLAGS if meta.get(key)]
+    reason = meta.get("bc_excluded")
+    if reason is not None:
+        if not isinstance(reason, str) or not reason:
+            raise ShardError(f"{meta.get('rep_sha256')}: bc_excluded in meta must be a non-empty reason or null (040-R30, 048-R13)")
+        out.append(reason)
+    return tuple(out)
+
+
 def catalog(folders: Iterable[Path]) -> list[Item]:
     out, seen = [], {}
     for folder in folders:

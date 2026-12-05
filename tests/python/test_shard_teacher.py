@@ -178,3 +178,14 @@ def test_teacher_list_jobs_same_output(root, tmp_path):
     T.build_list(root, tmp_path / "b.tsv", tmp_path / "b", {}, jobs=2)
     assert (tmp_path / "a.tsv").read_bytes() == (tmp_path / "b.tsv").read_bytes()
     assert (tmp_path / "a" / T.DECISIONS).read_bytes() == (tmp_path / "b" / T.DECISIONS).read_bytes()
+
+
+def test_teacher_list_bc_exclude_column_040_r30(root, tmp_path):
+    run = "datasets/replays/raw/botgen/tp/run"
+    s = T.build_list(root, tmp_path / "l.tsv", tmp_path / "w", {}, bc_exclude={run: "teacher_v1_below_022_ac3"})
+    rows = [B.Row.parse(ln) for ln in (tmp_path / "l.tsv").read_text(encoding="utf-8").splitlines()]
+    assert {r.rel.split("/")[4]: r.bc_excluded for r in rows if r.rel.startswith(run)} == {"tp": "teacher_v1_below_022_ac3"}
+    assert sum(r.bc_excluded != "" for r in rows) == 2 and s[f"botgen:{run}"]["bc_excluded"] == 2
+    for bad in ({"datasets/replays/raw/botgen/none": "x"}, {run: "two words"}, {run: ""}):
+        with pytest.raises(T.TeacherListError):
+            T.build_list(root, tmp_path / "l2.tsv", tmp_path / "w2", {}, bc_exclude=bad)

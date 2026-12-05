@@ -200,3 +200,13 @@ def test_pinned_buffer_one_h2d_matches_cpu_041_r16(data):
             b.release()
             gpu.append(d.cpu().numpy().tobytes())
     assert gpu == cpu
+
+
+def test_bc_excluded_reasons_040_r30():
+    assert ld.bc_excluded({"bc_apm_low": False, "bc_short": False}) == ()
+    assert ld.bc_excluded({"bc_apm_low": False, "bc_short": False, "bc_excluded": None}) == ()
+    assert ld.bc_excluded({"bc_apm_low": True, "bc_short": True, "bc_excluded": "teacher_v1_below_022_ac3"}) == (
+        "apm_low", "short", "teacher_v1_below_022_ac3")
+    for bad in ("", 1, True):
+        with pytest.raises(sh.ShardError):
+            ld.bc_excluded({"bc_excluded": bad})
