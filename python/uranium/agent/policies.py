@@ -12,6 +12,7 @@ CMD_UNIT = 0
 ORDERS = (0, 1, 3, 4)
 ORD_HOLD, ORD_STOP = 3, 4
 RACE_TERRAN = 1
+FPS = 24
 
 
 def act_msg(advance_frames: int, cmds: np.ndarray | None = None, pool: np.ndarray | None = None) -> bytes:
@@ -19,6 +20,35 @@ def act_msg(advance_frames: int, cmds: np.ndarray | None = None, pool: np.ndarra
     body[0]["advance_frames"] = advance_frames
     body[0]["valid_until_frame"] = proto.FRAME_NONE
     return proto.encode(proto.MSG_ACT, body, {"cmds": cmds, "unit_pool": pool})
+
+
+def surrender_msg() -> bytes:
+    body = np.zeros(1, proto.ACT)
+    body[0]["advance_frames"] = 1
+    body[0]["valid_until_frame"] = proto.FRAME_NONE
+    body[0]["surrender"] = 1
+    return proto.encode(proto.MSG_ACT, body, {})
+
+
+@dataclass(frozen=True)
+class ConcedeRule:
+    max_supply: int = 4
+    hold_s: int = 120
+    after_s: int = 180
+
+
+class Collapse:
+    def __init__(self, rule: ConcedeRule):
+        self.rule = rule
+        self.since: int | None = None
+
+    def step(self, frame: int, supply_used: int) -> bool:
+        if frame < self.rule.after_s * FPS or supply_used > 2 * self.rule.max_supply:
+            self.since = None
+            return False
+        if self.since is None:
+            self.since = frame
+        return frame - self.since >= self.rule.hold_s * FPS
 
 
 class RandomPolicy:
@@ -127,13 +157,17 @@ class Unrouted(RuntimeError):
 
 
 class Router:
-    def __init__(self, policies: dict, default: PolicySpec | None = None, require_route: bool = False):
+    def __init__(self, policies: dict, default: PolicySpec | None = None, require_route: bool = False, concede: ConcedeRule | None = None):
         self.policies = policies
         self.default = default or PolicySpec()
         self.require_route = require_route
         self.table: dict[tuple[int, int], PolicySpec] = {}
         self.kind: dict[int, str] = {}
         self.lock = threading.Lock()
+        self.concede = concede or ConcedeRule()
+        self.watch: dict[int, Collapse] = {}
+        self.conceded: dict[int, int] = {}
+        self.games_conceded: set[int] = set()
 
     def route(self, game_id: int, index: int, spec: PolicySpec) -> None:
         with self.lock:
@@ -149,11 +183,31 @@ class Router:
         game.spec = spec
         self.kind[game.session] = spec.kind
         self.policies[spec.kind].start(game)
+        if spec.surrender and spec.kind == "model":
+            self.watch[game.session] = Collapse(self.concede)
+
+    def _collapsed(self, f: Frame) -> bool:
+        s = f.game.session
+        if s in self.conceded:
+            return True
+        c = self.watch.get(s)
+        if c is None or f.game.game_id in self.games_conceded:
+            return False
+        _, body, _ = proto.decode(f.msg)
+        frame = int(body["frame"])
+        if not c.step(frame, int(body["self_state"]["supply_used"])):
+            return False
+        self.conceded[s] = frame
+        self.games_conceded.add(f.game.game_id)
+        return True
 
     def act(self, batch: list[Frame]) -> list[bytes]:
         out: list[bytes | None] = [None] * len(batch)
         groups: dict[str, list[int]] = {}
         for i, f in enumerate(batch):
+            if self._collapsed(f):
+                out[i] = surrender_msg()
+                continue
             groups.setdefault(self.kind[f.game.session], []).append(i)
         for kind, idx in groups.items():
             for i, a in zip(idx, self.policies[kind].act([batch[i] for i in idx]), strict=True):
@@ -162,4 +216,9 @@ class Router:
 
     def end(self, game: Game, result: Result) -> dict:
         kind = self.kind.pop(game.session, None)
-        return self.policies[kind].end(game, result) if kind is not None else {}
+        self.watch.pop(game.session, None)
+        frame = self.conceded.pop(game.session, None)
+        out = (self.policies[kind].end(game, result) or {}) if kind is not None else {}
+        if frame is not None:
+            out = {**out, "conceded": {"frame": frame, "rule": "collapse (042-R14)"}}
+        return out
