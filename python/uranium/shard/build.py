@@ -529,6 +529,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--part", default="0/1", help="i/n: rows whose index mod n == i (duplicates judged on the whole sorted file list of each source, 040-R20)")
     p.add_argument("--retry-skipped", action="store_true", help="replay rows logged as filtered or desync again")
     p.add_argument("--publish", type=Path, default=None, help="shared folder: verified copy when every row is final (040-R17)")
+    p.add_argument("--allow-errors", action="store_true", help="publish without the rows that ended in error; they are listed in publish.json")
     p.add_argument("--limit", type=int, default=None)
     a = p.parse_args(argv)
     part, parts = (int(x) for x in a.part.split("/"))
@@ -546,7 +547,7 @@ def main(argv: list[str] | None = None) -> int:
     rows = [Row.parse(ln) for ln in a.manifest.read_text(encoding="utf-8").splitlines() if ln.strip()]
     dup = duplicates(rows)
     skip = {} if a.retry_skipped else logged_final(log)
-    errors = 0
+    errors: list[dict] = []
     picked = [i for i in range(len(rows)) if i % parts == part][:a.limit]
     with BundleFolder(a.out) as folder:
         for i in picked:
@@ -571,17 +572,20 @@ def main(argv: list[str] | None = None) -> int:
                     out = {"status": "filtered", "why": f"unplayable replay (040-R30): {e}"}
                 except PER_ROW_ERRORS as e:
                     out = {"status": "error", "why": f"{type(e).__name__}: {e}"}
-            errors += out["status"] == "error"
             out.update({"i": i, "src": src, "rel": rel, "sha256": sha_hex, "perspective_player_id": pid, "total_s": time.monotonic() - t0})
+            if out["status"] == "error":
+                errors.append({k: out[k] for k in ("i", "src", "rel", "sha256", "perspective_player_id", "why")})
             with open(log, "a", encoding="utf-8") as f:
                 f.write(json.dumps(out, ensure_ascii=False) + "\n")
             print(json.dumps({k: out[k] for k in ("i", "src", "status", "total_s") if k in out}), flush=True)
     if a.publish is None:
         return 0
-    if errors or a.limit is not None:
-        print(json.dumps({"publish": "skipped", "errors": errors, "limited": a.limit is not None}), flush=True)
+    if (errors and not a.allow_errors) or a.limit is not None:
+        print(json.dumps({"publish": "skipped", "errors": errors, "limited": a.limit is not None}, ensure_ascii=False), flush=True)
         return 1
-    publish(a.out, a.publish)
+    record = {"manifest_sha256": hashlib.sha256(a.manifest.read_bytes()).hexdigest(), "part": a.part, "rows": len(picked),
+              "excluded_errors": errors}
+    publish(a.out, a.publish, record=record)
     print(json.dumps({"publish": str(a.publish)}), flush=True)
     return 0
 

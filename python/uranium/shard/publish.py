@@ -1,4 +1,5 @@
 import hashlib
+import json
 import os
 import shutil
 import sys
@@ -103,11 +104,18 @@ def publish_file(src: Path, dst: Path) -> str:
     raise ShardError(f"040-R17: {dst} differs after {RETRIES} copies")
 
 
-def publish(local: Path, shared: Path, remove_local: bool = True) -> dict[str, str]:
+PUBLISH_RECORD = "publish.json"
+
+
+def publish(local: Path, shared: Path, remove_local: bool = True, record: dict | None = None) -> dict[str, str]:
     shared.mkdir(parents=True, exist_ok=True)
     out = {}
-    for name in (*DATA_FILES, INDEX):
+    for name in DATA_FILES:
         out[name] = publish_file(local / name, shared / name)
+    if record is not None:
+        (local / PUBLISH_RECORD).write_text(json.dumps(record, ensure_ascii=False, sort_keys=True, indent=1) + "\n", encoding="utf-8")
+        out[PUBLISH_RECORD] = publish_file(local / PUBLISH_RECORD, shared / PUBLISH_RECORD)
+    out[INDEX] = publish_file(local / INDEX, shared / INDEX)
     if remove_local:
         shutil.rmtree(local)
     return out

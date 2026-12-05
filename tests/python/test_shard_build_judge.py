@@ -116,3 +116,42 @@ def test_map_exclude_and_source_tags_040_r16(tmp_path, monkeypatch):
     monkeypatch.setattr(B, "ROOT", tmp_path / "crlf")
     assert B.tree_tag.__wrapped__(("t",)) == lf
     assert set(B.SOURCE_TAGS) == {"src_build", "src_bridge", "src_openbw"}
+
+
+def test_publish_blocks_on_error_rows_unless_allowed_040_r17(tmp_path, monkeypatch):
+    import hashlib
+    import json
+
+    from uranium import cpp, env
+    from uranium import shard as sh
+    from uranium.shard import build as B
+
+    root = tmp_path / "root"
+    root.mkdir()
+    for n in ("a.rep", "b.rep"):
+        (root / n).write_bytes(n.encode())
+    man = tmp_path / "m.tsv"
+    man.write_text("\t".join(["stardata", "a.rep", hashlib.sha256(b"a.rep").hexdigest(), "0"]) + "\n"
+                   + "\t".join(["stardata", "b.rep", "00" * 32, "0"]) + "\n", encoding="utf-8")
+
+    def fake(data, src, pid, folder, *a, **k):
+        sha = hashlib.sha256(data).digest()
+        if (sha.hex(), pid) in folder.done():
+            return {"status": "done"}
+        blob = cpp.shard_pack({"c.frame": b"\0\0\0\0"}, 9)
+        folder.append(sh.PerspectiveData(sha, pid, 1, 0, [], blob, blob, {"src": src}))
+        return {"status": "written"}
+
+    monkeypatch.setattr(env, "load", lambda *a: None)
+    monkeypatch.setattr(B.PlayConfig, "from_env", staticmethod(lambda: None))
+    monkeypatch.setattr(B, "build_perspective", fake)
+    monkeypatch.delenv("URANIUM_SHARED_DIR", raising=False)
+    out, pub = tmp_path / "out", tmp_path / "pub"
+    args = ["--manifest", str(man), "--root", str(root), "--out", str(out), "--work", str(tmp_path / "w"), "--publish", str(pub)]
+    assert B.main(args) == 1
+    assert not (pub / sh.INDEX).exists() and out.exists()
+    assert B.main(args + ["--allow-errors"]) == 0
+    rec = json.loads((pub / "publish.json").read_text(encoding="utf-8"))
+    assert rec["rows"] == 2 and [(e["i"], e["rel"]) for e in rec["excluded_errors"]] == [(1, "b.rep")]
+    assert "sha256 differs" in rec["excluded_errors"][0]["why"]
+    assert [e.key[0] for e in sh.Reader(pub).entries] == [hashlib.sha256(b"a.rep").hexdigest()] and not out.exists()
