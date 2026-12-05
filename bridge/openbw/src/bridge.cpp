@@ -3,11 +3,14 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <memory>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
 #include "ext0018.hpp"
+#include "observe.hpp"
+#include "replay_build.hpp"
 #include "session.hpp"
 
 using namespace BWAPI;
@@ -21,9 +24,7 @@ Player g_me = nullptr, g_enemy = nullptr;
 urb::Vision0018 g_vis;
 
 std::unordered_map<int32_t, Unit> g_units;
-std::unordered_set<Unit> g_observed;
-
-int32_t id_or_none(Unit u) { return u && g_observed.count(u) ? uid(u) : UR_NONE; }
+urb::View g_view;
 Unit find_unit(int32_t id) {
   auto it = g_units.find(id);
   return it == g_units.end() ? nullptr : it->second;
@@ -54,153 +55,6 @@ const Seen* ghost_of(int32_t id) {
 
 UrEventRec ev(uint8_t kind, int32_t unit, int32_t x, int32_t y, uint16_t type = 0xFFFF, uint8_t command = 0) {
   return UrEventRec{kind, command, type, unit, x, y};
-}
-
-void fill_score(Player p, UrPlayerScoreRec& s, std::vector<uint16_t>& killed, std::vector<uint16_t>& dead) {
-  auto u = [](int v) { return (uint32_t)std::max(0, v); };
-  s.unit_score = u(p->getUnitScore());
-  s.kill_score = u(p->getKillScore());
-  s.building_score = u(p->getBuildingScore());
-  s.razing_score = u(p->getRazingScore());
-  s.gathered_minerals = u(p->gatheredMinerals());
-  s.gathered_gas = u(p->gatheredGas());
-  s.spent_minerals = u(p->spentMinerals());
-  s.spent_gas = u(p->spentGas());
-  s.repaired_minerals = u(p->repairedMinerals());
-  s.repaired_gas = u(p->repairedGas());
-  killed.assign(UR_UNIT_TYPE_COUNT, 0);
-  dead.assign(UR_UNIT_TYPE_COUNT, 0);
-  for (int t = 0; t < UR_UNIT_TYPE_COUNT; ++t) {
-    killed[t] = (uint16_t)std::min(65535, std::max(0, p->killedUnitCount(UnitType(t))));
-    dead[t] = (uint16_t)std::min(65535, std::max(0, p->deadUnitCount(UnitType(t))));
-  }
-}
-
-void fill_player_state(Player p, UrPlayerStateRec& s) {
-  std::memset(&s, 0, sizeof s);
-  s.minerals = p->minerals();
-  s.gas = p->gas();
-  s.supply_used = (uint16_t)p->supplyUsed(p->getRace());
-  s.supply_total = (uint16_t)p->supplyTotal(p->getRace());
-  for (int i = 0; i < 63; ++i) s.upgrades[i] = (uint8_t)p->getUpgradeLevel(UpgradeType(i));
-  for (int i = 0; i < 47; ++i) {
-    if (p->hasResearched(TechType(i))) s.tech |= 1ull << i;
-    if (p->isResearching(TechType(i))) s.researching |= 1ull << i;
-  }
-  for (int i = 0; i < 63 && i < 64; ++i)
-    if (p->isUpgrading(UpgradeType(i))) s.upgrading |= 1ull << i;
-}
-
-uint32_t unit_flags(Unit u) {
-  uint32_t f = 0;
-  auto set = [&](bool b, int bit) { if (b) f |= 1u << bit; };
-  set(u->isCompleted(), 0);
-  set(u->isConstructing(), 1);
-  set(u->isSieged(), 2);
-  set(u->isBurrowed(), 3);
-  set(u->isCloaked(), 4);
-  set(u->isDetected(), 5);
-  set(u->isLifted(), 6);
-  set(u->isStimmed(), 7);
-  set(u->isCarryingMinerals() || u->isCarryingGas(), 8);
-  set(u->isLoaded(), 9);
-  set(u->isIdle(), 10);
-  set(u->isUnderAttack(), 11);
-  set(u->isGatheringMinerals() || u->isGatheringGas(), 12);
-  set(u->isTraining(), 13);
-  set(u->isBeingConstructed(), 14);
-  set(u->isMoving(), 15);
-  set(u->isAttackFrame(), 16);
-  set(u->isStartingAttack(), 17);
-  set(u->isHallucination(), 18);
-  return f;
-}
-
-void fill_unit(Unit u, UrUnitRec& o) {
-  std::memset(&o, 0, sizeof o);
-  o.id = (uint32_t)uid(u);
-  o.owner = (uint8_t)u->getPlayer()->getID();
-  o.type = (uint16_t)u->getType().getID();
-  Position p = u->getPosition();
-  o.x = (uint16_t)std::max(0, p.x);
-  o.y = (uint16_t)std::max(0, p.y);
-  o.vx = (int16_t)std::lround(u->getVelocityX() * 256.0);
-  o.vy = (int16_t)std::lround(u->getVelocityY() * 256.0);
-  o.angle = (uint8_t)((int)std::lround(u->getAngle() * 256.0 / (2 * 3.14159265358979)) & 0xFF);
-  o.hp = (uint16_t)std::max(0, u->getHitPoints());
-  o.shield = (uint16_t)std::max(0, u->getShields());
-  o.energy = (uint16_t)std::max(0, u->getEnergy());
-  o.order = (uint16_t)u->getOrder().getID();
-  o.order_target = id_or_none(u->getOrderTarget());
-  Position op = u->getOrderTargetPosition();
-  o.order_x = op.isValid() && op != Positions::None ? op.x : UR_NONE;
-  o.order_y = op.isValid() && op != Positions::None ? op.y : UR_NONE;
-  o.ground_cd = (uint8_t)std::min(255, u->getGroundWeaponCooldown());
-  o.air_cd = (uint8_t)std::min(255, u->getAirWeaponCooldown());
-  o.spell_cd = (uint8_t)std::min(255, u->getSpellCooldown());
-  o.spider_mines = (uint8_t)u->getSpiderMineCount();
-  o.flags = unit_flags(u);
-  int i = 0;
-  for (UnitType t : u->getTrainingQueue()) {
-    if (i == 5) break;
-    o.build_queue[i++] = (uint16_t)t.getID();
-  }
-  for (; i < 5; ++i) o.build_queue[i] = (uint16_t)UnitTypes::None.getID();
-  o.remaining_train = (uint16_t)u->getRemainingTrainTime();
-  o.remaining_build = (uint16_t)u->getRemainingBuildTime();
-  o.remaining_research = (uint16_t)std::max(u->getRemainingResearchTime(), u->getRemainingUpgradeTime());
-  o.resources = (uint16_t)std::max(0, u->getResources());
-  o.loaded_in = id_or_none(u->getTransport());
-  int t[8] = {u->getLockdownTimer(), u->getIrradiateTimer(), u->getDefenseMatrixTimer(), u->getStasisTimer(),
-              u->getPlagueTimer(), u->getEnsnareTimer(), u->getMaelstromTimer(), u->getStimTimer()};
-  for (int k = 0; k < 8; ++k) o.timers[k] = (uint16_t)std::max(0, t[k]);
-  o.blind = u->isBlind();
-  o.parasite = u->isParasited();
-  o.nuke_armed = u->hasNuke();
-  o.has_addon = u->getAddon() != nullptr;
-  o.kill_count = (uint16_t)std::min(65535, std::max(0, u->getKillCount()));
-  o.build_type = (uint16_t)u->getBuildType().getID();
-  o.secondary_order = (uint8_t)u->getSecondaryOrder().getID();
-  o.order_timer = (uint8_t)std::min(255, std::max(0, u->getOrderTimer()));
-  o.acid_spores = (uint8_t)std::min(255, std::max(0, u->getAcidSporeCount()));
-  o.interceptors = (uint8_t)std::min(255, std::max(0, u->getInterceptorCount()));
-  o.scarabs = (uint8_t)std::min(255, std::max(0, u->getScarabCount()));
-  Position rp = u->getRallyPosition();
-  bool rally = rp.isValid() && rp != Positions::None && rp != Positions::Unknown && rp != Positions::Invalid;
-  o.rally_x = rally ? (uint16_t)rp.x : (uint16_t)UR_POS_NONE;
-  o.rally_y = rally ? (uint16_t)rp.y : (uint16_t)UR_POS_NONE;
-  o.target = id_or_none(u->getTarget());
-  o.build_unit = id_or_none(u->getBuildUnit());
-  o.addon = id_or_none(u->getAddon());
-  o.nydus_exit = id_or_none(u->getNydusExit());
-  o.hatchery = id_or_none(u->getHatchery());
-  o.power_up = id_or_none(u->getPowerUp());
-  if (u->getPlayer() != g_me) {
-    for (uint16_t& q : o.build_queue) q = (uint16_t)UnitTypes::None.getID();
-    o.remaining_train = 0;
-    o.remaining_build = 0;
-    o.remaining_research = 0;
-    o.build_type = (uint16_t)UnitTypes::None.getID();
-    o.rally_x = (uint16_t)UR_POS_NONE;
-    o.rally_y = (uint16_t)UR_POS_NONE;
-    o.loaded_in = UR_NONE;
-    o.nuke_armed = 0;
-    o.flags &= ~(UR_FLAG_HALLUCINATION | UR_FLAG_LOADED);
-  }
-}
-
-bool visible_to_self(Unit u) {
-  Player self = g_me;
-  if (!u->exists() || !u->getPlayer()) return false;
-  if (u->getPlayer() == self) return true;
-  if (!u->isVisible(self)) return false;
-  TilePosition tp = u->getTilePosition();
-  bool any = false;
-  for (int y = tp.y; y < tp.y + u->getType().tileHeight() && !any; ++y)
-    for (int x = tp.x; x < tp.x + u->getType().tileWidth() && !any; ++x) any = Broodwar->isVisible(x, y);
-  if (!any) return false;
-  if ((u->isCloaked() || u->isBurrowed()) && !u->isDetected()) return false;
-  return true;
 }
 
 Position pos(const UrCmdRec& c) { return Position(c.x, c.y); }
@@ -348,7 +202,7 @@ class UraniumModule : public AIModule {
  public:
   void onStart() override {
     g_units.clear();
-    g_observed.clear();
+    g_view = urb::View{};
     g_resources.clear();
     g_resource_pos.clear();
     g_enemy_building_seen.clear();
@@ -357,12 +211,13 @@ class UraniumModule : public AIModule {
     check_0018_ = urb::env("URANIUM_BRIDGE_CHECK_0018") == "1";
     if (check_0018_ && !g_vis.ok()) urb::log("0018 check: BWAPI without patch 0018");
     if (Broodwar->isReplay()) {
-      urb::log("011-R10: replay build mode runs in the replay build tool (048), not in the game session");
-      fail_ = true;
+      replay_ = std::make_unique<urb::ReplayBuild>(g_vis);
       return;
     }
     g_me = Broodwar->self();
     g_enemy = Broodwar->enemy();
+    g_view.me = g_me;
+    g_view.enemy = g_enemy;
     Broodwar->enableFlag(Flag::CompleteMapInformation);
     Broodwar->setLocalSpeed(0);
     Broodwar->setFrameSkip(0);
@@ -408,6 +263,7 @@ class UraniumModule : public AIModule {
   }
 
   void onFrame() override {
+    if (replay_) return replay_->on_frame();
     if (fail_ || done_) {
       if (!left_) { Broodwar->leaveGame(); left_ = true; }
       return;
@@ -439,13 +295,13 @@ class UraniumModule : public AIModule {
   }
 
   void onPlayerLeft(Player p) override {
-    if (p != g_enemy) return;
+    if (replay_ || p != g_enemy) return;
     for (Unit u : enemy_buildings_)
       if (u->exists()) { enemy_left_ = true; break; }
   }
 
   void onEnd(bool isWinner) override {
-    if (Broodwar->isReplay()) return;
+    if (replay_) return replay_->on_end();
     int32_t winner = UR_NONE;
     uint8_t reason = UR_END_ELIMINATION;
     if (enemy_left_) reason = UR_END_SURRENDER;
@@ -475,88 +331,46 @@ class UraniumModule : public AIModule {
   void onUnitDiscover(Unit u) override { event(UR_EV_DISCOVER, u); }
   void onUnitEvade(Unit u) override { event(UR_EV_EVADE, u); }
   void onNukeDetect(Position p) override {
+    if (replay_) return replay_->on_nuke(p);
     if (p == Positions::Unknown) return;
     obs_.events.push_back(ev(UR_EV_NUKE, UR_NONE, p.x, p.y));
   }
 
  private:
   void event(uint8_t kind, Unit u) {
-    if (kind != UR_EV_DESTROY && kind != UR_EV_EVADE && !visible_to_self(u)) return;
-    if ((kind == UR_EV_DESTROY || kind == UR_EV_EVADE) && u->getPlayer() != g_me && !u->isVisible(g_me)) return;
+    if (replay_) return replay_->on_unit_event(kind, u);
+    if (!g_view.event_visible(kind, u)) return;
     obs_.events.push_back(ev(kind, uid(u), UR_NONE, UR_NONE));
   }
 
   void observe(int frame) {
     obs_.units.clear();
     g_units.clear();
-    g_observed.clear();
+    g_view.observed.clear();
     g_resources.clear();
     for (Unit u : Broodwar->getAllUnits()) {
       if (u->exists() && is_map_resource(u)) {
         g_resources[uid(u)] = u;
         g_resource_pos[uid(u)] = u->getPosition();
       }
-      if (!visible_to_self(u)) continue;
+      if (!g_view.sees(u)) continue;
       g_units[uid(u)] = u;
-      g_observed.insert(u);
+      g_view.observed.insert(u);
       if (g_me->isEnemy(u->getPlayer()) && u->getType().isBuilding()) g_enemy_building_seen[uid(u)] = Seen{u->getPosition(), u->getType()};
       else g_enemy_building_seen.erase(uid(u));
     }
     for (Unit u : Broodwar->getAllUnits()) {
-      if (!g_observed.count(u)) continue;
+      if (!g_view.observed.count(u)) continue;
       obs_.units.emplace_back();
-      fill_unit(u, obs_.units.back());
+      urb::fill_unit(g_view, u, obs_.units.back());
     }
     int w = Broodwar->mapWidth(), h = Broodwar->mapHeight();
-    obs_.visible.resize(tiles_);
-    obs_.explored.resize(tiles_);
-    obs_.creep.resize(tiles_);
-    for (int y = 0; y < h; ++y)
-      for (int x = 0; x < w; ++x) {
-        size_t i = (size_t)y * w + x;
-        obs_.visible[i] = Broodwar->isVisible(x, y);
-        obs_.explored[i] = Broodwar->isExplored(x, y);
-        obs_.creep[i] = obs_.visible[i] && Broodwar->hasCreep(x, y);
-      }
-    obs_.effects.clear();
-    for (Bullet b : Broodwar->getBullets()) {
-      Position p = b->getPosition();
-      if (!b->isVisible(g_me) || !Broodwar->isVisible(TilePosition(p))) continue;
-      UrEffectRec e{};
-      e.bullet_type = (uint16_t)b->getType().getID();
-      e.x = (uint16_t)std::max(0, p.x);
-      e.y = (uint16_t)std::max(0, p.y);
-      e.remaining = b->getRemoveTimer();
-      e.owner = b->getPlayer() ? b->getPlayer()->getID() : UR_NONE;
-      e.source = id_or_none(b->getSource());
-      e.target = id_or_none(b->getTarget());
-      Position tp = b->getTargetPosition();
-      bool tv = tp.isValid() && tp != Positions::None && tp != Positions::Unknown && tp != Positions::Invalid;
-      e.target_x = tv ? (uint16_t)tp.x : (uint16_t)UR_POS_NONE;
-      e.target_y = tv ? (uint16_t)tp.y : (uint16_t)UR_POS_NONE;
-      e.vx = (int16_t)std::max(-32768L, std::min(32767L, std::lround(b->getVelocityX() * 256.0)));
-      e.vy = (int16_t)std::max(-32768L, std::min(32767L, std::lround(b->getVelocityY() * 256.0)));
-      e.angle = (uint8_t)((int)std::lround(b->getAngle() * 256.0 / (2 * 3.14159265358979)) & 0xFF);
-      obs_.effects.push_back(e);
-    }
-    for (Position p : Broodwar->getNukeDots()) {
-      if (!Broodwar->isVisible(TilePosition(p))) continue;
-      UrEffectRec e{};
-      e.bullet_type = 0xFFFF;
-      e.x = (uint16_t)p.x;
-      e.y = (uint16_t)p.y;
-      e.remaining = UR_NONE;
-      e.owner = UR_NONE;
-      e.source = UR_NONE;
-      e.target = UR_NONE;
-      e.target_x = (uint16_t)UR_POS_NONE;
-      e.target_y = (uint16_t)UR_POS_NONE;
-      obs_.effects.push_back(e);
-    }
+    urb::fill_grids(g_view, obs_.visible, obs_.explored, obs_.creep);
+    urb::fill_effects(g_view, obs_.effects);
     obs_.frame = (uint32_t)frame;
     if (check_0018_ && g_vis.ok()) check_0018(w, h);
-    fill_player_state(g_me, obs_.self_state);
-    fill_score(g_me, obs_.self_score, obs_.killed_counts, obs_.dead_counts);
+    urb::fill_player_state(g_me, obs_.self_state);
+    urb::fill_score(g_me, obs_.self_score, obs_.killed_counts, obs_.dead_counts);
   }
 
   void step(int frame) {
@@ -597,22 +411,8 @@ class UraniumModule : public AIModule {
   }
 
   void fill_privileged() {
-    fill_player_state(g_enemy, priv_.enemy);
-    completed_.assign(UnitTypes::allUnitTypes().size() + 1, 0);
-    producing_.assign(completed_.size(), 0);
-    for (Unit u : g_enemy->getUnits()) {
-      int t = u->getType().getID();
-      if (t < 0 || (size_t)t >= completed_.size()) continue;
-      (u->isCompleted() ? completed_ : producing_)[t]++;
-      for (UnitType q : u->getTrainingQueue())
-        if (q.getID() >= 0 && (size_t)q.getID() < producing_.size()) producing_[q.getID()]++;
-    }
-    priv_.completed.clear();
-    priv_.in_production.clear();
-    for (size_t t = 0; t < completed_.size(); ++t) {
-      if (completed_[t]) priv_.completed.push_back(UrTypeCountRec{(uint16_t)t, completed_[t]});
-      if (producing_[t]) priv_.in_production.push_back(UrTypeCountRec{(uint16_t)t, producing_[t]});
-    }
+    urb::fill_player_state(g_enemy, priv_.enemy);
+    urb::fill_type_counts(g_enemy, priv_.completed, priv_.in_production);
   }
 
   bool check_0018_ = false;
@@ -627,7 +427,7 @@ class UraniumModule : public AIModule {
   std::vector<Unit> enemy_buildings_;
   uint32_t max_frames_ = 86400;
   size_t tiles_ = 0;
-  std::vector<uint16_t> completed_, producing_;
+  std::unique_ptr<urb::ReplayBuild> replay_;
 };
 
 }
