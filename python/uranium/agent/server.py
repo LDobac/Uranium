@@ -16,6 +16,8 @@ ERR_SESSION, ERR_STATE, ERR_EMPTY, ERR_CLOSED, ERR_KICKED = -20, -21, -22, -23, 
 AGENT_ERRORS = {ERR_SESSION: "no such session", ERR_STATE: "wrong session state", ERR_EMPTY: "no message", ERR_CLOSED: "connection closed",
                 ERR_KICKED: "closed by server"}
 END_REASONS = {0: "Elimination", 1: "Surrender", 2: "TimeLimitDraw", 3: "AgentTimeout", 4: "Aborted"}
+RACES = {0: "Zerg", 1: "Terran", 2: "Protoss", 6: "Random", 7: "None", 8: "Unknown"}
+END_STATS = ("game_frames", "observations", "game_time_ms", "agent_wait_ms", "serialize_us_p99")
 EVENT = cpp.DTYPES["UrAgentEvent"]
 STATS = cpp.DTYPES["UrAgentStats"]
 
@@ -153,6 +155,10 @@ class Frame:
     priv: bytes | None
 
 
+def _race(players) -> str | None:
+    return RACES.get(int(players[0]["race"]), str(int(players[0]["race"]))) if len(players) else None
+
+
 @dataclass
 class Result:
     game_id: int
@@ -165,20 +171,34 @@ class Result:
     player_index: int | None = None
     started: bool = True
     extra: dict = field(default_factory=dict)
+    info: bytes | None = None
+
+    def _map(self) -> dict:
+        from uranium import maps, proto
+
+        if self.info is None:
+            return {"map": None, "map_hash": None, "self_race": None, "enemy_race_lobby": None}
+        _, _, a = proto.decode(self.info)
+        h, name = maps.game_map(self.info)
+        ps = a["players"]
+        return {"map": name, "map_hash": h, "self_race": _race(ps[ps["is_self"] != 0]), "enemy_race_lobby": _race(ps[ps["is_enemy"] != 0])}
 
     def record(self) -> dict:
         from uranium import proto
 
-        winner, reason, end_frame = None, "Disconnected" if self.started else "Rejected", None
+        winner, reason, end_frame, stats = None, "Disconnected" if self.started else "Rejected", None, None
         if self.end is not None:
             _, b, _ = proto.decode(self.end)
             w = int(b["winner"])
             winner = w if w >= 0 else None
             reason = END_REASONS.get(int(b["reason"]), str(int(b["reason"])))
             end_frame = int(b["frame"])
+            if b["has_stats"]:
+                stats = {k: b[k].item() for k in END_STATS}
+        won = None if winner is None else winner == self.slot
         return {"game_id": self.game_id, "slot": self.slot, "player_index": self.slot if self.player_index is None else self.player_index,
-                "winner": winner, "reason": reason, "end_frame": end_frame, "observations": self.frames, "error": self.error,
-                "frame_digest": self.digest, **self.extra}
+                **self._map(), "winner": winner, "won": won, "reason": reason, "end_frame": end_frame, "observations": self.frames,
+                "error": self.error, "frame_digest": self.digest, "stats": stats, **self.extra}
 
 
 class Policy(Protocol):
@@ -223,7 +243,8 @@ class Serve:
         end = self.server.msg(s, MSG_END) if kind == EV_END else None
         h = self.hashes.pop(s, None)
         r = Result(int(e["game_id"]), int(e["slot"]), kind == EV_END, end, int(e["error"]), self.counts.pop(s, 0),
-                   h.hexdigest() if h is not None else "", g.player_index if g is not None else None, started=g is not None)
+                   h.hexdigest() if h is not None else "", g.player_index if g is not None else None, started=g is not None,
+                   info=g.info if g is not None else None)
         failed = self.failed.pop(s, None)
         if g is not None and failed is None:
             r.extra = self.policy.end(g, r) or {}

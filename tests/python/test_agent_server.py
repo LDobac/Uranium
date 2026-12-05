@@ -27,6 +27,9 @@ def _info(self_player: int) -> bytes:
     players["id"] = [0, 1]
     players["is_self"] = [self_player == 0, self_player == 1]
     players["is_enemy"] = [self_player != 0, self_player != 1]
+    players["race"] = [1, 2]
+    body[0]["map_name"] = b"Test Map"
+    body[0]["map_hash"] = np.arange(32, dtype=np.uint8)
     return proto.encode(proto.MSG_GAME_INFO, body, {"players": players})
 
 
@@ -49,6 +52,8 @@ def _priv(frame: int) -> bytes:
 def _end(frame: int, winner: int) -> bytes:
     body = np.zeros(1, proto.GAME_END)
     body[0]["frame"], body[0]["winner"], body[0]["reason"] = frame, winner, 0
+    body[0]["has_stats"], body[0]["game_frames"], body[0]["observations"] = 1, frame, 3
+    body[0]["game_time_ms"], body[0]["agent_wait_ms"], body[0]["serialize_us_p99"] = 12.5, 3.0, 40.0
     return proto.encode(proto.MSG_GAME_END, body)
 
 
@@ -251,9 +256,14 @@ def test_results_jsonl_fields_020_r11(tmp_path):
             t.join()
     rows = sorted((json.loads(l) for l in path.read_text().splitlines()), key=lambda r: r["slot"])
     assert [r["slot"] for r in rows] == [0, 1]
-    assert rows[0] | {"frame_digest": ""} == {"game_id": 11, "slot": 0, "player_index": 0, "winner": 0, "reason": "Elimination",
-                                             "end_frame": 24, "observations": 3, "error": 0, "frame_digest": "", "policy": "random"}
+    m = {"map": "Test Map", "map_hash": bytes(range(32)).hex()}
+    assert rows[0] | {"frame_digest": ""} == {"game_id": 11, "slot": 0, "player_index": 0, **m, "self_race": "Terran",
+                                             "enemy_race_lobby": "Protoss", "winner": 0, "won": True, "reason": "Elimination",
+                                             "end_frame": 24, "observations": 3, "error": 0, "frame_digest": "",
+                                             "stats": {"game_frames": 24, "observations": 3, "game_time_ms": 12.5, "agent_wait_ms": 3.0,
+                                                       "serialize_us_p99": 40.0}, "policy": "random"}
     assert rows[1]["reason"] == "Disconnected" and rows[1]["winner"] is None and rows[1]["end_frame"] is None
+    assert rows[1] | m == rows[1] and rows[1]["self_race"] == "Protoss" and rows[1]["won"] is None and rows[1]["stats"] is None
 
 
 class _Tag:
@@ -446,3 +456,14 @@ def test_test_policies_never_surrender_010_r13():
         for m in v:
             _, body, arr = proto.decode(m)
             assert int(body["surrender"]) == 0 and len(arr["surrender_chat"]) == 0
+
+
+def test_session_records_feed_the_run_summary_020_r13_020_r10():
+    from uranium.runner import report
+
+    rs = [sv.Result(5, slot, True, _end(1000 + slot, 1), player_index=1 - slot, info=_info(slot)).record() for slot in range(2)]
+    v = report.judge(rs)
+    assert (v.kind, v.winner, v.end_frame, v.disagree) == ("win", 1, 1001, False)
+    assert report.p0_won(rs, v) is True
+    assert [r["won"] for r in rs] == [False, True]
+    assert all(r["stats"]["serialize_us_p99"] == 40.0 and r["stats"]["game_time_ms"] == 12.5 for r in rs)
