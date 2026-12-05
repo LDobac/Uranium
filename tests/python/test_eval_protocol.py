@@ -52,11 +52,28 @@ SHARED_PLANS = [
 ]
 
 
+def with_legacy_key(pid: str) -> dict:
+    plan = tomllib.loads((ROOT / LIN["plan"][pid]["template"]).read_text(encoding="utf-8"))
+    return {**plan, "zero_last_failed": LIN["plan"][pid]["recorded_zero_last_failed"]}
+
+
 def test_conditions_frozen_050_ac5():
-    assert {p: s["conditions_sha256"] for p, s in LIN["plan"].items()} == FROZEN
+    assert {p: s["legacy_conditions_sha256"] for p, s in LIN["plan"].items()} == FROZEN
     for pid in LIN["plan"]:
         plan = lineage.check_template(LIN, pid)
-        assert plan["name"] == lineage.NAME and lineage.conditions_sha256(plan) == FROZEN[pid]
+        assert plan["name"] == lineage.NAME and lineage.conditions_sha256(plan) == LIN["plan"][pid]["conditions_sha256"]
+        assert "zero_last_failed" not in plan
+        old = with_legacy_key(pid)
+        assert lineage.conditions_sha256(old) == FROZEN[pid] and lineage.identify_all(LIN, old) == [pid], "old jobs stay identified"
+
+
+def test_removed_key_pairs_share_conditions_050_r9():
+    pairs = [("tvz_bc", "tvz_rl"), ("t1_bc", "t1_rl"), ("t0_tp", "t0_tp_rl"), ("ac1_stoch_lf0", "ac1_stoch_real")]
+    for a, b in pairs:
+        assert LIN["plan"][a]["conditions_sha256"] == LIN["plan"][b]["conditions_sha256"]
+        plan = tomllib.loads(protocol.render(LIN, a, "c", "n"))
+        assert lineage.identify_all(LIN, plan) == [a, b] and lineage.identify(LIN, plan, prefer={b}) == b
+    assert len({s["conditions_sha256"] for s in LIN["plan"].values()}) == len(LIN["plan"]) - len(pairs)
 
 
 @pytest.mark.host_env
@@ -71,8 +88,9 @@ def test_shared_drive_plans_050_ac5():
         assert protocol.identify(LIN, tomllib.loads(f.read_text(encoding="utf-8"))) == pid, f
 
 
-def test_zero_last_failed_pinned_per_plan_050_r9():
-    zlf = {pid: tomllib.loads(protocol.render(LIN, pid, "c", "n"))["zero_last_failed"] for pid in LIN["plan"]}
+def test_zero_last_failed_recorded_per_plan_050_r9():
+    assert all("zero_last_failed" not in tomllib.loads(protocol.render(LIN, pid, "c", "n")) for pid in LIN["plan"])
+    zlf = {pid: s["recorded_zero_last_failed"] for pid, s in LIN["plan"].items()}
     assert zlf["rush_check"] is False and zlf["macro"] is False
     assert zlf["tvz_bc"] and zlf["t1_bc"] and zlf["t0_100"] and zlf["t0_300"] and zlf["t0_600"] and zlf["ac1_stoch_lf0"]
     assert not zlf["tvz_rl"] and not zlf["t1_rl"] and not zlf["ac1_stoch_real"] and not zlf["ac1_argmax_real"]
@@ -80,12 +98,15 @@ def test_zero_last_failed_pinned_per_plan_050_r9():
 
 def test_edited_template_is_refused_050_ac5(tmp_path):
     lin = copy.deepcopy(LIN)
-    text = (ROOT / lin["plan"]["tvz_bc"]["template"]).read_text(encoding="utf-8").replace("zero_last_failed = true", "zero_last_failed = false")
+    text = (ROOT / lin["plan"]["tvz_bc"]["template"]).read_text(encoding="utf-8").replace("wall_timeout_s = 7200", "wall_timeout_s = 7201")
     f = tmp_path / "tvz.toml"
     f.write_text(text, encoding="utf-8")
     lin["plan"]["tvz_bc"]["template"] = str(f)
     with pytest.raises(protocol.Refused, match="conditions"):
         protocol.render(lin, "tvz_bc", "c", "n")
+    f.write_text("zero_last_failed = true\n" + (ROOT / LIN["plan"]["tvz_bc"]["template"]).read_text(encoding="utf-8"), encoding="utf-8")
+    with pytest.raises(protocol.Refused, match="removed key"):
+        lineage.check_template(lin, "tvz_bc")
 
 
 def test_template_needs_placeholders_050_ac5(tmp_path):
@@ -112,7 +133,7 @@ def test_t0_tp_template_050_r10():
         ("fighting_spirit", 16, {"kind": "t0", "race": "terran"}), ("circuit_breaker", 16, {"kind": "t0", "race": "terran"}),
         ("fighting_spirit", 16, {"kind": "t0", "race": "protoss"}), ("circuit_breaker", 16, {"kind": "t0", "race": "protoss"})]
     n = lineage.normalize(plan)
-    assert n["zero_last_failed"] is True and n["max_frames"] == 86400 and n["wall_timeout_s"] == 7200
+    assert "zero_last_failed" not in n and n["max_frames"] == 86400 and n["wall_timeout_s"] == 7200
     assert {m["p0"]["sample"] for m in n["matchup"]} == {"stochastic"}
     t300 = tables.game_keys(tomllib.loads(protocol.render(LIN, "t0_300", "c", "n")))
     assert set(tables.game_keys(plan)) <= set(t300)
@@ -144,10 +165,9 @@ def test_compare_marks_backend_and_t1_platform_differences_050_r9(capsys, tmp_pa
 def test_t0_tp_rl_template_050_r9():
     bc = tomllib.loads(protocol.render(LIN, "t0_tp", "c", "n"))
     rl = tomllib.loads(protocol.render(LIN, "t0_tp_rl", "c", "n"))
-    assert rl["zero_last_failed"] is False and bc["zero_last_failed"] is True
-    assert {k: v for k, v in lineage.normalize(rl).items() if k != "zero_last_failed"} == {k: v for k, v in lineage.normalize(bc).items() if k != "zero_last_failed"}
-    assert tables.game_keys(rl) == tables.game_keys(bc)
-    assert protocol.identify(LIN, rl) == "t0_tp_rl" and protocol.identify(LIN, bc) == "t0_tp"
+    assert LIN["plan"]["t0_tp_rl"]["recorded_zero_last_failed"] is False and LIN["plan"]["t0_tp"]["recorded_zero_last_failed"] is True
+    assert lineage.normalize(rl) == lineage.normalize(bc) and tables.game_keys(rl) == tables.game_keys(bc)
+    assert protocol.identify(LIN, with_legacy_key("t0_tp_rl")) == "t0_tp_rl" and protocol.identify(LIN, with_legacy_key("t0_tp")) == "t0_tp"
     assert LIN["plan"]["t0_tp_rl"]["families"] == ["rl"]
 
 

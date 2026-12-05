@@ -23,9 +23,11 @@ def test_subset_tables_t0_tp_inside_t0_300_050_r9(tmp_path):
     tot = t["table"]["by_race"]
     assert tot["stochastic vs terran"]["won"] == 1 and tot["stochastic vs terran"]["draw"] == 1 and tot["stochastic vs terran"]["n"] == 2
     assert tot["stochastic vs protoss"]["lost"] == 1 and tot["stochastic vs protoss"]["invalid"] == 1
-    bad = make_job(tmp_path / "b", "t0_300", rows, plan_text=protocol.render(LIN, "t0_300", "c", "t0_300").replace("zero_last_failed = true", "zero_last_failed = false"))
+    bad = make_job(tmp_path / "b", "t0_300", rows, plan_text="zero_last_failed = false\n" + protocol.render(LIN, "t0_300", "c", "t0_300"))
     with pytest.raises(protocol.Refused, match="zero_last_failed differs"):
         tables.subset_tables(bad, "t0_tp", LIN)
+    old = make_job(tmp_path / "d", "t0_300", rows, ledger, plan_text="zero_last_failed = true\n" + protocol.render(LIN, "t0_300", "c", "t0_300"))
+    assert next(iter(tables.subset_tables(old, "t0_tp", LIN).values()))["rows"] == 3
     with pytest.raises(protocol.Refused, match="no stage holds every game"):
         tables.subset_tables(make_job(tmp_path / "c", "macro", []), "t0_tp", LIN)
 

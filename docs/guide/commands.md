@@ -148,7 +148,7 @@ URANIUM_BC_FEED_THREADS=2                # 공급 스레드 (이 호스트는 3�
   - `shadow`: 판정만 기록, summary Model sessions 표에 판정 성립 세션 수·그중 승리 수(오항복).
   - `on`: 판정 성립 시 채팅 1초 뒤 퇴장(패배). win_open 헤드 있는 체크포인트 필요([032-R18](../spec/2026_10_15_22_24_032-model-architecture.md)).
   - 에이전트 서버 단독: `--surrender on --surrender-chat gg`. 테스트 전용 `URANIUM_TEST_SURRENDER_FRAME=<프레임>`: `on`에서 그 프레임 뒤 첫 결정에 무조건 항복.
-- `zero_last_failed = true`: `last_failed` 입력 0 고정([030-R10](../spec/2026_10_15_22_24_030-observation.md)). BC 체크포인트 평가 plan(코어 비교, bc-vs-t0)에서 켜고 RL은 끔. 단독 실행은 `--zero-last-failed`.
+- `zero_last_failed`: 옛 plan 키(옛 모델 `last_failed` 입력 0 고정, [030-R10](../spec/2026_10_15_22_24_030-observation.md)). 2026-12-05 protocol plan에서 삭제, Python 스케줄러는 읽지 않음.
 - 맵 사전계산 형식 `version = 2`(자원 목록 포함, [spec 030](../spec/2026_10_15_22_24_030-observation.md)). 옛 `<hash>.toml`·`<hash>.resources.toml`은 없는 것으로 봄 → 재build·`uranium-replay mapgen`. 대상 맵 사전계산 `uranium-replay mapgen <맵 파일>...`([AMB-031-4](../spec/README.md)).
 - 플레이어 이름([020-R16](../spec/2026_10_15_22_24_020-env-orchestration.md)): 리플레이에서 `p<i>-<run 폴더 이름>`(모델), `p<i>-T0-<종족>`, OSS 봇 이름(24바이트 자름). plan 플레이어 `name`으로 바꿈.
 - 예시 plan: 스모크 `config/plans/smoke-model.toml`(체크포인트 `python -m uranium random-checkpoint --out <dir> [--core lstm|gtrxl] [--win-open]`), [041-AC2](../spec/2026_10_15_22_24_041-imitation-learning.md) `config/plans/bc-vs-t0.toml`.

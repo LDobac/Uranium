@@ -62,7 +62,7 @@ def test_020_r11_run_name_and_random_ratio():
 
 
 def test_020_r11_all_committed_plans_load():
-    plans = sorted((ROOT / "config" / "plans").glob("*.toml"))
+    plans = sorted((ROOT / "config" / "plans").glob("*.toml")) + sorted((ROOT / "config" / "plans" / "protocol").glob("*.toml"))
     assert plans
     for p in plans:
         pl = P.load_plan(p)

@@ -9,7 +9,7 @@
 | 파일 | 내용 |
 |---|---|
 | `config/protocol/lineage.toml` | 지점(`s1e1` … `rl-s3`), 지점별 지표 메뉴, 지표별 고정 조건, plan 템플릿 조건 해시, Checkpoint 1 결과 위치(`ck1_outputs`), Checkpoint 1 보충 측정 칸(`ck1_supplement`), T1 플랫폼(`t1_platforms`) |
-| `config/plans/protocol/*.toml` | Checkpoint 1 측정 plan 사본 13개 + `t0_tp_rl`(`t0_tp`에서 `zero_last_failed`만 false, 수정 RL 점검용). 바뀌는 것은 이름(`@NAME@`)·체크포인트(`@CHECKPOINT@`)뿐 |
+| `config/plans/protocol/*.toml` | Checkpoint 1 측정 plan 사본 13개 + `t0_tp_rl`(수정 RL 점검용). `zero_last_failed` 키는 삭제(2026-12-05), 옛 값은 `lineage.toml` `recorded_zero_last_failed`. 바뀌는 것은 이름(`@NAME@`)·체크포인트(`@CHECKPOINT@`)뿐 |
 | `config/protocol/t1_bots.toml` | 허용 OSS 봇 바이너리 sha256(NDEBUG 빌드) |
 | `tools/eval/protocol.py` | job 생성·조건 검사·기록, Checkpoint 1 job 재집계, teacher-forced 명령, 봇 해시 확인, 비교 |
 | `tools/eval/tables.py` | 평가 job 결과 표(러시·운영형·T1·승률), 모든 단계의 [052][s052] `ops`·`rush_combat` 표, 테란·프로토스 상대 단계의 교사 모드 판 비율([050-R10][s050]) |
@@ -74,7 +74,7 @@
 | `cue_diag` | 단서 진단(050-R9): 적 생산 건물 HP·착공의 지점별 ridge R²(h_t까지), 적 최대 관측 생산 건물 수, 반사실 개입 Δ | 교사 보관분 433판(저그, `diag dump --cf`, `probes --races Z --boot 500`, `intervene`) + 사람 TvT·TvP(val·test 각 500게임, `probes --races T,P --cap 60 --boot 300`), ROCm f32·레인 그룹 4(아래 4) |
 | `dead_channels` | 죽은 채널 통계([032-R25][s032]·[041-R25][s041]) | 그 run 학습 로그 `sp_*` 기록, update 600부터 체크포인트까지. Checkpoint 1 경로는 재지 않음(학습 기록 없음) |
 
-- `zero_last_failed`: plan마다 Checkpoint 1 값 그대로. 러시·운영형은 BC·RL 모두 false, TvZ·T1·T0·AC1(a)는 BC 계열 true → TvZ·T1·AC1은 계열(`bc`/`rl`)마다 plan 따로.
+- `zero_last_failed`: plan 키 삭제(2026-12-05). Checkpoint 1 값은 `lineage.toml` `recorded_zero_last_failed`(러시·운영형 false, TvZ·T1·T0·AC1(a) BC 계열 true)로만 남고, 표는 기록값과 다르면 `NOTE condition differs` 줄을 냄. 짝 plan(`tvz_bc`/`tvz_rl`, `t1_bc`/`t1_rl`, `t0_tp`/`t0_tp_rl`, `ac1_stoch_lf0`/`ac1_stoch_real`)은 이제 조건 해시가 같아 지점 메뉴로 고름. 옛 job(키 있는 plan)은 `legacy_conditions_sha256`으로 식별.
 - T1은 지점의 Checkpoint 1 상대와 같은 플랫폼에서만(사용자 결정 2026-11-09, 봇 바이너리가 플랫폼마다 다름).
   - BC 기준선(`s2e2`): Linux ROCm 호스트
   - Checkpoint 1(`r1`): Windows 호스트
@@ -87,7 +87,7 @@
 
 1. **게임 지표**(새 경로)
    - job: `python tools/eval/protocol.py job --lineage m2 --point s2e2 --checkpoint checkpoints/m2-s2e2/ckpt-N --metrics rush,macro,tvz --job m2-s2e2-<날짜>`
-   - `zero_last_failed`가 다른 단계는 한 job 불가 → 값마다 `<job>-rush-macro`, `<job>-tvz`. 한 지표가 두 값에 걸치면(BC 지점 `ac1`만) `<job>-ac1-lf0`, `<job>-ac1-real`.
+   - 한 job에 모든 단계(2026-12-05 전에는 `zero_last_failed` 값마다 `<job>-rush-macro`·`<job>-tvz`·`<job>-ac1-lf0` 등으로 나눔).
    - job마다 `protocol.json`: 체크포인트 sha256, git 커밋(측정 파일 미커밋이면 경로·diff 해시), plan 내용 해시·조건 해시, 호스트별 플랫폼·봇 해시.
    - 돌리기: 평가 작업자([commands] "평가 작업").
    - 표: `python tools/eval/tables.py <shared>/eval/<job> --json <job>.json`.
@@ -181,7 +181,7 @@
 
 - Checkpoint 1 경로에서 이미 잰 칸의 재측정(그 지점의 `ck1_supplement`와 진단 지표만 받음)
 - 지점 메뉴에 없는 지표, 다른 계열의 plan(예: BC 지점에 `tvz_rl`)
-- 템플릿 조건 해시나 고정값(판 수·표집·`zero_last_failed`·`max_frames`)이 `lineage.toml`과 다름. 이름·체크포인트(p0·p1의 모델 모두)가 자리표시가 아님
+- 템플릿 조건 해시나 고정값(판 수·표집·`max_frames`), 템플릿에 삭제된 `zero_last_failed` 키이 `lineage.toml`과 다름. 이름·체크포인트(p0·p1의 모델 모두)가 자리표시가 아님
 - `m2` 경로인데 run 이름이 `m2-`로 시작 안 함, `run_pattern` 있는 지점(`d1`·`d2`·`t1`·`D`·`gn`·`rl-fix`)에서 run 이름 불일치
 - Checkpoint 1 대응 없는 지점(`r3`·`d1`·`d2`·`t1`·`D`·`gn`·`rl-fix`)의 `--lineage ck1`
 - `m2b` 지점(`s2e2b`·`t1b`·`t2b`·`t2b-ctx`·`t2b-ctx64`·`t2b-iron`·`t2b-irononly`·`t2b-ironp01`·`t2b-iron1k`·`t2b-iron3k`·`t2b-iron6k`·`t2b-irond1`)의 다른 `--lineage`, `--lineage m2b`의 다른 지점, `m2b`의 `dead_channels`

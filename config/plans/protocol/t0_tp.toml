@@ -1,7 +1,6 @@
 name = "@NAME@"
 save_replay = true
 wall_timeout_s = 7200
-zero_last_failed = true
 seeds = [
   41301, 41302, 41303, 41304, 41305, 41306, 41307, 41308,
   41309, 41310, 41311, 41312, 41313, 41314, 41315, 41316,

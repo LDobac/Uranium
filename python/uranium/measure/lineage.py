@@ -11,7 +11,8 @@ ROOT = ec.ROOT
 LINEAGE = ROOT / "config" / "protocol" / "lineage.toml"
 RECORD = "protocol.json"
 PLAN_DEFAULTS = {"seed_base": 1000, "same_seed": False, "max_frames": 86_400, "wall_timeout_s": 1800, "privileged": False,
-                 "save_replay": False, "zero_last_failed": False, "surrender": "shadow", "surrender_chat": "gg"}
+                 "save_replay": False, "surrender": "shadow", "surrender_chat": "gg"}
+LEGACY_KEY = "zero_last_failed"
 CKPT, NAME = "@CHECKPOINT@", "@NAME@"
 
 
@@ -66,13 +67,14 @@ def check_template(lin: dict, plan_id: str) -> dict:
     sides = list(model_sides(plan))
     if plan.get("name") != NAME or not sides or any(s.get("checkpoint") != CKPT for s in sides):
         raise Refused(f"template {spec['template']}: name / every model checkpoint (p0 and p1) must be the placeholders")
+    if LEGACY_KEY in plan:
+        raise Refused(f"template {spec['template']}: `{LEGACY_KEY}` is a removed key (the old value stays in lineage.toml recorded_{LEGACY_KEY})")
     h = conditions_sha256(plan)
     if h != spec["conditions_sha256"]:
         raise Refused(f"template {spec['template']} conditions {h[:12]} differ from lineage.toml {spec['conditions_sha256'][:12]}")
     n = normalize(plan)
-    pinned = {"zero_last_failed": n["zero_last_failed"], "max_frames": n["max_frames"], "games": sum(m["games"] for m in n["matchup"]),
-              "sample": sorted({s["sample"] for s in model_sides(n)})}
-    want = {"zero_last_failed": spec["zero_last_failed"], "max_frames": spec["max_frames"], "games": spec["games"], "sample": sorted(spec["sample"])}
+    pinned = {"max_frames": n["max_frames"], "games": sum(m["games"] for m in n["matchup"]), "sample": sorted({s["sample"] for s in model_sides(n)})}
+    want = {"max_frames": spec["max_frames"], "games": spec["games"], "sample": sorted(spec["sample"])}
     if pinned != want:
         raise Refused(f"template {spec['template']}: {pinned} differs from lineage.toml {want}")
     return plan
@@ -91,14 +93,20 @@ def render(lin: dict, plan_id: str, checkpoint: str, name: str) -> str:
     return out
 
 
-def identify(lin: dict, plan: dict) -> str | None:
+def identify_all(lin: dict, plan: dict) -> list[str]:
     if ec.is_branch_plan(plan):
-        return None
+        return []
     h = conditions_sha256(plan)
-    for pid, spec in lin["plan"].items():
-        if spec["conditions_sha256"] == h:
+    key = "legacy_conditions_sha256" if LEGACY_KEY in plan else "conditions_sha256"
+    return [pid for pid, spec in lin["plan"].items() if spec.get(key) == h]
+
+
+def identify(lin: dict, plan: dict, prefer=()) -> str | None:
+    found = identify_all(lin, plan)
+    for pid in found:
+        if pid in prefer:
             return pid
-    return None
+    return found[0] if found else None
 
 
 def read_record(job: Path) -> dict | None:

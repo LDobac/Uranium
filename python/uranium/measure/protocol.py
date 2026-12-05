@@ -282,7 +282,7 @@ def cmd_job(a) -> None:
     groups: dict[bool, list[tuple[str, str, str]]] = {}
     for m, p in stages:
         text = render(lin, p, a.checkpoint.replace("\\", "/"), f"{label}-{p.replace('_', '-')}")
-        groups.setdefault(lin["plan"][p]["zero_last_failed"], []).append((m, p, text))
+        groups.setdefault(False, []).append((m, p, text))
     hosts = load_hosts(Path(a.hosts))
     has_t1 = any(lin["plan"][p]["kind"] == "t1" for _, p in stages)
     platforms = check_t1_platform(pt, hosts) if has_t1 else None
@@ -312,7 +312,7 @@ def cmd_job(a) -> None:
         rec = {
             "protocol": "config/protocol/lineage.toml (050-R9)", "lineage": a.lineage, "point": pt["id"], "family": pt["family"],
             "checkpoint": a.checkpoint, "checkpoint_sha256": sha, "checkpoint_id": f"{Path(a.checkpoint).name}@{sha[:12]}",
-            "zero_last_failed": zlf, "git": git, "plans": rec_plans,
+            "git": git, "plans": rec_plans,
             "hosts": [{"addr": h["addr"], "platform": h.get("platform")} for h in hosts],
             "t1_platforms": platforms if g_t1 else None,
             "bot_hashes": {h: {b: v for b, v in hs.items() if b in gbots} for h, hs in bot_hashes.items()} if gbots else {},
@@ -355,7 +355,7 @@ def verify_job(lin: dict, job: Path, lineage: str, pt: dict) -> list[str]:
                 allowed[p] = m
     rows = ec.read_results(job)
     for k, f, plan in ec.job_stages(job):
-        pid = identify(lin, plan)
+        pid = identify(lin, plan, prefer=allowed)
         if pid is None:
             why = "a branch-game plan (051) is never a lineage measurement" if ec.is_branch_plan(plan) else "conditions match no protocol plan"
             problems.append(f"stage {k} {f.name}: {why}")
@@ -373,9 +373,10 @@ def verify_job(lin: dict, job: Path, lineage: str, pt: dict) -> list[str]:
             except Refused as e:
                 problems.append(f"stage {k}: {e}")
         mr = ec.model_rows(rows, k)
-        zlf = {r["model"].get("zero_last_failed") for r in mr.values()}
-        if zlf - {lin["plan"][pid]["zero_last_failed"]}:
-            problems.append(f"stage {k}: rows ran with zero_last_failed {sorted(zlf)}, pinned {lin['plan'][pid]['zero_last_failed']}")
+        zlf = {r["model"].get("zero_last_failed") for r in mr.values()} - {None}
+        rec_zlf = lin["plan"][pid]["recorded_zero_last_failed"]
+        if zlf - {rec_zlf}:
+            problems.append(f"stage {k}: rows ran with zero_last_failed {sorted(zlf)}, recorded {rec_zlf}")
         ids = {r["model"].get("checkpoint") for r in mr.values()}
         for ck in cks:
             try:
@@ -498,7 +499,7 @@ def main(argv=None) -> None:
     s.add_argument("--point", required=True)
     s.add_argument("--checkpoint", required=True, help="relative to URANIUM_SHARED_DIR")
     s.add_argument("--metrics", required=True, help="comma separated game metrics of the point's menu")
-    s.add_argument("--job", required=True, help="job folder name under <shared>/eval (one folder per zero_last_failed group, suffixed)")
+    s.add_argument("--job", required=True, help="job folder name under <shared>/eval")
     s.add_argument("--label", default=None, help="stage name prefix (default the run name)")
     s.add_argument("--hosts", default=str(HOSTS))
     s.add_argument("--bot-hashes", default=None, help="file of `<addr> <bot> <sha256>` lines for hosts without local / ssh")

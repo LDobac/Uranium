@@ -327,9 +327,11 @@ def subset_tables(job: Path, plan_id: str, lin: dict | None = None, cache: Path 
         have = game_keys(plan)
         if not set(want) <= set(have):
             continue
-        for key in ("zero_last_failed", "max_frames"):
-            if lineage.normalize(plan)[key] != lineage.normalize(target)[key]:
-                raise lineage.Refused(f"{job.name} stage {plan['name']}: {key} differs from plan {plan_id}")
+        if lineage.normalize(plan)["max_frames"] != lineage.normalize(target)["max_frames"]:
+            raise lineage.Refused(f"{job.name} stage {plan['name']}: max_frames differs from plan {plan_id}")
+        rec_zlf = lin["plan"][plan_id]["recorded_zero_last_failed"]
+        if plan.get(lineage.LEGACY_KEY, rec_zlf) != rec_zlf:
+            raise lineage.Refused(f"{job.name} stage {plan['name']}: zero_last_failed differs from plan {plan_id} (recorded {rec_zlf})")
         src = ec.model_rows(rows_all, k)
         rows = {m: src[have[key]] for key, m in want.items() if have[key] in src}
         bad = {ec.STAGE_BASE + m for key, m in want.items() if k * ec.STAGE_BASE + have[key] in invalid}
@@ -379,7 +381,8 @@ def job_tables(job: Path, cache: Path, override: dict[str, str] | None = None, l
                "invalid_games": sorted(g for g in invalid if ec.stage_of(g) == k),
                "skipped_lines": skipped,
                "checkpoints": sorted({r["model"].get("checkpoint") for r in rows.values()}),
-               "zero_last_failed": sorted({r["model"].get("zero_last_failed") for r in rows.values()}),
+               "zero_last_failed": sorted({r["model"].get("zero_last_failed") for r in rows.values()}, key=str),
+               "recorded_zero_last_failed": None if pid is None else lin["plan"][pid].get("recorded_zero_last_failed"),
                "sample": sorted({r["model"].get("sample") for r in rows.values()}),
                "inference": {b: {"games": c, "precision": ec.PRECISION.get(b.split("@")[0], "?")} for b, c in ec.ledger_backends([g for g in ledger if ec.stage_of(g["game_id"]) == k]).items()}}
         if kind in ("rush", "macro"):
@@ -436,6 +439,9 @@ def print_tables(res: dict) -> None:
         t = s["table"]
         print(f"## {key}: {s['kind']} (plan {s['plan'] or 'not a protocol plan'}), {s['rows']} / {s['games_planned']} games with a model row, "
               f"invalid {len(s['invalid_games'])}, checkpoint {', '.join(map(str, s['checkpoints']))}, zero_last_failed {s['zero_last_failed']}")
+        rec = s.get("recorded_zero_last_failed")
+        if rec is not None and s["zero_last_failed"] != [rec]:
+            print(f"  NOTE condition differs from the checkpoint record: zero_last_failed {s['zero_last_failed']} vs recorded {rec} (lineage.toml)")
         p = s.get("protocol")
         if p is None:
             print("protocol.json: none (a job made before the protocol, or by hand)")

@@ -81,10 +81,11 @@ kind = "rush"
 families = ["bc", "rl"]
 games = 128
 sample = ["stochastic"]
-zero_last_failed = false
+recorded_zero_last_failed = false
 max_frames = 86400
 source = "<shared>/eval/bc-check-20261105/plans/01-rush5check.toml"
-conditions_sha256 = "ed79acba03b0cbfe09a2c5fba77384b82609e4bdabd419a505d95e711c996b2b"
+conditions_sha256 = "f8c53f3844c3cd8fe53e18633173312f963f220271eca7bd173fa2a2d05b514d"
+legacy_conditions_sha256 = "ed79acba03b0cbfe09a2c5fba77384b82609e4bdabd419a505d95e711c996b2b"
 
 [plan.macro]
 template = "config/plans/protocol/macro.toml"
@@ -92,10 +93,11 @@ kind = "macro"
 families = ["bc", "rl"]
 games = 40
 sample = ["stochastic"]
-zero_last_failed = false
+recorded_zero_last_failed = false
 max_frames = 14400
 source = "config/plans/model_macro_check.toml"
-conditions_sha256 = "8e17896f8f6dbd5ab2992a1a7cce0db82f2f1900ab22d921a9dd24021a91897d"
+conditions_sha256 = "6a622d677959edef58610d24fd0543b8154ad8dd8441bf374d7635cc1e7daf5d"
+legacy_conditions_sha256 = "8e17896f8f6dbd5ab2992a1a7cce0db82f2f1900ab22d921a9dd24021a91897d"
 
 [plan.tvz_bc]
 template = "config/plans/protocol/tvz_bc.toml"
@@ -103,10 +105,11 @@ kind = "winrate"
 families = ["bc"]
 games = 32
 sample = ["stochastic"]
-zero_last_failed = true
+recorded_zero_last_failed = true
 max_frames = 86400
 source = "<shared>/eval/dagger-tvz-r1-20261108/plans/01-tvz.toml"
-conditions_sha256 = "088e2bd81edc3549f31e0d186d871b9dc6f1083d8251fcbbab740ba6728c385a"
+conditions_sha256 = "39774098a619d1e2206b047acaad40998e60a452d0e4cf26702fa7181e1cd7de"
+legacy_conditions_sha256 = "088e2bd81edc3549f31e0d186d871b9dc6f1083d8251fcbbab740ba6728c385a"
 
 [plan.tvz_rl]
 template = "config/plans/protocol/tvz_rl.toml"
@@ -114,10 +117,11 @@ kind = "winrate"
 families = ["rl"]
 games = 32
 sample = ["stochastic"]
-zero_last_failed = false
+recorded_zero_last_failed = false
 max_frames = 86400
 source = "<shared>/eval/ac1-ck-20261108/plans/02-tvz.toml"
-conditions_sha256 = "dad4a4ab104e18a9f09b86a73787d51bc939c2d7dc8a28c2b99e318b615d0b0e"
+conditions_sha256 = "39774098a619d1e2206b047acaad40998e60a452d0e4cf26702fa7181e1cd7de"
+legacy_conditions_sha256 = "dad4a4ab104e18a9f09b86a73787d51bc939c2d7dc8a28c2b99e318b615d0b0e"
 
 [plan.t0_100]
 template = "config/plans/protocol/t0_100.toml"
@@ -125,10 +129,11 @@ kind = "winrate"
 families = ["bc"]
 games = 100
 sample = ["stochastic"]
-zero_last_failed = true
+recorded_zero_last_failed = true
 max_frames = 86400
 source = "<shared>/eval/bc-e2-games/plan.template.toml"
-conditions_sha256 = "30f6dd8e691b6606b7b313a80d4a0878bc504220591fc431582bc2d98b4b0fc2"
+conditions_sha256 = "a680e6ecf2e12fa25bf68becd7d93489d43d91c2ac09ec76e6c97f124b2fa22a"
+legacy_conditions_sha256 = "30f6dd8e691b6606b7b313a80d4a0878bc504220591fc431582bc2d98b4b0fc2"
 
 [plan.t0_300]
 template = "config/plans/protocol/t0_300.toml"
@@ -136,10 +141,11 @@ kind = "winrate"
 families = ["bc"]
 games = 300
 sample = ["stochastic"]
-zero_last_failed = true
+recorded_zero_last_failed = true
 max_frames = 86400
 source = "<shared>/eval/bc-e2-final/plans/01-e2-final-vs-t0.toml"
-conditions_sha256 = "54594ce9ccfaf84d22a4e6297c6324e62d7a9993b24d7474f6d9ef278e337f6d"
+conditions_sha256 = "8edd8c7e04552460300d4ec5aac6328c8b90963dd32deb1b9b0b459b866b8b67"
+legacy_conditions_sha256 = "54594ce9ccfaf84d22a4e6297c6324e62d7a9993b24d7474f6d9ef278e337f6d"
 
 [plan.t0_600]
 template = "config/plans/protocol/t0_600.toml"
@@ -147,10 +153,11 @@ kind = "winrate"
 families = ["bc"]
 games = 600
 sample = ["argmax", "stochastic"]
-zero_last_failed = true
+recorded_zero_last_failed = true
 max_frames = 86400
 source = "config/plans/bc-vs-t0.toml"
-conditions_sha256 = "0b9c682411be9414b5afb9e461a379004987021ee1c1c57e3b5f2b5eecd70f0d"
+conditions_sha256 = "5078fca34fa88f63e80a0869e5cf5eee15829b8cacbe6aa05812abcfcaf5ae76"
+legacy_conditions_sha256 = "0b9c682411be9414b5afb9e461a379004987021ee1c1c57e3b5f2b5eecd70f0d"
 
 [plan.t0_tp]
 template = "config/plans/protocol/t0_tp.toml"
@@ -158,10 +165,11 @@ kind = "winrate"
 families = ["bc"]
 games = 64
 sample = ["stochastic"]
-zero_last_failed = true
+recorded_zero_last_failed = true
 max_frames = 86400
 source = "<shared>/eval/jepa-diag-tp-20261109/plans/02-t0.toml"
-conditions_sha256 = "0e033d973095d2fa73d140c1385c0daa74a94b7e1173dbf09c108c07f5a9d4a5"
+conditions_sha256 = "dba418e0c166229e031311b0dffb38d1be3b8b6932b50fa20b6942982f3ad137"
+legacy_conditions_sha256 = "0e033d973095d2fa73d140c1385c0daa74a94b7e1173dbf09c108c07f5a9d4a5"
 
 [plan.t0_tp_rl]
 template = "config/plans/protocol/t0_tp_rl.toml"
@@ -169,10 +177,11 @@ kind = "winrate"
 families = ["rl"]
 games = 64
 sample = ["stochastic"]
-zero_last_failed = false
+recorded_zero_last_failed = false
 max_frames = 86400
 source = "config/plans/protocol/t0_tp.toml (zero_last_failed false)"
-conditions_sha256 = "a176734c88b906a0852d474f1a2ca1fe2c92ccbee078ed4ea93daae68ff4bf98"
+conditions_sha256 = "dba418e0c166229e031311b0dffb38d1be3b8b6932b50fa20b6942982f3ad137"
+legacy_conditions_sha256 = "a176734c88b906a0852d474f1a2ca1fe2c92ccbee078ed4ea93daae68ff4bf98"
 
 [plan.t1_bc]
 template = "config/plans/protocol/t1_bc.toml"
@@ -180,10 +189,11 @@ kind = "t1"
 families = ["bc"]
 games = 300
 sample = ["stochastic"]
-zero_last_failed = true
+recorded_zero_last_failed = true
 max_frames = 86400
 source = "config/plans/t1_eval_ck1.toml"
-conditions_sha256 = "7d3f6fcd7f6eabc30ac3f37683aa28f5a916759575fb1daf15cedf4770117405"
+conditions_sha256 = "de5576f621d770086c45cb6cbe1e98374a2e75898d05c32c4d0f8f88d6906e28"
+legacy_conditions_sha256 = "7d3f6fcd7f6eabc30ac3f37683aa28f5a916759575fb1daf15cedf4770117405"
 
 [plan.t1_rl]
 template = "config/plans/protocol/t1_rl.toml"
@@ -191,10 +201,11 @@ kind = "t1"
 families = ["rl"]
 games = 300
 sample = ["stochastic"]
-zero_last_failed = false
+recorded_zero_last_failed = false
 max_frames = 86400
 source = "config/plans/t1_eval_ac1.toml"
-conditions_sha256 = "e625288dac81cc035158210b17adb66df6d3554a3ba0608b3a2dc5670d07f140"
+conditions_sha256 = "de5576f621d770086c45cb6cbe1e98374a2e75898d05c32c4d0f8f88d6906e28"
+legacy_conditions_sha256 = "e625288dac81cc035158210b17adb66df6d3554a3ba0608b3a2dc5670d07f140"
 
 [plan.ac1_stoch_lf0]
 template = "config/plans/protocol/ac1_stoch_lf0.toml"
@@ -202,10 +213,11 @@ kind = "winrate"
 families = ["bc"]
 games = 200
 sample = ["stochastic"]
-zero_last_failed = true
+recorded_zero_last_failed = true
 max_frames = 86400
 source = "<shared>/eval/ac1-20261101/plans/01-bc-stoch-lf0.toml"
-conditions_sha256 = "10c933d68c30d1d9537aa32814ddb81ce030933d1c51b0934a2e310e3cacc8f9"
+conditions_sha256 = "d1868123a626f5316951939940247ea4232f75513075c9c4fca45bd9621f9c63"
+legacy_conditions_sha256 = "10c933d68c30d1d9537aa32814ddb81ce030933d1c51b0934a2e310e3cacc8f9"
 
 [plan.ac1_stoch_real]
 template = "config/plans/protocol/ac1_stoch_real.toml"
@@ -213,10 +225,11 @@ kind = "winrate"
 families = ["bc", "rl"]
 games = 200
 sample = ["stochastic"]
-zero_last_failed = false
+recorded_zero_last_failed = false
 max_frames = 86400
 source = "<shared>/eval/ac1-20261101/plans/01-bc-stoch-real.toml"
-conditions_sha256 = "26b945e09943581885a45e4cde93f65fd8af45d48c830e0574a12fcf9076d849"
+conditions_sha256 = "d1868123a626f5316951939940247ea4232f75513075c9c4fca45bd9621f9c63"
+legacy_conditions_sha256 = "26b945e09943581885a45e4cde93f65fd8af45d48c830e0574a12fcf9076d849"
 
 [plan.ac1_argmax_real]
 template = "config/plans/protocol/ac1_argmax_real.toml"
@@ -224,7 +237,8 @@ kind = "winrate"
 families = ["bc", "rl"]
 games = 200
 sample = ["argmax"]
-zero_last_failed = false
+recorded_zero_last_failed = false
 max_frames = 86400
 source = "<shared>/eval/ac1-20261101/plans/02-bc-argmax-real.toml"
-conditions_sha256 = "d6419d130914f07aad97e99e480b0e72a4fab12180cfa9f99dada8902a688917"
+conditions_sha256 = "e35ecb05bce87520bd3d0722a07d398e8cb62b1b63c18911d73e302c9756dfdd"
+legacy_conditions_sha256 = "d6419d130914f07aad97e99e480b0e72a4fab12180cfa9f99dada8902a688917"
