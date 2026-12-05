@@ -76,6 +76,7 @@ p1 = { kind = "oss", name = "iron", race = "terran" }          # T1 OSS 봇(021)
 p0 = { kind = "model", checkpoint = "<dir>", sample = "argmax" }  # 모델 정책(테란 고정), sample = "argmax" | "stochastic"(050-R1)
 ```
 - plan 형식(이 절의 플레이어 표, R20·R22 키)은 2026-12-05 이관 뒤에도 그대로다. Python 스케줄러가 기존 plan 파일을 같은 뜻으로 읽는다(모델 무관 데이터 생성 plan의 판 조건 재현).
+- plan 키 `host_games`(정수 ≥ 1, 선택, 2026-12-05 추가, [050-R9](2026_10_15_22_24_050-evaluation.md) 호스트별 동시 판 수 고정. 키 형식은 코디네이터 판단, 사용자 결정 D24 이행): 호스트마다 동시 판 수를 이 값으로 고정한다. 호스트의 hostd 능력이나 hosts 파일 `max_games`가 이보다 작으면 그 호스트를 쓰지 않고 경고한다. 평가 작업(R15)은 단계마다 그 단계 plan 값을 쓰고, 이 키가 있는 단계의 판과 다른 단계의 판을 한꺼번에 돌리지 않는다. 키가 없으면 `min(max_games, 능력)`. 판 기록마다 `host`와 `host_games`(그 호스트 동시 판 수)를 남긴다. 값은 관문 plan마다 측정 뒤 정한다(모든 호스트에 같은 값, 종류가 다른 장비를 섞어 쓰면 다시 정함).
 - `checkpoint`가 상대 경로면 `URANIUM_SHARED_DIR` 기준으로 찾는다(061). 같은 체크포인트·샘플링 모드를 쓰는 세션은 추론 서버 하나를 공유한다.
 - 실행 진입점(2026-10-23): 모든 plan은 `python -m uranium run --plan <plan>`으로 돌린다(Python 스케줄러·추론, 소켓·배치 묶기 C++, 001-R6). (이력: 2026-12-05까지 Rust `uranium-env run`.) 추론 백엔드는 `--backend <auto|cuda|rocm|cpu>`, 없으면 `.env` `URANIUM_AGENT_BACKEND`, 그것도 없으면 `auto`다(060-R1). (이력: `uranium-env run --backend <cuda|vulkan|flex>`, 기본 `vulkan`.)
 - 추론 배치 파라미터(`max_batch`, `max_wait_ms`)는 CLI로 바꿀 수 있고 기본값은 측정해 정한다(TBD(M8)). lockstep이라 정확성에는 영향이 없고 처리량만 바뀐다. 정확성 제약은 OpenBW 드롭 시간(011-R18)뿐이다.

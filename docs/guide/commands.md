@@ -157,11 +157,13 @@ URANIUM_BC_FEED_THREADS=2                # 공급 스레드 (이 호스트는 3�
 긴 평가를 추론 장비가 빠졌다 합류하며 이어 감.
 - 공용 드라이브 `eval/<job>/job.toml`: `stages = ["plans/01-<plan>.toml", ...]`(차례대로), `hosts = "hosts.toml"`(둘 다 job 폴더 기준) + plan 사본·hosts 파일.
 - hosts 파일은 모든 작업자가 같이 읽음 → LAN 주소로(127.0.0.1은 작업자마다 다른 PC, 시작 때 경고). 1분마다 다시 읽고 끊긴 호스트도 재확인.
-- 장비마다: `python -m uranium eval-worker --job eval/<job> --priority <n> [--backend cuda|rocm] [--local-hostd <hosts 파일의 이 PC 주소> --hostd <uranium-hostd 경로>]`
-  - CUDA 호스트(Windows): `tools\eval\eval_worker.ps1 -Job eval/<job> -LocalHostd <hosts 파일의 이 PC 주소>`(우선순위 기본 10). hostd를 별도 콘솔 창으로 띄워(Ctrl+C 안 닿음) 판을 다 마친 뒤 끔. 로그 `--log <파일>`(스크립트는 `runs\eval-worker.log`).
+- 장비마다: `python -m uranium eval-worker --job eval/<job> --priority <n> [--backend cuda|rocm|cpu] [--local-hostd <hosts 파일의 이 PC 주소> [--hostd]] [--log <파일>]`
+  - `--hostd`: 이 PC hostd(`python -m uranium hostd serve`, `--local-hostd` 주소)를 별도 콘솔 창으로 띄워(Ctrl+C 안 닿음) 판을 다 마친 뒤 끔.
+  - 지금은 T0·공개 봇 단계만(모델 플레이어 단계는 시작 때 거부, 모델 추론 이관 전).
+  - 판 기록 `games/<host>.jsonl`에 `stage`·`host`·`host_games`·`infer_host`·`backend`. plan `host_games`([020-R11](../spec/2026_10_15_22_24_020-env-orchestration.md) plan 키)가 있으면 호스트마다 그 수로 고정.
   - Linux ROCm 호스트 대기 작업자: ROCm 실행 환경(`LD_LIBRARY_PATH`·`HSA_ENABLE_SDMA=0`)으로 `--backend rocm --priority 2`처럼.
 - 판 배정 권한(`locks/eval-<job>.json`, [061-R16](../spec/2026_10_15_22_24_061-shared-storage.md))을 쥔 작업자만 배정·추론, 모델도 그동안만 올림. 더 높은 우선순위가 오면 새 배정을 멈추고 권한을 넘긴 뒤 진행 중 판은 마침(판 도중 추론 장비 안 바뀜).
-- 권한을 받으면 모델마다 모든 (배치, 엔티티 수) 모양 워밍업 뒤 첫 판(`--no-warmup`으로 끔). 공용 드라이브를 못 읽는 동안은 새 배정만 멈춤.
+- 공용 드라이브를 못 읽는 동안은 새 배정만 멈춤.
 - Ctrl+C 1회: 진행 중 판 기록 후 종료(그 PC hostd는 `leaving/` 표시로 새 판 안 받음). 2회: 진행 중 판 `StopGame` → 같은 seed로 재실행 예약 후 종료. 3회: 즉시. 다시 실행하면 합류.
 - `--hostd` 작업자는 끝날 때 그 hostd의 판(다른 작업자 판 포함)이 0이 될 때까지 기다린 뒤 hostd 끔(Linux hostd 출력 `<log>.hostd`).
 - 다시 하는 판: 브리지 미접속([020-R4](../spec/2026_10_15_22_24_020-env-orchestration.md)), hostd 끊김, 강제 정지. 시간 초과·crash는 결과로 남음. hostd 판 번호 `시도 × 10,000,000 + 단계 × 100,000 + 판 번호`. 재시도 시도가 `max_attempts`(`job.toml`, 기본 3, [AMB-020-6](../spec/README.md))에 이르면 결과 없이 끝내고 경고.

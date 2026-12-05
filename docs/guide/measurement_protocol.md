@@ -24,7 +24,6 @@
 | `tools/eval/rush_check_plan.py` | 러시 점검·교사·botgen·DAgger·증류 판 plan 생성. 프로토콜 밖([commands]) |
 | `python/uranium/measure/` | 위 `tools/eval/*.py`의 코드(같은 이름 모듈). `tools/eval/*.py`는 그 모듈의 `main`만 부르는 실행 파일이라 `uranium`을 설치한 venv python으로 실행 |
 | `python/uranium/measure/lineage.py`, `eval_common.py`, `branch_common.py` | 위 도구들이 함께 쓰는 함수(`lineage.py`: `lineage.toml` 읽기·plan 조건 해시·템플릿) |
-| `tools/eval/eval_worker.ps1` | Windows CUDA 호스트의 `eval-worker` 실행([commands]) |
 | `tools/eval/hosts.toml` | 게임 호스트 목록(git 미추적, 예시 `hosts.example.toml`) |
 
 - 명령 스트림: `python -m uranium cmddump <rep>...`(`tables.py`는 같은 함수를 직접 부름).
