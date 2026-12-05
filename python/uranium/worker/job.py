@@ -104,12 +104,16 @@ def spawn(cmd: list[str], *, env: dict[str, str]) -> tuple[subprocess.Popen, Job
         if status != 0:
             raise OSError(f"NtResumeProcess failed (0x{status & 0xffffffff:08x})")
     except BaseException:
-        try:
-            if child is not None:
+        if child is not None:
+            try:
                 child.kill()
                 child.wait()
                 child.stderr.close()
-        finally:
+            except OSError:
+                pass
+        try:
             job.close()
+        except OSError:
+            pass
         raise
     return child, job

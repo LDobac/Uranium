@@ -87,7 +87,7 @@ def probe_share(cfg: StorageConfig) -> None:
     try:
         d.stat()
     except OSError as e:
-        raise OSError(f"shared drive not reachable ({d}): {e}") from e
+        raise OSError(f"shared drive not reachable ({d}): {e}; on a new empty shared drive create the checkpoints folder first (061-R13)") from e
     if not d.is_dir():
         raise OSError(f"{d} is not a folder")
     with os.scandir(d) as it:

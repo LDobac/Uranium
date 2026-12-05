@@ -377,3 +377,35 @@ def test_share_rename_retries_a_brief_access_denied_061_r11(tmp_path, monkeypatc
     with pytest.raises(PermissionError):
         share_io.replace(tmp_path / "b", tmp_path / "c")
     assert len(calls) > 1 and (tmp_path / "b").exists()
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows SMB client")
+@pytest.mark.parametrize("taken", [False, True])
+def test_heartbeat_retries_the_whole_read_check_write_061_r5(tmp_path, monkeypatch, taken):
+    from uranium.storage import lock as lockmod
+
+    a = Run.acquire(cfg(tmp_path, "pc-a"), "run1")
+    real, calls = lockmod.write_durable, []
+
+    def flaky(path, data):
+        calls.append(path)
+        if len(calls) == 1:
+            if taken:
+                real(path, json.dumps({"host": "pc-b", "pid": 1, "started": 1, "heartbeat": 1}).encode())
+            raise PermissionError(5, "denied")
+        real(path, data)
+
+    monkeypatch.setattr(lockmod, "write_durable", flaky)
+    hb = a.heartbeat()
+    if taken:
+        assert isinstance(hb, Lost) and hb.holder.host == "pc-b" and len(calls) == 1
+        assert peek_lock(cfg(tmp_path, "x"), "run1").host == "pc-b"
+    else:
+        assert hb == Held() and len(calls) == 2
+    if not taken:
+        def denied(path, data):
+            raise PermissionError(5, "denied")
+
+        monkeypatch.setattr(share_io, "DENIED_RETRY_SECS", 0.2)
+        monkeypatch.setattr(lockmod, "write_durable", denied)
+        assert isinstance(a.heartbeat(), Unreachable)

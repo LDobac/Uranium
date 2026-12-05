@@ -146,7 +146,15 @@ class Lease:
 
     def heartbeat(self) -> LockStatus:
         try:
+            return share_io.retry_denied(self._beat)
+        except PermissionError as e:
+            return Unreachable(str(e))
+
+    def _beat(self) -> LockStatus:
+        try:
             held = self.read()
+        except PermissionError:
+            raise
         except (OSError, ValueError) as e:
             return Unreachable(str(e))
         if not self.owns(held):
@@ -154,6 +162,8 @@ class Lease:
         me = LockInfo(self.me.host, self.me.pid, self.me.started, now_secs())
         try:
             write_durable(self.path(), me.pretty())
+        except PermissionError:
+            raise
         except OSError as e:
             return Unreachable(str(e))
         self.me = me
