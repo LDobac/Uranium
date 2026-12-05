@@ -164,3 +164,13 @@ def test_020_r13_summary_counts_sessions(tmp_path):
     r = rows[(0, "FightingSpirit")]
     assert (r.p0, r.p1, r.dropped, r.disagree) == (2, 0, 1, 2)
     assert "| 0 | a (zerg) | b (zerg) `b@1` | FightingSpirit | 3 |" in report.markdown(pl, rows)
+
+
+def test_020_r4_quarantine_rejection_runs_again_bad_spec_is_final():
+    assert not run.is_final({"outcome": "Rejected", "detail": "configuration quarantined after 3 aborts: x"})
+    assert run.is_final({"outcome": "Rejected", "detail": "bad game spec: map"})
+    pl = P.parse_plan({"name": "s", "matchup": [{"map": "fighting_spirit", "games": 2, "p0": {"kind": "oss", "name": "a", "race": "zerg"},
+                                                  "p1": {"kind": "oss", "name": "b", "race": "zerg"}}]})
+    games = [{"game_id": 1, "matchup": 0, "map": "FightingSpirit", "outcome": "Rejected", "detail": "configuration quarantined after 3 aborts: x"},
+             {"game_id": 2, "matchup": 0, "map": "FightingSpirit", "outcome": "Rejected", "detail": "bad game spec: map"}]
+    assert "Rejected 1, Rejected-quarantine 1" in report.markdown(pl, report.summarize(pl, games, []))

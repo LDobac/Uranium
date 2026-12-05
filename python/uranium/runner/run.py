@@ -4,7 +4,6 @@ import argparse
 import hashlib
 import json
 import os
-import shutil
 import signal
 import socket
 import sys
@@ -13,12 +12,14 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
+from uranium.fsutil import write_durable
 from uranium.hostd import control
 from uranium.hostd.control import Message
 from uranium.runner import report
 from uranium.runner.plan import HostEntry, Job, Plan, PlanError, expand, hosts_file, load_hosts, load_plan
 
 RETRY_OUTCOMES = ("Stopped",)
+QUARANTINED = "configuration quarantined"
 HOSTD_LOST = "hostd lost"
 BRIDGE_NEVER_CONNECTED = "bridge never connected"
 CAPACITY_PAUSE_S = 2.0
@@ -37,6 +38,8 @@ def is_final(rec: dict) -> bool:
     if rec.get("outcome") in RETRY_OUTCOMES:
         return False
     detail = rec.get("detail") or ""
+    if rec.get("outcome") == "Rejected" and detail.startswith(QUARANTINED):
+        return False
     return not (rec.get("outcome") == "Aborted" and (detail.startswith(HOSTD_LOST) or detail.startswith(BRIDGE_NEVER_CONNECTED)))
 
 
@@ -184,9 +187,7 @@ class Shared:
 
 def save_replay(dir_: Path, game_id: int, data: bytes) -> None:
     dir_.mkdir(parents=True, exist_ok=True)
-    tmp = dir_ / f"g{game_id}.rep.part"
-    tmp.write_bytes(data)
-    os.replace(tmp, dir_ / f"g{game_id}.rep")
+    write_durable(dir_ / f"g{game_id}.rep", data)
 
 
 def worker(addr: str, oss_ids: dict[str, str], sh: Shared) -> None:
@@ -261,9 +262,7 @@ def prepare_out(plan_path: Path, out: Path) -> None:
         if plan_digest(kept) != plan_digest(plan_path):
             raise RunError(f"{out} holds another plan; use a new --out (020-R23)")
     else:
-        tmp = out / "plan.toml.part"
-        shutil.copyfile(plan_path, tmp)
-        os.replace(tmp, kept)
+        write_durable(kept, Path(plan_path).read_bytes())
 
 
 def run_plan(plan_path: Path, out: Path, hosts: list[HostEntry], agent_addr: str | None = None, install_signals: bool = True) -> int:

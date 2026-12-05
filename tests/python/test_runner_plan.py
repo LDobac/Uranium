@@ -118,10 +118,23 @@ def test_050_r19_plan_check_cli(tmp_path):
 
 def test_050_r19_committed_table():
     try:
-        r = S.load_ranges(S.DEFAULT_TABLE)
+        r = S.load_ranges(ROOT / "config" / "seed_ranges.toml")
     except S.SeedRangeError as e:
         assert "values pending" in str(e)
         pytest.skip("050-R19 seed range values pending (user decision)")
     for p in sorted((ROOT / "config" / "plans").glob("*.toml")):
         assert P.load_plan(p).games() > 0
     assert {x.purpose for x in r} == set(S.RESERVED_PURPOSES)
+
+
+def test_050_r6_teacher_check_seeds_are_the_generator_list():
+    from uranium.runner import start_slots
+
+    assert P.load_plan(ROOT / "config" / "plans" / "teacher_check.toml").all_seeds() == start_slots.check_seeds(4)
+
+
+def test_020_r18_concede_key():
+    assert P.parse_plan(dict(BASE)).concede is False
+    assert P.parse_plan({**BASE, "concede": True}).concede is True
+    with pytest.raises(P.PlanError):
+        P.parse_plan({**BASE, "concede": 1})

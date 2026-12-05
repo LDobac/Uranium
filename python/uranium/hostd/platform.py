@@ -80,10 +80,13 @@ class UnixPlatform:
         import ctypes
 
         libc = ctypes.CDLL(None, use_errno=True)
+        parent = os.getpid()
 
         def pre():
             if libc.prctl(1, signal.SIGKILL, 0, 0, 0) != 0:
                 raise OSError(ctypes.get_errno(), "prctl(PR_SET_PDEATHSIG)")
+            if os.getppid() != parent:
+                os.kill(os.getpid(), signal.SIGKILL)
 
         return subprocess.Popen(args, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=stdout, stderr=subprocess.STDOUT, process_group=0, preexec_fn=pre)
 
@@ -183,7 +186,13 @@ class WindowsPlatform:
             p.wait()
             k.CloseHandle(job)
             raise PlatformError(f"AssignProcessToJobObject failed ({err})")
-        _resume(p.pid)
+        try:
+            _resume(p.pid)
+        except PlatformError:
+            k.TerminateJobObject(job, 1)
+            k.CloseHandle(job)
+            p.wait()
+            raise
         with self.lock:
             self.jobs[p.pid] = job
         return p

@@ -4,6 +4,7 @@ from collections import defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from uranium.fsutil import write_durable
 from uranium.runner.plan import Plan, Side
 
 SUSPECT_FRAMES = 300
@@ -103,7 +104,10 @@ def summarize(plan: Plan, games: list[dict], sessions: list[dict]) -> dict:
         g = last[gid]
         row = rows.setdefault((g.get("matchup", 0), g.get("map", "?")), Row())
         row.games += 1
-        row.outcomes[g.get("outcome", "?")] += 1
+        outcome = g.get("outcome", "?")
+        if outcome == "Rejected" and (g.get("detail") or "").startswith("configuration quarantined"):
+            outcome = "Rejected-quarantine"
+        row.outcomes[outcome] += 1
         if g.get("opponent"):
             row.opponents.add(g["opponent"])
         if g.get("outcome") != "Finished":
@@ -158,7 +162,5 @@ def markdown(plan: Plan, rows: dict) -> str:
 
 def write(out: Path, plan: Plan) -> str:
     md = markdown(plan, summarize(plan, lines(out / "games.jsonl"), lines(out / "results.jsonl")))
-    tmp = out / "summary.md.part"
-    tmp.write_text(md, encoding="utf-8")
-    tmp.replace(out / "summary.md")
+    write_durable(out / "summary.md", md.encode("utf-8"))
     return md

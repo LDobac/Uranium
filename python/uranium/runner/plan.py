@@ -11,7 +11,7 @@ RACES = {"terran": "Terran", "protoss": "Protoss", "zerg": "Zerg", "random": "Ra
 SAMPLES = ("argmax", "stochastic")
 T0_BUILDS = {"standard": None, "zerg_rush": "zerg", "terran_drop": "terran", "protoss_dt": "protoss", "zerg_muta": "zerg",
              "terran_react": "terran", "terran_tp": "terran"}
-PLAN_KEYS = {"name", "seed_base", "same_seed", "seeds", "max_frames", "wall_timeout_s", "privileged", "save_replay", "act_log", "snapshots",
+PLAN_KEYS = {"name", "seed_base", "same_seed", "seeds", "max_frames", "wall_timeout_s", "privileged", "save_replay", "concede", "act_log", "snapshots",
              "branches", "verify_state", "matchup"}
 MATCHUP_KEYS = {"map", "games", "p0", "p1", "p1_random_ratio"}
 SIDE_KEYS = {"t0": {"kind", "race", "build", "name"}, "oss": {"kind", "name", "race"}, "model": {"kind", "checkpoint", "sample", "name"}}
@@ -65,6 +65,7 @@ class Plan:
     wall_timeout_s: int = 1800
     privileged: bool = False
     save_replay: bool = False
+    concede: bool = False
     act_log: bool = False
     snapshots: list = field(default_factory=list)
     branches: str | None = None
@@ -186,7 +187,7 @@ def parse_plan(d: dict) -> Plan:
     plan = Plan(name=d["name"], matchups=matchups, seed_base=_uint(d.get("seed_base", 1000), "seed_base"),
                 same_seed=_bool(d.get("same_seed", False), "same_seed"), seeds=seeds, max_frames=_uint(d.get("max_frames", 86_400), "max_frames"),
                 wall_timeout_s=_uint(d.get("wall_timeout_s", 1800), "wall_timeout_s"), privileged=_bool(d.get("privileged", False), "privileged"),
-                save_replay=_bool(d.get("save_replay", False), "save_replay"), act_log=_bool(d.get("act_log", False), "act_log"), snapshots=snapshots,
+                save_replay=_bool(d.get("save_replay", False), "save_replay"), concede=_bool(d.get("concede", False), "concede"), act_log=_bool(d.get("act_log", False), "act_log"), snapshots=snapshots,
                 branches=branches, verify_state=_bool(d.get("verify_state", False), "verify_state"))
     if plan.seeds is not None:
         if plan.same_seed:

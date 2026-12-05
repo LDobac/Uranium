@@ -61,7 +61,7 @@ def max_games(env_value: str | None, cache_dir: Path | None, cores: int, log=pri
                 pass
             log(f"[hostd] warning: ignoring malformed {path}")
     n = max(1, (cores - 1) // 2)
-    log(f"[hostd] warning: max concurrent games {n} (uncalibrated default); run `python -m uranium calibrate` on this host (020-R10)")
+    log(f"[hostd] warning: max concurrent games {n} (uncalibrated default: no {CALIBRATION_FILE} in URANIUM_CACHE_DIR, 020-R10)")
     return n, "default"
 
 
