@@ -22,7 +22,7 @@ def fields(dims: dict, n_cap: int) -> list[tuple[str, np.dtype, tuple]]:
 
 class FeatBatch:
     def __init__(self, dims: dict, batch: int, n_cap: int = feat.N_MAX, device: str | torch.device = "cpu", buffers: int = 2,
-                 threads: int = 1):
+                 threads: int = 1, max_bytes: int | None = None):
         if batch < 1 or buffers < 1:
             raise ValueError("batch and buffers must be >= 1")
         self.batch, self.n_cap, self.threads = batch, n_cap, threads
@@ -34,6 +34,9 @@ class FeatBatch:
             self.fields.append((name, dt, shape, off, size))
             off = _up(off + size)
         self.record = off
+        self.bytes = buffers * batch * self.record * (2 if self.cuda else 1)
+        if max_bytes is not None and self.bytes > max_bytes:
+            raise ValueError(f"feature batch buffers need {self.bytes} bytes, over the limit {max_bytes} (batch {batch}, buffers {buffers})")
         self.copies = 0
         self.slot = 0
         self.host, self.dev, self.events, self.views, self.extra, self.recs = [], [], [], [], [], []
@@ -74,11 +77,14 @@ class FeatBatch:
         rows = self.host[k].numpy().reshape(self.batch, self.record)
         for i in np.flatnonzero(rc):
             rows[i] = 0
+            for a in self.extra[k].values():
+                a[i] = 0
+            recs[i]["frame"], recs[i]["last_action_unknown"] = 0, 0
         self.views[k]["n"][:n] = np.where(rc == 0, recs["n"][:n], 0)
         self.n = n
         return rc
 
-    def upload(self) -> tuple[dict[str, torch.Tensor], dict[str, np.ndarray]]:
+    def upload(self, copy: bool = False) -> tuple[dict[str, torch.Tensor], dict[str, np.ndarray]]:
         k, n = self.slot, self.n
         r = self.recs[k][:n]
         meta = {"frame": r["frame"].copy(), "last_action_unknown": r["last_action_unknown"].astype(bool),
@@ -86,13 +92,16 @@ class FeatBatch:
         nbytes = n * self.record
         if self.cuda:
             dst = self.dev[k][:nbytes]
-            dst.copy_(self.host[k][:nbytes], non_blocking=True)
-            self.events[k].record()
+            with torch.cuda.device(self.device):
+                dst.copy_(self.host[k][:nbytes], non_blocking=True)
+                self.events[k].record(torch.cuda.current_stream(self.device))
             self.copies += 1
         else:
             dst = self.host[k][:nbytes]
         rows = dst.view(n, self.record)
         out = {name: rows[:, o:o + s].view(TORCH[dt]).view((n,) + shape) for name, dt, shape, o, s in self.fields}
+        if copy:
+            out = {name: t.clone() for name, t in out.items()}
         self.slot = (k + 1) % len(self.host)
         self.n = 0
         return out, meta

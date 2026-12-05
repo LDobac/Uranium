@@ -57,6 +57,41 @@ def test_batch_write_matches_single_steps_062_ac5(threads):
     assert fb.copies == 0
 
 
+def _whole(fb: FeatBatch, k: int) -> bytes:
+    meta = fb.recs[k][["n", "frame", "map_w", "map_h", "last_action_unknown"]]
+    return fb.host[k].numpy().tobytes() + b"".join(a.tobytes() for a in fb.extra[k].values()) + repr(meta.tolist()).encode()
+
+
+def test_batch_threads_same_bytes_062_r7_062_ac5():
+    runs = []
+    for t in (1, 2, 3, 5):
+        ss = _sessions(3)
+        runs.append((ss, FeatBatch(ss[0].dims, batch=4, threads=t)))
+    for step in range(3):
+        frames = _frames(step)
+        whole = set()
+        for ss, fb in runs:
+            k = fb.slot
+            fb.write(ss, frames)
+            fb.upload()
+            whole.add(_whole(fb, k))
+        assert len(whole) == 1
+
+
+def test_batch_byte_limit_and_owned_copy_062_ac5():
+    s = _sessions(1)
+    with pytest.raises(ValueError, match="over the limit"):
+        FeatBatch(s[0].dims, batch=2, max_bytes=1000)
+    fb = FeatBatch(s[0].dims, batch=1, buffers=1, max_bytes=None)
+    assert fb.bytes == fb.record
+    fb.write(s, _frames(0)[:1])
+    kept, _ = fb.upload(copy=True)
+    view_spatial = kept["spatial"].clone()
+    fb.write(s, [kit.frame(500, kit.Builder())])
+    fb.upload()
+    assert torch.equal(kept["spatial"], view_spatial) and kept["n"][0] > 0
+
+
 def test_batch_is_one_buffer_view_062_ac5():
     s = _sessions(2)
     fb = FeatBatch(s[0].dims, batch=2)
@@ -75,6 +110,7 @@ def test_batch_bad_session_and_duplicates_062_ac5():
     assert rc.tolist() == [0, -4, 0]
     t, _ = fb.upload()
     assert t["n"].tolist()[1] == 0 and not t["entity_mask"][1].any() and not t["spatial"][1].any()
+    assert fb.recs[0][1]["frame"] == 0 and not fb.extra[0]["entity_id"][1].any()
     assert t["n"][0] > 0 and t["n"][2] > 0
     with pytest.raises(feat.FeatError):
         fb.write([s[0], s[0]], _frames(0)[:2])
@@ -102,6 +138,24 @@ def test_batch_one_h2d_copy_per_batch_062_ac5():
     h2d = [e for e in prof.events() if "HtoD" in e.name]
     assert len(h2d) == batches, [e.name for e in h2d]
     assert fb.copies == batches
+
+
+@pytest.mark.gpu
+def test_batch_double_buffer_waits_without_sync_062_ac5():
+    if not torch.cuda.is_available():
+        pytest.skip("no CUDA device")
+    batched, single = _sessions(3), _sessions(3)
+    fb = FeatBatch(batched[0].dims, batch=4, device="cuda", buffers=2)
+    kept, refs = [], []
+    for step in range(6):
+        frames = _frames(step)
+        fb.write(batched, frames)
+        kept.append(fb.upload(copy=True)[0])
+        refs.append([f.step(m) for f, m in zip(single, frames)])
+    torch.cuda.synchronize()
+    for t, r in zip(kept, refs):
+        _same(t, 3, r)
+    assert fb.copies == 6
 
 
 def _info(name: bytes, msg: bytes | None = None) -> bytes:

@@ -20,14 +20,14 @@ def _addr(kind: str) -> str:
     return "127.0.0.1:0" if kind == "tcp" else f"ag{os.getpid()}_{next(_names)}"
 
 
-def _info(self_player: int) -> bytes:
+def _info(self_player: int, races=(1, 2)) -> bytes:
     body = np.zeros(1, proto.GAME_INFO)
     body[0]["width_tiles"], body[0]["height_tiles"], body[0]["self_player"] = 64, 64, self_player
     players = np.zeros(2, proto.PLAYER)
     players["id"] = [0, 1]
     players["is_self"] = [self_player == 0, self_player == 1]
     players["is_enemy"] = [self_player != 0, self_player != 1]
-    players["race"] = [1, 2]
+    players["race"] = list(races)
     body[0]["map_name"] = b"Test Map"
     body[0]["map_hash"] = np.arange(32, dtype=np.uint8)
     return proto.encode(proto.MSG_GAME_INFO, body, {"players": players})
@@ -258,7 +258,7 @@ def test_results_jsonl_fields_020_r11(tmp_path):
     assert [r["slot"] for r in rows] == [0, 1]
     m = {"map": "Test Map", "map_hash": bytes(range(32)).hex()}
     assert rows[0] | {"frame_digest": ""} == {"game_id": 11, "slot": 0, "player_index": 0, **m, "self_race": "Terran",
-                                             "enemy_race_lobby": "Protoss", "winner": 0, "won": True, "reason": "Elimination",
+                                             "enemy_race": "Protoss", "enemy_race_lobby": "Protoss", "winner": 0, "won": True, "reason": "Elimination",
                                              "end_frame": 24, "observations": 3, "error": 0, "frame_digest": "",
                                              "stats": {"game_frames": 24, "observations": 3, "game_time_ms": 12.5, "agent_wait_ms": 3.0,
                                                        "serialize_us_p99": 40.0}, "policy": "random"}
@@ -467,3 +467,38 @@ def test_session_records_feed_the_run_summary_020_r13_020_r10():
     assert report.p0_won(rs, v) is True
     assert [r["won"] for r in rs] == [False, True]
     assert all(r["stats"]["serialize_us_p99"] == 40.0 and r["stats"]["game_time_ms"] == 12.5 for r in rs)
+
+
+def test_enemy_race_revealed_for_random_lobby_and_read_by_measure_tables_020_r5():
+    import json
+
+    from uranium import tables as ut
+    from uranium.measure import tables as mt
+
+    zergling = next(int(u["id"]) for u in ut.units().values() if u["name"] == "Zerg_Zergling")
+    out = {}
+
+    def bridge(addr, races, enemy_type):
+        with tr.connect(addr, 5000) as c:
+            c.send(tr.hello(21, 0))
+            c.send(_info(0, races))
+            for f, seen in ((0, False), (8, True)):
+                body = np.zeros(1, proto.RAW_FRAME)
+                body[0]["frame"], body[0]["width_tiles"], body[0]["height_tiles"] = f, 64, 64
+                units = np.zeros(2 if seen else 1, proto.UNIT)
+                units["id"] = [10, 11][:len(units)]
+                units["owner"] = [0, 1][:len(units)]
+                units["type"] = [0, enemy_type][:len(units)]
+                c.send(proto.encode(proto.MSG_RAW_FRAME, body, {"units": units}))
+                c.recv(5000)
+            c.send(_end(16, 0))
+
+    for races, want in (((1, 6), "Zerg"), ((1, 2), "Protoss")):
+        with sv.Server() as s:
+            addr = s.listen(_addr("shm"))
+            t = threading.Thread(target=bridge, args=(addr, races, zergling))
+            t.start()
+            r = sv.Serve(s, RandomPolicy(p_cmd=0.0)).run(games=1)[0].record()
+            t.join()
+        assert r["enemy_race"] == want and r["enemy_race_lobby"] == ("Random" if races[1] == 6 else "Protoss")
+        assert mt._matchup(json.loads(json.dumps(r))) == f"Tv{want[0]}"

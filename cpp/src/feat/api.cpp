@@ -175,11 +175,15 @@ UR_API int32_t ur_feat_step_batch(UrFeat* const* fs, const void* const* raw_fram
                                   uint32_t n, uint32_t threads) {
     if (n == 0) return UR_FEAT_OK;
     if (!fs || !raw_frames || !lens || !outs || !results) return UR_FEAT_ERR_ARG;
-    std::vector<const UrFeat*> seen;
-    for (uint32_t i = 0; i < n; ++i)
-        if (fs[i]) seen.push_back(fs[i]);
-    std::sort(seen.begin(), seen.end());
-    if (std::adjacent_find(seen.begin(), seen.end()) != seen.end()) return UR_FEAT_ERR_ARG;
+    try {
+        std::vector<const UrFeat*> seen;
+        for (uint32_t i = 0; i < n; ++i)
+            if (fs[i]) seen.push_back(fs[i]);
+        std::sort(seen.begin(), seen.end());
+        if (std::adjacent_find(seen.begin(), seen.end()) != seen.end()) return UR_FEAT_ERR_ARG;
+    } catch (...) {
+        return UR_FEAT_ERR_STATE;
+    }
     auto run = [&](uint32_t lo, uint32_t hi) {
         for (uint32_t i = lo; i < hi; ++i) results[i] = ur_feat_step(fs[i], raw_frames[i], lens[i], &outs[i]);
     };

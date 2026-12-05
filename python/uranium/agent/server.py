@@ -17,6 +17,9 @@ AGENT_ERRORS = {ERR_SESSION: "no such session", ERR_STATE: "wrong session state"
                 ERR_KICKED: "closed by server"}
 END_REASONS = {0: "Elimination", 1: "Surrender", 2: "TimeLimitDraw", 3: "AgentTimeout", 4: "Aborted"}
 RACES = {0: "Zerg", 1: "Terran", 2: "Protoss", 6: "Random", 7: "None", 8: "Unknown"}
+NEUTRAL_PLAYER = 11
+HIDDEN_RACES = ("Random", "Unknown")
+PLAY_RACES = ("Terran", "Protoss", "Zerg")
 END_STATS = ("game_frames", "observations", "game_time_ms", "agent_wait_ms", "serialize_us_p99")
 EVENT = cpp.DTYPES["UrAgentEvent"]
 STATS = cpp.DTYPES["UrAgentStats"]
@@ -159,6 +162,28 @@ def _race(players) -> str | None:
     return RACES.get(int(players[0]["race"]), str(int(players[0]["race"]))) if len(players) else None
 
 
+def lobby_races(info: bytes) -> tuple[int, str | None]:
+    from uranium import proto
+
+    _, body, a = proto.decode(info)
+    ps = a["players"]
+    return int(body["self_player"]), _race(ps[ps["is_enemy"] != 0])
+
+
+def revealed_race(raw_frame: bytes, me: int) -> str | None:
+    from uranium import proto, tables
+
+    _, _, a = proto.decode(raw_frame)
+    units = tables.units()
+    for u in a["units"]:
+        if int(u["owner"]) in (me, NEUTRAL_PLAYER):
+            continue
+        t = units.get(int(u["type"]))
+        if t is not None and t["race"] in PLAY_RACES:
+            return t["race"]
+    return None
+
+
 @dataclass
 class Result:
     game_id: int
@@ -172,16 +197,19 @@ class Result:
     started: bool = True
     extra: dict = field(default_factory=dict)
     info: bytes | None = None
+    enemy_race: str | None = None
 
     def _map(self) -> dict:
         from uranium import maps, proto
 
         if self.info is None:
-            return {"map": None, "map_hash": None, "self_race": None, "enemy_race_lobby": None}
+            return {"map": None, "map_hash": None, "self_race": None, "enemy_race": self.enemy_race, "enemy_race_lobby": None}
         _, _, a = proto.decode(self.info)
         h, name = maps.game_map(self.info)
         ps = a["players"]
-        return {"map": name, "map_hash": h, "self_race": _race(ps[ps["is_self"] != 0]), "enemy_race_lobby": _race(ps[ps["is_enemy"] != 0])}
+        lobby = _race(ps[ps["is_enemy"] != 0])
+        return {"map": name, "map_hash": h, "self_race": _race(ps[ps["is_self"] != 0]), "enemy_race": self.enemy_race or lobby,
+                "enemy_race_lobby": lobby}
 
     def record(self) -> dict:
         from uranium import proto
@@ -222,6 +250,8 @@ class Serve:
     counts: dict = field(default_factory=dict)
     hashes: dict = field(default_factory=dict)
     failed: dict = field(default_factory=dict)
+    hidden: dict = field(default_factory=dict)
+    revealed: dict = field(default_factory=dict)
 
     def _start(self, e) -> None:
         s = int(e["session"])
@@ -229,6 +259,9 @@ class Serve:
         g = Game(s, int(e["game_id"]), int(e["slot"]), int(e["mode"]), info, player_index(info, int(e["slot"])))
         self.games[s] = g
         self.counts[s] = 0
+        me, lobby = lobby_races(info)
+        if lobby in HIDDEN_RACES:
+            self.hidden[s] = me
         if self.digest:
             self.hashes[s] = hashlib.sha256(g.info)
         try:
@@ -244,7 +277,8 @@ class Serve:
         h = self.hashes.pop(s, None)
         r = Result(int(e["game_id"]), int(e["slot"]), kind == EV_END, end, int(e["error"]), self.counts.pop(s, 0),
                    h.hexdigest() if h is not None else "", g.player_index if g is not None else None, started=g is not None,
-                   info=g.info if g is not None else None)
+                   info=g.info if g is not None else None, enemy_race=self.revealed.pop(s, None))
+        self.hidden.pop(s, None)
         failed = self.failed.pop(s, None)
         if g is not None and failed is None:
             r.extra = self.policy.end(g, r) or {}
@@ -272,6 +306,11 @@ class Serve:
                 msg = self.server.msg(s, MSG_FRAME)
                 if s in self.hashes:
                     self.hashes[s].update(msg)
+                if s in self.hidden:
+                    r = revealed_race(msg, self.hidden[s])
+                    if r is not None:
+                        self.revealed[s] = r
+                        del self.hidden[s]
                 frames.append(Frame(self.games[s], int(e["frame"]), msg, priv))
         if frames:
             acts = self.policy.act(frames)
