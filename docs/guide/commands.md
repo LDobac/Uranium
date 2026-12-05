@@ -728,14 +728,14 @@ setsid nohup <venv python> -m uranium worker --queue <shared>/queue/bc.toml \
 
 ## 12. 래더 수집
 ([spec 043](../spec/2026_10_16_22_48_043-ladder-replay-collector.md), Windows, SC:R 로그인 상태)
-- `uranium-ladder probe [--leaderboard <id> | --toon <t> --gateway <g> [--gamemode <m> --season <s>] | --match-id <link> | --download <url>]`([m4_ladder_probe](../report/milestone/2026_10_16_23_08_m4_ladder_probe.md)), `shape <json> [--pointer /a/0]`.
-- 하루 1회 `uranium-ladder collect --plan config/ladder/kr_asia.toml [--limit N] [--dry-run]` → `raw/scr_ladder/`, 집계 `uranium-ladder status`. 0.5 req/s·일 1,000개([043-R4](../spec/2026_10_16_22_48_043-ladder-replay-collector.md)). 랭크 A 이상 = `min_bucket = 6`.
+- `python -m uranium ladder probe [--leaderboard <id> | --toon <t> --gateway <g> [--gamemode <m> --season <s>] | --match-id <link> | --download <url>]`([m4_ladder_probe](../report/milestone/2026_10_16_23_08_m4_ladder_probe.md)), `shape <json> [--pointer /a/0]`.
+- 연속 반복 `python -m uranium ladder collect --plan config/ladder/kr_asia.toml [--limit N] [--dry-run]`(루프 `local\scripts\ladder_loop.ps1`) → `raw/scr_ladder/`, 집계 `python -m uranium ladder status`, 날짜별 수 `python -m uranium ladder daily --since <날짜>` → `ladder\daily_counts.csv`. 0.5 req/s, 일일 한도 없음([043-R4](../spec/2026_10_16_22_48_043-ladder-replay-collector.md)). 랭크 A 이상 = `min_bucket = 6`.
 - 스키마 실패 재시도 `collect --plan ... --retry-failed [사유 접두어, 기본 schema:]`([043-R9](../spec/2026_10_16_22_48_043-ladder-replay-collector.md), 같은 속도·한도).
-- 로그인된 SC:R 클라이언트 로컬 웹 API 사용. 포트는 `tasklist`·`netstat -ano`(관리자 불필요), `URANIUM_SCR_API_PORT`로 고정 가능.
-- 리플레이는 약 30일 뒤 사라지고 프로필엔 최근 25경기 → 매일 실행([AMB-043-8](../spec/README.md)).
-- 첫 실행은 `raw\` 전체 SHA-256 인덱스(몇 분), 이후 `ladder\raw_index.json`. 일일 한도에 닿으면 종료, 다시 실행하면 `collect.jsonl` 보고 이어 감.
+- 로그인된 SC:R 클라이언트 로컬 웹 API 사용. 포트는 Windows API(ctypes)로 탐지, `URANIUM_SCR_API_PORT`로 고정 가능. HTTP 401이면 SC:R 재로그인.
+- 리플레이는 약 30일 뒤 사라지고 프로필엔 최근 25경기 → 연속 반복([AMB-043-8](../spec/README.md)).
+- 바퀴마다 `raw\` SHA-256 인덱스 확인(`ladder\raw_index.json`, 몇 분). 다시 실행하면 `collect.jsonl` 보고 이어 감. 수집기는 하나만(`ladder\collect.lock`).
 - `datasets\replays\ladder\collect.jsonl`에 toon 평문 → 공용 드라이브 밖으로 옮기지 않음([AMB-043-6](../spec/README.md)). 원본 응답 플레이어 이름은 출력·커밋 금지([043-R11](../spec/2026_10_16_22_48_043-ladder-replay-collector.md), PowerShell 5.1은 `Get-Content -Encoding UTF8`).
-- `failed (schema)` 20번 연속이면 멈춤 → `crates\uranium-ladder\src\schema.rs`만 고침(043-R9·R10).
+- `failed (schema)` 20번 연속이면 멈춤 → `python\uranium\ladder\schema.py`만 고침(043-R9·R10).
 - 데이터는 [040](../spec/2026_10_15_22_24_040-replay-dataset.md)의 예외로 내부 학습 전용, 재배포 금지([AMB-043-1](../spec/README.md)).
 
 ## 13. Windows

@@ -71,7 +71,7 @@ runs/                    코드 기본 출력 (git 제외)
 local/                   장비별 (git 제외)
   work/<작업>/ scripts/ sc_data/(맵·OpenBW 데이터·캐시)
 ```
-- crate 역할은 [001][s001], `uranium-ladder`는 [043][s043].
+- crate 역할은 [001][s001].
 
 ## 코딩 규칙
 - 모델 코드는 장치 무관, 실행 시 `torch.device`로 고른다. 단위 테스트 CPU, 장치 비교 pytest `gpu` 마커 ([032-R1][s032]).

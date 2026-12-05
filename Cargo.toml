@@ -14,7 +14,6 @@ members = [
     "crates/uranium-league",
     "crates/uranium-py",
     "crates/uranium-train",
-    "crates/uranium-ladder",
 ]
 
 [workspace.package]
