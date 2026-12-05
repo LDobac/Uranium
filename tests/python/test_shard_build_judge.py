@@ -76,6 +76,8 @@ def test_duplicates_logged_and_shared_040_r20(tmp_path, monkeypatch):
     rows = [Row.parse("\t".join(x)) for x in (("a", "p/1.rep", "h1", "0"), ("a", "p/1.rep", "h1", "1"), ("a", "q/1.rep", "h1", "0"),
                                                ("b", "q/1.rep", "h1", "0"), ("a", "p/2.rep", "h2", "0"))]
     assert duplicates(rows) == {2: 0}
+    assert duplicates([Row.parse("\t".join(("a", "o/2.rep", "h2", "0")))] + rows) == {3: 1, 5: 0}
+    assert duplicates(list(reversed(rows))) == {2: 0}
     log = tmp_path / "build_log.jsonl"
     lines = [{"rel": "p/1.rep", "perspective_player_id": 0, "status": "desync"},
              {"rel": "p/2.rep", "perspective_player_id": 0, "status": "filtered", "why": "excluded map (040-R16)"},
@@ -88,9 +90,23 @@ def test_duplicates_logged_and_shared_040_r20(tmp_path, monkeypatch):
 
 
 def test_map_exclude_and_source_tags_040_r16(tmp_path, monkeypatch):
+    import pytest
+
     from uranium.shard import build as B
 
     assert B.map_excluded("00", "Radeon 1.2") and not B.map_excluded("00", "Fighting Spirit 1.3")
+    assert B.map_excluded("00", "\x07Attitude SE \x052.1") and B.map_excluded("00", "\x01C\x06olorless \x02F\x06ate \x051.1")
+    assert not B.map_excluded("00", "\x07투혼 \x051.4") and not B.map_excluded("00", "Attitude SE 2.2")
+    bad = tmp_path / "bad" / "config"
+    bad.mkdir(parents=True)
+    (bad / "map_exclude.toml").write_text('[[map]]\nname = "x"\nname_patterns = ["fighting spirit"]\n', encoding="utf-8")
+    monkeypatch.setattr(B, "ROOT", bad.parent)
+    B._excluded.cache_clear()
+    try:
+        with pytest.raises(B.ShardError, match="target map family"):
+            B.map_excluded("00", "Radeon 1.2")
+    finally:
+        B._excluded.cache_clear()
     for name, text in (("lf", b"a\nb\n"), ("crlf", b"a\r\nb\r\n")):
         d = tmp_path / name / "t"
         d.mkdir(parents=True)

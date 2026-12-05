@@ -17,7 +17,7 @@ from pathlib import Path
 
 import numpy as np
 
-from uranium import cpp, proto
+from uranium import cpp, maps, proto
 from uranium import replay as rp
 from uranium.replay import cmd as rcmd
 from uranium.replay import header as rheader
@@ -81,7 +81,8 @@ def text_tag(p: Path) -> str:
 
 
 SOURCE_TAGS = {
-    "src_build": ("python/uranium/shard", "python/uranium/replay", "config/map_families.toml", "config/map_exclude.toml", "tables"),
+    "src_build": ("python/uranium/shard", "python/uranium/replay", "python/uranium/proto.py", "python/uranium/cpp.py",
+                  "python/uranium/tables.py", "python/uranium/maps.py", "config/map_families.toml", "config/map_exclude.toml", "tables"),
     "src_bridge": ("bridge/openbw/src", "bridge/openbw/CMakeLists.txt", "cpp/src", "cpp/include", "cpp/CMakeLists.txt", "cpp/extern"),
     "src_openbw": ("tools/pins.txt", "third_party/patches"),
 }
@@ -273,26 +274,18 @@ def single_select_ratio(cmds: list) -> float:
 
 
 @functools.cache
-def _families() -> list:
-    return tomllib.loads((ROOT / "config" / "map_families.toml").read_text(encoding="utf-8"))["family"]
-
-
-@functools.cache
 def _excluded() -> list:
-    return tomllib.loads((ROOT / "config" / "map_exclude.toml").read_text(encoding="utf-8")).get("map", [])
+    out = tomllib.loads((ROOT / "config" / "map_exclude.toml").read_text(encoding="utf-8")).get("map", [])
+    for m in out:
+        for pat in m.get("name_patterns", []):
+            if maps.classify(pat) != "other":
+                raise ShardError(f"map_exclude.toml: {m['name']} matches a target map family (040-R16)")
+    return out
 
 
 def map_excluded(chk_sha: str, title: str) -> bool:
-    t = title.lower()
-    return any(chk_sha in m.get("chk_sha256", []) or any(p in t for p in m.get("name_patterns", [])) for m in _excluded())
-
-
-def map_family(chk_sha: str, title: str) -> str:
-    t = title.lower()
-    for fam in _families():
-        if chk_sha in fam.get("chk_sha256", []) or any(p in t for p in fam.get("name_patterns", [])):
-            return fam["name"]
-    return "other"
+    t = maps.clean_title(title)
+    return any(chk_sha in m.get("chk_sha256", []) or any(p.lower() in t for p in m.get("name_patterns", [])) for m in _excluded())
 
 
 def _leave(rep: rp.Replay, players: list[int]) -> tuple[int, int] | None:
@@ -412,11 +405,11 @@ def build_perspective(rep_bytes: bytes, src: str, player_id: int, folder: Bundle
             why.append("nondeterministic replay (040-R8, K359)")
     if why:
         return {"status": "desync", "why": why, "wall_s": r["wall_s"]}
-    family = map_family(chk_sha, rep.header.map_name)
+    family = maps.classify(rep.header.map_name, chk_sha)
     apm, enemy_apm = stats[player_id].apm, stats[enemy.id].apm
     minutes = rep.header.frames / FRAMES_PER_MINUTE
     bot = _is(src, BOT_SOURCES)
-    stage = "B" if bot else ("S2" if family in ("fighting_spirit", "circuit_breaker") and apm >= 150 else "S1")
+    stage = "B" if bot else ("S2" if family in maps.TARGET_FAMILIES and apm >= 150 else "S1")
     human = _is(src, HUMAN_SOURCES)
     auto = automation_frames(cmds) if human else 0
     enemy_auto = automation_frames(own_cmds(rep, enemy.id)) if human else 0
@@ -472,15 +465,16 @@ def check_selected(sha_hex: str, rate: float) -> bool:
 
 
 def duplicates(rows: list[Row]) -> dict[int, int]:
-    first: dict[tuple[str, str], tuple[int, str]] = {}
-    out = {}
-    for i, r in enumerate(rows):
+    files: dict[str, list[str]] = {}
+    for r in rows:
+        files.setdefault(r.src, []).append(r.rel)
+    order = {src: {rel: n for n, rel in enumerate(sorted(set(v)))} for src, v in files.items()}
+    first: dict[tuple[str, str], str] = {}
+    for r in rows:
         k = (r.src, r.sha256)
-        if k not in first:
-            first[k] = (i, r.rel)
-        elif first[k][1] != r.rel:
-            out[i] = first[k][0]
-    return out
+        if k not in first or order[r.src][r.rel] < order[r.src][first[k]]:
+            first[k] = r.rel
+    return {i: order[r.src][first[(r.src, r.sha256)]] for i, r in enumerate(rows) if r.rel != first[(r.src, r.sha256)]}
 
 
 def logged_final(log: Path) -> dict[tuple[str, int], str]:
@@ -532,7 +526,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--out", required=True, type=Path, help="local bundle folder (not on the shared drive, 040-R17)")
     p.add_argument("--work", required=True, type=Path, help="local work folder")
     p.add_argument("--check-rate", type=float, default=CHECK_RATE_FULL, help="share of perspectives replayed twice (040-R8: sample 1, full 0.05)")
-    p.add_argument("--part", default="0/1", help="i/n: rows whose global index mod n == i (duplicates judged on the whole list, 040-R20)")
+    p.add_argument("--part", default="0/1", help="i/n: rows whose index mod n == i (duplicates judged on the whole sorted file list of each source, 040-R20)")
     p.add_argument("--retry-skipped", action="store_true", help="replay rows logged as filtered or desync again")
     p.add_argument("--publish", type=Path, default=None, help="shared folder: verified copy when every row is final (040-R17)")
     p.add_argument("--limit", type=int, default=None)
@@ -573,6 +567,8 @@ def main(argv: list[str] | None = None) -> int:
                         plan = {"path": row.plan, "sha256": hashlib.sha256((root / row.plan).read_bytes()).hexdigest()}
                     out = build_perspective(data, src, pid, folder, cfg, a.work / "p", check_selected(sha_hex, a.check_rate), row.time_limit,
                                             row.recorded_winner_id, teacher=row.teacher, plan=plan, trunk=row.trunk)
+                except rp.ReplayError as e:
+                    out = {"status": "filtered", "why": f"unplayable replay (040-R30): {e}"}
                 except PER_ROW_ERRORS as e:
                     out = {"status": "error", "why": f"{type(e).__name__}: {e}"}
             errors += out["status"] == "error"
