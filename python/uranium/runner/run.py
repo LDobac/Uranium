@@ -9,7 +9,7 @@ import socket
 import sys
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from uranium.fsutil import write_durable
@@ -24,6 +24,7 @@ HOSTD_LOST = "hostd lost"
 BRIDGE_NEVER_CONNECTED = "bridge never connected"
 CAPACITY_PAUSE_S = 2.0
 CONNECT_TIMEOUT_S = 10.0
+ATTEMPT_STRIDE = 10_000_000
 
 
 class RunError(RuntimeError):
@@ -163,11 +164,41 @@ def opponent_id(job: Job, oss_ids: dict[str, str]) -> str:
     return f"t0-{race}" if job.t0_builds[1] == "standard" else f"t0-{race}-{job.t0_builds[1]}"
 
 
+def hostd_id(game_id: int, attempt: int) -> int:
+    return attempt * ATTEMPT_STRIDE + game_id
+
+
+def attempts(records: list[dict]) -> dict[int, int]:
+    n: dict[int, int] = {}
+    for r in records:
+        n[r["game_id"]] = n.get(r["game_id"], 0) + 1
+    return n
+
+
+def policy_spec(plan_concede: bool, job: Job, index: int):
+    from uranium.agent.policies import PolicySpec
+
+    p = job.spec.players[index]
+    if job.models[index] is not None:
+        ckpt, sample = job.models[index]
+        return PolicySpec(kind="model", seed=job.spec.seed or 0, name=ckpt, surrender=plan_concede, sampling=sample)
+    return PolicySpec(kind="t0", build=job.t0_builds[index], seed=job.spec.seed or 0, name=p.name or "")
+
+
+def bridge_players(job: Job) -> list[int]:
+    return [i for i, p in enumerate(job.spec.players) if p.kind == "bridge"]
+
+
+def never_connected(sessions: list[dict], want: int) -> str | None:
+    got = sum(1 for s in sessions if s.get("reason") != "Rejected")
+    return None if got >= want else f"{BRIDGE_NEVER_CONNECTED} ({got} of {want} sessions)"
+
+
 def game_record(job: Job, host: str, outcome: str, detail: str | None, wall_s: int, oss_ids: dict[str, str]) -> dict:
     p1 = job.spec.players[1]
     p1_kind = f"oss:{p1.bot}" if p1.kind == "oss" else ("model" if job.models[1] is not None else "t0")
-    rec = {"game_id": job.spec.game_id, "matchup": job.matchup, "seed": job.spec.seed, "host": host, "map": job.spec.map,
-           "races": [p.race for p in job.spec.players], "p1_kind": p1_kind, "opponent": opponent_id(job, oss_ids)}
+    rec = {"game_id": job.spec.game_id, "hostd_id": hostd_id(job.spec.game_id, job.attempt), "matchup": job.matchup, "seed": job.spec.seed,
+           "host": host, "map": job.spec.map, "races": [p.race for p in job.spec.players], "p1_kind": p1_kind, "opponent": opponent_id(job, oss_ids)}
     if job.t0_builds[1] != "standard":
         rec["t0_build"] = job.t0_builds[1]
     rec.update({"outcome": outcome, "detail": detail, "wall_s": wall_s})
@@ -183,6 +214,8 @@ class Shared:
     lock: threading.Lock
     hard_stop: threading.Event
     done: list
+    agent: object = None
+    concede: bool = False
 
 
 def save_replay(dir_: Path, game_id: int, data: bytes) -> None:
@@ -201,8 +234,18 @@ def worker(addr: str, oss_ids: dict[str, str], sh: Shared) -> None:
             job = sh.queue.next()
             if job is None:
                 return
+            hid = hostd_id(job.spec.game_id, job.attempt)
+            want = bridge_players(job)
             try:
-                conn.send(Message("start_game", {"spec": job.spec.to_json()}))
+                for i in want:
+                    sh.agent.route(hid, i, policy_spec(sh.concede, job, i))
+            except (OSError, RuntimeError, ValueError) as e:
+                sh.queue.requeue(job)
+                log(f"[run] agent route for game {job.spec.game_id} failed: {e}")
+                sh.queue.stopping.set()
+                return
+            try:
+                conn.send(Message("start_game", {"spec": replace(job.spec, game_id=hid).to_json()}))
                 m = conn.recv()
             except (OSError, EOFError, control.ControlError) as e:
                 sh.queue.requeue(job)
@@ -222,9 +265,9 @@ def worker(addr: str, oss_ids: dict[str, str], sh: Shared) -> None:
                 return
             gid = job.spec.game_id
             with sh.lock:
-                sh.inflight[gid] = conn
+                sh.inflight[gid] = (conn, hid)
             if sh.hard_stop.is_set():
-                conn.send(Message("stop_game", {"game_id": gid}))
+                conn.send(Message("stop_game", {"game_id": hid}))
             while True:
                 try:
                     m = conn.recv()
@@ -234,12 +277,17 @@ def worker(addr: str, oss_ids: dict[str, str], sh: Shared) -> None:
                     sh.recorder.write(game_record(job, addr, "Aborted", f"{HOSTD_LOST}: {e}", 0, oss_ids))
                     log(f"[run] game {gid} Aborted: hostd {addr} lost")
                     return
-                if m.kind == "finished" and m.body.get("game_id") == gid:
+                if m.kind == "finished" and m.body.get("game_id") == hid:
                     break
             with sh.lock:
                 sh.inflight.pop(gid, None)
             outcome = m.body.get("outcome", "Aborted")
             detail = m.body.get("reason") or None
+            if want:
+                ss = sh.agent.sessions(hid, len(want))
+                lost = never_connected(ss, len(want)) if ss is not None and outcome == "Finished" else None
+                if lost is not None:
+                    outcome, detail = "Aborted", lost
             if m.blob and outcome == "Finished":
                 save_replay(sh.replays, gid, m.blob)
             sh.recorder.write(game_record(job, addr, outcome, detail, int(m.body.get("wall_s", 0)), oss_ids))
@@ -265,17 +313,39 @@ def prepare_out(plan_path: Path, out: Path) -> None:
         write_durable(kept, Path(plan_path).read_bytes())
 
 
-def run_plan(plan_path: Path, out: Path, hosts: list[HostEntry], agent_addr: str | None = None, install_signals: bool = True) -> int:
+def open_agent(plan: Plan, out: Path, agent: dict | None):
+    from uranium.runner import agent as ag
+
+    if any(m.p0.kind == "model" or m.p1.kind == "model" for m in plan.matchups) and not (agent or {}).get("control"):
+        raise RunError("plan has model players: model inference is not ported yet (P6.2); use a remote inference server with --agent-control")
+    a = agent or {}
+    if a.get("control"):
+        if not a.get("addr"):
+            raise RunError("--agent-control needs --agent (the inference server address the bridges connect to)")
+        return ag.RemoteAgent(a["addr"], a["control"])
+    if a.get("listen"):
+        return ag.LocalAgent(a["listen"], out / "results.jsonl", a.get("public"))
+    listen = ag.listen_addr()
+    return ag.LocalAgent(listen, out / "results.jsonl", a.get("public") or ag.public_addr(listen))
+
+
+def run_plan(plan_path: Path, out: Path, hosts: list[HostEntry], agent: dict | None = None, install_signals: bool = True) -> int:
     plan = load_plan(plan_path)
     prepare_out(plan_path, out)
-    jobs = expand(plan, agent_addr or "")
-    if agent_addr is None and any(p.kind == "bridge" for j in jobs for p in j.spec.players):
-        raise RunError("plan has t0/model players: agent server not available yet (P6.2, P6.3); only oss-vs-oss plans run now")
+    needs_agent = any(m.p0.kind != "oss" or m.p1.kind != "oss" for m in plan.matchups)
     games_path = out / "games.jsonl"
-    finished = done_games(read_records(games_path))
+    records = read_records(games_path)
+    finished = done_games(records)
+    tries = attempts(records)
+    agent_conn = open_agent(plan, out, agent) if needs_agent and len(finished) < plan.games() else None
+    jobs = expand(plan, agent_conn.addr if agent_conn is not None else "")
+    for j in jobs:
+        j.attempt = tries.get(j.spec.game_id, 0)
     todo = [j for j in jobs if j.spec.game_id not in finished]
     log(f"[run] plan `{plan.name}`: {len(jobs)} games, {len(finished)} already recorded, {len(todo)} to run")
-    sh = Shared(Queue(todo), Recorder(games_path), out / "replays", {}, threading.Lock(), threading.Event(), [0])
+    if agent_conn is not None:
+        log(f"[run] agent {agent_conn.addr}")
+    sh = Shared(Queue(todo), Recorder(games_path), out / "replays", {}, threading.Lock(), threading.Event(), [0], agent_conn, plan.concede)
     presses = [0]
 
     def on_sigint(*_):
@@ -287,9 +357,9 @@ def run_plan(plan_path: Path, out: Path, hosts: list[HostEntry], agent_addr: str
             log("[run] Ctrl+C again: stopping running games")
             sh.hard_stop.set()
             with sh.lock:
-                for gid, c in list(sh.inflight.items()):
+                for c, hid in list(sh.inflight.values()):
                     try:
-                        c.send(Message("stop_game", {"game_id": gid}))
+                        c.send(Message("stop_game", {"game_id": hid}))
                     except OSError:
                         pass
         else:
@@ -320,6 +390,8 @@ def run_plan(plan_path: Path, out: Path, hosts: list[HostEntry], agent_addr: str
         if install_signals:
             signal.signal(signal.SIGINT, old)
         sh.recorder.close()
+        if agent_conn is not None:
+            agent_conn.close()
     report.write(out, plan)
     left = len(jobs) - len(done_games(read_records(games_path)))
     log(f"[run] {left} games without a final record" if left else "[run] all games recorded")
@@ -332,6 +404,10 @@ def main(argv: list[str]) -> int:
     p.add_argument("--out", type=Path, help="output folder (default runs/<plan name>); rerun with the same folder resumes")
     p.add_argument("--hosts", type=Path, help="hosts file (default URANIUM_HOSTS_FILE)")
     p.add_argument("--host", action="append", default=[], help="hostd address, instead of a hosts file")
+    p.add_argument("--agent-listen", help="built-in agent server listen address (default URANIUM_AGENT_LISTEN, then 127.0.0.1:7600)")
+    p.add_argument("--agent-public", help="address the bridges connect to (default: URANIUM_AGENT_PUBLIC_ADDR when the listen address comes from URANIUM_AGENT_LISTEN, else the bound address)")
+    p.add_argument("--agent", help="remote inference server address the bridges connect to (with --agent-control)")
+    p.add_argument("--agent-control", help="remote inference server control address for route registration (020-R11)")
     a = p.parse_args(argv)
     try:
         hosts = [HostEntry(h) for h in a.host]
@@ -341,7 +417,8 @@ def main(argv: list[str]) -> int:
                 raise RunError("no hosts: --host, --hosts or URANIUM_HOSTS_FILE (020-R6)")
             hosts = load_hosts(f)
         out = a.out or Path("runs") / load_plan(a.plan).name
-        return run_plan(a.plan, out, hosts)
+        agent = {"listen": a.agent_listen, "public": a.agent_public, "addr": a.agent, "control": a.agent_control}
+        return run_plan(a.plan, out, hosts, agent)
     except (RunError, PlanError, OSError) as e:
         print(f"Error: {e}", file=sys.stderr)
         return 2

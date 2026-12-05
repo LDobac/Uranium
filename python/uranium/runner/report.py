@@ -93,12 +93,13 @@ def p0_won(sessions: list[dict], v: Verdict) -> bool | None:
 
 
 def summarize(plan: Plan, games: list[dict], sessions: list[dict]) -> dict:
-    by_game: dict[int, list[dict]] = defaultdict(list)
+    by_hostd: dict[int, list[dict]] = defaultdict(list)
     for s in sessions:
-        by_game[s.get("game_id")].append(s)
+        by_hostd[s.get("game_id")].append(s)
     last: dict[int, dict] = {}
     for g in games:
         last[g["game_id"]] = g
+    by_game = {gid: by_hostd.get(g.get("hostd_id", gid), []) for gid, g in last.items()}
     rows: dict[tuple[int, str], Row] = {}
     for gid in sorted(last):
         g = last[gid]
@@ -107,6 +108,8 @@ def summarize(plan: Plan, games: list[dict], sessions: list[dict]) -> dict:
         outcome = g.get("outcome", "?")
         if outcome == "Rejected" and (g.get("detail") or "").startswith("configuration quarantined"):
             outcome = "Rejected-quarantine"
+        if outcome == "Aborted" and (g.get("detail") or "").startswith("bridge never connected"):
+            outcome = "Aborted-bridge-never-connected"
         row.outcomes[outcome] += 1
         if g.get("opponent"):
             row.opponents.add(g["opponent"])

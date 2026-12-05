@@ -91,10 +91,99 @@ def test_020_r23_plan_runs_records_and_summary(tmp_path):
     srv.close()
 
 
-def test_020_r4_t0_plans_wait_for_agent_server(tmp_path):
+T0_PLAN = """name = "t0-t"
+seed_base = 700
+
+[[matchup]]
+map = "fighting_spirit"
+games = 4
+p0 = { kind = "t0", race = "terran", build = "terran_react" }
+p1 = { kind = "oss", name = "zz", race = "zerg" }
+"""
+
+
+def bridge_game(skip_seed: int):
+    from test_agent_server import _bridge
+
+    def play(cfg, platform, spec, stop):
+        out = {}
+        for i, p in enumerate(spec.players):
+            if p.kind == "bridge" and spec.seed != skip_seed:
+                _bridge(p.agent_addr, spec.game_id, i, 3, out)
+        return game.Result(spec.game_id, "Finished", "", [0, 0], 1, None)
+
+    return play
+
+
+class SpecTag:
+    def __init__(self):
+        from uranium.agent.policies import RandomPolicy
+
+        self.inner = RandomPolicy(seed=1)
+        self.specs = {}
+
+    def start(self, g):
+        self.specs[g.game_id] = g.spec
+        self.inner.start(g)
+
+    def act(self, batch):
+        return self.inner.act(batch)
+
+    def end(self, g, r):
+        return {"policy": "tag", "t0_build": g.spec.build}
+
+
+@pytest.mark.cpp
+def test_020_r11_r4_t0_routes_and_bridge_never_connected(tmp_path, monkeypatch):
+    from uranium.runner import agent as ag
+
+    tag = SpecTag()
+    real = ag.LocalAgent.__init__
+
+    def init(self, listen, results, public=None, policies=None):
+        real(self, "127.0.0.1:0", results, None, {"t0": tag})
+
+    monkeypatch.setattr(ag.LocalAgent, "__init__", init)
+    monkeypatch.setattr(ag, "SESSION_WAIT_S", 1.0)
+    cfg = Config(listen="127.0.0.1:0", bwapi_dir=tmp_path, bridge_lib=tmp_path, data_dir=tmp_path, maps_dir=tmp_path, max_games=2,
+                 work_dir=tmp_path / "w", oss_bots_dir=None)
+    h = server.Host(cfg, None, bridge_game(702))
+    srv = server.listen("127.0.0.1:0")
+
+    def accept():
+        while True:
+            try:
+                sock, _ = srv.accept()
+            except OSError:
+                return
+            threading.Thread(target=server.Connection(h, sock).serve, daemon=True).start()
+
+    threading.Thread(target=accept, daemon=True).start()
+    addr = f"127.0.0.1:{srv.getsockname()[1]}"
     pf = tmp_path / "p.toml"
-    pf.write_text(PLAN.replace('p0 = { kind = "oss", name = "ub", race = "protoss" }', 'p0 = { kind = "t0", race = "terran" }'), encoding="utf-8")
-    with pytest.raises(run.RunError, match="agent server"):
+    pf.write_text(T0_PLAN, encoding="utf-8")
+    out = tmp_path / "out"
+    assert run.run_plan(pf, out, [P.HostEntry(addr)], install_signals=False) == 1
+    f = final(out)
+    assert sorted(f) == [1, 3, 4]
+    recs = run.read_records(out / "games.jsonl")
+    lost = [r for r in recs if r["game_id"] == 2]
+    assert lost[0]["outcome"] == "Aborted" and lost[0]["detail"] == "bridge never connected (0 of 1 sessions)"
+    assert {s.build for s in tag.specs.values()} == {"terran_react"} and {s.seed for s in tag.specs.values()} == {701, 703, 704}
+    h.run_game = bridge_game(-1)
+    assert run.run_plan(pf, out, [P.HostEntry(addr)], install_signals=False) == 0
+    again = [r for r in run.read_records(out / "games.jsonl") if r["game_id"] == 2]
+    assert [r["hostd_id"] for r in again] == [2, 10_000_002] and again[-1]["outcome"] == "Finished"
+    sessions = report.lines(out / "results.jsonl")
+    assert sorted(s["game_id"] for s in sessions) == [1, 3, 4, 10_000_002]
+    assert "| 4 |" in (out / "summary.md").read_text(encoding="utf-8")
+    srv.close()
+
+
+def test_020_r11_model_plans_need_inference(tmp_path):
+    pf = tmp_path / "p.toml"
+    pf.write_text(PLAN.replace('p0 = { kind = "oss", name = "ub", race = "protoss" }', 'p0 = { kind = "model", checkpoint = "x/ckpt-1" }'), encoding="utf-8")
+    with pytest.raises(run.RunError, match="model inference"):
         run.run_plan(pf, tmp_path / "o", [], install_signals=False)
 
 

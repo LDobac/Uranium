@@ -94,6 +94,7 @@ class Job:
     spec: GameSpec
     t0_builds: tuple[str, str]
     models: tuple
+    attempt: int = 0
 
 
 def run_name(checkpoint: str) -> str:
