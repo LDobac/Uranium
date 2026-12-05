@@ -53,7 +53,8 @@ def test_random_round_trip_cpp_python_010_ac1():
 
 def test_check_rejects_bad_arrays_010_r1():
     units = np.zeros(3, proto.UNIT)
-    msg = bytearray(proto.encode(proto.MSG_RAW_FRAME, None, {"units": units, "visibility": np.ones(5, np.uint8)}))
+    msg = bytearray(proto.encode(proto.MSG_RAW_FRAME, None, {"units": units, "visibility": np.ones(5, np.uint8),
+                                                             "killed_counts": np.ones(234, np.uint16)}))
     assert _check(bytes(msg)) == 0
     off = proto.RAW_FRAME.fields["units"][1]
     bad = bytearray(msg)
@@ -75,3 +76,32 @@ def test_bits_pack_little_endian_010_r1():
     packed = proto.pack_bits(bits)
     assert packed.tolist() == [1, 6]
     assert proto.unpack_bits(packed, 11).tolist() == bits.tolist()
+
+
+def _frame_units(rows: list[dict]) -> np.ndarray:
+    u = np.zeros(len(rows), proto.UNIT)
+    for name in proto.UNIT_ID_FIELDS:
+        u[name] = proto.ID_NONE
+    u["build_type"] = proto.UNIT_TYPE_NONE
+    u["build_queue"] = proto.UNIT_TYPE_NONE
+    u["rally_x"] = u["rally_y"] = proto.POS_NONE
+    for i, r in enumerate(rows):
+        for k, v in r.items():
+            u[i][k] = v
+    return u
+
+
+def test_view_rules_on_new_fields_048_r5_011_r5():
+    effects = np.zeros(1, proto.EFFECT)
+    effects["source"], effects["target"] = 1, proto.ID_NONE
+    ok = {"units": _frame_units([{"id": 1, "owner": 0, "target": 2, "rally_x": 5, "rally_y": 6, "build_type": 7},
+                                 {"id": 2, "owner": 1, "hatchery": 1}]), "effects": effects}
+    assert proto.view_violations(ok, 0) == []
+    bad_units = _frame_units([{"id": 1, "owner": 0, "target": 9}, {"id": 2, "owner": 1, "build_type": 7, "rally_x": 3,
+                                                                     "flags": proto.FLAG_HALLUCINATION, "remaining_train": 4}])
+    bad_units[1]["build_queue"][0] = 7
+    effects["target"] = 77
+    got = proto.view_violations({"units": bad_units, "effects": effects}, 0)
+    assert got == ["unit.target: 1 ids not in the observation", "effect.target: 1 ids not in the observation",
+                   "other owner build_type: 1 units", "other owner rally: 1 units", "other owner hallucination: 1 units",
+                   "other owner build_queue: 1 units", "other owner remaining_train: 1 units"]

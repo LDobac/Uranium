@@ -19,15 +19,23 @@ UNIT = _s([("id", "<u4"), ("owner", "u1"), ("angle", "u1"), ("type", "<u2"), ("x
            ("order_y", "<i4"), ("ground_cd", "u1"), ("air_cd", "u1"), ("spell_cd", "u1"), ("spider_mines", "u1"), ("flags", "<u4"),
            ("build_queue", "<u2", (5,)), ("remaining_train", "<u2"), ("remaining_build", "<u2"), ("remaining_research", "<u2"),
            ("resources", "<u2"), ("reserved", "<u2"), ("loaded_in", "<i4"), ("timers", "<u2", (8,)), ("blind", "u1"),
-           ("parasite", "u1"), ("nuke_armed", "u1"), ("has_addon", "u1")])
+           ("parasite", "u1"), ("nuke_armed", "u1"), ("has_addon", "u1"), ("kill_count", "<u2"), ("build_type", "<u2"),
+           ("secondary_order", "u1"), ("order_timer", "u1"), ("acid_spores", "u1"), ("interceptors", "u1"), ("scarabs", "u1"),
+           ("reserved2", "u1"), ("rally_x", "<u2"), ("rally_y", "<u2"), ("reserved3", "<u2"), ("target", "<i4"), ("build_unit", "<i4"),
+           ("addon", "<i4"), ("nydus_exit", "<i4"), ("hatchery", "<i4"), ("power_up", "<i4")])
 EVENT = _s([("kind", "u1"), ("command", "u1"), ("unit_type", "<u2"), ("unit", "<i4"), ("x", "<i4"), ("y", "<i4")])
-EFFECT = _s([("bullet_type", "<u2"), ("x", "<u2"), ("y", "<u2"), ("reserved", "<u2"), ("remaining", "<i4"), ("owner", "<i4")])
+EFFECT = _s([("bullet_type", "<u2"), ("x", "<u2"), ("y", "<u2"), ("reserved", "<u2"), ("remaining", "<i4"), ("owner", "<i4"),
+             ("source", "<i4"), ("target", "<i4"), ("target_x", "<u2"), ("target_y", "<u2"), ("vx", "<i2"), ("vy", "<i2"), ("angle", "u1"),
+             ("reserved2", "u1", (3,))])
+PLAYER_SCORE = _s([(n, "<u4") for n in ("unit_score", "kill_score", "building_score", "razing_score", "gathered_minerals", "gathered_gas",
+                                        "spent_minerals", "spent_gas", "repaired_minerals", "repaired_gas")])
 TYPE_COUNT = _s([("type", "<u2"), ("count", "<u2")])
 PLAYER = _s([("id", "u1"), ("race", "u1"), ("is_self", "u1"), ("is_enemy", "u1"), ("start_x", "<i4"), ("start_y", "<i4"), ("name", "S32")])
 CMD = _s([("kind", "u1"), ("order", "u1"), ("queued", "u1"), ("cancel_kind", "u1"), ("unit", "<i4"), ("target_unit", "<i4"),
           ("x", "<i4"), ("y", "<i4"), ("type", "<u2"), ("n_units", "<u2"), ("units_offset", "<u4")])
 BYTE = np.dtype("u1")
 I32 = np.dtype("<i4")
+U16 = np.dtype("<u2")
 TILE = _s([("x", "<u2"), ("y", "<u2")])
 
 HELLO = _s([("header", HEADER), ("game_id", "<u8"), ("backend", "u1"), ("mode", "u1"), ("slot", "u1"), ("reserved", "u1"),
@@ -38,7 +46,8 @@ GAME_INFO = _s([("header", HEADER), ("map_hash", "u1", (32,)), ("map_name", "S64
 PRIVILEGED = _s([("header", HEADER), ("frame", "<u4"), ("reserved", "<u4"), ("enemy", PLAYER_STATE), ("completed", ARRAY),
                  ("in_production", ARRAY)])
 RAW_FRAME = _s([("header", HEADER), ("frame", "<u4"), ("width_tiles", "<u2"), ("height_tiles", "<u2"), ("self_state", PLAYER_STATE),
-                ("units", ARRAY), ("events", ARRAY), ("effects", ARRAY), ("visibility", ARRAY), ("explored", ARRAY), ("creep", ARRAY)])
+                ("self_score", PLAYER_SCORE), ("units", ARRAY), ("events", ARRAY), ("effects", ARRAY), ("visibility", ARRAY),
+                ("explored", ARRAY), ("creep", ARRAY), ("killed_counts", ARRAY), ("dead_counts", ARRAY)])
 ACT = _s([("header", HEADER), ("advance_frames", "<u4"), ("valid_until_frame", "<u4"), ("surrender", "u1"), ("reserved", "u1", (7,)),
           ("cmds", ARRAY), ("unit_pool", ARRAY), ("surrender_chat", ARRAY)])
 GAME_END = _s([("header", HEADER), ("winner", "<i4"), ("frame", "<u4"), ("reason", "u1"), ("has_stats", "u1"), ("reserved", "u1", (6,)),
@@ -47,7 +56,7 @@ GAME_END = _s([("header", HEADER), ("winner", "<i4"), ("frame", "<u4"), ("reason
 
 DTYPES = {
     "UrMsgHeader": HEADER, "UrArray": ARRAY, "UrHello": HELLO, "UrPlayerStateRec": PLAYER_STATE, "UrUnitRec": UNIT, "UrEventRec": EVENT,
-    "UrEffectRec": EFFECT, "UrTypeCountRec": TYPE_COUNT, "UrPlayerRec": PLAYER, "UrCmdRec": CMD, "UrGameInfoMsg": GAME_INFO,
+    "UrEffectRec": EFFECT, "UrPlayerScoreRec": PLAYER_SCORE, "UrTypeCountRec": TYPE_COUNT, "UrPlayerRec": PLAYER, "UrCmdRec": CMD, "UrGameInfoMsg": GAME_INFO,
     "UrPrivilegedMsg": PRIVILEGED, "UrRawFrameMsg": RAW_FRAME, "UrActMsg": ACT, "UrGameEndMsg": GAME_END,
 }
 
@@ -57,7 +66,7 @@ SCHEMA = {
                                 ("start_locations", TILE)]),
     MSG_PRIVILEGED: (PRIVILEGED, [("completed", TYPE_COUNT), ("in_production", TYPE_COUNT)]),
     MSG_RAW_FRAME: (RAW_FRAME, [("units", UNIT), ("events", EVENT), ("effects", EFFECT), ("visibility", BYTE), ("explored", BYTE),
-                                ("creep", BYTE)]),
+                                ("creep", BYTE), ("killed_counts", U16), ("dead_counts", U16)]),
     MSG_ACT: (ACT, [("cmds", CMD), ("unit_pool", I32), ("surrender_chat", BYTE)]),
     MSG_GAME_END: (GAME_END, [("final_frame", BYTE)]),
 }
@@ -124,3 +133,37 @@ def unpack_bits(packed: np.ndarray, n: int) -> np.ndarray:
 
 def pack_bits(bits: np.ndarray) -> np.ndarray:
     return np.packbits(np.asarray(bits, np.uint8) != 0, bitorder="little")
+
+
+UNIT_TYPE_NONE = 228
+POS_NONE = 0xFFFF
+FLAG_HALLUCINATION = 1 << 18
+UNIT_ID_FIELDS = ("order_target", "loaded_in", "target", "build_unit", "addon", "nydus_exit", "hatchery", "power_up")
+
+
+def view_violations(arrays: dict, self_player: int) -> list[str]:
+    units, effects = arrays["units"], arrays["effects"]
+    ids = units["id"].astype(np.int64)
+    out = []
+    for name in UNIT_ID_FIELDS:
+        v = units[name].astype(np.int64)
+        bad = (v != ID_NONE) & ~np.isin(v, ids)
+        if bad.any():
+            out.append(f"unit.{name}: {int(bad.sum())} ids not in the observation")
+    for name in ("source", "target"):
+        v = effects[name].astype(np.int64)
+        bad = (v != ID_NONE) & ~np.isin(v, ids)
+        if bad.any():
+            out.append(f"effect.{name}: {int(bad.sum())} ids not in the observation")
+    other = units[units["owner"] != self_player]
+    checks = {
+        "build_type": other["build_type"] != UNIT_TYPE_NONE,
+        "rally": (other["rally_x"] != POS_NONE) | (other["rally_y"] != POS_NONE),
+        "hallucination": (other["flags"] & FLAG_HALLUCINATION) != 0,
+        "build_queue": (other["build_queue"] != UNIT_TYPE_NONE).any(axis=1),
+        "remaining_train": other["remaining_train"] != 0,
+    }
+    for name, bad in checks.items():
+        if bad.any():
+            out.append(f"other owner {name}: {int(bad.sum())} units")
+    return out

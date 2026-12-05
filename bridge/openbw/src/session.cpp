@@ -106,6 +106,7 @@ const std::vector<uint8_t>& encode_frame(ur::MsgBuilder& b, uint16_t w, uint16_t
     m->width_tiles = w;
     m->height_tiles = h;
     m->self_state = o.self_state;
+    m->self_score = o.self_score;
     b.array(units);
     b.array(events);
     b.array(o.effects);
@@ -115,6 +116,8 @@ const std::vector<uint8_t>& encode_frame(ur::MsgBuilder& b, uint16_t w, uint16_t
         ur::pack_bits(g->data(), std::min(tiles, g->size()), bits);
         b.array(bits);
     }
+    b.array(o.killed_counts);
+    b.array(o.dead_counts);
     return b.finish();
 }
 

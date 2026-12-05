@@ -28,6 +28,9 @@ struct StaticInfo {
 struct Observation {
     uint32_t frame = 0;
     UrPlayerStateRec self_state{};
+    UrPlayerScoreRec self_score{};
+    std::vector<uint16_t> killed_counts;
+    std::vector<uint16_t> dead_counts;
     std::vector<UrUnitRec> units;
     std::vector<uint8_t> visible;
     std::vector<uint8_t> explored;

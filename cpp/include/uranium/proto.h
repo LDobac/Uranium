@@ -13,6 +13,11 @@ extern "C" {
 #define UR_PLAYER_NAME_LEN 32
 #define UR_MAX_SURRENDER_CHAT 80
 #define UR_ID_NONE (-1)
+#define UR_POS_NONE 0xFFFFu
+#define UR_UNIT_TYPE_COUNT 234
+#define UR_FLAG_ATTACK_FRAME (1u << 16)
+#define UR_FLAG_STARTING_ATTACK (1u << 17)
+#define UR_FLAG_HALLUCINATION (1u << 18)
 
 #define UR_MSG_HELLO 1u
 #define UR_MSG_GAME_INFO 2u
@@ -158,6 +163,23 @@ typedef struct UrUnitRec {
     uint8_t parasite;
     uint8_t nuke_armed;
     uint8_t has_addon;
+    uint16_t kill_count;
+    uint16_t build_type;
+    uint8_t secondary_order;
+    uint8_t order_timer;
+    uint8_t acid_spores;
+    uint8_t interceptors;
+    uint8_t scarabs;
+    uint8_t reserved2;
+    uint16_t rally_x;
+    uint16_t rally_y;
+    uint16_t reserved3;
+    int32_t target;
+    int32_t build_unit;
+    int32_t addon;
+    int32_t nydus_exit;
+    int32_t hatchery;
+    int32_t power_up;
 } UrUnitRec;
 
 typedef struct UrEventRec {
@@ -176,7 +198,28 @@ typedef struct UrEffectRec {
     uint16_t reserved;
     int32_t remaining;
     int32_t owner;
+    int32_t source;
+    int32_t target;
+    uint16_t target_x;
+    uint16_t target_y;
+    int16_t vx;
+    int16_t vy;
+    uint8_t angle;
+    uint8_t reserved2[3];
 } UrEffectRec;
+
+typedef struct UrPlayerScoreRec {
+    uint32_t unit_score;
+    uint32_t kill_score;
+    uint32_t building_score;
+    uint32_t razing_score;
+    uint32_t gathered_minerals;
+    uint32_t gathered_gas;
+    uint32_t spent_minerals;
+    uint32_t spent_gas;
+    uint32_t repaired_minerals;
+    uint32_t repaired_gas;
+} UrPlayerScoreRec;
 
 typedef struct UrTypeCountRec {
     uint16_t type;
@@ -237,12 +280,15 @@ typedef struct UrRawFrameMsg {
     uint16_t width_tiles;
     uint16_t height_tiles;
     UrPlayerStateRec self_state;
+    UrPlayerScoreRec self_score;
     UrArray units;
     UrArray events;
     UrArray effects;
     UrArray visibility;
     UrArray explored;
     UrArray creep;
+    UrArray killed_counts;
+    UrArray dead_counts;
 } UrRawFrameMsg;
 
 typedef struct UrActMsg {

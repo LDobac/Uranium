@@ -54,6 +54,26 @@ UrEventRec ev(uint8_t kind, int32_t unit, int32_t x, int32_t y, uint16_t type = 
   return UrEventRec{kind, command, type, unit, x, y};
 }
 
+void fill_score(Player p, UrPlayerScoreRec& s, std::vector<uint16_t>& killed, std::vector<uint16_t>& dead) {
+  auto u = [](int v) { return (uint32_t)std::max(0, v); };
+  s.unit_score = u(p->getUnitScore());
+  s.kill_score = u(p->getKillScore());
+  s.building_score = u(p->getBuildingScore());
+  s.razing_score = u(p->getRazingScore());
+  s.gathered_minerals = u(p->gatheredMinerals());
+  s.gathered_gas = u(p->gatheredGas());
+  s.spent_minerals = u(p->spentMinerals());
+  s.spent_gas = u(p->spentGas());
+  s.repaired_minerals = u(p->repairedMinerals());
+  s.repaired_gas = u(p->repairedGas());
+  killed.assign(UR_UNIT_TYPE_COUNT, 0);
+  dead.assign(UR_UNIT_TYPE_COUNT, 0);
+  for (int t = 0; t < UR_UNIT_TYPE_COUNT; ++t) {
+    killed[t] = (uint16_t)std::min(65535, std::max(0, p->killedUnitCount(UnitType(t))));
+    dead[t] = (uint16_t)std::min(65535, std::max(0, p->deadUnitCount(UnitType(t))));
+  }
+}
+
 void fill_player_state(Player p, UrPlayerStateRec& s) {
   std::memset(&s, 0, sizeof s);
   s.minerals = p->minerals();
@@ -88,6 +108,9 @@ uint32_t unit_flags(Unit u) {
   set(u->isTraining(), 13);
   set(u->isBeingConstructed(), 14);
   set(u->isMoving(), 15);
+  set(u->isAttackFrame(), 16);
+  set(u->isStartingAttack(), 17);
+  set(u->isHallucination(), 18);
   return f;
 }
 
@@ -133,6 +156,35 @@ void fill_unit(Unit u, UrUnitRec& o) {
   o.parasite = u->isParasited();
   o.nuke_armed = u->hasNuke();
   o.has_addon = u->getAddon() != nullptr;
+  o.kill_count = (uint16_t)std::min(65535, std::max(0, u->getKillCount()));
+  o.build_type = (uint16_t)u->getBuildType().getID();
+  o.secondary_order = (uint8_t)u->getSecondaryOrder().getID();
+  o.order_timer = (uint8_t)std::min(255, std::max(0, u->getOrderTimer()));
+  o.acid_spores = (uint8_t)std::min(255, std::max(0, u->getAcidSporeCount()));
+  o.interceptors = (uint8_t)std::min(255, std::max(0, u->getInterceptorCount()));
+  o.scarabs = (uint8_t)std::min(255, std::max(0, u->getScarabCount()));
+  Position rp = u->getRallyPosition();
+  bool rally = rp.isValid() && rp != Positions::None && rp != Positions::Unknown && rp != Positions::Invalid;
+  o.rally_x = rally ? (uint16_t)rp.x : (uint16_t)UR_POS_NONE;
+  o.rally_y = rally ? (uint16_t)rp.y : (uint16_t)UR_POS_NONE;
+  o.target = id_or_none(u->getTarget());
+  o.build_unit = id_or_none(u->getBuildUnit());
+  o.addon = id_or_none(u->getAddon());
+  o.nydus_exit = id_or_none(u->getNydusExit());
+  o.hatchery = id_or_none(u->getHatchery());
+  o.power_up = id_or_none(u->getPowerUp());
+  if (u->getPlayer() != g_me) {
+    for (uint16_t& q : o.build_queue) q = (uint16_t)UnitTypes::None.getID();
+    o.remaining_train = 0;
+    o.remaining_build = 0;
+    o.remaining_research = 0;
+    o.build_type = (uint16_t)UnitTypes::None.getID();
+    o.rally_x = (uint16_t)UR_POS_NONE;
+    o.rally_y = (uint16_t)UR_POS_NONE;
+    o.loaded_in = UR_NONE;
+    o.nuke_armed = 0;
+    o.flags &= ~UR_FLAG_HALLUCINATION;
+  }
 }
 
 bool visible_to_self(Unit u) {
@@ -462,15 +514,40 @@ class UraniumModule : public AIModule {
     for (Bullet b : Broodwar->getBullets()) {
       Position p = b->getPosition();
       if (!b->isVisible(g_me) || !Broodwar->isVisible(TilePosition(p))) continue;
-      obs_.effects.push_back(UrEffectRec{(uint16_t)b->getType().getID(), (uint16_t)std::max(0, p.x), (uint16_t)std::max(0, p.y), 0,
-                                         b->getRemoveTimer(), b->getPlayer() ? b->getPlayer()->getID() : UR_NONE});
+      UrEffectRec e{};
+      e.bullet_type = (uint16_t)b->getType().getID();
+      e.x = (uint16_t)std::max(0, p.x);
+      e.y = (uint16_t)std::max(0, p.y);
+      e.remaining = b->getRemoveTimer();
+      e.owner = b->getPlayer() ? b->getPlayer()->getID() : UR_NONE;
+      e.source = id_or_none(b->getSource());
+      e.target = id_or_none(b->getTarget());
+      Position tp = b->getTargetPosition();
+      bool tv = tp.isValid() && tp != Positions::None && tp != Positions::Unknown && tp != Positions::Invalid;
+      e.target_x = tv ? (uint16_t)tp.x : (uint16_t)UR_POS_NONE;
+      e.target_y = tv ? (uint16_t)tp.y : (uint16_t)UR_POS_NONE;
+      e.vx = (int16_t)std::max(-32768L, std::min(32767L, std::lround(b->getVelocityX() * 256.0)));
+      e.vy = (int16_t)std::max(-32768L, std::min(32767L, std::lround(b->getVelocityY() * 256.0)));
+      e.angle = (uint8_t)((int)std::lround(b->getAngle() * 256.0 / (2 * 3.14159265358979)) & 0xFF);
+      obs_.effects.push_back(e);
     }
     for (Position p : Broodwar->getNukeDots()) {
       if (!Broodwar->isVisible(TilePosition(p))) continue;
-      obs_.effects.push_back(UrEffectRec{0xFFFF, (uint16_t)p.x, (uint16_t)p.y, 0, UR_NONE, UR_NONE});
+      UrEffectRec e{};
+      e.bullet_type = 0xFFFF;
+      e.x = (uint16_t)p.x;
+      e.y = (uint16_t)p.y;
+      e.remaining = UR_NONE;
+      e.owner = UR_NONE;
+      e.source = UR_NONE;
+      e.target = UR_NONE;
+      e.target_x = (uint16_t)UR_POS_NONE;
+      e.target_y = (uint16_t)UR_POS_NONE;
+      obs_.effects.push_back(e);
     }
     obs_.frame = (uint32_t)frame;
     fill_player_state(g_me, obs_.self_state);
+    fill_score(g_me, obs_.self_score, obs_.killed_counts, obs_.dead_counts);
   }
 
   void step(int frame) {

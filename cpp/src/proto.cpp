@@ -12,17 +12,17 @@ constexpr MsgSchema kSchemas[] = {
     {UR_MSG_HELLO, sizeof(UrHello), 0, {}},
     {UR_MSG_GAME_INFO, sizeof(UrGameInfoMsg), 5, {sizeof(UrPlayerRec), 1, 1, 1, 4}},
     {UR_MSG_PRIVILEGED, sizeof(UrPrivilegedMsg), 2, {sizeof(UrTypeCountRec), sizeof(UrTypeCountRec)}},
-    {UR_MSG_RAW_FRAME, sizeof(UrRawFrameMsg), 6, {sizeof(UrUnitRec), sizeof(UrEventRec), sizeof(UrEffectRec), 1, 1, 1}},
+    {UR_MSG_RAW_FRAME, sizeof(UrRawFrameMsg), 8, {sizeof(UrUnitRec), sizeof(UrEventRec), sizeof(UrEffectRec), 1, 1, 1, 2, 2}},
     {UR_MSG_ACT, sizeof(UrActMsg), 3, {sizeof(UrCmdRec), 4, 1}},
     {UR_MSG_GAME_END, sizeof(UrGameEndMsg), 1, {1}},
 };
 
 static_assert(offsetof(UrGameInfoMsg, players) == sizeof(UrGameInfoMsg) - 16 * 5);
 static_assert(offsetof(UrPrivilegedMsg, completed) == sizeof(UrPrivilegedMsg) - 16 * 2);
-static_assert(offsetof(UrRawFrameMsg, units) == sizeof(UrRawFrameMsg) - 16 * 6);
+static_assert(offsetof(UrRawFrameMsg, units) == sizeof(UrRawFrameMsg) - 16 * 8);
 static_assert(offsetof(UrActMsg, cmds) == sizeof(UrActMsg) - 16 * 3);
 static_assert(offsetof(UrGameEndMsg, final_frame) == sizeof(UrGameEndMsg) - 16 * 1);
-static_assert(sizeof(UrUnitRec) == 88 && sizeof(UrPlayerStateRec) == 104 && sizeof(UrCmdRec) == 28);
+static_assert(sizeof(UrUnitRec) == 128 && sizeof(UrEffectRec) == 36 && sizeof(UrPlayerStateRec) == 104 && sizeof(UrCmdRec) == 28);
 
 }
 
