@@ -1,0 +1,273 @@
+import ctypes
+import hashlib
+import os
+from collections.abc import Iterable
+from dataclasses import dataclass
+from pathlib import Path
+
+import numpy as np
+
+from uranium import cpp
+
+from . import GRID, Entry, Reader, ShardError
+
+PREFETCH_KEY = "URANIUM_BC_PREFETCH"
+DEFAULT_PREFETCH = 2
+STATE_VERSION = 1
+END = 1
+ROW_VALID = 1
+ROW_START = 2
+ALIGN = 64
+
+HEAD = np.dtype([("batch", "<u8"), ("arena_used", "<u8"), ("lanes", "<u4"), ("steps", "<u4"), ("valid_rows", "<u4"),
+                 ("reserved", "<u4")])
+ROW = np.dtype([("item", "<u8"), ("offset", "<u8", (2,)), ("size", "<u4", (2,)), ("step", "<u4"), ("frame", "<u4"),
+                ("flags", "<u4"), ("reserved", "<u4")])
+
+
+@dataclass(frozen=True)
+class Item:
+    folder: Path
+    entry: Entry
+    meta: dict
+
+    @property
+    def key(self) -> tuple[str, int]:
+        return self.entry.key
+
+
+def catalog(folders: Iterable[Path]) -> list[Item]:
+    out, seen = [], {}
+    for folder in folders:
+        folder = Path(folder)
+        r = Reader(folder)
+        for e in r.entries:
+            if e.key in seen:
+                raise ShardError(f"{e.key[0]} p{e.key[1]}: in {seen[e.key]} and {folder}")
+            seen[e.key] = folder
+            out.append(Item(folder, e, r.meta(e)))
+    return out
+
+
+def shuffle(items: list[Item], seed: int) -> list[Item]:
+    def k(it: Item):
+        h, p = it.key
+        return hashlib.sha256(f"{int(seed)}:{h}:{p}".encode()).digest(), h, p
+
+    return sorted(items, key=k)
+
+
+def lanes_of(steps: list[int], lanes: int) -> list[int]:
+    load = [0] * lanes
+    out = []
+    for n in steps:
+        lane = min(range(lanes), key=lambda i: (load[i], i))
+        out.append(lane)
+        load[lane] += n
+    return out
+
+
+def fingerprint(items: list[Item]) -> str:
+    h = hashlib.sha256()
+    for it in items:
+        h.update(f"{it.key[0]}:{it.key[1]}:{it.entry.n_steps}\n".encode())
+    return h.hexdigest()
+
+
+def _bind(lib: ctypes.CDLL) -> ctypes.CDLL:
+    if getattr(lib, "_loader_bound", False):
+        return lib
+    u32, i32, u64, vp = ctypes.c_uint32, ctypes.c_int32, ctypes.c_uint64, ctypes.c_void_p
+    sigs = {
+        "ur_loader_last_error": (i32, [ctypes.c_char_p, u64]),
+        "ur_loader_arena_offset": (u64, [u32, u32]),
+        "ur_loader_new": (vp, [u32, u32, u32, vp, u64]),
+        "ur_loader_add_file": (i32, [vp, ctypes.c_char_p]),
+        "ur_loader_add_item": (i32, [vp, u32, u64, u32, u32, u32, vp]),
+        "ur_loader_seek": (i32, [vp, vp, u32]),
+        "ur_loader_start": (i32, [vp]),
+        "ur_loader_next": (i32, [vp, ctypes.POINTER(u32)]),
+        "ur_loader_release": (i32, [vp, u32]),
+        "ur_loader_position": (i32, [vp, vp, u32]),
+        "ur_loader_free": (None, [vp]),
+    }
+    for name, (res, args) in sigs.items():
+        f = getattr(lib, name)
+        f.restype = res
+        f.argtypes = args
+    lib._loader_bound = True
+    return lib
+
+
+def _lib() -> ctypes.CDLL:
+    return _bind(cpp.load())
+
+
+def _check(r: int, what: str) -> int:
+    if r < 0:
+        b = ctypes.create_string_buffer(1024)
+        _lib().ur_loader_last_error(b, len(b))
+        raise cpp.NativeError(f"{what}: {b.value.decode(errors='replace')}")
+    return r
+
+
+def arena_offset(lanes: int, steps: int) -> int:
+    return int(_lib().ur_loader_arena_offset(lanes, steps))
+
+
+def prefetch_depth() -> int:
+    v = os.environ.get(PREFETCH_KEY, "")
+    d = int(v) if v else DEFAULT_PREFETCH
+    if d < 1:
+        raise ValueError(f"{PREFETCH_KEY} must be >= 1")
+    return d
+
+
+class _Buffers:
+    def __init__(self, n: int, size: int, pinned: bool):
+        self.size = size
+        self.tensors = []
+        self.arrays = []
+        if pinned:
+            import torch
+
+            for _ in range(n):
+                t = torch.empty(size + ALIGN, dtype=torch.uint8, pin_memory=True)
+                skip = (-t.data_ptr()) % ALIGN
+                t = t[skip:skip + size]
+                self.tensors.append(t)
+                self.arrays.append(t.numpy())
+        else:
+            for _ in range(n):
+                raw = np.zeros(size + ALIGN, np.uint8)
+                skip = (-raw.ctypes.data) % ALIGN
+                self.arrays.append(raw[skip:skip + size])
+        self.ptrs = (ctypes.c_void_p * n)(*[a.ctypes.data for a in self.arrays])
+
+
+class Batch:
+    def __init__(self, loader: "ShardLoader", index: int):
+        self._loader = loader
+        self.index = index
+        buf = loader._bufs.arrays[index]
+        self.head = buf[:HEAD.itemsize].view(HEAD)[0]
+        n = loader.lanes * loader.steps
+        self.rows = buf[HEAD.itemsize:HEAD.itemsize + n * ROW.itemsize].view(ROW).reshape(loader.lanes, loader.steps)
+        self.arena_start = loader.arena_start
+        self.used = loader.arena_start + int(self.head["arena_used"])
+        self.buffer = buf
+        self._event = None
+        self.released = False
+
+    def obs(self, lane: int, t: int, view: int) -> bytes:
+        r = self.rows[lane, t]
+        a = self.arena_start + int(r["offset"][view])
+        return self.buffer[a:a + int(r["size"][view])].tobytes()
+
+    def item(self, lane: int, t: int) -> Item | None:
+        r = self.rows[lane, t]
+        return self._loader.items[int(r["item"])] if int(r["flags"]) & ROW_VALID else None
+
+    def to(self, device):
+        import torch
+
+        src = self._loader._bufs.tensors[self.index] if self._loader._bufs.tensors else torch.from_numpy(self.buffer)
+        out = src[:self.used].to(device, non_blocking=True)
+        if out.device.type == "cuda":
+            self._event = torch.cuda.Event()
+            self._event.record()
+        return out
+
+    def release(self) -> None:
+        if self.released:
+            return
+        if self._event is not None:
+            self._event.synchronize()
+        _check(self._loader._lib.ur_loader_release(self._loader._h, self.index), "loader release")
+        self.released = True
+
+
+class ShardLoader:
+    def __init__(self, items: list[Item], lanes: int, steps: int, arena_bytes: int, *, seed: int, pos: list[int] | None = None,
+                 depth: int | None = None, pinned: bool = False):
+        self._lib = _lib()
+        self._h = None
+        self.items = items
+        self.seed = int(seed)
+        self.lanes = lanes
+        self.steps = steps
+        self.arena_start = arena_offset(lanes, steps)
+        self.depth = prefetch_depth() if depth is None else depth
+        if self.depth < 1:
+            raise ValueError("prefetch depth must be >= 1")
+        self._bufs = _Buffers(self.depth + 1, self.arena_start + arena_bytes, pinned)
+        h = self._lib.ur_loader_new(lanes, steps, self.depth + 1, ctypes.cast(self._bufs.ptrs, ctypes.c_void_p), self._bufs.size)
+        if not h:
+            _check(-1, "loader new")
+        self._h = h
+        files: dict[Path, int] = {}
+        for i, (it, lane) in enumerate(zip(items, lanes_of([it.entry.n_steps for it in items], lanes))):
+            grid = it.folder / GRID
+            if grid not in files:
+                files[grid] = _check(self._lib.ur_loader_add_file(h, str(grid).encode("utf-8")), "loader file")
+            refs = np.array([[b.first_step, b.n_steps, b.grid_off, b.grid_len] for b in it.entry.bundles], "<u8").reshape(-1)
+            _check(self._lib.ur_loader_add_item(h, lane, i, files[grid], it.entry.n_steps, len(it.entry.bundles),
+                                                ctypes.c_void_p(refs.ctypes.data) if refs.size else None), "loader item")
+        if pos is not None:
+            p = np.array(pos, "<u8")
+            _check(self._lib.ur_loader_seek(h, ctypes.c_void_p(p.ctypes.data), p.size), "loader seek")
+        _check(self._lib.ur_loader_start(h), "loader start")
+
+    @classmethod
+    def create(cls, items: list[Item], seed: int, lanes: int, steps: int, arena_bytes: int, **kw) -> "ShardLoader":
+        return cls(shuffle(items, seed), lanes, steps, arena_bytes, seed=seed, **kw)
+
+    @classmethod
+    def resume(cls, items: list[Item], state: dict, arena_bytes: int, **kw) -> "ShardLoader":
+        if state.get("version") != STATE_VERSION:
+            raise ShardError(f"loader state version {state.get('version')}")
+        by_key = {it.key: it for it in items}
+        order = []
+        for h, p in state["order"]:
+            it = by_key.get((h, int(p)))
+            if it is None:
+                raise ShardError(f"loader state: {h} p{p} not in the data")
+            order.append(it)
+        if fingerprint(order) != state["fingerprint"]:
+            raise ShardError("loader state: data fingerprint differs")
+        return cls(order, int(state["lanes"]), int(state["steps"]), arena_bytes, seed=int(state["seed"]), pos=list(state["pos"]), **kw)
+
+    def position(self) -> list[int]:
+        n = 1 + 2 * self.lanes
+        p = np.zeros(n, "<u8")
+        _check(self._lib.ur_loader_position(self._h, ctypes.c_void_p(p.ctypes.data), n), "loader position")
+        return [int(x) for x in p]
+
+    def state(self) -> dict:
+        return {"version": STATE_VERSION, "seed": self.seed, "lanes": self.lanes, "steps": self.steps,
+                "fingerprint": fingerprint(self.items), "order": [[it.key[0], it.key[1]] for it in self.items], "pos": self.position()}
+
+    def next(self) -> Batch | None:
+        i = ctypes.c_uint32()
+        r = _check(self._lib.ur_loader_next(self._h, ctypes.byref(i)), "loader next")
+        if r == END:
+            return None
+        return Batch(self, i.value)
+
+    def __iter__(self):
+        while (b := self.next()) is not None:
+            yield b
+
+    def close(self) -> None:
+        if self._h:
+            self._lib.ur_loader_free(self._h)
+            self._h = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        self.close()
+
+    def __del__(self):
+        self.close()
