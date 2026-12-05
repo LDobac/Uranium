@@ -30,9 +30,11 @@ C1_APM = 100
 C1_HOTKEY_PER = 50
 C1_SINGLE_NUM, C1_SINGLE_DEN = 19, 20
 C2_MIN_FRAMES = 30
+LADDER_SOURCES = ("scr_ladder",)
 PARSE_ERRORS = (rp.ReplayError, ValueError, IndexError, KeyError, struct.error)
 DEFINITION = (f"040-R28 A: orders>={MIN_ORDERS}, units>{MAX_UNITS}, frames>={MIN_FRAMES}; C1: minutes>=3, apm>={C1_APM}, "
-              f"hotkey<1/{C1_HOTKEY_PER}, single select>={C1_SINGLE_NUM}/{C1_SINGLE_DEN}; C2: pair frames>={C2_MIN_FRAMES}")
+              f"hotkey<1/{C1_HOTKEY_PER}, single select>={C1_SINGLE_NUM}/{C1_SINGLE_DEN}; C2: pair frames>={C2_MIN_FRAMES}; "
+              f"C1 and C2 only in {','.join(LADDER_SOURCES)}")
 ACCOUNT_RULE = "sha256 of the header name as UTF-8 text (UTF-8, else CP949)"
 RECORD_VERSION = 3
 RAW = Path("datasets/replays/raw")
@@ -118,10 +120,12 @@ def judge_player(cmds: list[rcmd.Cmd]) -> dict:
     return {"hit_frames": hit_frames(cmds), "c1": c1_counts(cmds), "pair_frames": pair_frames(cmds)}
 
 
-def rules(j: dict) -> list[str]:
+def rules(j: dict, ladder: bool) -> list[str]:
     out = []
     if suspect(j["hit_frames"]):
         out.append("A")
+    if not ladder:
+        return out
     if c1_hit(j["c1"]):
         out.append("C1")
     if j["pair_frames"] >= C2_MIN_FRAMES:
@@ -140,8 +144,14 @@ def player_hits(rep: rp.Replay) -> dict[int, list[int]]:
     return {pid: hit_frames(cs) for pid, cs in _by_player(rep).items()}
 
 
-def player_rules(rep: rp.Replay) -> dict[int, list[str]]:
-    return {pid: rules(judge_player(cs)) for pid, cs in _by_player(rep).items()}
+def is_ladder(src: str) -> bool:
+    from .build import is_source
+
+    return is_source(src, LADDER_SOURCES)
+
+
+def player_rules(rep: rp.Replay, ladder: bool) -> dict[int, list[str]]:
+    return {pid: rules(judge_player(cs), ladder) for pid, cs in _by_player(rep).items()}
 
 
 def suspect(frames: list[int]) -> bool:
@@ -232,7 +242,7 @@ def finish(files: list[str], done: dict[str, dict], work: Path, out_list: Path, 
             continue
         for p in d["players"]:
             s["players"] += 1
-            why = rules(p)
+            why = rules(p, is_ladder(rel.split("/", 1)[0]))
             if why:
                 s["flagged_players"] += 1
                 for r in why:

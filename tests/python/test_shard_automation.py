@@ -430,7 +430,7 @@ def test_c2_pair_frames_k414_040_r28():
     mixed = [_sel121(5, [100]), _c(5, cmd.TRAIN, [0x07, 0]), _sel(5, [101]), _c(5, 0x37, bytes(6)), _c(5, cmd.BUILD, bytes(7))]
     assert au.pair_frames(mixed) == 1
     j = lambda n: au.judge_player([c for f in range(n) for c in _pairs(10 + f, 2)])
-    assert au.rules(j(29)) == [] and au.rules(j(30)) == ["C2"]
+    assert au.rules(j(29), True) == [] and au.rules(j(30), True) == ["C2"] and au.rules(j(30), False) == []
     assert au.C2_MIN_FRAMES == 30
 
 
@@ -456,9 +456,13 @@ def _bot(player=0, minutes=10):
 
 
 def test_human_and_bot_examples_k414_040_r28():
-    assert au.rules(au.judge_player(_human())) == []
-    assert au.rules(au.judge_player(_bot())) == ["C1", "C2"]
+    assert au.rules(au.judge_player(_human()), True) == []
+    assert au.rules(au.judge_player(_bot()), True) == ["C1", "C2"]
+    assert au.rules(au.judge_player(_bot()), False) == []
     assert au.hit_frames(_bot()) == []
+    macro = au.judge_player(_fan(10, [12, 1]) + _fan(20, [12, 1]) + _fan(30, [12, 1]))
+    assert au.rules(macro, False) == au.rules(macro, True) == ["A"]
+    assert au.is_ladder("scr_ladder") and not au.is_ladder("stardata") and not au.is_ladder("personal")
 
 
 @pytest.mark.cpp
@@ -467,11 +471,27 @@ def test_scan_records_rules_k414_040_r28(tmp_path):
     (raw / "scr_ladder").mkdir(parents=True)
     (raw / "scr_ladder/a.rep").write_bytes(_rep_bytes([b"human", b"bot"], _human(0) + [_c(1, cmd.TRAIN, [0x07, 0], 1)] + _bot(1)))
     (raw / "scr_ladder/b.rep").write_bytes(_game([b"m1", b"c1"], macro=[0]))
+    (raw / "personal").mkdir()
+    (raw / "personal/c.rep").write_bytes(_rep_bytes([b"novice", b"c2"], _bot(0) + _human(1)))
     out = _run(raw, tmp_path, "r")
     assert read_hash_list(tmp_path / "r.txt") == {au.account_key(b"bot"), au.account_key(b"m1")}
     flagged = {f["account"]: f for f in map(json.loads, (tmp_path / "w_r" / au.FLAGGED).read_text().splitlines())}
     assert flagged[au.account_key(b"bot")]["rules"] == ["C1", "C2"] and flagged[au.account_key(b"m1")]["rules"] == ["A"]
     assert flagged[au.account_key(b"bot")]["pair_frames"] >= au.C2_MIN_FRAMES
     assert out["by_source"]["scr_ladder"]["by_rule"] == {"A": 1, "C1": 1, "C2": 1}
+    assert out["by_source"]["personal"]["flagged_players"] == 0
     with pytest.raises(ShardError, match="rescan"):
         _build((raw / "scr_ladder/a.rep").read_bytes())
+
+
+def test_build_checks_c1_c2_only_on_ladder_k414_040_r28(tmp_path, monkeypatch):
+    def play(*a, **k):
+        raise _Played
+
+    monkeypatch.setattr(B, "play", play)
+    data = _rep_bytes([b"human", b"bot"], _human(0) + [_c(1, cmd.TRAIN, [0x07, 0], 1)] + _bot(1))
+    folder = SimpleNamespace(done=lambda: set())
+    with pytest.raises(_Played):
+        B.build_perspective(data, "stardata", 0, folder, None, tmp_path / "p", False, accounts=frozenset())
+    with pytest.raises(ShardError, match="rescan"):
+        B.build_perspective(data, "scr_ladder", 0, folder, None, tmp_path / "q", False, accounts=frozenset())
