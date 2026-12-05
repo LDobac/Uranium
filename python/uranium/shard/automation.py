@@ -14,6 +14,7 @@ from uranium import replay as rp
 from uranium.replay import cmd as rcmd
 from uranium.replay import header as rheader
 
+from . import ShardError
 from .hashlist import HASHES, write_hash_list
 
 SELECT_STRIDE = {rcmd.SELECT: 2, rcmd.SELECT_121: 4}
@@ -40,6 +41,8 @@ RECORD_VERSION = 3
 RAW = Path("datasets/replays/raw")
 ACCOUNT_LIST = HASHES / "automation_accounts.txt"
 SCANNED_LIST = HASHES / "automation_scanned.txt"
+STAMP_NAME = "automation_lists.json"
+LISTS_STAMP = HASHES / STAMP_NAME
 WORK = Path("datasets/replays/build/automation")
 SCAN = "scan.jsonl"
 FLAGGED = "flagged.jsonl"
@@ -116,7 +119,9 @@ def pair_frames(cmds: Iterable[rcmd.Cmd]) -> int:
     return sum(1 for n in pairs.values() if n >= 2)
 
 
-def judge_player(cmds: list[rcmd.Cmd]) -> dict:
+def judge_player(cmds: list[rcmd.Cmd], ladder: bool = True) -> dict:
+    if not ladder:
+        return {"hit_frames": hit_frames(cmds)}
     return {"hit_frames": hit_frames(cmds), "c1": c1_counts(cmds), "pair_frames": pair_frames(cmds)}
 
 
@@ -150,8 +155,16 @@ def is_ladder(src: str) -> bool:
     return is_source(src, LADDER_SOURCES)
 
 
+def player_judgements(rep: rp.Replay, ladder: bool) -> dict[int, dict]:
+    out = {}
+    for pid, cs in _by_player(rep).items():
+        j = judge_player(cs, ladder)
+        out[pid] = {**j, "rules": rules(j, ladder)}
+    return out
+
+
 def player_rules(rep: rp.Replay, ladder: bool) -> dict[int, list[str]]:
-    return {pid: rules(judge_player(cs), ladder) for pid, cs in _by_player(rep).items()}
+    return {pid: j["rules"] for pid, j in player_judgements(rep, ladder).items()}
 
 
 def suspect(frames: list[int]) -> bool:
@@ -258,10 +271,32 @@ def finish(files: list[str], done: dict[str, dict], work: Path, out_list: Path, 
     tmp.replace(work / FLAGGED)
     out = {"definition": DEFINITION, "account": ACCOUNT_RULE, "files": len(files), "accounts": len(accounts), "by_source": summary}
     (work / SUMMARY).write_text(json.dumps(out, indent=1, sort_keys=True) + "\n", encoding="utf-8", newline="\n")
+    stamp = out_list.parent / STAMP_NAME
+    stamp.unlink(missing_ok=True)
     for path, hashes in ((scanned_list, {done[rel]["sha256"] for rel in files}), (out_list, accounts)):
         path.parent.mkdir(parents=True, exist_ok=True)
         write_hash_list(path, hashes)
+    tmp = stamp.with_name(STAMP_NAME + ".tmp")
+    tmp.write_text(json.dumps(lists_stamp(out_list, scanned_list), sort_keys=True) + "\n", encoding="utf-8", newline="\n")
+    tmp.replace(stamp)
     return out
+
+
+def lists_stamp(account_list: Path, scanned_list: Path) -> dict:
+    return {"definition": DEFINITION, "account": ACCOUNT_RULE, "record": RECORD_VERSION,
+            "accounts_sha256": hashlib.sha256(Path(account_list).read_bytes()).hexdigest(),
+            "scanned_sha256": hashlib.sha256(Path(scanned_list).read_bytes()).hexdigest()}
+
+
+def check_lists(account_list: Path, scanned_list: Path, stamp: Path) -> dict:
+    if not Path(stamp).is_file():
+        raise ShardError(f"{stamp} not found: lists not made by this definition, run python -m uranium.shard.automation (040-R28)")
+    have = json.loads(Path(stamp).read_text(encoding="utf-8"))
+    want = lists_stamp(account_list, scanned_list)
+    if have != want:
+        bad = sorted(k for k in want if have.get(k) != want[k])
+        raise ShardError(f"automation lists do not match {stamp} ({', '.join(bad)}): run python -m uranium.shard.automation (040-R28)")
+    return want
 
 
 def scan(raw: Path, work: Path, out_list: Path, scanned_list: Path, jobs: int, only: list[str] | None = None,

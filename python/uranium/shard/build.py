@@ -25,7 +25,7 @@ from uranium.replay import cmd as rcmd
 from uranium.replay import header as rheader
 from uranium.replay.select import UNKNOWN_ACTION, Tracker, own_of
 
-from . import FORMAT_TAG, INDEX, BundleFolder, PerspectiveData, ShardError
+from . import FORMAT_TAG, INDEX, INDEX_MAGIC, BundleFolder, PerspectiveData, ShardError
 from . import automation
 from .hashlist import read_hash_list
 
@@ -375,10 +375,11 @@ def build_perspective(rep_bytes: bytes, src: str, player_id: int, folder: Bundle
     if human:
         if any(automation.account_key(p.name) in accounts for p in active):
             return {"status": "filtered", "why": "automation suspect account in the game (040-R28)"}
-        hits = automation.player_hits(rep)
-        auto, enemy_auto = len(hits.get(player_id, [])), len(hits.get(enemy.id, []))
-        judged = automation.player_rules(rep, automation.is_ladder(src))
-        if judged.get(player_id) or judged.get(enemy.id):
+        judged = automation.player_judgements(rep, automation.is_ladder(src))
+        none = {"hit_frames": [], "rules": []}
+        me_j, enemy_j = judged.get(player_id, none), judged.get(enemy.id, none)
+        auto, enemy_auto = len(me_j["hit_frames"]), len(enemy_j["hit_frames"])
+        if me_j["rules"] or enemy_j["rules"]:
             raise ShardError("automation suspect player not in the account list: rescan the replays (040-R28)")
     enemy_slot = slot_of(rep, enemy.id)
     work.mkdir(parents=True, exist_ok=True)
@@ -673,6 +674,20 @@ def on_shared(p: Path) -> bool:
 PER_ROW_ERRORS = (ShardError, rp.ReplayError, OSError, ValueError, KeyError, IndexError, struct.error, cpp.NativeError)
 
 
+def lists_cutover(lists: dict, out: Path, work: Path) -> None:
+    started = {out: (out / INDEX).is_file() and (out / INDEX).stat().st_size > len(INDEX_MAGIC) + 4,
+               work: (work / "build_log.jsonl").is_file() and (work / "build_log.jsonl").stat().st_size > 0}
+    for d, used in started.items():
+        f = d / automation.STAMP_NAME
+        have = json.loads(f.read_text(encoding="utf-8")) if f.is_file() else None
+        if (have is None and used) or (have is not None and have != lists):
+            raise ShardError(f"{d} was built with {'another' if have else 'no recorded'} automation account list: "
+                             "start a new --out and --work (040-R28)")
+    for d in started:
+        d.mkdir(parents=True, exist_ok=True)
+        (d / automation.STAMP_NAME).write_text(json.dumps(lists, sort_keys=True) + "\n", encoding="utf-8", newline="\n")
+
+
 def main(argv: list[str] | None = None) -> int:
     from uranium import env
 
@@ -709,11 +724,16 @@ def main(argv: list[str] | None = None) -> int:
     a.work.mkdir(parents=True, exist_ok=True)
     log = a.work / "build_log.jsonl"
     rows = [Row.parse(ln) for ln in a.manifest.read_text(encoding="utf-8").splitlines() if ln.strip()]
-    accounts = scanned = None
+    accounts = scanned = lists = None
     if any(is_source(r.src, HUMAN_SOURCES) for r in rows):
         for lst in (automation.ACCOUNT_LIST, automation.SCANNED_LIST):
             if not (root / lst).is_file():
                 p.error(f"{root / lst} not found: human sources need the automation lists, run python -m uranium.shard.automation (040-R28)")
+        try:
+            lists = automation.check_lists(root / automation.ACCOUNT_LIST, root / automation.SCANNED_LIST, root / automation.LISTS_STAMP)
+            lists_cutover(lists, a.out, a.work)
+        except ShardError as e:
+            p.error(str(e))
         accounts, scanned = read_hash_list(root / automation.ACCOUNT_LIST), read_hash_list(root / automation.SCANNED_LIST)
     dup = duplicates(rows)
     try:
@@ -764,7 +784,7 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps({"publish": "skipped", "errors": errors, "limited": a.limit is not None}, ensure_ascii=False), flush=True)
         return 1
     record = {"manifest_sha256": hashlib.sha256(a.manifest.read_bytes()).hexdigest(), "part": a.part, "rows": len(picked),
-              "excluded_errors": errors}
+              "excluded_errors": errors, "automation_lists": lists}
     publish(a.out, a.publish, record=record)
     print(json.dumps({"publish": str(a.publish)}), flush=True)
     return 0

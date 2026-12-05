@@ -1,6 +1,7 @@
 import hashlib
 import json
 import os
+import shutil
 import struct
 from types import SimpleNamespace
 
@@ -14,6 +15,7 @@ from uranium.shard import build as B
 from uranium.shard.hashlist import read_hash_list, write_hash_list
 
 ORDER = bytes([64, 0, 64, 0, 0, 0, 0xE4, 0, 0])
+_LONG = 30000
 
 
 def _c(frame, op, data, player=0):
@@ -117,7 +119,9 @@ def _raw(tmp_path):
         "scr_ladder/b.rep": _game([b"c2", b"c3"]),
         "scr_ladder/sub/c.rep": _game([b"c4", b"m2"], macro=[1]),
         "scr_ladder/d.REP": _game([b"c5", b"m3"], macro=[1], frames=(10, 20)),
+        "scr_ladder/e.rep": _bot_game([b"c12", b"b1"]),
         "stardata/e.rep": _game([b"m4", b"c6"], macro=[0]),
+        "stardata/g.rep": _bot_game([b"c13", b"b2"]),
         "stardata/bad.rep": b"\0" * 10,
         "stardata/notes.txt": b"x",
         "botgen/f.rep": _game([b"bot", b"c7"], macro=[0]),
@@ -126,6 +130,10 @@ def _raw(tmp_path):
         (raw / rel).parent.mkdir(parents=True, exist_ok=True)
         (raw / rel).write_bytes(b)
     return raw
+
+
+def _bot_game(names):
+    return _rep_bytes(names, [_c(1, cmd.TRAIN, [0x07, 0], p) for p in (0, 1)] + _bot(1), frames=_LONG)
 
 
 def _outputs(work, lst, scanned):
@@ -140,14 +148,18 @@ def _run(raw, tmp_path, name, jobs=1, only=None, limit=None):
 def test_scan_list_and_resume_equals_full_040_r28(tmp_path):
     raw = _raw(tmp_path)
     full = _run(raw, tmp_path, "full")
-    assert read_hash_list(tmp_path / "full.txt") == {au.account_key(n) for n in (b"m1", b"m2", b"m4")}
-    assert full["files"] == 6 and full["by_source"]["stardata"]["errors"] == 1 and "botgen" not in full["by_source"]
+    assert read_hash_list(tmp_path / "full.txt") == {au.account_key(n) for n in (b"m1", b"m2", b"m4", b"b1")}
+    assert full["files"] == 8 and full["by_source"]["stardata"]["errors"] == 1 and "botgen" not in full["by_source"]
     shas = {hashlib.sha256((raw / r).read_bytes()).hexdigest() for r in
-            ("scr_ladder/a.rep", "scr_ladder/b.rep", "scr_ladder/sub/c.rep", "scr_ladder/d.REP", "stardata/e.rep", "stardata/bad.rep")}
+            ("scr_ladder/a.rep", "scr_ladder/b.rep", "scr_ladder/sub/c.rep", "scr_ladder/d.REP", "scr_ladder/e.rep", "stardata/e.rep",
+             "stardata/bad.rep", "stardata/g.rep")}
     assert read_hash_list(tmp_path / "full_scanned.txt") == shas
     flagged = [json.loads(x) for x in (tmp_path / "w_full" / au.FLAGGED).read_text().splitlines()]
-    assert [(f["rel"], f["player_id"], f["hit_frames"]) for f in flagged] == [
-        ("scr_ladder/a.rep", 0, [10, 20, 30]), ("scr_ladder/sub/c.rep", 1, [10, 20, 30]), ("stardata/e.rep", 0, [10, 20, 30])]
+    assert [(f["rel"], f["player_id"], f["rules"], f["hit_frames"]) for f in flagged] == [
+        ("scr_ladder/a.rep", 0, ["A"], [10, 20, 30]), ("scr_ladder/e.rep", 1, ["C1", "C2"], []),
+        ("scr_ladder/sub/c.rep", 1, ["A"], [10, 20, 30]), ("stardata/e.rep", 0, ["A"], [10, 20, 30])]
+    assert full["by_source"]["scr_ladder"]["by_rule"] == {"A": 2, "C1": 1, "C2": 1}
+    assert full["by_source"]["stardata"]["by_rule"] == {"A": 1, "C1": 0, "C2": 0}
     assert _run(raw, tmp_path, "cut", limit=2) is None and not (tmp_path / "cut.txt").exists()
     with open(tmp_path / "w_cut" / au.SCAN, "ab") as f:
         f.write(b'{"rel": "scr_ladder/b.r')
@@ -156,7 +168,7 @@ def test_scan_list_and_resume_equals_full_040_r28(tmp_path):
     assert _outputs(tmp_path / "w_cut", tmp_path / "cut.txt", tmp_path / "cut_scanned.txt") == _outputs(
         tmp_path / "w_full", tmp_path / "full.txt", tmp_path / "full_scanned.txt")
     lines = (tmp_path / "w_cut" / au.SCAN).read_text().splitlines()
-    assert len(lines) == 6 and len({json.loads(x)["rel"] for x in lines}) == 6
+    assert len(lines) == 8 and len({json.loads(x)["rel"] for x in lines}) == 8
 
 
 @pytest.mark.cpp
@@ -166,12 +178,12 @@ def test_partial_sources_never_shrink_the_list_040_r28(tmp_path):
     before = read_hash_list(tmp_path / "s.txt")
     (raw / "scr_ladder/new.rep").write_bytes(_game([b"m5", b"c8"], macro=[0]))
     out = _run(raw, tmp_path, "s", only=["scr_ladder"])
-    assert out["files"] == 7 and read_hash_list(tmp_path / "s.txt") == before | {au.account_key(b"m5")}
+    assert out["files"] == 9 and read_hash_list(tmp_path / "s.txt") == before | {au.account_key(b"m5")}
     (raw / "stardata/new.rep").write_bytes(_game([b"m6", b"c9"], macro=[0]))
     (raw / "scr_ladder/new2.rep").write_bytes(_game([b"c10", b"c11"]))
     assert _run(raw, tmp_path, "s", only=["scr_ladder"]) is None
     assert read_hash_list(tmp_path / "s.txt") == before | {au.account_key(b"m5")}
-    assert _run(raw, tmp_path, "s", only=["stardata"])["files"] == 9
+    assert _run(raw, tmp_path, "s", only=["stardata"])["files"] == 11
     assert au.account_key(b"m6") in read_hash_list(tmp_path / "s.txt")
 
 
@@ -195,7 +207,8 @@ def test_scan_refuses_other_definition_040_r28(tmp_path):
     raw = _raw(tmp_path)
     work = tmp_path / "w_x"
     work.mkdir()
-    (work / au.SCAN_META).write_text(json.dumps({"definition": au.DEFINITION}), encoding="utf-8")
+    v2 = {"definition": "040-R28 A: orders>=2, units>12, frames>=3", "account": au.ACCOUNT_RULE, "record": 2}
+    (work / au.SCAN_META).write_text(json.dumps(v2), encoding="utf-8")
     with pytest.raises(SystemExit, match="new --work"):
         _run(raw, tmp_path, "x")
 
@@ -263,8 +276,72 @@ def test_build_main_needs_lists_for_human_rows_040_r28(tmp_path, monkeypatch):
     with pytest.raises(SystemExit):
         run("scr_ladder", 1)
     write_hash_list(tmp_path / au.SCANNED_LIST, ["1" * 64])
+    with pytest.raises(SystemExit):
+        run("scr_ladder", 4)
+    _lists(tmp_path, scanned=["1" * 64])
     log = run("scr_ladder", 2)
     assert [d["status"] for d in log] == ["error"] and "not in the automation scan" in log[0]["why"]
+
+
+def _lists(root, accounts=(), scanned=()):
+    (root / au.ACCOUNT_LIST).parent.mkdir(parents=True, exist_ok=True)
+    write_hash_list(root / au.ACCOUNT_LIST, accounts)
+    write_hash_list(root / au.SCANNED_LIST, scanned)
+    (root / au.LISTS_STAMP).write_text(json.dumps(au.lists_stamp(root / au.ACCOUNT_LIST, root / au.SCANNED_LIST)), encoding="utf-8")
+
+
+def test_build_refuses_resume_with_other_lists_k414_040_r28(tmp_path, monkeypatch):
+    from uranium import cpp, env
+    from uranium import shard as sh
+
+    data = _rep_bytes([b"human", b"bot"], _human(0) + [_c(1, cmd.TRAIN, [0x07, 0], 1)] + _bot(1), frames=_LONG)
+    (tmp_path / "x.rep").write_bytes(data)
+    sha = hashlib.sha256(data).hexdigest()
+    man = tmp_path / "m.tsv"
+    man.write_text("\t".join(["scr_ladder", "x.rep", sha, "0"]) + "\n", encoding="utf-8")
+    monkeypatch.setattr(B, "content_keys", lambda rows, *a, **k: {r.sha256: None for r in rows})
+    monkeypatch.setattr(env, "load", lambda *a: None)
+    monkeypatch.setattr(B.PlayConfig, "from_env", staticmethod(lambda: None))
+    seen = []
+
+    def fake(data, src, pid, folder, *a, accounts=None, **k):
+        seen.append(au.account_key(b"bot") in accounts)
+        if (hashlib.sha256(data).hexdigest(), pid) in folder.done():
+            return {"status": "done"}
+        blob = cpp.shard_pack({"c.frame": b"\0\0\0\0"}, 9)
+        folder.append(sh.PerspectiveData(hashlib.sha256(data).digest(), pid, 1, 0, [], blob, blob, {"src": src}))
+        return {"status": "written"}
+
+    monkeypatch.setattr(B, "build_perspective", fake)
+
+    def run(n):
+        B.main(["--manifest", str(man), "--root", str(tmp_path), "--out", str(tmp_path / f"o{n}"), "--work", str(tmp_path / f"w{n}"),
+                "--retry-skipped"])
+
+    _lists(tmp_path, scanned=[sha])
+    run(0)
+    run(0)
+    assert seen == [False, False]
+    _lists(tmp_path, accounts=[au.account_key(b"bot")], scanned=[sha])
+    with pytest.raises(SystemExit):
+        run(0)
+    (tmp_path / "o0" / au.STAMP_NAME).unlink()
+    with pytest.raises(SystemExit):
+        run(0)
+    shutil.rmtree(tmp_path / "w0")
+    (tmp_path / "w0").mkdir()
+    with pytest.raises(SystemExit):
+        run(0)
+    run(1)
+    assert seen == [False, False, True]
+    stamp = json.loads((tmp_path / "o1" / au.STAMP_NAME).read_text(encoding="utf-8"))
+    assert stamp == au.lists_stamp(tmp_path / au.ACCOUNT_LIST, tmp_path / au.SCANNED_LIST) and stamp["definition"] == au.DEFINITION
+    write_hash_list(tmp_path / au.ACCOUNT_LIST, [])
+    with pytest.raises(SystemExit):
+        run(2)
+    (tmp_path / au.LISTS_STAMP).write_text(json.dumps({**stamp, "definition": "040-R28 A: orders>=2, units>12, frames>=3"}), encoding="utf-8")
+    with pytest.raises(au.ShardError, match="definition"):
+        au.check_lists(tmp_path / au.ACCOUNT_LIST, tmp_path / au.SCANNED_LIST, tmp_path / au.LISTS_STAMP)
 
 
 def test_parse_matches_scan_cmds_040_r28():
@@ -369,9 +446,7 @@ def test_build_main_drops_copies_before_replay_040_r20(tmp_path, monkeypatch):
     log = run([("dagger_m2", "a.rep", hf, "0"), ("dagger_m2", "a.rep", hf, "1"), ("botgen", "b.rep", hf, "0"), ("dagger_m2", "p.rep", hp, "1")], 0)
     assert [(d["i"], d["status"]) for d in log] == [(1, "filtered"), (3, "error")]
     assert log[0]["why"] == "duplicate game in another source (040-R20): kept in source botgen"
-    (tmp_path / au.ACCOUNT_LIST).parent.mkdir(parents=True)
-    write_hash_list(tmp_path / au.ACCOUNT_LIST, [])
-    write_hash_list(tmp_path / au.SCANNED_LIST, [hf, hp])
+    _lists(tmp_path, scanned=[hf, hp])
     log = run([("stardata", "a.rep", hf, "0"), ("stardata", "a.rep", hf, "1"), ("community", "p.rep", hp, "0"), ("community", "p.rep", hp, "1")], 3)
     assert log[1]["i"] == 3 and log[1]["status"] == "filtered"
     assert log[1]["why"] == f"shorter save of the same game (040-R20): commands are the start of {hf} kept in source stardata"
@@ -469,10 +544,10 @@ def test_human_and_bot_examples_k414_040_r28():
 def test_scan_records_rules_k414_040_r28(tmp_path):
     raw = tmp_path / "raw"
     (raw / "scr_ladder").mkdir(parents=True)
-    (raw / "scr_ladder/a.rep").write_bytes(_rep_bytes([b"human", b"bot"], _human(0) + [_c(1, cmd.TRAIN, [0x07, 0], 1)] + _bot(1)))
+    (raw / "scr_ladder/a.rep").write_bytes(_rep_bytes([b"human", b"bot"], _human(0) + [_c(1, cmd.TRAIN, [0x07, 0], 1)] + _bot(1), frames=_LONG))
     (raw / "scr_ladder/b.rep").write_bytes(_game([b"m1", b"c1"], macro=[0]))
     (raw / "personal").mkdir()
-    (raw / "personal/c.rep").write_bytes(_rep_bytes([b"novice", b"c2"], _bot(0) + _human(1)))
+    (raw / "personal/c.rep").write_bytes(_rep_bytes([b"novice", b"c2"], _bot(0) + _human(1), frames=_LONG))
     out = _run(raw, tmp_path, "r")
     assert read_hash_list(tmp_path / "r.txt") == {au.account_key(b"bot"), au.account_key(b"m1")}
     flagged = {f["account"]: f for f in map(json.loads, (tmp_path / "w_r" / au.FLAGGED).read_text().splitlines())}
@@ -489,9 +564,31 @@ def test_build_checks_c1_c2_only_on_ladder_k414_040_r28(tmp_path, monkeypatch):
         raise _Played
 
     monkeypatch.setattr(B, "play", play)
-    data = _rep_bytes([b"human", b"bot"], _human(0) + [_c(1, cmd.TRAIN, [0x07, 0], 1)] + _bot(1))
     folder = SimpleNamespace(done=lambda: set())
-    with pytest.raises(_Played):
-        B.build_perspective(data, "stardata", 0, folder, None, tmp_path / "p", False, accounts=frozenset())
-    with pytest.raises(ShardError, match="rescan"):
-        B.build_perspective(data, "scr_ladder", 0, folder, None, tmp_path / "q", False, accounts=frozenset())
+    c1_only = []
+    for f in range(10, 14286, 8):
+        c1_only += _pairs(f, 1, 1)
+    c2_only = _human(1)
+    for f in range(20000, 20300, 10):
+        c2_only += _pairs(f, 2, 1, first=300)
+    for kind, bot_cmds, want in (("C1", c1_only, ["C1"]), ("C2", c2_only, ["C2"]), ("both", _bot(1), ["C1", "C2"])):
+        data = _rep_bytes([b"human", b"bot"], _human(0) + [_c(1, cmd.TRAIN, [0x07, 0], 1)] + bot_cmds, frames=_LONG)
+        rep = rp.parse(data)
+        assert au.player_rules(rep, True) == {0: [], 1: want} and au.player_rules(rep, False) == {0: [], 1: []}, kind
+        with pytest.raises(_Played):
+            B.build_perspective(data, "stardata", 0, folder, None, tmp_path / "p", False, accounts=frozenset())
+        with pytest.raises(ShardError, match="rescan"):
+            B.build_perspective(data, "scr_ladder", 0, folder, None, tmp_path / "q", False, accounts=frozenset())
+        listed = frozenset({au.account_key(b"bot")})
+        for src in ("stardata", "scr_ladder"):
+            assert B.build_perspective(data, src, 0, folder, None, tmp_path / "r", False, accounts=listed)["status"] == "filtered"
+
+
+def test_c1_uses_last_ui_command_not_header_k414_040_r28():
+    short = _human(0, minutes=1)
+    for c in _bot(1, minutes=2):
+        short.append(c)
+    rep = rp.parse(_rep_bytes([b"h", b"b"], short, frames=_LONG))
+    assert rep.header.frames * rp.MS_PER_FRAME > au.C1_MIN_MS
+    assert au.player_rules(rep, True)[1] == ["C2"]
+    assert au.c1_counts([c for c in rep.cmds() if c.player == 1])["last"] < _LONG

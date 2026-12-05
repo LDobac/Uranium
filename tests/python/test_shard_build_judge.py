@@ -177,6 +177,8 @@ def test_publish_blocks_on_error_rows_unless_allowed_040_r17(tmp_path, monkeypat
     (root / B.automation.ACCOUNT_LIST).parent.mkdir(parents=True)
     (root / B.automation.ACCOUNT_LIST).write_text("", encoding="utf-8")
     (root / B.automation.SCANNED_LIST).write_text(hashlib.sha256(b"a.rep").hexdigest() + "\n" + "00" * 32 + "\n", encoding="utf-8")
+    stamp = B.automation.lists_stamp(root / B.automation.ACCOUNT_LIST, root / B.automation.SCANNED_LIST)
+    (root / B.automation.LISTS_STAMP).write_text(json.dumps(stamp), encoding="utf-8")
     man = tmp_path / "m.tsv"
     man.write_text("\t".join(["stardata", "a.rep", hashlib.sha256(b"a.rep").hexdigest(), "0"]) + "\n"
                    + "\t".join(["stardata", "b.rep", "00" * 32, "0"]) + "\n", encoding="utf-8")
