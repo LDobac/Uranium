@@ -1,0 +1,176 @@
+import json
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import pytest
+
+from storage_fake_train import FakeTrainer
+from uranium.storage import stop, status
+from uranium.storage.config import StorageConfig
+from uranium.storage.lock import peek_lock
+from uranium.storage.run import Run, ckpt_name
+from uranium.storage.session import EXIT_LOCK_BUSY, EXIT_YIELDED, TrainSession
+from uranium.storage.yields import request_yield
+
+SCRIPT = Path(__file__).with_name("storage_fake_train.py")
+
+
+def cfg(root: Path, host: str, **kw) -> StorageConfig:
+    return StorageConfig(root / "shared", root / f"cache-{host}", host, **kw)
+
+
+def session(c: StorageConfig, total=20, every=5) -> TrainSession:
+    return TrainSession(c, "r", total, every, 0, {"backend": "cpu", "precision": "f32"}, tag="t")
+
+
+def uninterrupted(total: int) -> str:
+    t = FakeTrainer()
+    while t.step < total:
+        t.train()
+    return t.digest
+
+
+def final_state(c: StorageConfig) -> dict:
+    run_dir = c.shared / "checkpoints" / "r"
+    latest = (run_dir / "LATEST").read_text().strip()
+    return json.loads((run_dir / latest / "train_state.json").read_text())
+
+
+@pytest.fixture(autouse=True)
+def no_stop(monkeypatch):
+    monkeypatch.setattr(stop, "_state", None)
+
+
+def test_session_runs_to_done_and_releases_061_r3_r13(tmp_path):
+    c = cfg(tmp_path, "pc-a")
+    t = FakeTrainer()
+    assert session(c).train(t) == 0
+    assert status.is_done(c, "r")
+    assert peek_lock(c, "r") is None
+    st = final_state(c)
+    assert (st["step"], st["digest"]) == (20, uninterrupted(20))
+    ev = [(l["event"], l["step"]) for l in status.read_devices(c, "r")]
+    assert ev == [("start", 0), ("checkpoint", 5), ("checkpoint", 10), ("checkpoint", 15), ("checkpoint", 20), ("stop", 20)]
+
+
+def test_resume_after_ctrl_c_is_the_same_run_061_ac1(tmp_path):
+    c = cfg(tmp_path, "pc-a")
+    t = FakeTrainer()
+    s = stop.StopState()
+    orig = t.train
+
+    def train():
+        ok = orig()
+        if t.step == 7:
+            s.press()
+        return ok
+
+    t.train = train
+    stop._state = s
+    assert session(c).train(t) == 0
+    stop._state = None
+    assert not status.is_done(c, "r")
+    assert final_state(c)["step"] == 7
+    assert peek_lock(c, "r") is None
+    c2 = cfg(tmp_path, "pc-b")
+    assert session(c2).train(FakeTrainer()) == 0
+    st = final_state(c2)
+    assert (st["step"], st["digest"]) == (20, uninterrupted(20))
+
+
+def test_yield_request_checkpoints_and_exits_76_061_r14(tmp_path):
+    c = cfg(tmp_path, "low")
+    t = FakeTrainer()
+    orig = t.train
+
+    def train():
+        ok = orig()
+        if t.step == 3:
+            request_yield(cfg(tmp_path, "high"), "r", 10)
+        return ok
+
+    t.train = train
+    assert session(c).train(t) == EXIT_YIELDED
+    assert final_state(c)["step"] == 3
+    assert peek_lock(c, "r") is None
+    assert session(cfg(tmp_path, "other")).train(FakeTrainer()) == EXIT_LOCK_BUSY
+    h = cfg(tmp_path, "high")
+    assert session(h).train(FakeTrainer()) == 0
+    assert final_state(h)["digest"] == uninterrupted(20)
+    assert not (h.shared / "locks" / "r.yield").exists()
+
+
+def test_other_pc_lock_is_exit_75_061_ac3(tmp_path):
+    Run.acquire(cfg(tmp_path, "pc-a"), "r")
+    assert session(cfg(tmp_path, "pc-b")).train(FakeTrainer()) == EXIT_LOCK_BUSY
+
+
+def test_data_exhausted_ends_the_run_061_r13(tmp_path):
+    c = cfg(tmp_path, "pc-a")
+    t = FakeTrainer(data=12)
+    assert session(c).train(t) == 0
+    assert status.is_done(c, "r")
+    assert final_state(c)["step"] == 12
+
+
+def spawn(tmp_path: Path, host: str, total: int, tick: float, *extra: str) -> subprocess.Popen:
+    c = cfg(tmp_path, host)
+    cmd = [sys.executable, str(SCRIPT), "--shared", str(c.shared), "--cache", str(c.cache), "--host", host, "--run", "r",
+           "--total", str(total), "--every", "4", "--tick", str(tick), *extra]
+    return subprocess.Popen(cmd, stderr=subprocess.DEVNULL)
+
+
+def wait_for(what: str, secs: float, f) -> None:
+    end = time.monotonic() + secs
+    while not f():
+        assert time.monotonic() < end, f"timed out waiting for {what}"
+        time.sleep(0.02)
+
+
+def latest(c: StorageConfig) -> int:
+    try:
+        return int((c.shared / "checkpoints" / "r" / "LATEST").read_text().strip().removeprefix("ckpt-"))
+    except (OSError, ValueError):
+        return -1
+
+
+@pytest.mark.parametrize("unpushed", [False, True])
+def test_killed_training_resumes_to_the_same_result_061_ac1_060_ac3(tmp_path, unpushed):
+    c = cfg(tmp_path, "pc-a")
+    p = spawn(tmp_path, "pc-a", 40, 0.03)
+    wait_for("a pushed checkpoint", 60, lambda: latest(c) >= 8)
+    if unpushed:
+        os.replace(c.shared, tmp_path / "away")
+        wait_for("an unpushed checkpoint", 60, lambda: any(int(n[5:]) > 8 for n in os.listdir(c.cache / "checkpoints" / "r") if n.startswith("ckpt-") and n[5:].isdigit()))
+    p.kill()
+    p.wait()
+    if unpushed:
+        os.replace(tmp_path / "away", c.shared)
+    before = latest(c)
+    assert not status.is_done(c, "r")
+    p = spawn(tmp_path, "pc-a", 40, 0.0)
+    assert p.wait(timeout=120) == 0
+    assert status.is_done(c, "r")
+    st = final_state(c)
+    assert (st["step"], st["digest"]) == (40, uninterrupted(40))
+    starts = [l["step"] for l in status.read_devices(c, "r") if l["event"] == "start"]
+    assert len(starts) == 2 and starts[1] >= before
+    if unpushed:
+        assert starts[1] > before
+
+
+def test_killed_training_resumes_on_another_pc_with_take_over_061_ac1(tmp_path):
+    c = cfg(tmp_path, "pc-a")
+    p = spawn(tmp_path, "pc-a", 40, 0.03)
+    wait_for("a pushed checkpoint", 60, lambda: latest(c) >= 8)
+    p.kill()
+    p.wait()
+    assert spawn(tmp_path, "pc-b", 40, 0.0).wait(timeout=120) == EXIT_LOCK_BUSY
+    assert spawn(tmp_path, "pc-b", 40, 0.0, "--take-over").wait(timeout=120) == 0
+    st = final_state(c)
+    assert (st["step"], st["digest"]) == (40, uninterrupted(40))
+    assert status.is_done(c, "r")
+    assert final_state(c)["step"] == 40 and (c.shared / "checkpoints" / "r" / ckpt_name(40)).is_dir()

@@ -10,7 +10,7 @@ import pytest
 
 from uranium.storage import disk, share_io, status
 from uranium.storage.config import StorageConfig, check_name
-from uranium.storage.lock import Held, LockBusy, Lost, TakeOver, Unreachable, peek_lock
+from uranium.storage.lock import Held, LockBusy, Lost, Unreachable, peek_lock
 from uranium.storage.manifest import Manifest, ManifestMismatch, open_dataset, pull_tree, verify_dir
 from uranium.storage.run import Deferred, LockLost, PushStage, Pushed, Run, ckpt_name
 

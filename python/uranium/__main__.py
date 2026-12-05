@@ -16,6 +16,9 @@ def main(argv: list[str] | None = None) -> int:
 
         faulthandler.register(signal.SIGUSR1, all_threads=True)
     env.load()
+    from uranium.worker.supervise import adopt_parent_death
+
+    adopt_parent_death()
     env.apply_malloc()
     env.apply_malloc_arenas()
     args = sys.argv[1:] if argv is None else argv
@@ -40,6 +43,9 @@ def main(argv: list[str] | None = None) -> int:
     ladder_cli.add_parser(sub)
     hostd_server.add_parser(sub)
     agent_cli.add_parser(sub)
+    from uranium.worker import cli as worker_cli
+
+    worker_cli.add_parsers(sub)
     sub.add_parser("plan-check", help="plan seed range check (050-R19)", add_help=False)
     sub.add_parser("run", help="run a matchup plan on hostd hosts (020)", add_help=False)
     a = p.parse_args(args)

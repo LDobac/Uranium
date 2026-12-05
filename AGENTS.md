@@ -60,7 +60,7 @@ docs/
   timeline.md
 cpp/                     에이전트 쪽 C++ 라이브러리(CMake, C 함수 → ctypes, 범위 062), extern/(zstd 소스 고정)
 crates/                  uranium-* (역할: spec 001, ladder는 043, 이관 중 단위별 삭제)
-python/uranium           ladder/(래더 수집기, 043), diag/(probe·통계), measure/(측정 프로토콜·표, 실행 파일 tools/eval), kernels/, replay/(.rep 파서), cpp.py(C++ 라이브러리 ctypes 로더), proto.py·transport.py(메시지·전송), clip.py, device.py, env.py, provenance.py, tables.py. 진입점 `python -m uranium`
+python/uranium           ladder/(래더 수집기, 043), diag/(probe·통계), measure/(측정 프로토콜·표, 실행 파일 tools/eval), kernels/, replay/(.rep 파서), storage/(공용 드라이브 잠금·push/pull·manifest, 061), worker/(run 큐 작업자·감시, 061·060), cpp.py(C++ 라이브러리 ctypes 로더), proto.py·transport.py(메시지·전송), clip.py, device.py, env.py, provenance.py, tables.py. 진입점 `python -m uranium`
 bridge/openbw            C++ 브리지(src/, 세션 시험 test/) → liburanium_bridge, 프로토콜·전송은 cpp/의 uranium_proto
 tools/                   cpp/(C++ 라이브러리 빌드), openbw/, oss/, eval/(측정 명령 실행 파일 → `uranium.measure`, 호스트 목록), archive/(공용 드라이브 압축 보관), worker/, bwapi-tables/(BWAPI 표 생성, Python), env.sh·env.ps1, build_common.sh·build_common.ps1, pins.txt
 tables/                  버전별 표([013][s013]: BWAPI 타입·행동·리플레이 명령·SC:R 표)
@@ -108,7 +108,7 @@ local/                   장비별 (git 제외)
 - 빌드: `tools/openbw/build.sh` → `build_bridge.sh`(Windows `.ps1`), `tools/cpp/build.sh`(Windows `.ps1`), `cargo build --release`(이관 전까지), `uv pip install --python <venv python> -e .`
 - 게임: `uranium-hostd serve`(OpenBW 인스턴스 데몬), `python -m uranium run --plan config/plans/<plan>.toml`(스크립트 플레이어만이면 `uranium-env run`), `uranium-env calibrate`
 - 리플레이: `uranium-replay build`
-- 작업자 `uranium-train worker`, 감시 `uranium-train supervise`
+- 작업자 `python -m uranium worker`, 감시 `python -m uranium supervise`, manifest `python -m uranium manifest`
 - 래더 리플레이 수집: `python -m uranium ladder` ([043][s043])
 - 평가·측정: [measurement_protocol.md](docs/guide/measurement_protocol.md), `tools/eval/`
 

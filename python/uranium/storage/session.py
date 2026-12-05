@@ -1,0 +1,184 @@
+import time
+from pathlib import Path
+from typing import Protocol
+
+from uranium.storage import disk, status, stop
+from uranium.storage.config import StorageConfig, elog
+from uranium.storage.lock import NO_TAKE_OVER, LockBusy, Lost, TakeOver, Unreachable
+from uranium.storage.run import LockLost, Pushed, Run, ckpt_name
+from uranium.storage.yields import clear_yield, read_yield, yield_by_other
+
+EXIT_LOCK_BUSY = 75
+EXIT_YIELDED = 76
+
+
+class Trainer(Protocol):
+    step: int
+
+    def load(self, d: Path) -> None: ...
+
+    def train(self) -> bool: ...
+
+    def save(self, d: Path) -> None: ...
+
+
+class TrainSession:
+    def __init__(self, cfg: StorageConfig, run_id: str, total_steps: int, checkpoint_every: int, checkpoint_minutes: float,
+                 start_line: dict, take: TakeOver = NO_TAKE_OVER, tag: str = "train", clock=time.monotonic):
+        self.cfg = cfg
+        self.run_id = run_id
+        self.total = total_steps
+        self.every = max(1, checkpoint_every)
+        self.every_secs = checkpoint_minutes * 60.0
+        self.start_line = start_line
+        self.take = take
+        self.tag = tag
+        self.clock = clock
+        self.run: Run | None = None
+        self.sealed_at: int | None = None
+
+    def log(self, msg: str) -> None:
+        elog(f"[{self.tag}] {msg}")
+
+    def device(self, line: dict) -> None:
+        status.log_device(self.cfg, self.run_id, line)
+
+    def acquire(self) -> Run:
+        r = Run(self.cfg, self.run_id, self.take)
+        try:
+            req = read_yield(self.cfg, self.run_id)
+        except (OSError, ValueError) as e:
+            r.release()
+            raise OSError(f"reading the yield request (061-R13: unknown, not started): {e}") from e
+        if req is not None and req.host != self.cfg.host:
+            r.release()
+            raise LockBusy(
+                f"run {self.run_id} is reserved for {req.host} (yield request, 061-R14). A worker removes it once it has seen it unchanged for 30 min; if that host is gone, delete locks/{self.run_id}.yield"
+            )
+        if req is not None:
+            try:
+                clear_yield(self.cfg, self.run_id)
+            except OSError as e:
+                self.log(f"could not remove this host's yield request on {self.run_id} ({e}); it expires after 30 min (061-R14)")
+        return r
+
+    def checkpoint(self, trainer: Trainer):
+        r = self.run
+        step = trainer.step
+        if self.sealed_at == step:
+            self.log(f"{ckpt_name(step)} is already written: pushing it again instead of writing it twice")
+            out = r.push(step)
+        else:
+            d = r.stage_dir(step)
+            trainer.save(d)
+            r.seal(step)
+            self.sealed_at = step
+            out = r.push(step)
+        self.log(f"checkpoint {ckpt_name(step)} {out}")
+        if out == Pushed():
+            try:
+                n = r.prune()
+                if n:
+                    self.log(f"prune: {n} checkpoint folder(s) not deleted, left for the next prune (061-R6)")
+            except (OSError, ValueError) as e:
+                self.log(f"WARNING: prune failed ({e}); training goes on (061-R6)")
+        disk.warn_storage(self.tag, self.cfg)
+        return out
+
+    def train(self, trainer: Trainer) -> int:
+        if stop.stop_requested():
+            self.log("Ctrl+C before start: not started")
+            return 0
+        try:
+            self.run = self.acquire()
+        except LockBusy as e:
+            elog(str(e))
+            return EXIT_LOCK_BUSY
+        try:
+            res = self.run.begin()
+        except stop.Interrupted as e:
+            self.log(f"{e}; releasing the lock (042-R10)")
+            self.run.release()
+            return 0
+        if stop.stop_requested():
+            self.log("Ctrl+C during start: releasing the lock, nothing to save (042-R10)")
+            self.run.release()
+            return 0
+        if res is not None:
+            trainer.load(res.dir)
+            if trainer.step != res.step:
+                self.run.release()
+                raise RuntimeError(f"{res.dir} restored step {trainer.step}, the checkpoint is {ckpt_name(res.step)}")
+            self.log(f"resumed from {res.dir} at step {res.step}{' (recovered unpushed, 061-R11-5)' if res.recovered else ''}")
+        disk.warn_storage(self.tag, self.cfg)
+        self.device({"event": "start", "step": trainer.step, **self.start_line})
+        start_step = trainer.step
+        last_ckpt = last_beat = self.clock()
+        lock_lost = exhausted = yielded = yield_waiting = False
+        saved_at: int | None = None
+        while trainer.step < self.total and not stop.stop_requested():
+            if not trainer.train():
+                exhausted = True
+                self.log(f"data exhausted after {trainer.step} updates")
+                break
+            if self.clock() - last_beat >= self.cfg.heartbeat_every:
+                last_beat = self.clock()
+                hb = self.run.heartbeat()
+                if isinstance(hb, Lost):
+                    self.log(f"lock lost to {hb.holder}: stopping without a push (061-R5)")
+                    lock_lost = True
+                    break
+                if isinstance(hb, Unreachable):
+                    self.log(f"heartbeat: share unreachable ({hb.error}), continuing (061-R11-3)")
+            if trainer.step % self.every == 0 or (self.every_secs > 0 and self.clock() - last_ckpt >= self.every_secs):
+                out = self.checkpoint(trainer)
+                last_ckpt = self.clock()
+                if out == Pushed():
+                    self.device({"event": "checkpoint", "step": trainer.step})
+                    saved_at = trainer.step
+                elif isinstance(out, LockLost):
+                    self.log(f"lock lost to {out.holder}: stopping without a push (061-R11-4)")
+                    lock_lost = True
+                    break
+            req = yield_by_other(self.cfg, self.run_id)
+            if req is None:
+                yield_waiting = False
+                continue
+            if saved_at == trainer.step:
+                self.log(f"yield requested by {req.host} (priority {req.priority}): checkpoint pushed, releasing (061-R14)")
+                yielded = True
+                break
+            if not yield_waiting:
+                yield_waiting = True
+                self.log(f"yield requested by {req.host} (priority {req.priority}): checkpoint and release (061-R14)")
+                out = self.checkpoint(trainer)
+                last_ckpt = self.clock()
+                if out == Pushed():
+                    self.device({"event": "checkpoint", "step": trainer.step})
+                    saved_at = trainer.step
+                    yielded = True
+                    break
+                if isinstance(out, LockLost):
+                    self.log(f"lock lost to {out.holder}: stopping without a push (061-R11-4)")
+                    lock_lost = True
+                    break
+                self.log(f"yield: push {out}; keeping the lock and training on, yielding after the next pushed checkpoint (061-R14)")
+        if lock_lost:
+            self.device({"event": "stop", "step": trainer.step, "reason": "lock lost"})
+            return 0
+        finished = exhausted or trainer.step >= self.total
+        no_update = trainer.step == start_step and (res is not None or not finished)
+        if no_update or saved_at == trainer.step:
+            self.log(f"step {trainer.step} is already saved: nothing more to save")
+            pushed = Pushed()
+        else:
+            pushed = self.checkpoint(trainer)
+        reason = "yield" if yielded else "done" if finished else "ctrl-c"
+        self.device({"event": "stop", "step": trainer.step, "reason": reason})
+        if pushed == Pushed():
+            if finished and not yielded:
+                status.mark_done(self.cfg, self.run_id, trainer.step)
+            self.run.release()
+        else:
+            self.log(f"final push {pushed}: keeping the lock so the next start recovers it (061-R11-5, R11-6)")
+        return EXIT_YIELDED if yielded else 0
