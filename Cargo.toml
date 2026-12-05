@@ -2,7 +2,6 @@
 resolver = "3"
 members = [
     "crates/uranium-proto",
-    "crates/uranium-bridge-openbw",
     "crates/uranium-scripted",
     "crates/uranium-agent",
     "crates/uranium-hostd",

@@ -66,3 +66,12 @@ def test_zstd_level9_same_bytes_all_compilers_062_ac2():
     z = cpp.zstd_compress(_sample(), 9)
     assert z == cpp.zstd_compress(_sample(), 9)
     assert hashlib.sha256(z).hexdigest() == ZSTD9_DIGEST
+
+
+def test_sha256_matches_hashlib_011_r13():
+    for n in (0, 1, 55, 56, 63, 64, 65, 1000, 1 << 17):
+        data = _sample()[:n]
+        out = np.zeros(32, np.uint8)
+        src = np.frombuffer(data, np.uint8)
+        cpp.load().ur_sha256(cpp._ptr(src), src.size, cpp._ptr(out))
+        assert out.tobytes() == hashlib.sha256(data).digest()

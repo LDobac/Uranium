@@ -7,9 +7,11 @@
 #include <unordered_set>
 #include <vector>
 
-#include "uranium_bridge.h"
+#include "session.hpp"
 
 using namespace BWAPI;
+
+#define UR_NONE UR_ID_NONE
 
 namespace {
 
@@ -48,12 +50,11 @@ const Seen* ghost_of(int32_t id) {
   return it == g_enemy_building_seen.end() ? nullptr : &it->second;
 }
 
-static_assert(sizeof(UrEvent) == 20, "UrEvent layout (spec 011 C ABI events)");
-UrEvent ev(uint8_t kind, int32_t unit, int32_t x, int32_t y, uint16_t type = 0xFFFF, uint8_t command = 0) {
-  return UrEvent{kind, unit, x, y, type, command};
+UrEventRec ev(uint8_t kind, int32_t unit, int32_t x, int32_t y, uint16_t type = 0xFFFF, uint8_t command = 0) {
+  return UrEventRec{kind, command, type, unit, x, y};
 }
 
-void fill_player_state(Player p, UrPlayerState& s) {
+void fill_player_state(Player p, UrPlayerStateRec& s) {
   std::memset(&s, 0, sizeof s);
   s.minerals = p->minerals();
   s.gas = p->gas();
@@ -90,7 +91,7 @@ uint32_t unit_flags(Unit u) {
   return f;
 }
 
-void fill_unit(Unit u, UrUnit& o) {
+void fill_unit(Unit u, UrUnitRec& o) {
   std::memset(&o, 0, sizeof o);
   o.id = (uint32_t)uid(u);
   o.owner = (uint8_t)u->getPlayer()->getID();
@@ -148,9 +149,9 @@ bool visible_to_self(Unit u) {
   return true;
 }
 
-Position pos(const UrCmd& c) { return Position(c.x, c.y); }
+Position pos(const UrCmdRec& c) { return Position(c.x, c.y); }
 
-UnitCommand unit_command(Unit u, const UrCmd& c, Unit t) {
+UnitCommand unit_command(Unit u, const UrCmdRec& c, Unit t) {
   bool q = c.queued != 0;
   Position p = pos(c);
   switch (c.order) {
@@ -195,8 +196,8 @@ bool needs_unit(uint8_t o) { return o == UR_ORD_LOAD || o == UR_ORD_REPAIR || o 
 bool needs_unit_or_pos(uint8_t o) { return o == UR_ORD_MOVE || o == UR_ORD_ATTACK || o == UR_ORD_RIGHT_CLICK; }
 bool needs_pos(uint8_t o) { return o == UR_ORD_PATROL || o == UR_ORD_LAND; }
 
-bool exec_units(const UrCmd& c_in, const int32_t* pool, int32_t index, std::vector<UrEvent>& rejected) {
-  UrCmd c = c_in;
+bool exec_units(const UrCmdRec& c_in, const int32_t* pool, int32_t index, std::vector<UrEventRec>& rejected) {
+  UrCmdRec c = c_in;
   bool ghost = false;
   UnitCommand ghost_cmd;
   if (const Seen* s = ghost_of(c.target_unit)) {
@@ -256,7 +257,7 @@ bool exec_units(const UrCmd& c_in, const int32_t* pool, int32_t index, std::vect
   return Broodwar->setLastError(accepted ? Errors::None : first == Errors::None ? Errors::Unit_Does_Not_Exist : first);
 }
 
-bool exec(const UrCmd& c, const int32_t* pool, int32_t index, std::vector<UrEvent>& rejected) {
+bool exec(const UrCmdRec& c, const int32_t* pool, int32_t index, std::vector<UrEventRec>& rejected) {
   if (c.kind == UR_CMD_UNIT) return exec_units(c, pool, index, rejected);
   Unit u = find_unit(c.unit);
   if (!u) return Broodwar->setLastError(Errors::Unit_Does_Not_Exist);
@@ -297,56 +298,41 @@ class UraniumModule : public AIModule {
     g_resources.clear();
     g_resource_pos.clear();
     g_enemy_building_seen.clear();
-    privileged_ = uranium_bridge_privileged_requested() != 0;
-    replay_ = Broodwar->isReplay();
+    privileged_ = urb::env("URANIUM_PRIVILEGED") == "1";
+    if (Broodwar->isReplay()) {
+      urb::log("011-R10: replay build mode runs in the replay build tool (048), not in the game session");
+      fail_ = true;
+      return;
+    }
     g_me = Broodwar->self();
     g_enemy = Broodwar->enemy();
-    if (replay_) {
-      int32_t pid = uranium_bridge_replay_perspective();
-      g_me = pid >= 0 ? Broodwar->getPlayer(pid) : nullptr;
-      if (!g_me) {
-        fail_ = true;
-        return;
-      }
-      for (Player p : Broodwar->getPlayers())
-        if (p != g_me) Broodwar->setVision(p, false);
-      int32_t eid = uranium_bridge_replay_enemy();
-      g_enemy = eid >= 0 ? Broodwar->getPlayer(eid) : nullptr;
-      if (!g_enemy)
-        for (Player p : Broodwar->getPlayers())
-          if (p != g_me && !p->isNeutral() && !p->getUnits().empty() && (!g_enemy || p->getID() < g_enemy->getID())) g_enemy = p;
-    }
-    std::unordered_map<int, int> lobby_race;
-    if (!replay_)
-      for (Player p : Broodwar->getPlayers()) lobby_race[p->getID()] = p->getRace().getID();
     Broodwar->enableFlag(Flag::CompleteMapInformation);
     Broodwar->setLocalSpeed(0);
     Broodwar->setFrameSkip(0);
-    max_frames_ = uranium_bridge_max_frames();
+    max_frames_ = (uint32_t)urb::env_u64("URANIUM_MAX_FRAMES", 86400);
 
     int w = Broodwar->mapWidth(), h = Broodwar->mapHeight();
     tiles_ = (size_t)w * h;
-    std::vector<uint8_t> walk((size_t)w * 4 * h * 4), build(tiles_), height(tiles_);
+    urb::StaticInfo info;
+    info.walkable.resize((size_t)w * 4 * h * 4);
+    info.buildable.resize(tiles_);
+    info.ground_height.resize(tiles_);
     for (int y = 0; y < h * 4; ++y)
-      for (int x = 0; x < w * 4; ++x) walk[(size_t)y * w * 4 + x] = Broodwar->isWalkable(x, y);
+      for (int x = 0; x < w * 4; ++x) info.walkable[(size_t)y * w * 4 + x] = Broodwar->isWalkable(x, y);
     for (int y = 0; y < h; ++y)
       for (int x = 0; x < w; ++x) {
-        build[(size_t)y * w + x] = Broodwar->isBuildable(x, y, false);
-        height[(size_t)y * w + x] = (uint8_t)Broodwar->getGroundHeight(x, y);
+        info.buildable[(size_t)y * w + x] = Broodwar->isBuildable(x, y, false);
+        info.ground_height[(size_t)y * w + x] = (uint8_t)Broodwar->getGroundHeight(x, y);
       }
-    std::vector<uint16_t> starts;
     for (TilePosition t : Broodwar->getStartLocations()) {
-      starts.push_back((uint16_t)t.x);
-      starts.push_back((uint16_t)t.y);
+      info.starts.push_back((uint16_t)t.x);
+      info.starts.push_back((uint16_t)t.y);
     }
-    std::vector<UrPlayer> players;
     for (Player p : Broodwar->getPlayers()) {
       if (p->isNeutral()) continue;
-      if (replay_ && p != g_me && p != g_enemy) continue;
-      UrPlayer o{};
+      UrPlayerRec o{};
       o.id = (uint8_t)p->getID();
-      auto lr = lobby_race.find(p->getID());
-      o.race = (uint8_t)(lr != lobby_race.end() ? lr->second : p->getRace().getID());
+      o.race = (uint8_t)p->getRace().getID();
       o.is_self = p == g_me;
       o.is_enemy = g_me->isEnemy(p);
       TilePosition s = p->getStartLocation();
@@ -354,25 +340,14 @@ class UraniumModule : public AIModule {
       o.start_x = known ? s.x : UR_NONE;
       o.start_y = known ? s.y : UR_NONE;
       std::strncpy(o.name, p->getName().c_str(), sizeof o.name - 1);
-      players.push_back(o);
+      info.players.push_back(o);
     }
-    std::string name = Broodwar->mapName(), path = Broodwar->mapPathName();
-    UrStatic info{};
-    info.map_name = name.c_str();
-    info.map_path = path.c_str();
-    info.width_tiles = (uint16_t)w;
-    info.height_tiles = (uint16_t)h;
-    info.walkable = walk.data();
-    info.buildable = build.data();
-    info.ground_height = height.data();
-    info.start_locations = starts.data();
-    info.n_start_locations = (uint32_t)(starts.size() / 2);
-    info.players = players.data();
-    info.n_players = (uint32_t)players.size();
+    info.map_name = Broodwar->mapName();
+    info.map_path = Broodwar->mapPathName();
+    info.width = (uint16_t)w;
+    info.height = (uint16_t)h;
     info.self_id = (uint8_t)g_me->getID();
-    info.privileged = privileged_;
-    info.replay = replay_;
-    if (uranium_bridge_start(&info) != 0) fail_ = true;
+    if (!session_.start(info)) fail_ = true;
   }
 
   void onFrame() override {
@@ -397,43 +372,41 @@ class UraniumModule : public AIModule {
       }
       return;
     }
-    if (!replay_ && g_enemy) {
+    if (g_enemy) {
       enemy_buildings_.clear();
       for (Unit u : g_enemy->getUnits())
         if (u->getType().isBuilding()) enemy_buildings_.push_back(u);
     }
-    if ((uint32_t)frame < uranium_bridge_next_frame()) return;
+    if ((uint32_t)frame < session_.next_frame()) return;
     step(frame);
   }
 
   void onPlayerLeft(Player p) override {
-    if (replay_ || p != g_enemy) return;
+    if (p != g_enemy) return;
     for (Unit u : enemy_buildings_)
       if (u->exists()) { enemy_left_ = true; break; }
   }
 
   void onEnd(bool isWinner) override {
+    if (Broodwar->isReplay()) return;
     int32_t winner = UR_NONE;
-    uint8_t reason = 0;
-    if (enemy_left_) reason = 1;
-    if (time_limit_) reason = 2;
-    else if (replay_) {
-      if (g_enemy && g_enemy->isDefeated() && !g_me->isDefeated()) winner = g_me->getID();
-      else if (g_enemy && g_me->isDefeated() && !g_enemy->isDefeated()) winner = g_enemy->getID();
-    } else if (isWinner) winner = g_me->getID();
+    uint8_t reason = UR_END_ELIMINATION;
+    if (enemy_left_) reason = UR_END_SURRENDER;
+    if (time_limit_) reason = UR_END_TIME_LIMIT_DRAW;
+    else if (isWinner) winner = g_me->getID();
     else if (g_enemy && !g_enemy->isDefeated()) winner = g_enemy->getID();
     if (self_left_) {
-      reason = 1;
+      reason = UR_END_SURRENDER;
       winner = g_enemy ? g_enemy->getID() : UR_NONE;
     }
     int frame = Broodwar->getFrameCount();
-    if (fail_ || replay_) {
-      uranium_bridge_end(winner, reason, (uint32_t)frame, nullptr);
+    if (fail_) {
+      session_.end(winner, reason, (uint32_t)frame, nullptr);
       return;
     }
-    UrFrame f = observe(frame);
-    uranium_bridge_end(winner, reason, (uint32_t)frame, &f);
-    events_.clear();
+    observe(frame);
+    session_.end(winner, reason, (uint32_t)frame, &obs_);
+    obs_.events.clear();
   }
 
   void onUnitCreate(Unit u) override { event(UR_EV_CREATE, u); }
@@ -443,18 +416,18 @@ class UraniumModule : public AIModule {
   void onUnitEvade(Unit u) override { event(UR_EV_EVADE, u); }
   void onNukeDetect(Position p) override {
     if (p == Positions::Unknown) return;
-    events_.push_back(ev(UR_EV_NUKE, UR_NONE, p.x, p.y));
+    obs_.events.push_back(ev(UR_EV_NUKE, UR_NONE, p.x, p.y));
   }
 
  private:
   void event(uint8_t kind, Unit u) {
     if (kind != UR_EV_DESTROY && kind != UR_EV_EVADE && !visible_to_self(u)) return;
     if ((kind == UR_EV_DESTROY || kind == UR_EV_EVADE) && u->getPlayer() != g_me && !u->isVisible(g_me)) return;
-    events_.push_back(ev(kind, uid(u), UR_NONE, UR_NONE));
+    obs_.events.push_back(ev(kind, uid(u), UR_NONE, UR_NONE));
   }
 
-  UrFrame observe(int frame) {
-    units_.clear();
+  void observe(int frame) {
+    obs_.units.clear();
     g_units.clear();
     g_observed.clear();
     g_resources.clear();
@@ -471,110 +444,87 @@ class UraniumModule : public AIModule {
     }
     for (Unit u : Broodwar->getAllUnits()) {
       if (!g_observed.count(u)) continue;
-      units_.emplace_back();
-      fill_unit(u, units_.back());
+      obs_.units.emplace_back();
+      fill_unit(u, obs_.units.back());
     }
     int w = Broodwar->mapWidth(), h = Broodwar->mapHeight();
-    visible_.resize(tiles_);
-    explored_.resize(tiles_);
-    creep_.resize(tiles_);
+    obs_.visible.resize(tiles_);
+    obs_.explored.resize(tiles_);
+    obs_.creep.resize(tiles_);
     for (int y = 0; y < h; ++y)
       for (int x = 0; x < w; ++x) {
         size_t i = (size_t)y * w + x;
-        visible_[i] = Broodwar->isVisible(x, y);
-        explored_[i] = Broodwar->isExplored(x, y);
-        creep_[i] = visible_[i] && Broodwar->hasCreep(x, y);
+        obs_.visible[i] = Broodwar->isVisible(x, y);
+        obs_.explored[i] = Broodwar->isExplored(x, y);
+        obs_.creep[i] = obs_.visible[i] && Broodwar->hasCreep(x, y);
       }
-    effects_.clear();
+    obs_.effects.clear();
     for (Bullet b : Broodwar->getBullets()) {
       Position p = b->getPosition();
       if (!b->isVisible(g_me) || !Broodwar->isVisible(TilePosition(p))) continue;
-      effects_.push_back(UrEffect{(uint16_t)b->getType().getID(), (uint16_t)std::max(0, p.x), (uint16_t)std::max(0, p.y),
-                                  b->getRemoveTimer(), b->getPlayer() ? b->getPlayer()->getID() : UR_NONE});
+      obs_.effects.push_back(UrEffectRec{(uint16_t)b->getType().getID(), (uint16_t)std::max(0, p.x), (uint16_t)std::max(0, p.y), 0,
+                                         b->getRemoveTimer(), b->getPlayer() ? b->getPlayer()->getID() : UR_NONE});
     }
     for (Position p : Broodwar->getNukeDots()) {
       if (!Broodwar->isVisible(TilePosition(p))) continue;
-      effects_.push_back(UrEffect{0xFFFF, (uint16_t)p.x, (uint16_t)p.y, UR_NONE, UR_NONE});
+      obs_.effects.push_back(UrEffectRec{0xFFFF, (uint16_t)p.x, (uint16_t)p.y, 0, UR_NONE, UR_NONE});
     }
-
-    UrFrame f{};
-    f.frame = (uint32_t)frame;
-    fill_player_state(g_me, f.self_state);
-    f.units = units_.data();
-    f.n_units = (uint32_t)units_.size();
-    f.visible = visible_.data();
-    f.explored = explored_.data();
-    f.creep = creep_.data();
-    f.events = events_.data();
-    f.n_events = (uint32_t)events_.size();
-    f.effects = effects_.data();
-    f.n_effects = (uint32_t)effects_.size();
-    return f;
+    obs_.frame = (uint32_t)frame;
+    fill_player_state(g_me, obs_.self_state);
   }
 
   void step(int frame) {
-    UrFrame f = observe(frame);
-    UrPrivileged priv{};
-    if (privileged_ && g_enemy) {
-      fill_privileged(priv);
-      f.privileged = &priv;
-    }
-
-    UrAct act{};
-    int32_t rc = uranium_bridge_step(&f, &act);
-    events_.clear();
-    if (rc != 0) {
+    observe(frame);
+    bool priv = privileged_ && g_enemy;
+    if (priv) fill_privileged();
+    urb::Act act;
+    bool ok = session_.step(obs_, priv ? &priv_ : nullptr, act);
+    obs_.events.clear();
+    if (!ok) {
       fail_ = true;
       return;
     }
     if (act.surrender) {
-      if (act.surrender_chat && act.surrender_chat[0]) Broodwar->sendText("%s", act.surrender_chat);
-      surrender_at_ = frame + UR_SURRENDER_LEAVE_FRAMES;
+      if (!act.chat.empty()) Broodwar->sendText("%s", act.chat.c_str());
+      surrender_at_ = frame + (int)urb::kSurrenderLeaveFrames;
       return;
     }
-    for (uint32_t i = 0; i < act.n_cmds; ++i) {
-      if (!exec(act.cmds[i], act.unit_pool, (int32_t)i, events_))
-        events_.push_back(ev(UR_EV_CMD_FAILED, (int32_t)i, Broodwar->getLastError().getID(), UR_NONE));
+    for (uint32_t i = 0; i < act.cmds.size(); ++i) {
+      if (!exec(act.cmds[i], act.pool.data(), (int32_t)i, obs_.events))
+        obs_.events.push_back(ev(UR_EV_CMD_FAILED, (int32_t)i, Broodwar->getLastError().getID(), UR_NONE));
     }
   }
 
-  void fill_privileged(UrPrivileged& p) {
-    Player enemy = g_enemy;
-    fill_player_state(enemy, p.enemy);
+  void fill_privileged() {
+    fill_player_state(g_enemy, priv_.enemy);
     completed_.assign(UnitTypes::allUnitTypes().size() + 1, 0);
     producing_.assign(completed_.size(), 0);
-    for (Unit u : enemy->getUnits()) {
+    for (Unit u : g_enemy->getUnits()) {
       int t = u->getType().getID();
       if (t < 0 || (size_t)t >= completed_.size()) continue;
       (u->isCompleted() ? completed_ : producing_)[t]++;
       for (UnitType q : u->getTrainingQueue())
         if (q.getID() >= 0 && (size_t)q.getID() < producing_.size()) producing_[q.getID()]++;
     }
-    pc_.clear();
-    pp_.clear();
+    priv_.completed.clear();
+    priv_.in_production.clear();
     for (size_t t = 0; t < completed_.size(); ++t) {
-      if (completed_[t]) pc_.push_back(UrTypeCount{(uint16_t)t, completed_[t]});
-      if (producing_[t]) pp_.push_back(UrTypeCount{(uint16_t)t, producing_[t]});
+      if (completed_[t]) priv_.completed.push_back(UrTypeCountRec{(uint16_t)t, completed_[t]});
+      if (producing_[t]) priv_.in_production.push_back(UrTypeCountRec{(uint16_t)t, producing_[t]});
     }
-    p.completed = pc_.data();
-    p.n_completed = (uint32_t)pc_.size();
-    p.in_production = pp_.data();
-    p.n_in_production = (uint32_t)pp_.size();
   }
 
-  bool fail_ = false, done_ = false, left_ = false, time_limit_ = false, privileged_ = false, replay_ = false;
+  urb::Session session_;
+  urb::Observation obs_;
+  urb::PrivilegedObs priv_;
+  bool fail_ = false, done_ = false, left_ = false, time_limit_ = false, privileged_ = false;
   bool enemy_left_ = false;
   int surrender_at_ = -1;
   bool self_left_ = false;
   std::vector<Unit> enemy_buildings_;
   uint32_t max_frames_ = 86400;
   size_t tiles_ = 0;
-  std::vector<UrUnit> units_;
-  std::vector<uint8_t> visible_, explored_, creep_;
-  std::vector<UrEvent> events_;
-  std::vector<UrEffect> effects_;
   std::vector<uint16_t> completed_, producing_;
-  std::vector<UrTypeCount> pc_, pp_;
 };
 
 }

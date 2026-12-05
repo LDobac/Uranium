@@ -1413,14 +1413,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "uranium-bridge-openbw"
-version = "0.1.0"
-dependencies = [
- "sha2",
- "uranium-proto",
-]
-
-[[package]]
 name = "uranium-data"
 version = "0.1.0"
 dependencies = [

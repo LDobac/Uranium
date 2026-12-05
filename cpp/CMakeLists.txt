@@ -1,4 +1,4 @@
-cmake_minimum_required(VERSION 3.20)
+cmake_minimum_required(VERSION 3.24)
 project(uranium_cpp C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
@@ -32,17 +32,27 @@ if(NOT MSVC)
   target_compile_options(uranium_zstd PRIVATE -Wno-all)
 endif()
 
+add_library(uranium_proto STATIC
+  src/proto.cpp
+  src/sha256.cpp
+  src/transport.cpp
+  src/transport_shm.cpp
+  src/transport_tcp.cpp)
+target_include_directories(uranium_proto PUBLIC include)
+target_compile_definitions(uranium_proto PUBLIC URANIUM_CPP_BUILD)
+set_target_properties(uranium_proto PROPERTIES CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON)
+uranium_fixed_options(uranium_proto)
+if(WIN32)
+  target_link_libraries(uranium_proto PUBLIC ws2_32)
+endif()
+
 add_library(uranium_cpp SHARED
   src/abi.cpp
   src/pkware.cpp
-  src/proto.cpp
-  src/transport.cpp
-  src/transport_shm.cpp
-  src/transport_tcp.cpp
   src/zstd_codec.cpp)
 target_include_directories(uranium_cpp PUBLIC include)
 target_compile_definitions(uranium_cpp PRIVATE URANIUM_CPP_BUILD URANIUM_ZSTD_VERSION=${URANIUM_ZSTD_VERSION})
-target_link_libraries(uranium_cpp PRIVATE uranium_zstd)
+target_link_libraries(uranium_cpp PRIVATE uranium_zstd "$<LINK_LIBRARY:WHOLE_ARCHIVE,uranium_proto>")
 uranium_fixed_options(uranium_cpp)
 set_target_properties(uranium_cpp PROPERTIES
   RUNTIME_OUTPUT_DIRECTORY "${URANIUM_CPP_OUT}/$<0:>"
@@ -50,9 +60,6 @@ set_target_properties(uranium_cpp PROPERTIES
   ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/archive/$<0:>"
   CXX_VISIBILITY_PRESET hidden
   VISIBILITY_INLINES_HIDDEN ON)
-if(WIN32)
-  target_link_libraries(uranium_cpp PRIVATE ws2_32)
-endif()
 if(NOT MSVC)
-  target_link_options(uranium_cpp PRIVATE "-Wl,--exclude-libs,ALL")
+  target_link_options(uranium_cpp PRIVATE "-Wl,--exclude-libs,liburanium_zstd.a")
 endif()

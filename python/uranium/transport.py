@@ -85,9 +85,13 @@ class Conn:
     def __exit__(self, *exc):
         self.close()
 
+    def __del__(self):
+        self.close()
+
 
 class Listener:
     def __init__(self, addr: str, ring_bytes: int = 0):
+        self._h = None
         h = ctypes.c_void_p()
         _check(cpp.load().ur_listen(addr.encode(), ring_bytes, ctypes.byref(h)), f"listen {addr}")
         self._h = h
@@ -112,6 +116,9 @@ class Listener:
         return self
 
     def __exit__(self, *exc):
+        self.close()
+
+    def __del__(self):
         self.close()
 
 
