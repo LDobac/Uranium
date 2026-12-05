@@ -379,3 +379,99 @@ def test_build_main_drops_copies_before_replay_040_r20(tmp_path, monkeypatch):
         run([("probe", "a.rep", hf, "0"), ("botgen", "b.rep", hf, "0")], 1)
     with pytest.raises(SystemExit):
         run([("botgen", "gone.rep", "f" * 64, "0")], 2)
+
+
+def _stream(last, ui, hot=0, sel=0, single=0, player=0):
+    out = []
+    for i in range(sel):
+        out.append(_sel(1 + i, [100] if i < single else [100, 101], player))
+    for i in range(hot):
+        out.append(_c(1 + sel + i, cmd.HOTKEY, [1, 0], player))
+    for i in range(ui - sel - hot - 1):
+        out.append(_c(1 + sel + hot + i, cmd.TRAIN, [0x07, 0], player))
+    out.append(_c(last, cmd.TRAIN, [0x07, 0], player))
+    out.append(_c(last + 50, 0x37, bytes(6), player))
+    out.append(_c(last + 60, 0x5C, bytes(81), player))
+    return out
+
+
+def _c1(**k):
+    return au.c1_hit(au.c1_counts(_stream(**k)))
+
+
+def test_c1_boundaries_k414_040_r28():
+    base = dict(last=4286, ui=500, hot=9, sel=20, single=19)
+    assert au.c1_counts(_stream(**base)) == {"ui": 500, "last": 4286, "hotkey": 9, "select": 20, "single": 19}
+    assert _c1(**base)
+    assert not _c1(**{**base, "last": 4285, "ui": 500})
+    assert _c1(**{**base, "ui": 301, "hot": 0})
+    assert not _c1(**{**base, "ui": 300, "hot": 0})
+    assert not _c1(**{**base, "hot": 10})
+    assert not _c1(**{**base, "single": 18})
+    assert not _c1(**{**base, "sel": 0, "single": 0})
+
+
+def _pairs(frame, n, player=0, first=100):
+    out = []
+    for i in range(n):
+        out.append(_sel(frame, [first + i], player))
+        out.append(_c(frame, cmd.RIGHT_CLICK, bytes([i, 0, 64, 0, 0, 0, 0xE4, 0, 0]), player))
+    return out
+
+
+def test_c2_pair_frames_k414_040_r28():
+    assert au.pair_frames(_pairs(5, 2)) == 1
+    assert au.pair_frames(_pairs(5, 1) + _pairs(6, 1)) == 0
+    assert au.pair_frames(_pairs(5, 1) + [_c(5, cmd.TRAIN, [0x07, 0])]) == 0
+    hot = [_sel(5, [100]), _c(5, cmd.HOTKEY, [1, 0]), _c(5, cmd.RIGHT_CLICK, ORDER)] + _pairs(5, 1, first=200)
+    assert au.pair_frames(hot) == 0
+    added = [_sel(5, [100]), _c(5, cmd.SELECT_ADD, [1, 201, 0]), _c(5, cmd.RIGHT_CLICK, ORDER)] + _pairs(5, 1, first=200)
+    assert au.pair_frames(added) == 0
+    mixed = [_sel121(5, [100]), _c(5, cmd.TRAIN, [0x07, 0]), _sel(5, [101]), _c(5, 0x37, bytes(6)), _c(5, cmd.BUILD, bytes(7))]
+    assert au.pair_frames(mixed) == 1
+    j = lambda n: au.judge_player([c for f in range(n) for c in _pairs(10 + f, 2)])
+    assert au.rules(j(29)) == [] and au.rules(j(30)) == ["C2"]
+    assert au.C2_MIN_FRAMES == 30
+
+
+def _human(player=0, minutes=10):
+    out, f = [], 10
+    while f * rp.MS_PER_FRAME < minutes * 60000:
+        out.append(_c(f, cmd.HOTKEY, [1, f % 4], player))
+        out.append(_c(f + 3, cmd.RIGHT_CLICK, ORDER, player))
+        out.append(_sel(f + 8, [100, 101, 102], player))
+        out.append(_c(f + 12, cmd.TARGETED_ORDER, bytes(10), player))
+        out.append(_sel(f + 18, [103], player))
+        out.append(_c(f + 21, cmd.TRAIN, [0x07, 0], player))
+        f += 24
+    return out
+
+
+def _bot(player=0, minutes=10):
+    out, f = [], 10
+    while f * rp.MS_PER_FRAME < minutes * 60000:
+        out += _pairs(f, 3, player, first=100 + 3 * player)
+        f += 8
+    return out
+
+
+def test_human_and_bot_examples_k414_040_r28():
+    assert au.rules(au.judge_player(_human())) == []
+    assert au.rules(au.judge_player(_bot())) == ["C1", "C2"]
+    assert au.hit_frames(_bot()) == []
+
+
+@pytest.mark.cpp
+def test_scan_records_rules_k414_040_r28(tmp_path):
+    raw = tmp_path / "raw"
+    (raw / "scr_ladder").mkdir(parents=True)
+    (raw / "scr_ladder/a.rep").write_bytes(_rep_bytes([b"human", b"bot"], _human(0) + [_c(1, cmd.TRAIN, [0x07, 0], 1)] + _bot(1)))
+    (raw / "scr_ladder/b.rep").write_bytes(_game([b"m1", b"c1"], macro=[0]))
+    out = _run(raw, tmp_path, "r")
+    assert read_hash_list(tmp_path / "r.txt") == {au.account_key(b"bot"), au.account_key(b"m1")}
+    flagged = {f["account"]: f for f in map(json.loads, (tmp_path / "w_r" / au.FLAGGED).read_text().splitlines())}
+    assert flagged[au.account_key(b"bot")]["rules"] == ["C1", "C2"] and flagged[au.account_key(b"m1")]["rules"] == ["A"]
+    assert flagged[au.account_key(b"bot")]["pair_frames"] >= au.C2_MIN_FRAMES
+    assert out["by_source"]["scr_ladder"]["by_rule"] == {"A": 1, "C1": 1, "C2": 1}
+    with pytest.raises(ShardError, match="rescan"):
+        _build((raw / "scr_ladder/a.rep").read_bytes())

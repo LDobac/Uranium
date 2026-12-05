@@ -377,7 +377,8 @@ def build_perspective(rep_bytes: bytes, src: str, player_id: int, folder: Bundle
             return {"status": "filtered", "why": "automation suspect account in the game (040-R28)"}
         hits = automation.player_hits(rep)
         auto, enemy_auto = len(hits.get(player_id, [])), len(hits.get(enemy.id, []))
-        if auto >= automation.MIN_FRAMES or enemy_auto >= automation.MIN_FRAMES:
+        judged = automation.player_rules(rep)
+        if judged.get(player_id) or judged.get(enemy.id):
             raise ShardError("automation suspect player not in the account list: rescan the replays (040-R28)")
     enemy_slot = slot_of(rep, enemy.id)
     work.mkdir(parents=True, exist_ok=True)

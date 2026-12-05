@@ -22,10 +22,19 @@ ORDER_OPS = (rcmd.RIGHT_CLICK, rcmd.TARGETED_ORDER, rcmd.RIGHT_CLICK_121, rcmd.T
 MAX_UNITS = 12
 MIN_ORDERS = 2
 MIN_FRAMES = 3
+NON_UI_OPS = frozenset((0x05, 0x08, 0x10, 0x11, 0x37, 0x48, 0x57, 0x5A, 0x5C))
+PAIR_OPS = frozenset(ORDER_OPS + (rcmd.TRAIN, rcmd.BUILD, rcmd.UNIT_MORPH, 0x18, 0x1A, 0x1E, 0x21, 0x22, 0x25, 0x26, 0x27, 0x28,
+                                  rcmd.UNLOAD, 0x2A, 0x2B, 0x2C, 0x2D, 0x2E, 0x2F, 0x30, 0x31, 0x32, 0x34, 0x35, 0x36, rcmd.UNLOAD_121))
+C1_MIN_MS = 3 * 60000
+C1_APM = 100
+C1_HOTKEY_PER = 50
+C1_SINGLE_NUM, C1_SINGLE_DEN = 19, 20
+C2_MIN_FRAMES = 30
 PARSE_ERRORS = (rp.ReplayError, ValueError, IndexError, KeyError, struct.error)
-DEFINITION = f"040-R28 A: orders>={MIN_ORDERS}, units>{MAX_UNITS}, frames>={MIN_FRAMES}"
+DEFINITION = (f"040-R28 A: orders>={MIN_ORDERS}, units>{MAX_UNITS}, frames>={MIN_FRAMES}; C1: minutes>=3, apm>={C1_APM}, "
+              f"hotkey<1/{C1_HOTKEY_PER}, single select>={C1_SINGLE_NUM}/{C1_SINGLE_DEN}; C2: pair frames>={C2_MIN_FRAMES}")
 ACCOUNT_RULE = "sha256 of the header name as UTF-8 text (UTF-8, else CP949)"
-RECORD_VERSION = 2
+RECORD_VERSION = 3
 RAW = Path("datasets/replays/raw")
 ACCOUNT_LIST = HASHES / "automation_accounts.txt"
 SCANNED_LIST = HASHES / "automation_scanned.txt"
@@ -69,11 +78,70 @@ def hit_frames(cmds: Iterable[rcmd.Cmd]) -> list[int]:
     return out
 
 
-def player_hits(rep: rp.Replay) -> dict[int, list[int]]:
+def c1_counts(cmds: Iterable[rcmd.Cmd]) -> dict[str, int]:
+    ui = hot = sel = single = last = 0
+    for c in cmds:
+        if c.op in NON_UI_OPS:
+            continue
+        ui += 1
+        last = max(last, c.frame)
+        if c.op == rcmd.HOTKEY:
+            hot += 1
+        elif c.op in SELECT_STRIDE:
+            sel += 1
+            single += bool(c.data) and c.data[0] == 1
+    return {"ui": ui, "last": last, "hotkey": hot, "select": sel, "single": single}
+
+
+def c1_hit(n: dict[str, int]) -> bool:
+    return (n["last"] * rp.MS_PER_FRAME >= C1_MIN_MS and n["ui"] * 60000 >= C1_APM * n["last"] * rp.MS_PER_FRAME
+            and n["hotkey"] * C1_HOTKEY_PER < n["ui"] and n["select"] > 0 and n["single"] * C1_SINGLE_DEN >= n["select"] * C1_SINGLE_NUM)
+
+
+def pair_frames(cmds: Iterable[rcmd.Cmd]) -> int:
+    pairs: dict[int, int] = {}
+    cur, frame = False, None
+    for c in cmds:
+        if c.frame != frame:
+            cur, frame = False, c.frame
+        if c.op in SELECT_STRIDE:
+            cur = True
+        elif c.op in RESET_OPS:
+            cur = False
+        elif c.op in PAIR_OPS and cur:
+            pairs[c.frame] = pairs.get(c.frame, 0) + 1
+            cur = False
+    return sum(1 for n in pairs.values() if n >= 2)
+
+
+def judge_player(cmds: list[rcmd.Cmd]) -> dict:
+    return {"hit_frames": hit_frames(cmds), "c1": c1_counts(cmds), "pair_frames": pair_frames(cmds)}
+
+
+def rules(j: dict) -> list[str]:
+    out = []
+    if suspect(j["hit_frames"]):
+        out.append("A")
+    if c1_hit(j["c1"]):
+        out.append("C1")
+    if j["pair_frames"] >= C2_MIN_FRAMES:
+        out.append("C2")
+    return out
+
+
+def _by_player(rep: rp.Replay) -> dict[int, list]:
     by_player: dict[int, list] = {}
     for c in rep.cmds():
         by_player.setdefault(c.player, []).append(c)
-    return {pid: hit_frames(cs) for pid, cs in by_player.items()}
+    return by_player
+
+
+def player_hits(rep: rp.Replay) -> dict[int, list[int]]:
+    return {pid: hit_frames(cs) for pid, cs in _by_player(rep).items()}
+
+
+def player_rules(rep: rp.Replay) -> dict[int, list[str]]:
+    return {pid: rules(judge_player(cs)) for pid, cs in _by_player(rep).items()}
 
 
 def suspect(frames: list[int]) -> bool:
@@ -86,8 +154,8 @@ def scan_bytes(data: bytes) -> dict:
         rep = rp.parse(data)
     except PARSE_ERRORS as e:
         return {**out, "error": f"{type(e).__name__}: {e}"}
-    hits = player_hits(rep)
-    out["players"] = [{"id": p.id, "account": account_key(p.name), "hit_frames": hits.get(p.id, [])} for p in rep.header.humans()]
+    by_player = _by_player(rep)
+    out["players"] = [{"id": p.id, "account": account_key(p.name), **judge_player(by_player.get(p.id, []))} for p in rep.header.humans()]
     return out
 
 
@@ -156,19 +224,23 @@ def finish(files: list[str], done: dict[str, dict], work: Path, out_list: Path, 
     summary: dict[str, dict] = {}
     for rel in files:
         d = done[rel]
-        s = summary.setdefault(rel.split("/", 1)[0], {"files": 0, "errors": 0, "players": 0, "flagged_players": 0, "accounts": set()})
+        s = summary.setdefault(rel.split("/", 1)[0], {"files": 0, "errors": 0, "players": 0, "flagged_players": 0, "accounts": set(),
+                                                     "by_rule": {r: 0 for r in ("A", "C1", "C2")}})
         s["files"] += 1
         if "error" in d:
             s["errors"] += 1
             continue
         for p in d["players"]:
             s["players"] += 1
-            if suspect(p["hit_frames"]):
+            why = rules(p)
+            if why:
                 s["flagged_players"] += 1
+                for r in why:
+                    s["by_rule"][r] += 1
                 s["accounts"].add(p["account"])
                 accounts.add(p["account"])
-                flagged.append({"rel": rel, "sha256": d["sha256"], "player_id": p["id"], "account": p["account"],
-                                "frames": len(p["hit_frames"]), "hit_frames": p["hit_frames"]})
+                flagged.append({"rel": rel, "sha256": d["sha256"], "player_id": p["id"], "account": p["account"], "rules": why,
+                                "frames": len(p["hit_frames"]), "hit_frames": p["hit_frames"], "c1": p["c1"], "pair_frames": p["pair_frames"]})
     for s in summary.values():
         s["accounts"] = len(s["accounts"])
     tmp = work / (FLAGGED + ".tmp")
