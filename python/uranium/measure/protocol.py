@@ -271,7 +271,7 @@ def cmd_job(a) -> None:
         if spec["kind"] == "games_table":
             raise Refused(f"metric {m} is a table of the point's game jobs (052-R8: tools/eval/tables.py / `protocol.py tables`), not a job")
         if spec["kind"] != "games":
-            raise Refused(f"metric {m} is not a game metric (use the bc-eval command)")
+            raise Refused(f"metric {m} is not a game metric")
         stages += [(m, p) for p in metric_plans(lin, pt, m)]
     check_checkpoint(lin, a.lineage, pt, a.checkpoint)
     git = git_state()

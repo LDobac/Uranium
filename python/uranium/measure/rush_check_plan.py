@@ -147,23 +147,9 @@ def taken_seeds(out_dir: Path, skip: tuple[Path, ...]) -> set[int]:
     taken = generated_seeds()
     skip = tuple(p.resolve() for p in skip)
     for other in sorted(out_dir.rglob("*.toml")):
-        if other.resolve() not in skip and not is_m2b_copy(other):
+        if other.resolve() not in skip:
             taken |= plan_seeds(other)
     return taken
-
-
-def _seed_list(path: Path) -> list[int] | None:
-    return tomllib.loads(path.read_text(encoding="utf-8")).get("seeds")
-
-
-def is_m2b_copy(path: Path) -> bool:
-    if "_m2b_" not in path.name:
-        return False
-    orig = path.with_name(path.name.replace("_m2b_", "_m2_", 1))
-    if not orig.is_file():
-        return False
-    a, b = _seed_list(orig), _seed_list(path)
-    return a is not None and a == b
 
 
 TP_TEACHER = '{ kind = "t0", race = "terran", build = "terran_tp" }'
@@ -313,24 +299,21 @@ def iron_mass_block() -> set[int]:
     return set(iron_mass_seeds())
 
 
-def reserved_seeds(skip_teacher_round: bool = False, skip_tp_extra_part: int | None = None, skip_teacher_round_z: bool = False,
-                   skip_explore: bool = False, skip_branch_b2: bool = False, skip_iron: bool = False, skip_iron_mass: bool = False) -> set[int]:
+def reserved_seeds(skip_tp_extra_part: int | None = None, skip_teacher_round_z: bool = False, skip_iron: bool = False,
+                   skip_iron_mass: bool = False) -> set[int]:
     n = RESERVED_ROUNDS * DAGGER_ROUND_STRIDE
     s = {splitmix64(DAGGER_SEED_KEY + k) >> 32 for k in range(1, n + 1)}
     s |= {splitmix64(DISTILL_SEED_KEY + k) >> 32 for k in range(1, DISTILL_ROUNDS_RESERVED * DISTILL_ROUND_STRIDE + 1)}
     top = range(DISTILL_EXTRA_BASE + 1, DISTILL_EXTRA_BASE + DISTILL_ROUNDS_RESERVED * DISTILL_EXTRA_ROUND + 1)
     s |= {splitmix64(DISTILL_SEED_KEY + k) >> 32 for k in top}
-    if not skip_teacher_round:
-        s |= {splitmix64(TEACHER_ROUND_SEED_KEY + k) >> 32 for k in TEACHER_ROUND_BLOCK}
+    s |= {splitmix64(TEACHER_ROUND_SEED_KEY + k) >> 32 for k in TEACHER_ROUND_BLOCK}
     if not skip_teacher_round_z:
         s |= teacher_round_z_block()
     for part in range(1, TP_EXTRA_PARTS + 1):
         if part != skip_tp_extra_part:
             s |= tp_extra_block(part)
-    if not skip_explore:
-        s |= explore_block()
-    if not skip_branch_b2:
-        s |= branch_b2_block()
+    s |= explore_block()
+    s |= branch_b2_block()
     if not skip_iron:
         s |= iron_block()
     if not skip_iron_mass:
