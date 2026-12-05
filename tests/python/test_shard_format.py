@@ -107,7 +107,7 @@ def test_pack_unpack_and_checksum_048_r8():
 
 def _perspective(seed: int, steps: int) -> sh.PerspectiveData:
     obs = _game(seed, steps)
-    meta = {"src": "test", "end_reason": "natural", "bc_apm_low": True, "bc_short": False, "automation_suspect": seed % 2 == 0}
+    meta = {"src": "test", "end_reason": "natural", "bc_apm_low": True, "bc_short": False, "automation_frames": seed % 3}
     cmd = cpp.shard_pack({"c.frame": np.arange(seed, seed + 5, dtype="<u4").tobytes()}, 9)
     ev = cpp.shard_pack({"e.frame": np.arange(3, dtype="<u4").tobytes()}, 9)
     return sh.PerspectiveData(bytes([seed]) * 32, seed % 8, 1, steps, _encode(obs), cmd, ev, meta), obs
@@ -183,7 +183,7 @@ def test_rewrite_meta_keeps_data_and_resumes_048_r13(tmp_path):
     before = _snapshot(tmp_path)
 
     def fn(m):
-        if m["automation_suspect"]:
+        if m["automation_frames"] == 2:
             m["stage"] = "B"
         return m
 

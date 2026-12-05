@@ -41,13 +41,10 @@ def _spam_frame(frame, n):
     return out
 
 
-def test_automation_definition_a_040_ac13():
-    from uranium.shard.build import BOT_SOURCES, HUMAN_SOURCES, is_source, automation_frames, single_select_ratio
+def test_review_ratio_and_sources_040_r28():
+    from uranium.shard.build import BOT_SOURCES, HUMAN_SOURCES, is_source, single_select_ratio
 
-    two = _spam_frame(10, 13) + _spam_frame(20, 13) + _spam_frame(30, 12)
     three = _spam_frame(10, 13) + _spam_frame(20, 13) + _spam_frame(30, 13)
-    assert automation_frames(two) == 2 and automation_frames(three) == 3
-    assert automation_frames(_spam_frame(5, 13)[:-2] + [_c(5, 0x14, [96, 0, 64, 0, 0, 0, 0xE4, 0, 0])]) == 0
     assert single_select_ratio(three) == 1.0
     assert single_select_ratio([_c(1, 0x09, [2, 1, 0, 2, 0]), _c(1, 0x14, [0] * 9)]) == 0.0
     assert all(is_source(s, BOT_SOURCES) for s in ("bot", "botgen", "dagger_m2b", "distill", "iron", "branch", "probe", "self_m2b"))
@@ -132,6 +129,8 @@ def test_publish_blocks_on_error_rows_unless_allowed_040_r17(tmp_path, monkeypat
     root.mkdir()
     for n in ("a.rep", "b.rep"):
         (root / n).write_bytes(n.encode())
+    (root / B.automation.ACCOUNT_LIST).parent.mkdir(parents=True)
+    (root / B.automation.ACCOUNT_LIST).write_text("", encoding="utf-8")
     man = tmp_path / "m.tsv"
     man.write_text("\t".join(["stardata", "a.rep", hashlib.sha256(b"a.rep").hexdigest(), "0"]) + "\n"
                    + "\t".join(["stardata", "b.rep", "00" * 32, "0"]) + "\n", encoding="utf-8")

@@ -1,4 +1,4 @@
-"""Game split, test-only trunks, half-round sample, automation account list (040-R5, 040-R28)."""
+"""Game split, test-only trunks, half-round sample (040-R5)."""
 
 import argparse
 import hashlib
@@ -8,7 +8,8 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
 
-from uranium.shard.build import BOT_SOURCES, BRANCH_SOURCES, HUMAN_SOURCES, is_source
+from uranium.shard.build import BRANCH_SOURCES, is_source
+from uranium.shard.hashlist import HASHES, is_sha_hex, read_hash_list, write_hash_list
 
 TRAIN = "train"
 VAL = "val"
@@ -18,13 +19,11 @@ BUCKETS = 100
 TRAIN_END = 90
 VAL_END = 95
 TEST_ONLY_SOURCES = ("probe",)
-HASHES = Path("datasets/replays/build/hashes")
 TEST_ONLY_GAMES = HASHES / "test_only_probe.txt"
 TEST_ONLY_PROBE_TRUNKS = HASHES / "test_only_probe_trunks.txt"
 TEST_ONLY_B1_TRUNKS = HASHES / "test_only_b1_trunks.txt"
 HALF_ROUND_SEED = HASHES / "half_round_seed.txt"
 HALF_ROUND_UNITS = HASHES / "half_round_units.txt"
-LADDER_SOURCES = ("scr_ladder",)
 
 
 def bucket(unit: str) -> int:
@@ -33,28 +32,6 @@ def bucket(unit: str) -> int:
 
 def share_of_bucket(b: int) -> str:
     return TRAIN if b < TRAIN_END else VAL if b < VAL_END else TEST
-
-
-def is_sha_hex(s: str) -> bool:
-    return len(s) == 64 and all(c in "0123456789abcdef" for c in s)
-
-
-def read_hash_list(path: Path) -> frozenset[str]:
-    out = set()
-    for n, line in enumerate(Path(path).read_text(encoding="utf-8").splitlines(), 1):
-        s = line.strip().lower()
-        if s:
-            if not is_sha_hex(s):
-                raise ValueError(f"{path}:{n}: not a sha256 hex line")
-            out.add(s)
-    return frozenset(out)
-
-
-def write_hash_list(path: Path, hashes: Iterable[str]) -> None:
-    path = Path(path)
-    tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text("".join(h + "\n" for h in sorted(set(hashes))), encoding="utf-8", newline="\n")
-    tmp.replace(path)
 
 
 def read_seed(path: Path) -> int:
@@ -138,52 +115,7 @@ def probe_trunks(metas: Iterable[dict], listed: frozenset[str]) -> tuple[frozens
     return frozenset(trunks), set(listed) - found
 
 
-def account_hash(name: str) -> str:
-    return hashlib.sha256(name.encode("utf-8")).hexdigest()
-
-
-def _player_name(meta: dict, slot) -> str | None:
-    for p in (meta.get("game_info") or {}).get("players") or []:
-        if p.get("id") == slot:
-            return str(p.get("name", ""))
-    return None
-
-
-def ladder_suspect_accounts(metas: Iterable[dict]) -> frozenset[str]:
-    out = set()
-    for m in metas:
-        if not is_source(str(m.get("src", "")), LADDER_SOURCES):
-            continue
-        for flag, slot in (("automation_suspect", "perspective"), ("enemy_automation_suspect", "enemy")):
-            if m.get(flag):
-                name = _player_name(m, m.get(slot))
-                if name is None:
-                    raise ValueError(f"{m.get('rep_sha256')}: {slot} player not in game_info (040-R28)")
-                out.add(account_hash(name))
-    return frozenset(out)
-
-
-def write_account_list(path: Path, hashes: Iterable[str]) -> None:
-    path = Path(path)
-    tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text("".join(h + "\n" for h in sorted(set(hashes))), encoding="utf-8", newline="\n")
-    tmp.replace(path)
-
-
-def automation_kept(meta: dict, account_lists: dict[str, frozenset[str]]) -> bool:
-    src = str(meta.get("src", ""))
-    if is_source(src, BOT_SOURCES) or not is_source(src, HUMAN_SOURCES):
-        return True
-    if meta.get("automation_suspect"):
-        return False
-    players = (meta.get("game_info") or {}).get("players") or []
-    for name, accounts in account_lists.items():
-        if accounts and is_source(src, (name,)) and any(account_hash(str(p.get("name", ""))) in accounts for p in players):
-            return False
-    return True
-
-
-def select(items: list, rules: SplitRules, account_lists: dict[str, frozenset[str]]) -> dict[str, list]:
+def select(items: list, rules: SplitRules) -> dict[str, list]:
     if rules.half_round is None:
         raise ValueError(f"no {HALF_ROUND_UNITS.name}: run split half-round once (040-R5)")
     out = {TRAIN: [], VAL: [], TEST: [], HALF_ROUND: []}
@@ -192,8 +124,6 @@ def select(items: list, rules: SplitRules, account_lists: dict[str, frozenset[st
         unit = unit_of(it.meta)
         if unit in rules.half_round and s != VAL:
             raise ValueError(f"half-round unit {unit} is not in the validation share (040-R5)")
-        if not automation_kept(it.meta, account_lists):
-            continue
         out[s].append(it)
         if unit in rules.half_round:
             out[HALF_ROUND].append(it)
@@ -222,9 +152,6 @@ def _root(v: Path | None) -> Path:
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="python -m uranium.shard.split", description=__doc__)
     sub = p.add_subparsers(dest="cmd", required=True)
-    a = sub.add_parser("accounts", help="ladder automation account list from build meta (040-R28)")
-    a.add_argument("--out", required=True, type=Path, help="list file, one sha256 hex per line")
-    a.add_argument("folders", nargs="+", type=Path, help="bundle folders")
     t = sub.add_parser("test-trunks", help=f"write {TEST_ONLY_PROBE_TRUNKS} from the listed test-only games (040-R5)")
     t.add_argument("--allow-missing", action="store_true", help="write even if some listed games are not in the folders")
     h = sub.add_parser("half-round", help=f"draw {HALF_ROUND_UNITS} once from every bundle folder (040-R5)")
@@ -232,11 +159,6 @@ def main(argv: list[str] | None = None) -> int:
         q.add_argument("--root", type=Path, default=None, help="shared drive root (default URANIUM_SHARED_DIR)")
         q.add_argument("folders", nargs="+", type=Path, help="bundle folders")
     args = p.parse_args(argv)
-    if args.cmd == "accounts":
-        hashes = ladder_suspect_accounts(_metas(args.folders))
-        write_account_list(args.out, hashes)
-        print(f"{len(hashes)} accounts", flush=True)
-        return 0
     root = _root(args.root)
     if args.cmd == "test-trunks":
         trunks, missing = probe_trunks(_metas(args.folders), read_hash_list(root / TEST_ONLY_GAMES))

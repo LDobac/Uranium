@@ -25,6 +25,8 @@ from uranium.replay import header as rheader
 from uranium.replay.select import UNKNOWN_ACTION, Tracker, own_of
 
 from . import FORMAT_TAG, INDEX, BundleFolder, PerspectiveData, ShardError
+from . import automation
+from .hashlist import read_hash_list
 
 ROOT = Path(__file__).resolve().parents[3]
 MAX_INVALID_SELECT = 0.15
@@ -36,7 +38,6 @@ HUMAN_SOURCES = ("stardata", "community", "personal", "scr_ladder", "scr_public"
 RACES = {rheader.RACE_ZERG: "Z", rheader.RACE_TERRAN: "T", rheader.RACE_PROTOSS: "P"}
 CHECK_RATE_FULL = 0.05
 BRANCH_SOURCES = ("branch",)
-AUTOMATION_MIN_FRAMES = 3
 
 
 def is_source(src: str, names: tuple) -> bool:
@@ -240,26 +241,6 @@ def cmd_blob(raws: list) -> bytes:
     return cpp.shard_pack({k: bytes(v) for k, v in cols.items()}, 9)
 
 
-def automation_frames(cmds: list) -> int:
-    by_frame: dict[int, list] = {}
-    for c in cmds:
-        by_frame.setdefault(c.frame, []).append(c)
-    hits = 0
-    for cs in by_frame.values():
-        count: dict[tuple, set] = {}
-        single = None
-        for c in cs:
-            if c.op == rcmd.SELECT:
-                single = struct.unpack_from("<H", c.data, 1)[0] if c.data[0] == 1 else None
-            elif c.op in (rcmd.SELECT_ADD, rcmd.SELECT_REMOVE, rcmd.HOTKEY):
-                single = None
-            elif single is not None:
-                count.setdefault((c.op, c.data), set()).add(single)
-        if any(len(v) > 12 for v in count.values()):
-            hits += 1
-    return hits
-
-
 def single_select_ratio(cmds: list) -> float:
     acts = single = 0
     last = None
@@ -357,11 +338,14 @@ class Row:
 
 def build_perspective(rep_bytes: bytes, src: str, player_id: int, folder: BundleFolder, cfg: PlayConfig, work: Path,
                       check: bool, time_limit: int | None = None, recorded_winner_id: int | None = None, after_data=None,
-                      teacher: str = "", plan: dict | None = None, trunk: str = "") -> dict:
+                      teacher: str = "", plan: dict | None = None, trunk: str = "", accounts: frozenset[str] | None = None) -> dict:
     if is_source(src, BRANCH_SOURCES) and not trunk:
         raise ShardError("branch game without trunk id column (040-R5, 048-R13)")
     if is_source(src, BRANCH_SOURCES) and not re.fullmatch(r"[0-9a-f]{64}", trunk):
         raise ShardError(f"trunk id is not lowercase sha256 hex: {trunk!r} (040-R5, 048-R13)")
+    human = is_source(src, HUMAN_SOURCES)
+    if human and accounts is None:
+        raise ShardError("human source without the automation account list (040-R28)")
     sha = hashlib.sha256(rep_bytes).digest()
     rep = rp.parse(rep_bytes)
     slot = slot_of(rep, player_id)
@@ -380,6 +364,14 @@ def build_perspective(rep_bytes: bytes, src: str, player_id: int, folder: Bundle
     chk_sha = hashlib.sha256(rep.map).hexdigest()
     if map_excluded(chk_sha, rep.header.map_name):
         return {"status": "filtered", "why": "excluded map (040-R16)"}
+    auto = enemy_auto = 0
+    if human:
+        if any(automation.account_key(p.name) in accounts for p in active):
+            return {"status": "filtered", "why": "automation suspect account in the game (040-R28)"}
+        hits = automation.player_hits(rep)
+        auto, enemy_auto = len(hits.get(player_id, [])), len(hits.get(enemy.id, []))
+        if auto >= automation.MIN_FRAMES or enemy_auto >= automation.MIN_FRAMES:
+            raise ShardError("automation suspect player not in the account list: rescan the replays (040-R28)")
     enemy_slot = slot_of(rep, enemy.id)
     work.mkdir(parents=True, exist_ok=True)
     rep_file = work / "game.rep"
@@ -413,9 +405,6 @@ def build_perspective(rep_bytes: bytes, src: str, player_id: int, folder: Bundle
     minutes = rep.header.frames / FRAMES_PER_MINUTE
     bot = is_source(src, BOT_SOURCES)
     stage = "B" if bot else ("S2" if family in maps.TARGET_FAMILIES and apm >= 150 else "S1")
-    human = is_source(src, HUMAN_SOURCES)
-    auto = automation_frames(cmds) if human else 0
-    enemy_auto = automation_frames(own_cmds(rep, enemy.id)) if human else 0
     single = single_select_ratio(cmds) if human else 0.0
     grid_all = (run / "grid.bin").read_bytes()
     mid_all = (run / "mid.bin").read_bytes()
@@ -433,8 +422,7 @@ def build_perspective(rep_bytes: bytes, src: str, player_id: int, folder: Bundle
         "apm": apm, "enemy_apm": enemy_apm, "frames": rep.header.frames, "game_end_frame": r["game_end_frame"],
         "last_frame": r["end_frame"], "steps": r["steps"], "observations": r["observations"], "stage": stage,
         "bc_apm_low": (not bot) and apm < 80, "bc_short": (not is_source(src, LENGTH_EXEMPT)) and minutes < 5.0,
-        "automation_frames": auto, "automation_suspect": auto >= AUTOMATION_MIN_FRAMES, "enemy_automation_frames": enemy_auto,
-        "enemy_automation_suspect": enemy_auto >= AUTOMATION_MIN_FRAMES, "single_select_ratio": round(single, 4),
+        "automation_frames": auto, "enemy_automation_frames": enemy_auto, "single_select_ratio": round(single, 4),
         "automation_review": human and single >= 0.9, "teacher": teacher, "plan": plan or {}, "trunk": trunk or None,
         "recorded_winner": recorded, "game_info": gi, "versions": cfg.versions(), "determinism": det,
         "commands": {"total": tracker.cov.commands, "unknown": tracker.cov.unknown, "select_cmds": tracker.cov.select_cmds,
@@ -548,6 +536,12 @@ def main(argv: list[str] | None = None) -> int:
     a.work.mkdir(parents=True, exist_ok=True)
     log = a.work / "build_log.jsonl"
     rows = [Row.parse(ln) for ln in a.manifest.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    accounts = None
+    if any(is_source(r.src, HUMAN_SOURCES) for r in rows):
+        lst = root / automation.ACCOUNT_LIST
+        if not lst.is_file():
+            p.error(f"{lst} not found: human sources need the automation account list, run python -m uranium.shard.automation (040-R28)")
+        accounts = read_hash_list(lst)
     dup = duplicates(rows)
     skip = {} if a.retry_skipped else logged_final(log)
     errors: list[dict] = []
@@ -570,7 +564,8 @@ def main(argv: list[str] | None = None) -> int:
                     if row.plan:
                         plan = {"path": row.plan, "sha256": hashlib.sha256((root / row.plan).read_bytes()).hexdigest()}
                     out = build_perspective(data, src, pid, folder, cfg, a.work / "p", check_selected(sha_hex, a.check_rate), row.time_limit,
-                                            row.recorded_winner_id, teacher=row.teacher, plan=plan, trunk=row.trunk)
+                                            row.recorded_winner_id, teacher=row.teacher, plan=plan, trunk=row.trunk,
+                                            accounts=accounts)
                 except rp.ReplayError as e:
                     out = {"status": "filtered", "why": f"unplayable replay (040-R30): {e}"}
                 except PER_ROW_ERRORS as e:

@@ -10,12 +10,6 @@ def _meta(i: int, src: str = "user", **kw) -> dict:
     return {"rep_sha256": f"{i:064x}", "src": src, **kw}
 
 
-def _ladder(i: int, me: str, enemy: str, suspect=False, enemy_suspect=False) -> dict:
-    gi = {"players": [{"id": 0, "name": me}, {"id": 1, "name": enemy}]}
-    return _meta(i, "scr_ladder", perspective=0, enemy=1, game_info=gi, automation_suspect=suspect,
-                 enemy_automation_suspect=enemy_suspect)
-
-
 def _h(tag: str) -> str:
     return hashlib.sha256(tag.encode()).hexdigest()
 
@@ -164,61 +158,20 @@ def test_test_trunks_cli_k399_040_r5(tmp_path):
     assert sp.read_hash_list(root / sp.TEST_ONLY_PROBE_TRUNKS) == {trunk}
 
 
-def test_automation_list_format_k383_040_r28(tmp_path):
-    bad = sp.account_hash("someone")
-    assert bad == hashlib.sha256("someone".encode("utf-8")).hexdigest()
-    p = tmp_path / "accounts.txt"
-    p.write_text(bad.upper() + "\n\n", encoding="utf-8")
-    lists = {"scr_ladder": sp.read_hash_list(p)}
-    gi = lambda *names: {"players": [{"name": n} for n in names]}
-    assert not sp.automation_kept(_meta(1, "scr_ladder", game_info=gi("x", "someone")), lists)
-    assert sp.automation_kept(_meta(1, "scr_ladder", game_info=gi("x", "y")), lists)
-    assert not sp.automation_kept(_meta(1, "scr_ladder", automation_suspect=True, game_info=gi("x", "y")), lists)
-    assert sp.automation_kept(_meta(1, "stardata", game_info=gi("someone")), lists)
-    assert not sp.automation_kept(_meta(1, "stardata", automation_suspect=True), lists)
-    assert sp.automation_kept(_meta(1, "stardata", enemy_automation_suspect=True), lists)
-    assert sp.automation_kept(_meta(1, "botgen", automation_suspect=True, game_info=gi("someone")), lists)
-    p.write_text("zz\n", encoding="utf-8")
-    with pytest.raises(ValueError):
-        sp.read_hash_list(p)
-
-
-def test_ladder_list_from_build_meta_k392_040_r28(tmp_path):
-    metas = [
-        _ladder(1, "auto1", "clean1", suspect=True),
-        _ladder(2, "clean2", "auto2", enemy_suspect=True),
-        _ladder(3, "clean3", "clean4"),
-        _meta(4, "stardata", perspective=0, enemy=1, automation_suspect=True,
-              game_info={"players": [{"id": 0, "name": "human"}, {"id": 1, "name": "x"}]}),
-    ]
-    got = sp.ladder_suspect_accounts(metas)
-    assert got == {sp.account_hash("auto1"), sp.account_hash("auto2")}
-    out = tmp_path / "list.sha256"
-    sp.write_account_list(out, got)
-    assert out.read_bytes() == "".join(h + "\n" for h in sorted(got)).encode()
-    lists = {"scr_ladder": sp.read_hash_list(out), "community": frozenset()}
-    later = [_ladder(10, "clean5", "auto1"), _ladder(11, "auto2", "clean6"), _ladder(12, "clean5", "clean6")]
-    assert [sp.automation_kept(m, lists) for m in later] == [False, False, True]
-    assert sp.automation_kept(_meta(13, "community", game_info={"players": [{"name": "auto1"}]}), lists)
-    with pytest.raises(ValueError, match="game_info"):
-        sp.ladder_suspect_accounts([_meta(1, "scr_ladder", perspective=0, enemy=1, automation_suspect=True)])
-
-
-def test_select_split_and_filter_k379_k382_040_r28(tmp_path):
-    metas = [_ladder(i, f"a{i}", f"b{i}") for i in range(2000)] + [_ladder(9999, "auto", "c", suspect=True)]
+def test_select_split_k379_k382(tmp_path):
+    metas = [_meta(i, "scr_ladder") for i in range(2000)]
     items = [SimpleNamespace(meta=m) for m in metas]
-    lists = {"scr_ladder": sp.ladder_suspect_accounts(metas)}
     root = _root(tmp_path)
     with pytest.raises(ValueError, match="half-round"):
-        sp.select(items, sp.load_rules(root), lists)
+        sp.select(items, sp.load_rules(root))
     drawn = sp.draw_half_round(metas, sp.load_rules(root))
     sp.write_hash_list(root / sp.HALF_ROUND_UNITS, drawn)
     rules = sp.load_rules(root)
-    out = sp.select(items, rules, lists)
+    out = sp.select(items, rules)
     kept = {id(it) for k in (sp.TRAIN, sp.VAL, sp.TEST) for it in out[k]}
-    assert len(kept) == 2000 and id(items[-1]) not in kept
+    assert len(kept) == 2000
     assert {sp.unit_of(it.meta) for it in out[sp.HALF_ROUND]} == set(drawn)
     assert all(it in out[sp.VAL] for it in out[sp.HALF_ROUND])
     sp.write_hash_list(root / sp.HALF_ROUND_UNITS, [sp.unit_of(it.meta) for it in out[sp.TRAIN][:1]])
     with pytest.raises(ValueError, match="validation"):
-        sp.select(items, sp.load_rules(root), lists)
+        sp.select(items, sp.load_rules(root))
