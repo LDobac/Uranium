@@ -1,0 +1,13 @@
+diff --git a/bwapi/BWAPI/Source/BWAPI/UnitImpl.h b/bwapi/BWAPI/Source/BWAPI/UnitImpl.h
+index 1bcf8fb9..0c7194cb 100755
+--- a/bwapi/BWAPI/Source/BWAPI/UnitImpl.h
++++ b/bwapi/BWAPI/Source/BWAPI/UnitImpl.h
+@@ -290,7 +290,7 @@ namespace BWAPI
+       /** Returns if the unit has empty building queue */
+       bool hasEmptyBuildQueue;
+ 
+-      UnitData  data;
++      UnitData  data{};
+       UnitData* self = &data;
+ 
+       bool userSelected = false;
