@@ -107,6 +107,34 @@ def test_resume_from_saved_position_041_r40(data):
         assert rest == full[cut:]
 
 
+@pytest.mark.parametrize("lanes", [1, 2])
+def test_resume_when_game_ends_at_batch_end_041_r40(tmp_path, lanes):
+    _write(tmp_path / "e", [(7, 200), (8, 200), (9, 400)])
+    items = ld.catalog([tmp_path / "e"])
+    with ld.ShardLoader.create(items, 1, lanes, 200, ARENA, depth=1) as L:
+        full = [(b, h) for b, _, _, h in _drain(L)]
+        steps = [it.entry.n_steps for it in L.items]
+    per_lane = [[n for n, lane in zip(steps, ld.lanes_of(steps, lanes)) if lane == l] for l in range(lanes)]
+    old_form = 0
+    for cut in range(len(full) + 1):
+        with ld.ShardLoader.create(items, 1, lanes, 200, ARENA, depth=1) as L:
+            for _ in range(cut):
+                L.next().release()
+            state = json.loads(json.dumps(L.state()))
+        with ld.ShardLoader.resume(items, state, ARENA, depth=2) as R:
+            assert [(b, h) for b, _, _, h in _drain(R)] == full[cut:]
+        raw = list(state["pos"])
+        for l in range(lanes):
+            c, s = raw[1 + 2 * l], raw[2 + 2 * l]
+            if s == 0 and c > 0:
+                raw[1 + 2 * l], raw[2 + 2 * l] = c - 1, per_lane[l][c - 1]
+        if raw != state["pos"]:
+            old_form += 1
+            with ld.ShardLoader.resume(items, {**state, "pos": raw}, ARENA, depth=1) as R:
+                assert [(b, h) for b, _, _, h in _drain(R)] == full[cut:]
+    assert old_form > 0
+
+
 def test_resume_refuses_other_data_041_r40(data, tmp_path):
     folders, _ = data
     with ld.ShardLoader.create(ld.catalog(folders), 3, 2, 40, ARENA) as L:

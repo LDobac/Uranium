@@ -119,12 +119,13 @@ public:
             uint64_t c = pos[1 + 2 * l], s = pos[2 + 2 * l];
             const auto& items = lane_[l].items;
             bool at_end = c == items.size() && s == 0;
-            if (!at_end && (c >= items.size() || s >= items[c].n_steps)) return fail(UR_LOADER_ERR_ARG, "position outside lane items");
+            if (!at_end && (c >= items.size() || s > items[c].n_steps)) return fail(UR_LOADER_ERR_ARG, "position outside lane items");
         }
         batch_ = pos[0];
         for (uint32_t l = 0; l < lanes_; ++l) {
             lane_[l].cursor = pos[1 + 2 * l];
             lane_[l].step = static_cast<uint32_t>(pos[2 + 2 * l]);
+            normalize(lane_[l].items, lane_[l].cursor, lane_[l].step);
         }
         pos_ = snapshot();
         return 0;
@@ -172,12 +173,22 @@ public:
     }
 
 private:
+    static void normalize(const std::vector<Item>& items, uint64_t& cursor, uint32_t& step) {
+        while (cursor < items.size() && step >= items[cursor].n_steps) {
+            ++cursor;
+            step = 0;
+        }
+    }
+
     std::vector<uint64_t> snapshot() const {
         std::vector<uint64_t> p(1 + 2 * lanes_);
         p[0] = batch_;
         for (uint32_t l = 0; l < lanes_; ++l) {
-            p[1 + 2 * l] = lane_[l].cursor;
-            p[2 + 2 * l] = lane_[l].step;
+            uint64_t cursor = lane_[l].cursor;
+            uint32_t step = lane_[l].step;
+            normalize(lane_[l].items, cursor, step);
+            p[1 + 2 * l] = cursor;
+            p[2 + 2 * l] = step;
         }
         return p;
     }
@@ -265,10 +276,7 @@ private:
         for (uint32_t l = 0; l < lanes_; ++l) {
             Lane& ln = lane_[l];
             for (uint32_t t = 0; t < steps_; ++t) {
-                while (ln.cursor < ln.items.size() && ln.step >= ln.items[ln.cursor].n_steps) {
-                    ++ln.cursor;
-                    ln.step = 0;
-                }
+                normalize(ln.items, ln.cursor, ln.step);
                 if (ln.cursor >= ln.items.size()) break;
                 const Item& it = ln.items[ln.cursor];
                 uint32_t b = ln.cached_cursor == ln.cursor ? ln.cached_bundle : 0;
