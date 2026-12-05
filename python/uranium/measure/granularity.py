@@ -1,6 +1,6 @@
 """Decision-granularity tables of rush defence 2:30-4:30: people, teacher and model games.
 
-    # dumps: existing *.jsonl.gz only (their old replay dump command was removed, 062-R1)
+    # dumps: existing *.jsonl.gz only; no dump generator since the Rust removal (062-R1), new dumps need a Python port
     python tools/eval/granularity.py --human <out>/human_s2_tvz.jsonl.gz \\
         --teacher <out>/teacher_botgen.jsonl.gz <plan.toml> \\
         --model <out>/model_check.jsonl.gz <job>/plans/01-rush5check.toml <job> 1 ... \\

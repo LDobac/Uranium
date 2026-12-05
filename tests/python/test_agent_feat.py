@@ -181,7 +181,7 @@ def test_target_map_without_precompute_refuses_the_session_031_021_r8(tmp_path, 
     monkeypatch.delenv(maps.MAPS_DIR_KEY, raising=False)
     with pytest.raises(maps.MapRefused, match=maps.MAPS_DIR_KEY):
         maps.for_session(info)
-    with pytest.raises(maps.MapRefused, match="mapgen"):
+    with pytest.raises(maps.MapRefused, match="no precompute generator"):
         maps.for_session(info, tmp_path)
     other = maps.for_session(_info(b"Python"), tmp_path)
     assert (other.pre, other.source, other.family) == (None, maps.MISSING, "other")

@@ -27,11 +27,10 @@
 | `tools/eval/hosts.toml` | 게임 호스트 목록(git 미추적, 예시 `hosts.example.toml`) |
 
 - 명령 스트림: `python -m uranium cmddump <rep>...`(`tables.py`는 같은 함수를 직접 부름).
-- 052 운영 지표(`ops`·`rush_combat`, [052-R7·R8][s052]): `python -m uranium opsdump <rep>... --shards <048 shard 폴더> --cache <폴더> [--perspective <slot>] [--field-check]`. `tables.py` ops 표는 아직 옛 `uranium-replay opsdump` 바이너리(옛 job 리플레이의 shard build 뒤 전환).
+- 052 운영 지표(`ops`·`rush_combat`, [052-R7·R8][s052]): `python -m uranium opsdump <rep>... --shards <048 shard 폴더> --cache <폴더> [--perspective <slot>] [--field-check]`. `tables.py` ops 표는 세션 행 라이브 값만(`--ops replay`는 오류: 옛 job은 리플레이를 048 shard로 build한 뒤 `opsdump`).
   - `opsdump`: 그 판의 048 shard 자기 시야 관측을 8프레임마다 읽어 셈(10:00·러시 창 끝을 넘는 첫 관측까지). 관점 기본값 = shard의 테란 관점 전부(TvT 두 줄), 테란 아닌 `--perspective`는 거부. 맵 사전계산(`URANIUM_MAPS_DIR`의 `<chk sha256>.toml`) 없으면 오류.
-  - `opsdump` 결과 `<cache>/<job>/<stage>/g<n>.ops.json`(관점별, 설정·관점·맵 해시가 다르면 오류), 판 단위 재개. 옛 바이너리(`tables.py`)는 리플레이를 OpenBW로 다시 재생해 셈(`.env`의 `URANIUM_BWAPI_DIR`·`URANIUM_BRIDGE_LIB`·`URANIUM_DATA_DIR`·`URANIUM_MAPS_DIR`), 결과는 같은 경로, 다음 집계가 다시 씀. 경로 비교는 양쪽 모두 재생 값.
-  - `tables.py --ops live` = 세션 행 라이브 값(run 감시용), `--ops off` = 표 뺌.
-  - 학습 중이 아닌 CPU 호스트에서 `--ops-jobs N`으로 나눠 돌림.
+  - `opsdump` 결과 `<cache>/<job>/<stage>/g<n>.ops.json`(관점별, 설정·관점·맵 해시가 다르면 오류), 판 단위 재개.
+  - `tables.py --ops live`(기본) = 세션 행 라이브 값, `--ops off` = 표 뺌.
 - DAgger 판 생성 plan은 프로토콜 밖: `tools/eval/rush_check_plan.py --dagger`([commands]).
 
 ## 지점과 지표

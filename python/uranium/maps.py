@@ -103,6 +103,6 @@ def for_session(game_info_msg: bytes, dir_: Path | None = None) -> MapInfo:
     if pre is None and family in TARGET_FAMILIES:
         why = (f"{MAPS_DIR_KEY} is not set" if d is None else
                f"no current map precompute (v{feat.PRECOMPUTE_VERSION}) for {name!r} in {d}: neither {h}.toml nor {h}.resources.toml "
-               f"(python -m uranium mapgen <scx>)")
+               f"(no precompute generator in this repo since the Rust removal; a new map needs a Python port, 062)")
         raise MapRefused(f"refusing the game on target map family {family} (031): {why}")
     return MapInfo(h, name, family, pre, source)
