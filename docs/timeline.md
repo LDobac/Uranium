@@ -947,3 +947,4 @@
 - 18:53 — F(P6.5 공용 드라이브 저장소·작업자 Python) master 반영: Windows Job Object(감시 강제 종료 시 자식 종료), SMB 일시 액세스 거부 재시도, 공용 드라이브 3경로(UNC·드라이브 문자·Linux cifs) 시험 통과 ([근거](spec/2026_10_15_22_24_061-shared-storage.md))
 - 19:10 — G(P5.6 학습 데이터 로더) master 반영: 학습·검증·시험 몫, 분기 판 줄기 단위, 시험 전용 450판 목록, 두 OS 일치 ([근거](spec/2026_10_15_22_24_040-replay-dataset.md))
 - 21:14 — 자동화 의심 계정 판 build 전 제외 master 반영: 넓은 기준(선택 크기 무관)·3프레임, 사람 출처 원본 명령만 훑는 명단 하나(10만 판 약 9분), 래더 31.3% 제외, 로더 거르기 삭제 ([근거](spec/2026_10_15_22_24_040-replay-dataset.md))
+- 22:00 — Rust 래더 crate 삭제 master 반영(Python 수집기 첫 바퀴 진행 중 정상, 사용자 결정으로 종료 전 반영) ([043-R1](spec/2026_10_16_22_48_043-ladder-replay-collector.md))

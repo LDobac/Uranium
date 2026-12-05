@@ -59,7 +59,7 @@ docs/
   guide/                 commands.md, scr.md, measurement_protocol.md
   timeline.md
 cpp/                     에이전트 쪽 C++ 라이브러리(CMake, C 함수 → ctypes, 범위 062), extern/(zstd 소스 고정)
-crates/                  uranium-* (역할: spec 001, ladder는 043, 이관 중 단위별 삭제)
+crates/                  uranium-* (역할: spec 001, 이관 중 단위별 삭제)
 python/uranium           ladder/(래더 수집기, 043), diag/(probe·통계), measure/(측정 프로토콜·표, 실행 파일 tools/eval), kernels/, replay/(.rep 파서), storage/(공용 드라이브 잠금·push/pull·manifest, 061), worker/(run 큐 작업자·감시, 061·060), cpp.py(C++ 라이브러리 ctypes 로더), proto.py·transport.py(메시지·전송), clip.py, device.py, env.py, provenance.py, tables.py. 진입점 `python -m uranium`
 bridge/openbw            C++ 브리지(src/, 세션 시험 test/) → liburanium_bridge, 프로토콜·전송은 cpp/의 uranium_proto
 tools/                   cpp/(C++ 라이브러리 빌드), openbw/, oss/, eval/(측정 명령 실행 파일 → `uranium.measure`, 호스트 목록), archive/(공용 드라이브 압축 보관), worker/, bwapi-tables/(BWAPI 표 생성, Python), env.sh·env.ps1, build_common.sh·build_common.ps1, pins.txt
