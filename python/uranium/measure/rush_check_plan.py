@@ -5,7 +5,7 @@ import functools
 import tomllib
 from pathlib import Path
 
-from uranium import _core
+from uranium.runner import start_slots as slots
 
 ROOT = Path(__file__).resolve().parents[3]
 TEACHER_OUT = ROOT / "config" / "plans" / "teacher_check.toml"
@@ -77,7 +77,7 @@ def write_botgen(out_dir: Path) -> None:
     n_macro = len(BOTGEN_MACRO) * len(MAPS) * BOTGEN_MACRO_GAMES
     rush = botgen_seeds(1, n_rush)
     macro = botgen_seeds(n_rush + 1, n_macro)
-    taken = set(_core.rush_check_seeds(len(OPPONENTS) * len(MAPS), FIRST_SEED))
+    taken = set(slots.check_seeds(len(OPPONENTS) * len(MAPS), FIRST_SEED))
     for base, count in CHECK_SEED_RANGES:
         taken.update(range(base + 1, base + count + 1))
     assert len(set(rush + macro)) == n_rush + n_macro, "botgen seeds repeat"
@@ -88,7 +88,7 @@ def write_botgen(out_dir: Path) -> None:
     ):
         out = out_dir / (name.replace("-", "_") + ".toml")
         out.write_bytes(render_botgen(name, opps, games, seeds).encode("utf-8"))
-        hits = sum(_core.start_slots(s, 0)[2] for s in seeds)
+        hits = sum(slots.start_condition(s)[2] for s in seeds)
         print(f"{out}: {len(seeds)} games, first-target hit {hits} ({hits / len(seeds):.1%}, natural 1/3)")
 
 
@@ -110,7 +110,7 @@ def write_botgen_extra(out_dir: Path, first: int, name: str) -> None:
     seeds = botgen_seeds(first, n)
     out = out_dir / (name.replace("-", "_") + ".toml")
     assert len(set(seeds)) == n, "botgen seeds repeat"
-    taken = set(botgen_seeds(1, n_prev)) | set(_core.rush_check_seeds(len(OPPONENTS) * len(MAPS), FIRST_SEED))
+    taken = set(botgen_seeds(1, n_prev)) | set(slots.check_seeds(len(OPPONENTS) * len(MAPS), FIRST_SEED))
     for base, count in CHECK_SEED_RANGES:
         taken.update(range(base + 1, base + count + 1))
     for other in sorted(out_dir.glob("*.toml")):
@@ -119,7 +119,7 @@ def write_botgen_extra(out_dir: Path, first: int, name: str) -> None:
     assert not taken & set(seeds), "a seed of this plan is another plan's (botgen or check)"
     text = render_botgen(name, BOTGEN_MACRO, BOTGEN_MACRO_GAMES, seeds)
     out.write_bytes(text.encode("utf-8"))
-    hits = sum(_core.start_slots(s, 0)[2] for s in seeds)
+    hits = sum(slots.start_condition(s)[2] for s in seeds)
     print(f"{out}: {n} games, first-target hit {hits} ({hits / n:.1%}, natural 1/3), {len(taken)} other seeds disjoint")
 
 
@@ -137,7 +137,7 @@ assert DISTILL_ROUNDS_RESERVED * DISTILL_ROUND_STRIDE < DISTILL_EXTRA_BASE
 
 def generated_seeds() -> set[int]:
     n_prev = (len(BOTGEN_RUSH) * BOTGEN_RUSH_GAMES + len(BOTGEN_MACRO) * BOTGEN_MACRO_GAMES) * len(MAPS)
-    taken = set(botgen_seeds(1, n_prev + 400)) | set(_core.rush_check_seeds(len(OPPONENTS) * len(MAPS), FIRST_SEED))
+    taken = set(botgen_seeds(1, n_prev + 400)) | set(slots.check_seeds(len(OPPONENTS) * len(MAPS), FIRST_SEED))
     for base, count in CHECK_SEED_RANGES:
         taken.update(range(base + 1, base + count + 1))
     return taken
@@ -369,7 +369,7 @@ def write_tp(out_dir: Path, check: bool, out: Path | None = None, extra: dict[st
                 assert have.get("matchup") == want["matchup"], \
                     f"{f} exists with other matchups (another --extra-p / --extra-t split): refusing to overwrite it (games of it may be played); use another --part / --out"
     out.write_bytes(text.encode("utf-8"))
-    hits = sum(_core.start_slots(s, 0)[2] for s in seeds)
+    hits = sum(slots.start_condition(s)[2] for s in seeds)
     print(f"{out}: {len(seeds)} games, first-target hit {hits} ({hits / len(seeds):.1%}, natural 1/3), {len(taken)} other seeds disjoint")
     return out
 
@@ -386,7 +386,7 @@ def teacher_round_z_block() -> set[int]:
 
 def render(name: str) -> str:
     blocks = len(OPPONENTS) * len(MAPS)
-    seeds = _core.rush_check_seeds(blocks, FIRST_SEED)
+    seeds = slots.check_seeds(blocks, FIRST_SEED)
     assert len(seeds) == blocks * GAMES
     lines = [
         f'name = "{name}"',

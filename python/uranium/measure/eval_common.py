@@ -202,9 +202,9 @@ def game_opponents(plan: dict) -> list[str]:
 
 
 def start_condition(seed: int) -> str:
-    from uranium import _core
+    from uranium.runner import start_slots as slots
 
-    return "early" if _core.start_slots(seed, 0)[2] else "late"
+    return "early" if slots.start_condition(seed)[2] else "late"
 
 
 def u16(h: str, i: int) -> int:
