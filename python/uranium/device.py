@@ -31,6 +31,19 @@ def resolve(backend: str | None) -> tuple[str, torch.device, str]:
     return backend, torch.device("cuda"), "bf16" if backend == "cuda" else "f32"
 
 
+IMPL_DEFAULTS = {
+    "rocm": {"URANIUM_ENTITY_ATTN": "fused"},
+    "cuda": {"URANIUM_ENTITY_ATTN": "fused"},
+    "cpu": {},
+}
+
+
+def configure(backend: str) -> None:
+    torch.backends.cudnn.benchmark = backend == "cuda"
+    for k, v in IMPL_DEFAULTS[backend].items():
+        os.environ.setdefault(k, v)
+
+
 IMPL_SWITCHES = (
     "URANIUM_LOC_ROWS", "URANIUM_LOC_OUT", "URANIUM_H2D", "URANIUM_BIAS_GRAD", "URANIUM_CONV_WGRAD", "URANIUM_LINEAR_WGRAD",
     "URANIUM_ENTITY_ATTN", "URANIUM_ADAM", "URANIUM_COMPILE", "URANIUM_COMPILE_DYNAMIC", "URANIUM_COMPILE_RNG", "URANIUM_INFER_GRAPH",
