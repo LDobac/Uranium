@@ -1,0 +1,178 @@
+import json
+import os
+from dataclasses import dataclass
+from pathlib import Path
+
+from uranium.storage.config import StorageConfig, check_name, elog, now_secs
+from uranium.storage.manifest import write_atomic
+
+
+class LockBusy(Exception):
+    pass
+
+
+def _uint(v, name):
+    if not isinstance(v, int) or isinstance(v, bool) or v < 0:
+        raise ValueError(f"bad {name} {v!r}")
+    return v
+
+
+@dataclass(frozen=True)
+class LockInfo:
+    host: str
+    pid: int
+    started: int
+    heartbeat: int
+
+    def to_json(self) -> dict:
+        return {"host": self.host, "pid": self.pid, "started": self.started, "heartbeat": self.heartbeat}
+
+    def pretty(self) -> bytes:
+        return json.dumps(self.to_json(), indent=2, ensure_ascii=False).encode("utf-8")
+
+    def compact(self) -> str:
+        return json.dumps(self.to_json(), separators=(",", ":"), ensure_ascii=False)
+
+    @classmethod
+    def from_json(cls, v) -> "LockInfo":
+        if not isinstance(v, dict) or not isinstance(v.get("host"), str):
+            raise ValueError(f"bad lock {v!r}")
+        return cls(v["host"], _uint(v.get("pid"), "pid"), _uint(v.get("started"), "started"), _uint(v.get("heartbeat"), "heartbeat"))
+
+    @classmethod
+    def parse(cls, data: bytes) -> "LockInfo":
+        return cls.from_json(json.loads(data))
+
+
+@dataclass(frozen=True)
+class TakeOver:
+    kind: str = "no"
+    seen: LockInfo | None = None
+
+    @classmethod
+    def force(cls) -> "TakeOver":
+        return cls("force")
+
+    @classmethod
+    def if_unchanged(cls, seen: LockInfo) -> "TakeOver":
+        return cls("if_unchanged", seen)
+
+
+NO_TAKE_OVER = TakeOver()
+
+
+@dataclass(frozen=True)
+class Held:
+    pass
+
+
+@dataclass(frozen=True)
+class Lost:
+    holder: LockInfo
+
+
+@dataclass(frozen=True)
+class Unreachable:
+    error: str
+
+
+LockStatus = Held | Lost | Unreachable
+
+
+def lock_path(cfg: StorageConfig, name: str) -> Path:
+    return cfg.shared / "locks" / f"{name}.json"
+
+
+def take_lock(cfg: StorageConfig, name: str, take: TakeOver) -> tuple[LockInfo, LockInfo | None]:
+    locks = cfg.shared / "locks"
+    locks.mkdir(parents=True, exist_ok=True)
+    now = now_secs()
+    me = LockInfo(cfg.host, os.getpid(), now, now)
+    path = locks / f"{name}.json"
+    try:
+        fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_BINARY", 0), 0o644)
+    except FileExistsError:
+        pass
+    else:
+        with os.fdopen(fd, "wb") as f:
+            f.write(me.pretty())
+            f.flush()
+            os.fsync(f.fileno())
+        return me, None
+    data = path.read_bytes()
+    try:
+        held = LockInfo.parse(data)
+    except ValueError:
+        raise LockBusy(f"run {name}: lock {path} is being written by another process (061-R5)") from None
+    if held.host != me.host:
+        if take.kind == "no":
+            raise LockBusy(f"run {name} is locked by {held.host} (pid {held.pid}); a lock of another PC is taken only with --take-over (061-R5)")
+        if take.kind == "force":
+            elog(
+                f"WARNING: --take-over: taking run {name} from {held.host} (pid {held.pid}) now (061-R5). If that training is still alive it stops without a push at its next heartbeat, and checkpoints only it had (not pushed) may be lost (061-R11-4)."
+            )
+        elif take.seen == held:
+            elog(f"taking over run {name}: the lock of {held.host} (pid {held.pid}) did not change for {int(cfg.stale_after // 60)} min (061-R5, R13)")
+        else:
+            raise LockBusy(f"run {name}: the lock of {held.host} changed since it was seen expired; not taken (061-R5)")
+    write_atomic(path, me.pretty())
+    try:
+        now_held = LockInfo.parse(path.read_bytes())
+    except (OSError, ValueError) as e:
+        raise OSError(f"reading back lock {path}: {e}") from e
+    if not (now_held.host == me.host and now_held.pid == me.pid):
+        raise LockBusy(f"run {name}: {now_held.host} (pid {now_held.pid}) took the lock at the same moment (061-R5)")
+    return me, held
+
+
+class Lease:
+    def __init__(self, cfg: StorageConfig, name: str, take: TakeOver = NO_TAKE_OVER):
+        check_name(name)
+        check_name(cfg.host)
+        self.cfg = cfg
+        self.id = name
+        self.me, self.previous = take_lock(cfg, name, take)
+
+    def path(self) -> Path:
+        return lock_path(self.cfg, self.id)
+
+    def read(self) -> LockInfo:
+        return LockInfo.parse(self.path().read_bytes())
+
+    def owns(self, l: LockInfo) -> bool:
+        return l.host == self.me.host and l.pid == self.me.pid
+
+    def heartbeat(self) -> LockStatus:
+        try:
+            held = self.read()
+        except (OSError, ValueError) as e:
+            return Unreachable(str(e))
+        if not self.owns(held):
+            return Lost(held)
+        me = LockInfo(self.me.host, self.me.pid, self.me.started, now_secs())
+        try:
+            write_atomic(self.path(), me.pretty())
+        except OSError as e:
+            return Unreachable(str(e))
+        self.me = me
+        return Held()
+
+    def release(self) -> None:
+        try:
+            held = self.read()
+        except (OSError, ValueError):
+            return
+        if self.owns(held):
+            self.path().unlink()
+
+
+def peek_lock(cfg: StorageConfig, name: str) -> LockInfo | None:
+    path = lock_path(cfg, name)
+    try:
+        data = path.read_bytes()
+    except FileNotFoundError:
+        return None
+    try:
+        return LockInfo.parse(data)
+    except ValueError as e:
+        raise ValueError(f"parsing lock {path}: {e}") from e
