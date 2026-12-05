@@ -1,6 +1,10 @@
+import sys
+from dataclasses import dataclass
+from typing import Callable
+
 import numpy as np
 
-from uranium import proto
+from uranium import proto, t0
 from uranium.agent.server import Frame, Game, Result
 
 CMD_UNIT = 0
@@ -25,11 +29,14 @@ class RandomPolicy:
     def start(self, game: Game) -> None:
         _, info, _ = proto.decode(game.info)
         self.me[game.session] = int(info["self_player"])
-        self.rng[game.session] = np.random.default_rng([self.seed, game.game_id, game.slot])
+        spec = game.spec
+        seed = spec.seed if spec is not None else self.seed
+        self.rng[game.session] = np.random.default_rng([seed, game.game_id, game.player_index])
 
-    def end(self, game: Game, result: Result) -> None:
+    def end(self, game: Game, result: Result) -> dict:
         self.rng.pop(game.session, None)
         self.me.pop(game.session, None)
+        return {"policy": "random"}
 
     def _one(self, f: Frame) -> bytes:
         rng = self.rng[f.game.session]
@@ -51,3 +58,80 @@ class RandomPolicy:
 
     def act(self, batch: list[Frame]) -> list[bytes]:
         return [self._one(f) for f in batch]
+
+
+@dataclass
+class PolicySpec:
+    kind: str = "t0"
+    build: str = "standard"
+    seed: int = 0
+    name: str = ""
+
+
+class T0Policy:
+    def __init__(self, build: str = "standard", hints: Callable[[Game], tuple[list, list] | None] | None = None):
+        self.build = build
+        self.hints = hints
+        self.bots: dict[int, t0.T0Bot] = {}
+        self.warned: set[str] = set()
+
+    def start(self, game: Game) -> None:
+        spec = game.spec
+        build = spec.build if spec is not None else self.build
+        base_locs, chokes = None, None
+        if t0.needs_map_hints(build):
+            h = self.hints(game) if self.hints is not None else None
+            if h is None:
+                if build not in self.warned:
+                    print(f"[agent] WARNING: no map hints for {build}; the teacher does not expand", file=sys.stderr, flush=True)
+                    self.warned.add(build)
+            else:
+                base_locs, chokes = h
+        self.bots[game.session] = t0.T0Bot(game.info, build, base_locs, chokes)
+
+    def act(self, batch: list[Frame]) -> list[bytes]:
+        return [self.bots[f.game.session].act(f.msg) for f in batch]
+
+    def end(self, game: Game, result: Result) -> dict:
+        bot = self.bots.pop(game.session, None)
+        if bot is None:
+            return {}
+        out = {"policy": "t0", "t0_build": bot.build}
+        r, tp = bot.react_stats(), bot.tp_stats()
+        if r is not None:
+            out["react"] = r
+        if tp is not None:
+            out["tp"] = tp
+        bot.close()
+        return out
+
+
+class Router:
+    def __init__(self, policies: dict, default: PolicySpec | None = None):
+        self.policies = policies
+        self.default = default or PolicySpec()
+        self.table: dict[tuple[int, int], PolicySpec] = {}
+        self.kind: dict[int, str] = {}
+
+    def route(self, game_id: int, index: int, spec: PolicySpec) -> None:
+        self.table[(game_id, index)] = spec
+
+    def start(self, game: Game) -> None:
+        spec = self.table.pop((game.game_id, game.player_index), self.default)
+        game.spec = spec
+        self.kind[game.session] = spec.kind
+        self.policies[spec.kind].start(game)
+
+    def act(self, batch: list[Frame]) -> list[bytes]:
+        out: list[bytes | None] = [None] * len(batch)
+        groups: dict[str, list[int]] = {}
+        for i, f in enumerate(batch):
+            groups.setdefault(self.kind[f.game.session], []).append(i)
+        for kind, idx in groups.items():
+            for i, a in zip(idx, self.policies[kind].act([batch[i] for i in idx]), strict=True):
+                out[i] = a
+        return out
+
+    def end(self, game: Game, result: Result) -> dict:
+        kind = self.kind.pop(game.session, None)
+        return self.policies[kind].end(game, result) if kind is not None else {}

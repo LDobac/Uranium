@@ -247,5 +247,42 @@ def test_results_jsonl_fields_020_r11(tmp_path):
     rows = sorted((json.loads(l) for l in path.read_text().splitlines()), key=lambda r: r["slot"])
     assert [r["slot"] for r in rows] == [0, 1]
     assert rows[0] | {"frame_digest": ""} == {"game_id": 11, "slot": 0, "player_index": 0, "winner": 0, "reason": "Elimination",
-                                             "end_frame": 24, "observations": 3, "error": 0, "frame_digest": ""}
+                                             "end_frame": 24, "observations": 3, "error": 0, "frame_digest": "", "policy": "random"}
     assert rows[1]["reason"] == "Disconnected" and rows[1]["winner"] is None and rows[1]["end_frame"] is None
+
+
+class _Tag:
+    def __init__(self, tag):
+        self.tag = tag
+        self.seen = []
+
+    def start(self, game):
+        self.seen.append((game.game_id, game.player_index, game.spec.build))
+
+    def act(self, batch):
+        return [act_msg(self.tag) for _ in batch]
+
+    def end(self, game, result):
+        return {"policy": f"tag{self.tag}"}
+
+
+def test_router_routes_by_game_and_index_default_t0_020_r11():
+    from uranium.agent.policies import PolicySpec, Router
+
+    a, b = _Tag(4), _Tag(6)
+    router = Router({"t0": a, "model": b}, PolicySpec(kind="t0", build="standard"))
+    router.route(21, 1, PolicySpec(kind="model", build="x"))
+    with sv.Server() as s:
+        addr = s.listen(_addr("shm"))
+        out = {}
+        ts = [threading.Thread(target=_bridge, args=(addr, 21, i, 4, out)) for i in range(2)]
+        for t in ts:
+            t.start()
+        results = sv.Serve(s, router).run(games=2)
+        for t in ts:
+            t.join()
+    assert a.seen == [(21, 0, "standard")] and b.seen == [(21, 1, "x")]
+    assert {r.slot: r.record()["policy"] for r in results} == {0: "tag4", 1: "tag6"}
+    assert [int(proto.decode(m)[1]["advance_frames"]) for m in out[(21, 0)]] == [4] * 4
+    assert [int(proto.decode(m)[1]["advance_frames"]) for m in out[(21, 1)]] == [6] * 4
+    assert router.table == {}

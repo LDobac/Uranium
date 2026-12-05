@@ -137,6 +137,7 @@ class Game:
     mode: int
     info: bytes
     player_index: int = 0
+    spec: object = None
 
 
 @dataclass
@@ -157,6 +158,7 @@ class Result:
     frames: int = 0
     digest: str = ""
     player_index: int | None = None
+    extra: dict = field(default_factory=dict)
 
     def record(self) -> dict:
         from uranium import proto
@@ -170,7 +172,7 @@ class Result:
             end_frame = int(b["frame"])
         return {"game_id": self.game_id, "slot": self.slot, "player_index": self.slot if self.player_index is None else self.player_index,
                 "winner": winner, "reason": reason, "end_frame": end_frame, "observations": self.frames, "error": self.error,
-                "frame_digest": self.digest}
+                "frame_digest": self.digest, **self.extra}
 
 
 class Policy(Protocol):
@@ -178,7 +180,7 @@ class Policy(Protocol):
 
     def act(self, batch: list[Frame]) -> list[bytes]: ...
 
-    def end(self, game: Game, result: Result) -> None: ...
+    def end(self, game: Game, result: Result) -> dict | None: ...
 
 
 @dataclass
@@ -219,11 +221,11 @@ class Serve:
                 h = self.hashes.pop(s, None)
                 r = Result(int(e["game_id"]), int(e["slot"]), kind == EV_END, end, int(e["error"]), self.counts.pop(s, 0),
                            h.hexdigest() if h is not None else "", g.player_index if g is not None else None)
+                if g is not None:
+                    r.extra = self.policy.end(g, r) or {}
                 if self.results is not None:
                     with open(self.results, "a", encoding="utf-8") as fh:
                         fh.write(json.dumps(r.record()) + "\n")
-                if g is not None:
-                    self.policy.end(g, r)
                 self.server.release(s)
                 done.append(r)
         if frames:

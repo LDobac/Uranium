@@ -5,19 +5,21 @@ import sys
 
 from uranium.agent import server as sv
 
-POLICIES = ("random",)
+POLICIES = ("t0", "random")
 
 
 def make_policy(a):
-    from uranium.agent.policies import RandomPolicy
+    from uranium.agent.policies import PolicySpec, RandomPolicy, Router, T0Policy
 
-    return RandomPolicy(seed=a.seed, advance_frames=a.advance_frames)
+    policies = {"t0": T0Policy(a.build), "random": RandomPolicy(seed=a.seed, advance_frames=a.advance_frames)}
+    return Router(policies, PolicySpec(kind=a.policy, build=a.build, seed=a.seed))
 
 
 def build(p) -> None:
     p.add_argument("--listen", action="append", required=True, help="shared memory name or host:port; repeat for both")
     p.add_argument("--ring-bytes", type=int, default=0, help="shared memory ring size, 0 = library default")
-    p.add_argument("--policy", choices=POLICIES, default="random")
+    p.add_argument("--policy", choices=POLICIES, default="t0", help="default policy for unrouted sessions (020-R11)")
+    p.add_argument("--build", default="standard", help="T0 build for unrouted sessions")
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--advance-frames", type=int, default=8, help="frames per decision for the random policy")
     p.add_argument("--games", type=int, default=None, help="exit after this many finished sessions")
