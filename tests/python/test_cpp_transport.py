@@ -196,3 +196,39 @@ def test_connect_without_listener_times_out_062_r11():
     with pytest.raises(tr.TransportError) as e:
         tr.connect(_addr("shm"), 150)
     assert e.value.code == tr.TIMEOUT
+
+
+def test_tcp_wire_is_zstd_shm_is_plain_062_r11():
+    import socket
+    import struct
+
+    msg = tr.hello(9, 1) + bytes(range(256)) * 40
+    srv = socket.create_server(("127.0.0.1", 0))
+    port = srv.getsockname()[1]
+    box = {}
+
+    def serve():
+        s, _ = srv.accept()
+        hdr = s.recv(4, socket.MSG_WAITALL)
+        n = struct.unpack("<I", hdr)[0]
+        box["frame"] = s.recv(n, socket.MSG_WAITALL)
+        z = cpp.zstd_compress(b"reply" * 10, 3)
+        s.sendall(struct.pack("<I", len(z)) + z)
+        s.sendall(struct.pack("<I", 5) + b"plain")
+        box["sock"] = s
+
+    t = threading.Thread(target=serve)
+    t.start()
+    c = tr.connect(f"127.0.0.1:{port}", 2000)
+    c.send(msg, 1000)
+    t.join()
+    frame = box["frame"]
+    assert frame[:4] == b"\x28\xb5\x2f\xfd" and len(frame) < len(msg) // 4
+    assert cpp.zstd_decompress(frame, len(msg)) == msg
+    assert c.recv(1000) == b"reply" * 10
+    with pytest.raises(tr.TransportError) as e:
+        c.recv(1000)
+    assert e.value.code == tr.IO
+    c.close()
+    box["sock"].close()
+    srv.close()

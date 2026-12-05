@@ -40,6 +40,7 @@ add_library(uranium_proto STATIC
   src/transport_tcp.cpp)
 target_include_directories(uranium_proto PUBLIC include)
 target_compile_definitions(uranium_proto PUBLIC URANIUM_CPP_BUILD)
+target_link_libraries(uranium_proto PUBLIC uranium_zstd)
 set_target_properties(uranium_proto PROPERTIES CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON)
 uranium_fixed_options(uranium_proto)
 if(WIN32)

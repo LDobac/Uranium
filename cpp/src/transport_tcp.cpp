@@ -4,6 +4,8 @@
 #include <string>
 #include <vector>
 
+#include <zstd.h>
+
 #include "transport_impl.hpp"
 
 #if defined(_WIN32)
@@ -32,6 +34,7 @@ namespace ur {
 namespace {
 
 constexpr int32_t kSliceMs = 50;
+constexpr int kZstdLevel = 1;
 
 bool net_init() {
 #if defined(_WIN32)
@@ -76,28 +79,40 @@ int32_t wait_io(sock_t s, short ev, const Deadline& dl) {
 
 class TcpConn final : public UrConn {
 public:
-    explicit TcpConn(sock_t s) : s_(s) { set_nodelay(s_); }
-    ~TcpConn() override { UR_CLOSE(s_); }
+    explicit TcpConn(sock_t s) : s_(s), cctx_(ZSTD_createCCtx()), dctx_(ZSTD_createDCtx()) {
+        set_nodelay(s_);
+        if (cctx_) ZSTD_CCtx_setParameter(cctx_, ZSTD_c_compressionLevel, kZstdLevel);
+    }
+    ~TcpConn() override {
+        UR_CLOSE(s_);
+        ZSTD_freeCCtx(cctx_);
+        ZSTD_freeDCtx(dctx_);
+    }
 
     bool is_shm() const override { return false; }
 
     int32_t send(const void* data, uint32_t len, int32_t timeout_ms) override {
-        out_.resize(4 + static_cast<size_t>(len));
+        if (cctx_ == nullptr) return UR_TR_ERR_IO;
+        size_t bound = ZSTD_compressBound(len);
+        out_.resize(4 + bound);
         uint8_t* p = out_.data();
-        p[0] = static_cast<uint8_t>(len);
-        p[1] = static_cast<uint8_t>(len >> 8);
-        p[2] = static_cast<uint8_t>(len >> 16);
-        p[3] = static_cast<uint8_t>(len >> 24);
-        if (len) std::memcpy(p + 4, data, len);
+        size_t z = ZSTD_compress2(cctx_, p + 4, bound, data, len);
+        if (ZSTD_isError(z) || z > UR_TR_MAX_MESSAGE) return UR_TR_ERR_IO;
+        uint32_t n = static_cast<uint32_t>(z);
+        p[0] = static_cast<uint8_t>(n);
+        p[1] = static_cast<uint8_t>(n >> 8);
+        p[2] = static_cast<uint8_t>(n >> 16);
+        p[3] = static_cast<uint8_t>(n >> 24);
+        size_t total = 4 + z;
         Deadline dl(timeout_ms);
         size_t done = 0;
-        while (done < out_.size()) {
+        while (done < total) {
             int32_t rc = wait_io(s_, POLLOUT, dl);
             if (rc != UR_TR_OK) return rc == UR_TR_ERR_TIMEOUT && done ? UR_TR_ERR_IO : rc;
-            int chunk = static_cast<int>(std::min<size_t>(out_.size() - done, 1u << 30));
-            auto n = ::send(s_, reinterpret_cast<const char*>(p + done), chunk, 0);
-            if (n <= 0) return UR_TR_ERR_PEER_GONE;
-            done += static_cast<size_t>(n);
+            int chunk = static_cast<int>(std::min<size_t>(total - done, 1u << 30));
+            auto r = ::send(s_, reinterpret_cast<const char*>(p + done), chunk, 0);
+            if (r <= 0) return UR_TR_ERR_PEER_GONE;
+            done += static_cast<size_t>(r);
         }
         return UR_TR_OK;
     }
@@ -110,16 +125,24 @@ public:
             uint8_t h[4];
             rc = read_all(h, 4, true);
             if (rc != UR_TR_OK) return rc;
-            pending_len_ = static_cast<uint32_t>(h[0]) | static_cast<uint32_t>(h[1]) << 8 | static_cast<uint32_t>(h[2]) << 16 |
-                           static_cast<uint32_t>(h[3]) << 24;
-            if (pending_len_ > UR_TR_MAX_MESSAGE) return UR_TR_ERR_IO;
+            uint32_t n = static_cast<uint32_t>(h[0]) | static_cast<uint32_t>(h[1]) << 8 | static_cast<uint32_t>(h[2]) << 16 |
+                         static_cast<uint32_t>(h[3]) << 24;
+            if (n > UR_TR_MAX_MESSAGE) return UR_TR_ERR_IO;
+            in_.resize(n);
+            rc = read_all(in_.data(), n, false);
+            if (rc != UR_TR_OK) return rc;
+            unsigned long long size = ZSTD_getFrameContentSize(in_.data(), in_.size());
+            if (size == ZSTD_CONTENTSIZE_ERROR || size == ZSTD_CONTENTSIZE_UNKNOWN || size > UR_TR_MAX_MESSAGE) return UR_TR_ERR_IO;
+            pending_len_ = static_cast<uint32_t>(size);
             pending_ = true;
         }
         *len = pending_len_;
         if (pending_len_ > cap) return UR_TR_ERR_TOO_BIG;
-        int32_t rc = read_all(static_cast<uint8_t*>(buf), pending_len_, false);
         pending_ = false;
-        return rc;
+        if (dctx_ == nullptr) return UR_TR_ERR_IO;
+        size_t r = ZSTD_decompressDCtx(dctx_, buf, cap, in_.data(), in_.size());
+        if (ZSTD_isError(r) || r != pending_len_) return UR_TR_ERR_IO;
+        return UR_TR_OK;
     }
 
 private:
@@ -139,7 +162,10 @@ private:
     }
 
     sock_t s_;
+    ZSTD_CCtx* cctx_;
+    ZSTD_DCtx* dctx_;
     std::vector<uint8_t> out_;
+    std::vector<uint8_t> in_;
     bool pending_ = false;
     uint32_t pending_len_ = 0;
 };
