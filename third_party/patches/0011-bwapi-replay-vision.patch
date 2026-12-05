@@ -60,7 +60,7 @@ diff --git a/bwapi/BWAPI/Source/BWAPI/UnitUpdate.cpp b/bwapi/BWAPI/Source/BWAPI/
 index e6ae08cf..640d6c72 100755
 --- a/bwapi/BWAPI/Source/BWAPI/UnitUpdate.cpp
 +++ b/bwapi/BWAPI/Source/BWAPI/UnitUpdate.cpp
-@@ -1,689 +1,700 @@
+@@ -1,689 +1,703 @@
 -#include "UnitImpl.h"
 -
 -#include <cmath>
@@ -865,8 +865,11 @@ index e6ae08cf..640d6c72 100755
 +        // Uranium 0011: detection for the players in the replay vision mask.
 +        u32 m = BroodwarImpl.replayVisionMask & 0xFF;
 +        bool vis = false;
-+        for (int i = 0; i < 8; ++i)
-+          if ((m >> i) & 1) vis |= self->isVisible[i];
++        for (int i = 0; i < 9; ++i)
++        {
++          PlayerImpl* p = static_cast<PlayerImpl*>(Broodwar->getPlayer(i));
++          if (p && p->getIndex() >= 0 && p->getIndex() < 8 && ((m >> p->getIndex()) & 1)) vis |= self->isVisible[i];
++        }
 +        bool canDetect = !o.statusFlag(BW::StatusFlags::RequiresDetection) ||
 +                         o.visibilityStatus() == 0xffffffff || (o.visibilityStatus() & m) != 0;
 +        self->isDetected = vis && canDetect;
