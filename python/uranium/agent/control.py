@@ -1,0 +1,95 @@
+import json
+import socket
+import socketserver
+import threading
+from dataclasses import asdict, fields
+
+from uranium.agent.policies import PolicySpec, Router
+
+MAX_LINE = 1 << 16
+
+
+def spec_from(d: dict) -> PolicySpec:
+    names = {f.name for f in fields(PolicySpec)}
+    unknown = set(d) - names
+    if unknown:
+        raise ValueError(f"unknown spec fields: {sorted(unknown)}")
+    return PolicySpec(**d)
+
+
+def handle(router: Router, line: bytes) -> dict:
+    try:
+        req = json.loads(line)
+        op = req.get("op")
+        if op == "ping":
+            return {"ok": True}
+        if op == "route":
+            spec = spec_from(req.get("spec", {}))
+            if spec.kind not in router.policies:
+                return {"ok": False, "error": f"policy {spec.kind!r} not served here"}
+            router.route(int(req["game_id"]), int(req["index"]), spec)
+            return {"ok": True}
+        return {"ok": False, "error": f"unknown op {op!r}"}
+    except (ValueError, KeyError, TypeError) as e:
+        return {"ok": False, "error": f"{type(e).__name__}: {e}"}
+
+
+class Control:
+    def __init__(self, router: Router, addr: str):
+        host, port = addr.rsplit(":", 1)
+        rt = router
+
+        class Handler(socketserver.StreamRequestHandler):
+            def handle(self):
+                while True:
+                    line = self.rfile.readline(MAX_LINE)
+                    if not line:
+                        return
+                    self.wfile.write((json.dumps(handle(rt, line)) + "\n").encode())
+                    self.wfile.flush()
+
+        class Srv(socketserver.ThreadingTCPServer):
+            allow_reuse_address = True
+            daemon_threads = True
+
+        self.srv = Srv((host.strip("[]"), int(port)), Handler)
+        self.thread = threading.Thread(target=self.srv.serve_forever, daemon=True)
+        self.thread.start()
+
+    @property
+    def addr(self) -> str:
+        h, p = self.srv.server_address[:2]
+        return f"{h}:{p}"
+
+    def close(self) -> None:
+        self.srv.shutdown()
+        self.srv.server_close()
+
+
+class Client:
+    def __init__(self, addr: str, timeout_s: float = 10.0):
+        host, port = addr.rsplit(":", 1)
+        self.sock = socket.create_connection((host.strip("[]"), int(port)), timeout=timeout_s)
+        self.rf = self.sock.makefile("rb")
+
+    def call(self, req: dict) -> dict:
+        self.sock.sendall((json.dumps(req) + "\n").encode())
+        line = self.rf.readline(MAX_LINE)
+        if not line:
+            raise ConnectionError("agent control closed")
+        return json.loads(line)
+
+    def route(self, game_id: int, index: int, spec: PolicySpec) -> None:
+        r = self.call({"op": "route", "game_id": game_id, "index": index, "spec": asdict(spec)})
+        if not r.get("ok"):
+            raise RuntimeError(f"route ({game_id}, {index}) rejected: {r.get('error')}")
+
+    def close(self) -> None:
+        self.rf.close()
+        self.sock.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()

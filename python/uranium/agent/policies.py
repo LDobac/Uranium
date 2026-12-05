@@ -1,4 +1,5 @@
 import sys
+import threading
 from dataclasses import dataclass
 from typing import Callable
 
@@ -67,6 +68,8 @@ class PolicySpec:
     build: str = "standard"
     seed: int = 0
     name: str = ""
+    surrender: bool = False
+    sampling: str = ""
 
 
 class T0Policy:
@@ -107,18 +110,30 @@ class T0Policy:
         return out
 
 
+class Unrouted(RuntimeError):
+    pass
+
+
 class Router:
-    def __init__(self, policies: dict, default: PolicySpec | None = None):
+    def __init__(self, policies: dict, default: PolicySpec | None = None, require_route: bool = False):
         self.policies = policies
         self.default = default or PolicySpec()
+        self.require_route = require_route
         self.table: dict[tuple[int, int], PolicySpec] = {}
         self.kind: dict[int, str] = {}
+        self.lock = threading.Lock()
 
     def route(self, game_id: int, index: int, spec: PolicySpec) -> None:
-        self.table[(game_id, index)] = spec
+        with self.lock:
+            self.table[(game_id, index)] = spec
 
     def start(self, game: Game) -> None:
-        spec = self.table.pop((game.game_id, game.player_index), self.default)
+        with self.lock:
+            spec = self.table.pop((game.game_id, game.player_index), None)
+        if spec is None:
+            if self.require_route:
+                raise Unrouted(f"no route for game {game.game_id} player {game.player_index}")
+            spec = self.default
         game.spec = spec
         self.kind[game.session] = spec.kind
         self.policies[spec.kind].start(game)

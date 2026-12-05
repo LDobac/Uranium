@@ -12,7 +12,7 @@ def make_policy(a):
     from uranium.agent.policies import PolicySpec, RandomPolicy, Router, T0Policy
 
     policies = {"t0": T0Policy(a.build), "random": RandomPolicy(seed=a.seed, advance_frames=a.advance_frames)}
-    return Router(policies, PolicySpec(kind=a.policy, build=a.build, seed=a.seed))
+    return Router(policies, PolicySpec(kind=a.policy, build=a.build, seed=a.seed), require_route=a.require_route)
 
 
 def build(p) -> None:
@@ -27,6 +27,8 @@ def build(p) -> None:
     p.add_argument("--min-frames", type=int, default=1, help="wait for this many frames before answering")
     p.add_argument("--wait-ms", type=int, default=0, help="max extra wait for --min-frames")
     p.add_argument("--results", default=None, help="append one JSON line per finished session (results.jsonl)")
+    p.add_argument("--control", default=None, help="host:port for route registration, one JSON line per request (020-R11)")
+    p.add_argument("--require-route", action="store_true", help="reject sessions without a registered route (remote inference servers, 020-R11)")
     p.add_argument("--digest", action="store_true", help="sha256 of GameInfo and every RawFrame per session")
 
 
@@ -34,13 +36,22 @@ def run(a) -> int:
     with sv.Server() as s:
         for addr in a.listen:
             print(json.dumps({"listen": s.listen(addr, a.ring_bytes)}), flush=True)
-        serve = sv.Serve(s, make_policy(a), batch=a.batch, min_frames=a.min_frames, wait_ms=a.wait_ms, digest=a.digest,
+        policy = make_policy(a)
+        control = None
+        if a.control:
+            from uranium.agent.control import Control
+
+            control = Control(policy, a.control)
+            print(json.dumps({"control": control.addr}), flush=True)
+        serve = sv.Serve(s, policy, batch=a.batch, min_frames=a.min_frames, wait_ms=a.wait_ms, digest=a.digest,
                          results=a.results)
         done = 0
         while a.games is None or done < a.games:
             for r in serve.step(500):
-                done += 1
+                done += r.started
                 print(json.dumps(r.record()), flush=True)
+        if control is not None:
+            control.close()
         print(json.dumps({"stats": s.stats()}), file=sys.stderr, flush=True)
     return 0
 

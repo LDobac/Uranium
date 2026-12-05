@@ -374,3 +374,37 @@ def test_realtime_privileged_is_rejected_010_r10():
         results = sv.Serve(s, RandomPolicy()).run(games=1)
         t.join()
     assert results[0].ended is False and results[0].error == sv.ERR_STATE
+
+
+def test_control_route_and_required_route_020_r11():
+    from uranium.agent.control import Client, Control
+    from uranium.agent.policies import PolicySpec, Router
+
+    a, b = _Tag(4), _Tag(6)
+    router = Router({"t0": a, "model": b}, require_route=True)
+    ctl = Control(router, "127.0.0.1:0")
+    try:
+        with Client(ctl.addr) as c:
+            assert c.call({"op": "ping"}) == {"ok": True}
+            c.route(41, 0, PolicySpec(kind="model", build="old"))
+            c.route(41, 0, PolicySpec(kind="model", build="new", surrender=True))
+            assert c.call({"op": "route", "game_id": 41, "index": 1, "spec": {"kind": "x"}})["ok"] is False
+            assert c.call({"op": "route", "game_id": 41, "index": 1, "spec": {"bogus": 1}})["ok"] is False
+            assert c.call({"op": "nope"})["ok"] is False
+            assert c.call({"op": "route"})["ok"] is False
+        with sv.Server() as s:
+            addr = s.listen(_addr("shm"))
+            out = {}
+            ts = [threading.Thread(target=_bridge_quiet, args=(addr, 41, i, 3, out)) for i in range(2)]
+            for t in ts:
+                t.start()
+            results = sv.Serve(s, router).run(games=2)
+            for t in ts:
+                t.join()
+    finally:
+        ctl.close()
+    by = {r.slot: r.record() for r in results}
+    assert b.seen == [(41, 0, "new")] and a.seen == []
+    assert by[0]["reason"] == "Elimination" and by[0]["policy"] == "tag6"
+    assert by[1]["reason"] == "Disconnected" and by[1]["start_error"].startswith("Unrouted") and by[1]["error"] == sv.ERR_KICKED
+    assert router.table == {}
