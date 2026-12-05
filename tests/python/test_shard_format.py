@@ -176,3 +176,28 @@ def test_publish_verified_copy_040_r17(tmp_path):
     assert not local.exists()
     assert _snapshot(shared) == want and set(hashes) == {sh.INDEX, *sh.DATA_FILES}
     assert not (shared / (sh.MID + ".tmp")).exists()
+
+
+def test_rewrite_meta_keeps_data_and_resumes_048_r13(tmp_path):
+    data = [_perspective(s, n)[0] for s, n in ((1, 30), (2, 20), (3, 10))]
+    f = sh.BundleFolder(tmp_path)
+    for d in data:
+        f.append(d)
+    before = _snapshot(tmp_path)
+
+    def fn(m):
+        if m["automation_suspect"]:
+            m["stage"] = "B"
+        return m
+
+    assert sh.rewrite_meta(tmp_path, fn) == 1
+    after = _snapshot(tmp_path)
+    assert all(after[n] == before[n] for n in (sh.GRID, sh.MID, sh.CMD, sh.EVENT))
+    r = sh.Reader(tmp_path)
+    assert [r.meta(e).get("stage") for e in r.entries] == [None, "B", None]
+    assert [r.meta(e)["src"] for e in r.entries] == ["test"] * 3
+    assert sh.rewrite_meta(tmp_path, fn) == 0
+    with open(tmp_path / sh.META, "ab") as x:
+        x.write(b"partial")
+    sh.BundleFolder(tmp_path)
+    assert (tmp_path / sh.META).read_bytes() == after[sh.META]

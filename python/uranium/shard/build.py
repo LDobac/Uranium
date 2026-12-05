@@ -368,6 +368,13 @@ def build_perspective(rep_bytes: bytes, src: str, player_id: int, folder: Bundle
             "check_wall_s": None}
 
 
+def retime(meta: dict, limit: int | None) -> dict:
+    meta["time_limit"] = limit
+    if limit is not None and meta["frames"] >= limit:
+        meta.update({"result": 0, "result_source": "none", "end_reason": "time_limit"})
+    return meta
+
+
 def check_selected(sha_hex: str, rate: float) -> bool:
     if rate >= 1.0:
         return True

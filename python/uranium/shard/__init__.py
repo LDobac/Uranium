@@ -270,6 +270,38 @@ class BundleFolder:
         return e
 
 
+def rewrite_meta(folder: Path, fn) -> int:
+    folder = Path(folder)
+    f = BundleFolder(folder)
+    r = Reader(folder)
+    changed = 0
+    new = []
+    with open(folder / META, "r+b") as m:
+        m.seek(0, os.SEEK_END)
+        for e in f.entries:
+            old = r.meta(e)
+            meta = fn(json.loads(json.dumps(old)))
+            if meta == old:
+                new.append(e)
+                continue
+            line = (json.dumps(meta, sort_keys=True, separators=(",", ":")) + "\n").encode()
+            off = m.tell()
+            m.write(line)
+            new.append(Entry(e.rep_sha256, e.perspective, e.enemy, e.n_steps, e.bundles, e.cmd, e.event, (off, len(line))))
+            changed += 1
+        _fsync(m)
+    if not changed:
+        return 0
+    tmp = folder / (INDEX + ".new")
+    with open(tmp, "wb") as x:
+        x.write(INDEX_MAGIC + struct.pack("<HH", INDEX_VERSION, 0))
+        for e in new:
+            x.write(e.encode())
+        _fsync(x)
+    os.replace(tmp, folder / INDEX)
+    return changed
+
+
 class Reader:
     def __init__(self, folder: Path):
         self.folder = Path(folder)
