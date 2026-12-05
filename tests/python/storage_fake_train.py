@@ -2,6 +2,7 @@ import argparse
 import hashlib
 import json
 import random
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -12,6 +13,14 @@ from uranium.storage import stop  # noqa: E402
 from uranium.storage.config import StorageConfig  # noqa: E402
 from uranium.storage.lock import NO_TAKE_OVER, LockInfo, TakeOver  # noqa: E402
 from uranium.storage.session import TrainSession  # noqa: E402
+
+
+def kill_tree(p: subprocess.Popen) -> None:
+    if sys.platform == "win32":
+        subprocess.run(["taskkill", "/T", "/F", "/PID", str(p.pid)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    else:
+        p.kill()
+    p.wait()
 
 
 class FakeTrainer:

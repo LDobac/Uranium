@@ -181,35 +181,52 @@ class Watch:
     def watch_child(self, cmd: list[str], hang: float, progress_file: Path | None, fatal: list, poll: float) -> Ending:
         env = dict(os.environ)
         env[PARENT_KEY] = str(os.getpid())
-        kw = {"process_group": 0} if sys.platform != "win32" else {}
-        child = subprocess.Popen(cmd, stderr=subprocess.PIPE, env=env, **kw)
+        if sys.platform == "win32":
+            from uranium.worker import job as winjob
+
+            child, job = winjob.spawn(cmd, env=env)
+        else:
+            child, job = subprocess.Popen(cmd, stderr=subprocess.PIPE, env=env, process_group=0), None
         self.child = child
+
         live = Liveness(time.monotonic(), progress_file is not None, _mtime(progress_file))
         lock = threading.Lock()
         fatal_line: list[str] = []
 
         def read():
-            for raw in iter(child.stderr.readline, b""):
-                line = raw.decode("utf-8", "replace").rstrip("\r\n")
-                with lock:
-                    live.line(time.monotonic())
-                self._write(line)
-                p = fatal_match(fatal, line)
-                if p is not None and not fatal_line:
-                    fatal_line.append(f"{line} (pattern {p.pattern})")
+            with child.stderr:
+                for raw in iter(child.stderr.readline, b""):
+                    line = raw.decode("utf-8", "replace").rstrip("\r\n")
+                    with lock:
+                        live.line(time.monotonic())
+                    self._write(line)
+                    p = fatal_match(fatal, line)
+                    if p is not None and not fatal_line:
+                        fatal_line.append(f"{line} (pattern {p.pattern})")
 
         reader = threading.Thread(target=read, daemon=True)
-        reader.start()
+
+        def kill() -> None:
+            if job is None:
+                child.kill()
+            else:
+                job.close()
+            child.wait()
+            if job is not None:
+                reader.join()
+
         try:
+            reader.start()
             while True:
                 code = child.poll()
                 if code is not None:
+                    if job is not None:
+                        job.close()
                     reader.join()
                     return Exited(code)
                 if fatal_line and not self.stopping():
                     self.note(f"fatal stderr line: killing pid {child.pid} (060-R6): {fatal_line[0]}")
-                    child.kill()
-                    child.wait()
+                    kill()
                     return Fatal()
                 with lock:
                     if progress_file is not None:
@@ -218,12 +235,13 @@ class Watch:
                 if not self.stopping() and hung:
                     what = "no progress-file change" if progress_file is not None else "no stderr line"
                     self.note(f"{what} for {int(hang // 60)} min: killing pid {child.pid} (060-R6)")
-                    child.kill()
-                    child.wait()
+                    kill()
                     return Hung()
                 time.sleep(poll)
         finally:
             self.child = None
+            if job is not None:
+                job.close()
 
 
 def run(a: SuperviseArgs) -> int:

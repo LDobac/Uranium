@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from storage_fake_train import FakeTrainer
+from storage_fake_train import FakeTrainer, kill_tree
 from uranium.storage import stop, status
 from uranium.storage.config import StorageConfig
 from uranium.storage.lock import peek_lock
@@ -145,8 +145,7 @@ def test_killed_training_resumes_to_the_same_result_061_ac1_060_ac3(tmp_path, un
     if unpushed:
         os.replace(c.shared, tmp_path / "away")
         wait_for("an unpushed checkpoint", 60, lambda: any(int(n[5:]) > 8 for n in os.listdir(c.cache / "checkpoints" / "r") if n.startswith("ckpt-") and n[5:].isdigit()))
-    p.kill()
-    p.wait()
+    kill_tree(p)
     if unpushed:
         os.replace(tmp_path / "away", c.shared)
     before = latest(c)
@@ -166,8 +165,7 @@ def test_killed_training_resumes_on_another_pc_with_take_over_061_ac1(tmp_path):
     c = cfg(tmp_path, "pc-a")
     p = spawn(tmp_path, "pc-a", 40, 0.03)
     wait_for("a pushed checkpoint", 60, lambda: latest(c) >= 8)
-    p.kill()
-    p.wait()
+    kill_tree(p)
     assert spawn(tmp_path, "pc-b", 40, 0.0).wait(timeout=120) == EXIT_LOCK_BUSY
     assert spawn(tmp_path, "pc-b", 40, 0.0, "--take-over").wait(timeout=120) == 0
     st = final_state(c)

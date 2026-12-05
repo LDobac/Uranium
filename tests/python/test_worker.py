@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from storage_fake_train import FakeTrainer
+from storage_fake_train import FakeTrainer, kill_tree
 from uranium.storage import status
 from uranium.storage.config import StorageConfig
 from uranium.storage.lock import Held, LockBusy, LockInfo, Lost, TakeOver, peek_lock
@@ -566,6 +566,53 @@ def test_child_runs_in_its_own_process_group_060_r6():
     t.join()
 
 
+WATCHER = """import os, pathlib, sys
+from uranium.worker.supervise import Watch
+d = pathlib.Path(sys.argv[1])
+(d / "watch.pid").write_text(str(os.getpid()))
+child = "import os, pathlib, sys, time\\npathlib.Path(sys.argv[1]).write_text(str(os.getpid()))\\ntime.sleep(120)"
+Watch("t", ctrl_c=False).watch_child([sys.executable, "-c", child, str(d / "child.pid")], 600.0, None, [], 0.05)
+"""
+
+
+def read_pid(f: Path) -> int | None:
+    try:
+        return int(f.read_text())
+    except (OSError, ValueError):
+        return None
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows Job Object")
+def test_child_dies_when_the_watcher_is_force_killed_060_r6(tmp_path):
+    import ctypes
+    import subprocess
+    from ctypes import wintypes
+
+    k = ctypes.WinDLL("kernel32", use_last_error=True)
+    k.OpenProcess.restype = wintypes.HANDLE
+    k.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    k.WaitForSingleObject.restype = wintypes.DWORD
+    k.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    k.CloseHandle.argtypes = [wintypes.HANDLE]
+    env = dict(os.environ, PYTHONPATH=str(Path(__file__).resolve().parents[2] / "python"))
+    p = subprocess.Popen([sys.executable, "-c", WATCHER, str(tmp_path)], env=env, stderr=subprocess.DEVNULL)
+    h = None
+    try:
+        wait_for("child pid", 30, lambda: read_pid(tmp_path / "child.pid") is not None and read_pid(tmp_path / "watch.pid") is not None)
+        h = k.OpenProcess(0x00100000, False, read_pid(tmp_path / "child.pid"))
+        assert h, ctypes.get_last_error()
+        assert k.WaitForSingleObject(h, 0) == 0x102
+        r = subprocess.run(["taskkill", "/F", "/PID", str(read_pid(tmp_path / "watch.pid"))], capture_output=True)
+        assert r.returncode == 0, r.stderr
+        assert k.WaitForSingleObject(h, 15000) == 0
+    finally:
+        kill_tree(p)
+        if h:
+            if k.WaitForSingleObject(h, 0) == 0x102:
+                subprocess.run(["taskkill", "/F", "/PID", str(read_pid(tmp_path / "child.pid"))], capture_output=True)
+            k.CloseHandle(h)
+
+
 class ScriptLauncher:
     def __init__(self, cfg, watch, total):
         self.cfg, self.watch, self.total = cfg, watch, total
@@ -591,7 +638,7 @@ def test_worker_restarts_a_killed_child_and_resumes_060_r6_061_ac9(tmp_path):
     t = spawn_worker(c, wargs(queue, 1), launcher, stop, notes)
     latest = c.shared / "checkpoints" / "r" / "LATEST"
     wait_for("a pushed checkpoint", 60, lambda: latest.exists() and int(latest.read_text().strip()[5:]) >= 8)
-    w.child.kill()
+    kill_tree(w.child)
     wait_for("r done", 120, lambda: status.is_done(c, "r"))
     stop.set()
     t.join()
