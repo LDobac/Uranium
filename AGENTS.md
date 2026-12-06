@@ -84,7 +84,7 @@ local/                   장비별 (git 제외)
 - **리뷰**: master 반영 전 별개 리뷰어 에이전트로 spec 적합성·코드 품질 리뷰. 지적은 반영하거나 안 한 이유를 남긴다.
 - **git**: worktree 브랜치 `fetch` → `rebase origin/master` → 테스트 → `push origin HEAD:master`(fast-forward), merge 커밋 금지. 뒤에 메인 사본(루트 `master`) `pull --ff-only`. 커밋 안 된 변경이 있거나 `master`가 아니면 건드리지 않고 알린다.
 - **커밋 메시지**: `<type>: <subject>` + 빈 줄 + `[body]`. type은 feat, fix, docs, test, chore, refactor, style. 제목 50자 이내.
-- **대규모 배치(4시간 이상) 전**: 출력에 영향 주는 결정이 모두 확정·구현됐는지 확인, 표본으로 build → 학습 끝까지 먼저.
+- **대규모 배치(4시간 이상) 전**: 출력에 영향 주는 결정이 모두 확정·구현됐는지 확인, 표본으로 build → 학습 끝까지 먼저. 영역 ② 첫 전체 build 예외: 최종 코드 표본 build와 로더·C++ 정답 읽기 시험 선행, 새 학습 코드 끝까지 시험은 전체 build 뒤([040-R29](docs/spec/2026_10_15_22_24_040-replay-dataset.md), 사용자 결정 K422).
 - 게임 데이터(MPQ, CASC 추출물, 맵, 리플레이)는 커밋하지 않는다.
 
 ## 문서 규칙
