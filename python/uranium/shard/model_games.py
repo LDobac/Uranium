@@ -16,7 +16,10 @@ from uranium.replay.header import RACE_TERRAN
 
 from . import ShardError
 from .automation import current
-from .build import GameKey, Row, content_keys_tag, game_key_from_replay, map_excluded, other_copies
+from .build import (
+    BRANCH_SOURCES, TEST_ONLY_SOURCES, GameKey, Row, content_keys_tag, game_key_from_replay, is_source, map_excluded,
+    other_copies,
+)
 from .teacher import (
     DECISIONS, PARSE_ERRORS, RAW, SCAN, SUMMARY, TeacherListError, find_runs, last_lines,
     manifest_line, run_files, scan_files, summarize, write_atomic,
@@ -329,20 +332,30 @@ def _known_rows(root: Path, known) -> tuple[list[tuple[str, Row]], list[tuple[st
 def _drop_known(items: list[dict], scans: dict, known: list[tuple[str, Row]]) -> None:
     by_sha, by_key = {}, {}
     for name, row in known:
-        tag = f"{row.src} in {name}"
-        by_sha.setdefault(row.sha256.lower(), tag)
         key = scans[row.rel].get("key")
+        entry = (-(key[1] if key else 0), row.src, row.sha256.lower(), name)
+        by_sha.setdefault(row.sha256.lower(), []).append(entry)
         if key is not None:
-            by_key.setdefault((key[0], key[2]), (row.sha256.lower(), tag))
+            by_key.setdefault((key[0], key[2]), []).append(entry)
     for x in items:
         if not x["keep"]:
             continue
         key = scans[x["rel"]].get("key")
-        if x["sha256"] in by_sha:
-            x.update(keep=False, why=f"same replay already listed (040-R20): {by_sha[x['sha256']]}")
-        elif key is not None and (key[0], key[2]) in by_key:
-            sha, tag = by_key[key[0], key[2]]
-            x.update(keep=False, why=f"duplicate game content already listed (040-R20): same game as {sha}, {tag}")
+        others = by_sha.get(x["sha256"], []) + (by_key.get((key[0], key[2]), []) if key is not None else [])
+        if not others:
+            continue
+        mine = (-(key[1] if key else 0), x["src"], x["sha256"], "")
+        first = min(others)
+        tag = f"{first[1]} in {first[3]}"
+        if first < mine:
+            if first[2] == x["sha256"]:
+                x.update(keep=False, why=f"same replay already listed (040-R20): {tag}")
+            else:
+                x.update(keep=False, why=f"duplicate game content already listed (040-R20): same game as {first[2]}, {tag}")
+        elif any(is_source(o[1], TEST_ONLY_SOURCES + BRANCH_SOURCES) for o in others):
+            raise TeacherListError(f"{x['rel']}: same game as test-only or branch list {tag}; settle which copy to keep first (040-R20)")
+        else:
+            x["same_game_in_list"] = f"{tag}: this copy is kept by the 040-R20 order, the build leaves out the other"
 
 
 def build_list(root: Path, out: Path, work: Path, *, extra=(), jobs=1, limit=None, eval_games=False, eval_skip=None,

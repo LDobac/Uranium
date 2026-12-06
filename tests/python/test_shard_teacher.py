@@ -224,3 +224,18 @@ def test_teacher_list_include_run_mixed_builds_dp8(root, tmp_path):
     (d / "games.jsonl").write_text("".join(json.dumps(x) + "\n" for x in lines), encoding="utf-8")
     with pytest.raises(T.TeacherListError, match="matchup index"):
         T.build_list(root, tmp_path / "z.tsv", tmp_path / "z", {}, include=[("botgen", run)])
+
+
+def test_teacher_list_include_run_resume(root, tmp_path):
+    d = root / "archive/c/run"
+    (d / "replays").mkdir(parents=True)
+    (d / "plan.toml").write_text(f'name = "x"\nmax_frames = 86400\n[[matchup]]\np0 = {IRON}\np1 = {{ kind = "oss" }}\n', encoding="utf-8")
+    (d / "games.jsonl").write_text("".join(json.dumps(_g(i, ("Terran", "Zerg"))) + "\n" for i in (1, 2)), encoding="utf-8")
+    for i in (1, 2):
+        (d / f"replays/g{i}.rep").write_bytes(_rep([(b"p0-iron", RACE["Terran"]), (b"p1-z", RACE["Zerg"])], 4000 + i))
+    inc = [("iron", "archive/c/run")]
+    T.build_list(root, tmp_path / "full.tsv", tmp_path / "full", {}, include=inc)
+    assert T.build_list(root, tmp_path / "part.tsv", tmp_path / "part", {}, limit=2, include=inc) is None
+    T.build_list(root, tmp_path / "part.tsv", tmp_path / "part", {}, include=inc)
+    assert (tmp_path / "part.tsv").read_bytes() == (tmp_path / "full.tsv").read_bytes()
+    assert (tmp_path / "part" / T.DECISIONS).read_bytes() == (tmp_path / "full" / T.DECISIONS).read_bytes()

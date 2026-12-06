@@ -91,11 +91,6 @@ def matchup_kinds(plan: dict, src: str) -> list[str] | None:
     return kinds if kinds and None not in kinds and (src == "botgen" or len(set(kinds)) == 1) else None
 
 
-def run_kind(plan: dict, src: str) -> str | None:
-    kinds = matchup_kinds(plan, src)
-    return kinds[0] if kinds and len(set(kinds)) == 1 else None
-
-
 def game_kind(kinds: list[str], line: dict | None) -> str:
     if len(set(kinds)) == 1:
         return kinds[0]

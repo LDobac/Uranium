@@ -247,7 +247,40 @@ def test_model_games_eval_runs_dp8(tmp_path):
         ("dagger", "eval/dagger-r1-20261107/dagger-r1/replays/g1.rep"), ("dagger_m2", "datasets/replays/raw/dagger_m2/r1/g1.rep"),
         ("self", "eval/job-a/stage/replays/g1.rep"), ("self", "eval/job-a/stage/replays/g3.rep")]
 
-    with pytest.raises(TeacherListError, match="no recorded teacher rule|several plans|names no run"):
+    with pytest.raises(TeacherListError, match=r"--eval-skip names no run folder: \['eval/none'\]"):
         build_list(root, out, tmp_path / "w2", eval_games=True, eval_skip={**skip, "eval/none": "x"})
     with pytest.raises(TeacherListError, match="recorded rule needed"):
         build_list(root, out, tmp_path / "w3", eval_games=True, eval_skip={"eval/branch-x": "x"})
+
+
+def test_model_games_known_list_keeps_040_r20_order(tmp_path):
+    root = tmp_path / "share"
+    mine, other = _replay(60), _replay(60, leave=True)
+    _eval_job(root, "job", "stage", {1: mine}, [{"game_id": 1, "outcome": "Finished"}], games_file=True)
+    folder = root / "other"
+    folder.mkdir(parents=True)
+    (folder / "g1.rep").write_bytes(other)
+    sha = hashlib.sha256(other).hexdigest()
+    known = tmp_path / "other.tsv"
+    for src, keep in (("zzz", True), ("botgen", False), ("branch", False)):
+        known.write_text(f"{src}\tother/g1.rep\t{sha}\t1\t14400\t\t\tp.toml\t\t\n", encoding="utf-8")
+        work = tmp_path / src
+        build_list(root, work / "model.tsv", work, eval_games=True, known=[known])
+        item = next(json.loads(x) for x in (work / "decisions.jsonl").read_text(encoding="utf-8").splitlines())
+        assert item["keep"] is keep
+        assert ("same_game_in_list" in item) is keep
+
+
+def test_model_games_known_test_only_copy_stops_040_r20(tmp_path):
+    root = tmp_path / "share"
+    mine = _replay(70)
+    _eval_job(root, "dagger-r1-20261107", "dagger-r1", {1: mine}, [{"game_id": 1, "outcome": "Finished"}],
+              max_frames=14400, games_file=True)
+    folder = root / "other"
+    folder.mkdir(parents=True)
+    other = _replay(70, leave=True)
+    (folder / "g1.rep").write_bytes(other)
+    known = tmp_path / "probe.tsv"
+    known.write_text(f"probe\tother/g1.rep\t{hashlib.sha256(other).hexdigest()}\t1\t14400\t\t\tp.toml\t\t\n", encoding="utf-8")
+    with pytest.raises(TeacherListError, match="test-only or branch list probe in probe.tsv"):
+        build_list(root, tmp_path / "w" / "model.tsv", tmp_path / "w", eval_games=True, known=[known])
