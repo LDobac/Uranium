@@ -111,10 +111,13 @@ def load() -> ctypes.CDLL:
     p = lib_path()
     if not p.is_file():
         raise NativeError(f"C++ library not found: {p} (build: tools/cpp/build.sh or build.ps1, or set {LIB_DIR_KEY})")
-    lib = _bind(ctypes.CDLL(str(p)))
-    v = lib.ur_abi_version()
+    raw = ctypes.CDLL(str(p))
+    raw.ur_abi_version.restype = ctypes.c_uint32
+    raw.ur_abi_version.argtypes = []
+    v = raw.ur_abi_version()
     if v != ABI_VERSION:
         raise NativeError(f"{p}: ABI version {v}, expected {ABI_VERSION}")
+    lib = _bind(raw)
     s = lib.ur_step_frames()
     if s != step.STEP_FRAMES:
         raise NativeError(f"{p}: step length {s} frames, Python {step.STEP_FRAMES} (048-R1)")

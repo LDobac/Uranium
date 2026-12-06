@@ -266,7 +266,7 @@ private:
         if (!ur::shard::decode_bundle(grid.data(), grid.size(), need_mid_ ? mid.data() : nullptr, mid.size(), v, &err))
             throw Fail{UR_LOADER_ERR_FORMAT, "item " + std::to_string(it.id) + ": " + err};
         for (int k = 0; k < 2; ++k) {
-            if (need_mid_ ? (v[k].size() < r.n || v[k].size() > 3 * size_t(r.n)) : v[k].size() != r.n)
+            if (need_mid_ ? (v[k].size() + 2 < 3 * size_t(r.n) || v[k].size() > 3 * size_t(r.n)) : v[k].size() != r.n)
                 throw Fail{UR_LOADER_ERR_FORMAT, "item " + std::to_string(it.id) + ": bundle step count differs from index"};
             ln.canon[k].clear();
             ln.at[k].clear();
