@@ -146,6 +146,78 @@ def test_invalid_automation_lists_preserve_outputs_040_r28(tmp_path, damage, dry
     assert {p.name: p.read_bytes() for p in out.iterdir()} == before
 
 
+@pytest.mark.parametrize(
+    ("winner", "outcome", "input_winners", "ladder_winner"),
+    [(None, "no_winner", [None, 7], None), ("a", "matched", [7, 7], 7), ("b", "conflict", [None, None], None)],
+)
+def test_listed_winner_is_preserved_or_compared_043_r8(tmp_path, winner, outcome, input_winners, ladder_winner):
+    root, out = tmp_path / "shared", tmp_path / "local"
+    rel = automation.RAW / "botgen" / "same.rep"
+    ladder = root / automation.RAW / "scr_ladder" / "same.rep"
+    ladder.parent.mkdir(parents=True)
+    (root / rel).parent.mkdir()
+    data = _replay(1, (b"a", b"b", b"observer"))
+    (root / rel).write_bytes(data)
+    ladder.write_bytes(data)
+    digest = hashlib.sha256(data).hexdigest()
+    _write_automation_lists(root, [digest])
+    collect = root / build_list.COLLECT
+    collect.parent.mkdir()
+    collect.write_text(json.dumps({"status": "ok", "sha256": digest, "winner": winner}) + "\n", encoding="utf-8")
+    manifest = tmp_path / "model.tsv"
+    manifest.write_text(
+        f"botgen\t{rel.as_posix()}\t{digest}\t5\n"
+        f"botgen\t{rel.as_posix()}\t{digest}\t7\t\t7\n",
+        encoding="utf-8",
+    )
+
+    report = build_list.make_list(root, [manifest], out, 1, build_list.DEFAULT_HOSTS, 1)
+    rows = [build.Row.parse(line) for line in (out / "all.tsv").read_text(encoding="utf-8").splitlines()]
+    assert [row.recorded_winner_id for row in rows if row.src == "botgen"] == input_winners
+    assert [row.recorded_winner_id for row in rows if row.src == "scr_ladder"] == [ladder_winner] * 2
+    assert report["ladder"]["other_source_files"] == {outcome: 1}
+    assert report["ladder"]["raw_files"][outcome] == 1
+    assert report["ladder"]["emitted_rows"] == {outcome: 4}
+
+
+@pytest.mark.parametrize("existing_outputs", [False, True])
+def test_no_automation_lists_diagnostic_writes_nothing_040_r28(tmp_path, capsys, existing_outputs):
+    root, out = tmp_path / "shared", tmp_path / "local"
+    ladder = root / automation.RAW / "scr_ladder" / "sample.rep"
+    ladder.parent.mkdir(parents=True)
+    data = _replay(1, (b"a", b"b", b"observer"))
+    ladder.write_bytes(data)
+    digest = hashlib.sha256(data).hexdigest()
+    collect = root / build_list.COLLECT
+    collect.parent.mkdir()
+    collect.write_text(json.dumps({"status": "ok", "sha256": digest, "winner": "b"}) + "\n", encoding="utf-8")
+    model, empty = tmp_path / "model.tsv", tmp_path / "empty.tsv"
+    model.write_text(f"self\tsample.rep\t{'a' * 64}\t5\n", encoding="utf-8")
+    empty.touch()
+    before = {}
+    if existing_outputs:
+        out.mkdir()
+        before = {name: name.encode("utf-8") for name in ("all.tsv", "parts.tsv", "summary.json")}
+        for name, content in before.items():
+            (out / name).write_bytes(content)
+    args = ["--root", str(root), "--model", str(model), "--teacher", str(empty), "--branch", str(empty),
+            "--out", str(out), "--parts", "1", "--jobs", "1"]
+
+    assert build_list.main([*args, "--dry-run"]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["diagnostic_only"] is True and report["automation_lists"] is None
+    assert "manifest_sha256" not in report and "parts_sha256" not in report
+    assert report["rows"] == 1 and report["sources"]["scr_ladder"] == {"raw_files": 1, "rows": 0}
+    assert report["excluded"]["scr_ladder"] == {"automation_lists_missing": 1}
+    assert report["ladder"]["raw_files"]["matched"] == 1 and report["ladder"]["emitted_rows"] == {}
+    with pytest.raises(SystemExit) as err:
+        build_list.main(args)
+    assert err.value.code == 2 and "040-R28" in capsys.readouterr().err
+    assert out.exists() == existing_outputs
+    if existing_outputs:
+        assert {p.name: p.read_bytes() for p in out.iterdir()} == before
+
+
 def test_collect_snapshot_partial_tail_043_r8(tmp_path):
     path = tmp_path / "collect.jsonl"
     path.write_bytes(b'{"status":"failed"}\n{"status":')
