@@ -1,7 +1,7 @@
 # 032 — Model Architecture (PyTorch)
 
 - **Status**: Approved (2026-10-15, **2026-12-05 개정(전면, 세계 모델 기반 새 구조)**: 새 인코더(유닛 4층×384·지도 CNN·scatter·gather·묶음 풀·SimNorm 1024), 빠른 기억 GRU 4096 + 느린 기억 transformer(128토큰·8 step 쓰기), 머리 입력 `[g, r]`, Delay 머리·전략 z·바깥 LSTM·`win_open`·옛 구조 스위치 삭제, 학습 critic 하나, 크기 숫자 상한 없음, 학습은 Windows CUDA 학습 호스트만·ROCm은 추론만, 중단 후 재개. 세계 모델 035, belief 036, 탐색 037과 경계. 2026-12-01까지의 개정 이력은 git 이전 판)
-- **Related**: [030](2026_10_15_22_24_030-observation.md), [031](2026_10_15_22_24_031-action-space.md), [033](2026_10_15_22_24_033-reward.md), [034](2026_10_15_22_24_034-action-table.md), 035 세계 모델, 036 belief, 037 탐색, [041](2026_10_15_22_24_041-imitation-learning.md), [042](2026_10_15_22_24_042-rl-training.md), [048](2026_12_05_08_06_048-six-frame-shard.md) 6프레임 데이터 변환·shard 형식, [060](2026_10_15_22_24_060-infra.md), [061](2026_10_15_22_24_061-shared-storage.md)
+- **Related**: [030](2026_10_15_22_24_030-observation.md), [031](2026_10_15_22_24_031-action-space.md), [033](2026_10_15_22_24_033-reward.md), [034](2026_10_15_22_24_034-action-table.md), 035 세계 모델, 036 belief, 037 탐색, [041](2026_10_15_22_24_041-imitation-learning.md), [042](2026_10_15_22_24_042-rl-training.md), [048](2026_12_05_08_06_048-six-frame-shard.md) 데이터 변환(2프레임 원본)·step 길이·shard 형식, [060](2026_10_15_22_24_060-infra.md), [061](2026_10_15_22_24_061-shared-storage.md)
 
 ## Purpose
 정책·가치 네트워크의 인코더·코어·실제 step 정책 머리·학습 critic을 PyTorch로 정의. 학습은 Windows CUDA 학습 호스트, 추론은 Windows CUDA 학습 호스트와 Linux ROCm 추론 호스트. 입력 계약 [030](2026_10_15_22_24_030-observation.md), 액션 구조 [031](2026_10_15_22_24_031-action-space.md)·[034](2026_10_15_22_24_034-action-table.md).
