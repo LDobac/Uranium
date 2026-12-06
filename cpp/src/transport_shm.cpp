@@ -26,9 +26,10 @@ namespace {
 
 constexpr uint32_t kChanMagic = 0x4E414843u;
 constexpr uint32_t kListenMagic = 0x4E54534Cu;
-constexpr uint32_t kLayout = 1;
+constexpr uint32_t kLayout = 2;
 constexpr int kSlots = 64;
-constexpr uint32_t kSlotReady = 1u;
+constexpr uint32_t kSlotReady = 0x40000000u;
+constexpr uint32_t kTicketMask = 0x3FFFFFFFu;
 constexpr uint32_t kSlotClaimed = 0x80000000u;
 constexpr int32_t kSliceMs = 50;
 constexpr uint64_t kDefaultRing = 4u << 20;
@@ -224,6 +225,21 @@ void signal_side(Mapping& m, int event, Side& s) {
     if (s.waiters.load(std::memory_order_seq_cst) != 0) m.wake(event, s);
 }
 
+bool slot_ready(uint32_t st) { return (st & (kSlotClaimed | kSlotReady)) == kSlotReady; }
+
+void mark_chan_closed(Mapping& cm, ChanHeader* h, int side) {
+    h->closed[side].store(1, std::memory_order_seq_cst);
+    for (int r = 0; r < 2; ++r) {
+        signal_side(cm, r * 2, h->ring[r].head);
+        signal_side(cm, r * 2 + 1, h->ring[r].tail);
+    }
+}
+
+bool withdraw_slot(ListenHeader* lh, int slot, uint32_t ticket) {
+    uint32_t st = kSlotReady | ticket;
+    return lh->slots[slot].state.compare_exchange_strong(st, 0, std::memory_order_seq_cst);
+}
+
 template <class Ready, class Gone>
 int32_t wait_for(Mapping& m, int event, Side& s, const Deadline& dl, Ready ready, Gone gone) {
     for (;;) {
@@ -242,12 +258,15 @@ class ShmConn final : public UrConn {
 public:
     ShmConn(Mapping* m, int side) : m_(m), side_(side), h_(static_cast<ChanHeader*>(m->base)) {}
 
+    void set_request(std::string listen_name, int slot, uint32_t ticket) {
+        listen_name_ = std::move(listen_name);
+        slot_ = slot;
+        ticket_ = ticket;
+    }
+
     ~ShmConn() override {
-        h_->closed[side_].store(1, std::memory_order_seq_cst);
-        for (int r = 0; r < 2; ++r) {
-            signal_side(*m_, r * 2, h_->ring[r].head);
-            signal_side(*m_, r * 2 + 1, h_->ring[r].tail);
-        }
+        mark_chan_closed(*m_, h_, side_);
+        if (slot_ >= 0 && h_->pid[1].load(std::memory_order_seq_cst) == 0) withdraw_request();
         m_->unlink();
         delete m_;
     }
@@ -302,6 +321,16 @@ public:
     }
 
 private:
+    void withdraw_request() {
+        Mapping lm;
+        if (lm.open(listen_name_, kListenEvents) != UR_TR_OK || lm.size < sizeof(ListenHeader)) return;
+        auto* lh = static_cast<ListenHeader*>(lm.base);
+        if (lh->magic != kListenMagic || lh->layout != kLayout) return;
+        ListenSlot& s = lh->slots[slot_];
+        if (std::strncmp(s.name, m_->name.c_str(), sizeof s.name) != 0) return;
+        if (withdraw_slot(lh, slot_, ticket_)) signal_side(lm, 1, lh->freed);
+    }
+
     bool peer_gone() const {
         int peer = 1 - side_;
         if (h_->closed[peer].load(std::memory_order_seq_cst)) return true;
@@ -331,6 +360,9 @@ private:
     Mapping* m_;
     int side_;
     ChanHeader* h_;
+    std::string listen_name_;
+    int slot_ = -1;
+    uint32_t ticket_ = 0;
 };
 
 class ShmListener final : public UrListener {
@@ -339,6 +371,17 @@ public:
 
     ~ShmListener() override {
         h_->closed.store(1, std::memory_order_seq_cst);
+        for (ListenSlot& s : h_->slots) {
+            uint32_t st = s.state.load(std::memory_order_seq_cst);
+            if (!slot_ready(st) || !s.state.compare_exchange_strong(st, 0, std::memory_order_seq_cst)) continue;
+            Mapping cm;
+            std::string chan(s.name, strnlen(s.name, sizeof s.name));
+            if (cm.open(chan, kChanEvents) == UR_TR_OK && cm.size >= kChanData) {
+                auto* ch = static_cast<ChanHeader*>(cm.base);
+                if (ch->magic == kChanMagic && ch->layout == kLayout) mark_chan_closed(cm, ch, 1);
+            }
+            cm.unlink();
+        }
         signal_side(*m_, 1, h_->freed);
         m_->unlink();
         delete m_;
@@ -355,7 +398,7 @@ public:
                 [&] {
                     for (int i = 0; i < kSlots; ++i) {
                         uint32_t st = h_->slots[i].state.load(std::memory_order_seq_cst);
-                        if (st == kSlotReady) {
+                        if (slot_ready(st) && h_->slots[i].state.compare_exchange_strong(st, 0, std::memory_order_seq_cst)) {
                             found = i;
                             return true;
                         }
@@ -370,7 +413,6 @@ public:
             ListenSlot& s = h_->slots[found];
             std::string chan(s.name, strnlen(s.name, sizeof s.name));
             uint32_t pid = s.pid;
-            s.state.store(0, std::memory_order_seq_cst);
             signal_side(*m_, 1, h_->freed);
             auto* cm = new (std::nothrow) Mapping();
             if (cm == nullptr) return UR_TR_ERR_IO;
@@ -451,7 +493,8 @@ int32_t shm_connect(const std::string& name, int32_t timeout_ms, UrConn** out) {
     Mapping lm;
     for (;;) {
         int32_t rc = lm.open(name, kListenEvents);
-        if (rc == UR_TR_OK && lm.size >= sizeof(ListenHeader) && static_cast<ListenHeader*>(lm.base)->magic == kListenMagic) {
+        if (rc == UR_TR_OK && lm.size >= sizeof(ListenHeader) && static_cast<ListenHeader*>(lm.base)->magic == kListenMagic &&
+            static_cast<ListenHeader*>(lm.base)->layout == kLayout) {
             auto* lh = static_cast<ListenHeader*>(lm.base);
             if (!lh->closed.load() && pid_alive(lh->owner.load())) break;
         }
@@ -500,9 +543,17 @@ int32_t shm_connect(const std::string& name, int32_t timeout_ms, UrConn** out) {
     std::memset(s.name, 0, sizeof s.name);
     std::memcpy(s.name, chan.data(), chan.size());
     s.pid = self_pid();
-    s.state.store(kSlotReady, std::memory_order_seq_cst);
+    uint32_t ticket = static_cast<uint32_t>(lh->posted.pos.fetch_add(1, std::memory_order_seq_cst)) & kTicketMask;
+    s.state.store(kSlotReady | ticket, std::memory_order_seq_cst);
     signal_side(lm, 0, lh->posted);
-    *out = new ShmConn(cm, 0);
+    if (lh->closed.load(std::memory_order_seq_cst) != 0 && withdraw_slot(lh, slot, ticket)) {
+        cm->unlink();
+        delete cm;
+        return UR_TR_ERR_PEER_GONE;
+    }
+    auto* conn = new ShmConn(cm, 0);
+    conn->set_request(name, slot, ticket);
+    *out = conn;
     return UR_TR_OK;
 }
 

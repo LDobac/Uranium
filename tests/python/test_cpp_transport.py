@@ -212,6 +212,124 @@ def test_shm_send_waits_for_accept_010_r1_062_r11():
             assert e.value.code == tr.PEER_GONE
 
 
+def _send_result(conn, data, timeout_ms=-1):
+    box = {}
+
+    def run():
+        try:
+            conn.send(data, timeout_ms)
+            box["rc"] = tr.OK
+        except tr.TransportError as e:
+            box["rc"] = e.code
+
+    t = threading.Thread(target=run, daemon=True)
+    t.start()
+    return t, box
+
+
+def _recv_result(conn, timeout_ms=-1):
+    box = {}
+
+    def run():
+        try:
+            conn.recv(timeout_ms)
+            box["rc"] = tr.OK
+        except tr.TransportError as e:
+            box["rc"] = e.code
+
+    t = threading.Thread(target=run, daemon=True)
+    t.start()
+    return t, box
+
+
+@pytest.mark.parametrize("operation", ["send", "recv"])
+def test_shm_listener_close_before_accept_ends_send_010_r1(operation):
+    listener = tr.Listener(_addr("shm"))
+    with tr.connect(listener.addr, 1000) as client:
+        t, box = _send_result(client, b"pending") if operation == "send" else _recv_result(client)
+        time.sleep(0.1)
+        assert t.is_alive()
+        listener.close()
+        t.join(2)
+        assert not t.is_alive() and box["rc"] == tr.PEER_GONE
+        with pytest.raises(tr.TransportError) as e:
+            client.send(b"after close", -1)
+        assert e.value.code == tr.PEER_GONE
+
+
+def test_shm_listener_restart_same_name_010_r1():
+    name = _addr("shm")
+    first = tr.Listener(name)
+    old = tr.connect(name, 1000)
+    first.close()
+    with old, tr.Listener(name) as second:
+        start = time.monotonic()
+        with pytest.raises(tr.TransportError) as e:
+            old.send(b"old", 5000)
+        assert e.value.code == tr.PEER_GONE and time.monotonic() - start < 1
+        with tr.connect(name, 1000) as client:
+            t, box = _send_result(client, b"new", 5000)
+            with second.accept(1000) as server:
+                assert server.recv(1000) == b"new"
+            t.join(2)
+            assert box["rc"] == tr.OK
+
+
+def test_shm_closed_unaccepted_requests_free_slots_010_r1():
+    with tr.Listener(_addr("shm")) as listener:
+        for _ in range(100):
+            with tr.connect(listener.addr, 200) as c:
+                with pytest.raises(tr.TransportError) as e:
+                    c.send(b"x", 1)
+                assert e.value.code == tr.TIMEOUT
+        with tr.connect(listener.addr, 200) as c, listener.accept(1000) as server:
+            c.send(b"last", 1000)
+            assert server.recv(1000) == b"last"
+            with pytest.raises(tr.TransportError) as e:
+                listener.accept(50)
+            assert e.value.code == tr.TIMEOUT
+
+
+def test_shm_accept_wakes_waiting_send_010_r1():
+    with tr.Listener(_addr("shm")) as listener:
+        for i in range(20):
+            with tr.connect(listener.addr, 1000) as client:
+                t, box = _send_result(client, b"m%d" % i, 5000)
+                time.sleep(0.01 * (i % 4))
+                with listener.accept(1000) as server:
+                    assert server.recv(2000) == b"m%d" % i
+                t.join(2)
+                assert box["rc"] == tr.OK
+
+
+def test_shm_connect_racing_listener_close_never_hangs_010_r1():
+    for i in range(40):
+        name = _addr("shm")
+        listener = tr.Listener(name)
+        out = []
+
+        def connect_and_send():
+            try:
+                c = tr.connect(name, 300)
+            except tr.TransportError as e:
+                out.append(("connect", e.code))
+                return
+            with c:
+                try:
+                    c.send(b"x", -1)
+                    out.append(("send", tr.OK))
+                except tr.TransportError as e:
+                    out.append(("send", e.code))
+
+        t = threading.Thread(target=connect_and_send, daemon=True)
+        t.start()
+        time.sleep(0.001 * (i % 5))
+        listener.close()
+        t.join(3)
+        assert not t.is_alive()
+        assert out[0] in (("connect", tr.TIMEOUT), ("connect", tr.PEER_GONE), ("send", tr.PEER_GONE))
+
+
 def test_tcp_wire_is_zstd_shm_is_plain_062_r11():
     import socket
     import struct
