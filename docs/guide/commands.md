@@ -20,6 +20,7 @@
 | `cargo build` | 없음. C++는 `tools/cpp/build.sh`·`build.ps1`, 브리지는 `tools/openbw/build_bridge.*` |
 | `cargo test` | `python -m pytest tests/python`(C++ 시험은 라이브러리 필요) |
 
+- `tools/eval/rush_check_plan.py` 인자는 `--botgen`·`--teacher-tp`·`--botgen-tp`(+`--extra-p`·`--extra-t`·`--part`·`--name`·`--out`·`--out-dir`·`--first-game`)만 남음. `--dagger`·`--distill`·`--teacher-round`·`--teacher`·`--checkpoint`·`--memory-log`는 삭제(P3.7), 4·5절의 그 인자 설명은 기록용.
 - 옛 Python 모델 명령(`bc`·`bc-eval`·`bc-profile`·`bench`·`rl`·`serve`·`scr`·`random-checkpoint`·`distill-label`·`diag`, 도구 `branch_plan.py`·`explore_plan.py`·`per_action.py` 등)도 지금은 없음. 7·9·10·11절과 2절은 기록용.
 
 
