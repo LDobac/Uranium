@@ -22,15 +22,6 @@ auto effect_key(const UrEffectRec& e) {
                            e.angle);
 }
 
-std::tuple<int, int64_t, int64_t> event_key(const UrEventRec& e) {
-    switch (e.kind) {
-        case UR_EV_NUKE: return {e.kind, e.x, e.y};
-        case UR_EV_CMD_FAILED: return {e.kind, e.unit, e.x};
-        case UR_EV_UNIT_REJECTED: return {e.kind, e.x, static_cast<uint32_t>(e.unit)};
-        default: return {e.kind, static_cast<uint32_t>(e.unit), 0};
-    }
-}
-
 template <class T>
 bool read_array(const uint8_t* base, const UrArray& a, std::vector<T>& out) {
     if (a.rec_size < sizeof(T)) return false;
@@ -93,12 +84,7 @@ std::string parse_act(const std::vector<uint8_t>& msg, Act& out) {
     return "";
 }
 
-void sort_events(std::vector<UrEventRec>& ev) {
-    ev.erase(std::remove_if(ev.begin(), ev.end(),
-                            [](const UrEventRec& e) { return e.kind <= UR_EV_EVADE && e.unit < 0; }),
-             ev.end());
-    std::stable_sort(ev.begin(), ev.end(), [](const UrEventRec& a, const UrEventRec& b) { return event_key(a) < event_key(b); });
-}
+void sort_events(std::vector<UrEventRec>& ev) { ev.resize(ur_events_sort(ev.data(), static_cast<uint32_t>(ev.size()))); }
 
 void sort_effects(std::vector<UrEffectRec>& ef) {
     std::stable_sort(ef.begin(), ef.end(), [](const UrEffectRec& a, const UrEffectRec& b) { return effect_key(a) < effect_key(b); });

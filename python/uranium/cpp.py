@@ -72,6 +72,7 @@ def _bind(lib: ctypes.CDLL) -> ctypes.CDLL:
         "ur_msg_check": (i32, [vp, u64]),
         "ur_hello_check": (i32, [vp, u64]),
         "ur_msg_reencode": (i64, [vp, u64, vp, u64]),
+        "ur_events_sort": (u32, [vp, u32]),
         "ur_sha256": (None, [vp, u64, vp]),
         "ur_listen": (i32, [ctypes.c_char_p, u64, ctypes.POINTER(vp)]),
         "ur_listener_addr": (i32, [vp, ctypes.c_char_p, u64]),

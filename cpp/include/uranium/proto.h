@@ -323,6 +323,7 @@ UR_API void ur_msg_header_init(UrMsgHeader* h, uint32_t kind, uint32_t size);
 UR_API int32_t ur_msg_check(const void* msg, uint64_t len);
 UR_API int32_t ur_hello_check(const void* msg, uint64_t len);
 UR_API int64_t ur_msg_reencode(const void* msg, uint64_t len, void* out, uint64_t cap);
+UR_API uint32_t ur_events_sort(UrEventRec* ev, uint32_t n);
 
 #ifdef __cplusplus
 }

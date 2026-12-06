@@ -9,10 +9,10 @@ from uranium import step as step_len
 from uranium.step import STEP_FRAMES
 
 from . import GRID_FRAMES, Obs, Reader, ShardError, needs_mid, parse_obs, parse_obs_stream
-from .loader import ROW_VALID, Batch, Item
+from .loader import ROW_VALID, Batch, Item, bc_excluded
 
 SELF, ENEMY = 0, 1
-UR_EV_EVADE, UR_EV_NUKE, UR_EV_CMD_FAILED, UR_EV_UNIT_REJECTED = 4, 5, 6, 7
+INVALID_RATIO = "invalid_label_ratio"
 
 
 def _z(gi: dict, key: str, size: int) -> np.ndarray:
@@ -67,17 +67,6 @@ def privileged_msg(o: Obs) -> bytes:
     return proto.encode(proto.MSG_PRIVILEGED, body, {"completed": o.completed, "in_production": o.producing})
 
 
-def _event_key(e) -> tuple:
-    k = int(e["kind"])
-    if k == UR_EV_NUKE:
-        return (k, int(e["x"]), int(e["y"]))
-    if k == UR_EV_CMD_FAILED:
-        return (k, int(e["unit"]), int(e["x"]))
-    if k == UR_EV_UNIT_REJECTED:
-        return (k, int(e["x"]), int(e["unit"]) & 0xFFFFFFFF)
-    return (k, int(e["unit"]) & 0xFFFFFFFF, 0)
-
-
 class Events:
     def __init__(self, blob: bytes):
         c = cpp.shard_unpack(blob)
@@ -97,9 +86,40 @@ class Events:
     def window(self, view: int, lo: int, hi: int) -> np.ndarray:
         f, rec = self._by_view[view]
         a, b = np.searchsorted(f, lo, "right"), np.searchsorted(f, hi, "right")
-        ev = [e for e in rec[a:b] if not (int(e["kind"]) <= UR_EV_EVADE and int(e["unit"]) < 0)]
-        ev.sort(key=_event_key)
-        return np.array(ev, proto.EVENT) if ev else np.zeros(0, proto.EVENT)
+        ev = np.ascontiguousarray(rec[a:b]).copy()
+        if not ev.size:
+            return ev
+        return ev[:cpp.load().ur_events_sort(cpp._ptr(ev), ev.size)]
+
+
+BC_CUTOFF_FRAMES = {"terran_react": 11_520, "terran_tp": 14_400}
+RACE_MASK_SALT = 0x5241_4345_4D41_534B
+M64 = (1 << 64) - 1
+
+
+def bc_cutoff_frame(meta: dict) -> int:
+    return BC_CUTOFF_FRAMES.get(str(meta.get("teacher") or ""), 0)
+
+
+def game_unit(replay_sha256: str, seed: int, salt: int) -> float:
+    h = 0xCBF2_9CE4_8422_2325
+    for b in replay_sha256.encode():
+        h = ((h ^ b) * 0x0000_0100_0000_01B3) & M64
+    z = h ^ ((seed * 0x9E37_79B9_7F4A_7C15) & M64) ^ salt
+    z = ((z ^ (z >> 30)) * 0xBF58_476D_1CE4_E5B9) & M64
+    z = ((z ^ (z >> 27)) * 0x94D0_49BB_1331_11EB) & M64
+    z ^= z >> 31
+    return (z >> 11) / float(1 << 53)
+
+
+def enemy_race_masked(replay_sha256: str, seed: int, ratio: float) -> bool:
+    return ratio > 0 and game_unit(replay_sha256, seed, RACE_MASK_SALT) < ratio
+
+
+def _copy(fe: feat.Features, o: feat.Obs) -> feat.Obs:
+    c = fe.obs()
+    c.copy_from(o)
+    return c
 
 
 @dataclass
@@ -108,42 +128,81 @@ class Row:
     step: int
     frame: int
     obs: feat.Obs
+    obs_step: int
+    label_obs: feat.Obs
     label: np.ndarray
+    bc_weight: int
+    bc_excluded: tuple
     enemy: feat.Obs | None
     privileged: np.ndarray | None
 
 
+@dataclass
+class Options:
+    step_frames: int = STEP_FRAMES
+    enemy: bool = False
+    privileged: bool = False
+    cutoff_of: object = bc_cutoff_frame
+    teacher_drop_of: object = None
+    validity_prepass: bool = True
+    race_mask: float = 0.0
+    race_seed: int = 0
+
+
 class ViewFeed:
-    def __init__(self, item: Item, pre_of, enemy: bool = False, privileged: bool = False, cutoff_frame: int = 0, teacher_drop=None,
-                 step_frames: int = STEP_FRAMES):
+    def __init__(self, item: Item, pre_of, opt: Options | None = None, excluded: tuple | None = None):
+        opt = opt or Options()
         self.item = item
-        self.step_frames = step_len.check(step_frames)
+        self.opt = opt
+        self.step_frames = step_len.check(opt.step_frames)
         self.n_steps = item.steps(self.step_frames)
         self.reader = Reader(item.folder)
         meta = item.meta
         gi = meta.get("game_info") or {}
         self.w, self.h = int(gi.get("width", 0)), int(gi.get("height", 0))
         self.events = Events(self.reader.event(item.entry))
-        family = maps.family_index(str(meta.get("map_family", "")))
-        pre = pre_of(meta) if pre_of is not None else None
-        self.fe = feat.Features()
-        self.fe.begin(game_info_msg(meta, SELF), pre, family, replay_labels=True)
-        cmds = label.Commands.from_blob(self.reader.cmd(item.entry))
-        labels, self.counts = label.steps(self.fe, cmds, self.n_steps, cutoff_frame, teacher_drop, self.step_frames)
-        self.validity = label.Validity()
-        self.labeler = label.Labeler(self.fe, labels, self.validity, self.step_frames)
+        self.family = maps.family_index(str(meta.get("map_family", "")))
+        self.pre = pre_of(meta) if pre_of is not None else None
+        self.masked = enemy_race_masked(str(meta["rep_sha256"]), opt.race_seed, opt.race_mask)
+        self.cutoff = int(opt.cutoff_of(meta)) if opt.cutoff_of is not None else 0
+        self.drop = opt.teacher_drop_of(meta, self.n_steps) if opt.teacher_drop_of is not None else None
+        self.fe, self.labeler, self.validity, self.counts = self._start()
+        if excluded is None:
+            excluded = bc_excluded(item.meta)
+            if opt.validity_prepass and self._invalid_excluded():
+                excluded += (INVALID_RATIO,)
+        self.excluded = excluded
         self.fe_enemy = None
-        if enemy:
+        if opt.enemy:
             self.fe_enemy = feat.Features()
-            self.fe_enemy.begin(game_info_msg(meta, ENEMY), pre, family, replay_labels=True)
+            self.fe_enemy.begin(game_info_msg(meta, ENEMY), self.pre, self.family, replay_labels=True)
             self.enemy_obs = self.fe_enemy.obs()
-        self.privileged = privileged
         self.next_step = 0
+
+    def _start(self):
+        fe = feat.Features()
+        fe.begin(game_info_msg(self.item.meta, SELF), self.pre, self.family, enemy_race_masked=self.masked, replay_labels=True)
+        cmds = label.Commands.from_blob(self.reader.cmd(self.item.entry))
+        labels, counts = label.steps(fe, cmds, self.n_steps, self.cutoff, self.drop, self.step_frames)
+        validity = label.Validity()
+        return fe, label.Labeler(fe, labels, validity, self.step_frames), validity, counts
+
+    def _invalid_excluded(self) -> bool:
+        fe, labeler, validity, _ = self._start()
+        try:
+            for step, own, _ in self._observations(0, self.n_steps):
+                labeler.push(raw_frame_msg(own, self.events.window(SELF, self._lo(step), own.frame), self.w, self.h))
+        finally:
+            fe.close()
+        return validity.bc_excluded
 
     def close(self) -> None:
         self.fe.close()
         if self.fe_enemy is not None:
             self.fe_enemy.close()
+
+    def _lo(self, step: int) -> int:
+        return step_len.frame_of(step, self.step_frames) - self.step_frames if step else -1
 
     def push(self, step: int, own: Obs, opp: Obs) -> Row:
         if step != self.next_step:
@@ -151,22 +210,26 @@ class ViewFeed:
         frame = step_len.frame_of(step, self.step_frames)
         if own.frame != frame or opp.frame != frame:
             raise ShardError(f"{self.item.key}: step {step} observation frames {own.frame}, {opp.frame}")
-        lo = frame - self.step_frames if step else -1
-        o, h = self.labeler.push(raw_frame_msg(own, self.events.window(SELF, lo, frame), self.w, self.h))
+        lo = self._lo(step)
+        lab_obs, h = self.labeler.push(raw_frame_msg(own, self.events.window(SELF, lo, frame), self.w, self.h))
+        src = int(self.labeler.labels[step]["obs_step"])
+        cur = _copy(self.fe, self.labeler.obs_of(step))
+        lab = cur if src == step else _copy(self.fe, lab_obs)
         e = None
         if self.fe_enemy is not None:
-            e = self.fe_enemy.step(raw_frame_msg(opp, self.events.window(ENEMY, lo, frame), self.w, self.h), self.enemy_obs)
-        p = self.fe.privileged(privileged_msg(own)) if self.privileged else None
+            e = _copy(self.fe_enemy, self.fe_enemy.step(raw_frame_msg(opp, self.events.window(ENEMY, lo, frame), self.w, self.h),
+                                                       self.enemy_obs))
+        p = self.fe.privileged(privileged_msg(own)).copy() if self.opt.privileged else None
         self.next_step = step + 1
-        return Row(self.item, step, frame, o, h, e, p)
+        h = h.copy()
+        w = 0 if self.excluded else int(h["weight"])
+        return Row(self.item, step, frame, cur, src, lab, h, w, self.excluded, e, p)
 
-    def catch_up(self, step: int) -> None:
+    def _observations(self, start: int, stop: int):
         e = self.item.entry
         mid = needs_mid(self.step_frames)
-        first = step_len.frame_of(self.next_step, self.step_frames)
+        first = step_len.frame_of(start, self.step_frames)
         for i, b in enumerate(e.bundles):
-            if self.next_step >= step:
-                return
             if step_len.frame_of(b.first_step + b.n_steps, GRID_FRAMES) <= first:
                 continue
             views = [parse_obs_stream(x) for x, _ in cpp.shard_decode_both(*self.reader.bundle(e, i, mid))]
@@ -174,19 +237,25 @@ class ViewFeed:
                 if (own.frame - 1) % self.step_frames:
                     continue
                 s = step_len.step_of(own.frame, self.step_frames)
-                if self.next_step <= s < step:
-                    self.push(s, own, opp)
+                if s >= stop:
+                    return
+                if s >= start:
+                    yield s, own, opp
+
+    def catch_up(self, step: int) -> None:
+        for s, own, opp in self._observations(self.next_step, step):
+            self.push(s, own, opp)
         if self.next_step < step:
             raise ShardError(f"{self.item.key}: cannot reach step {step}")
 
 
 class BatchFeed:
-    def __init__(self, pre_of=None, enemy: bool = False, privileged: bool = False, step_frames: int = STEP_FRAMES):
-        self.step_frames = step_len.check(step_frames)
+    def __init__(self, pre_of=None, opt: Options | None = None):
+        self.opt = opt or Options()
+        self.step_frames = step_len.check(self.opt.step_frames)
         self.pre_of = pre_of
-        self.enemy = enemy
-        self.privileged = privileged
         self.lanes: dict[int, ViewFeed] = {}
+        self.excluded: dict[tuple, tuple] = {}
 
     def close(self) -> None:
         for f in self.lanes.values():
@@ -199,7 +268,8 @@ class BatchFeed:
             f.close()
             f = None
         if f is None:
-            f = ViewFeed(item, self.pre_of, self.enemy, self.privileged, step_frames=self.step_frames)
+            f = ViewFeed(item, self.pre_of, self.opt, self.excluded.get(item.key))
+            self.excluded[item.key] = f.excluded
             self.lanes[lane] = f
         if f.next_step < step:
             f.catch_up(step)

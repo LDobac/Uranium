@@ -119,7 +119,7 @@ def test_event_window_live_order_048_r4():
     assert ev.window(1, 7, 13).size == 0
 
 
-def _write_game(folder, seed: int):
+def _write_game(folder, seed: int, sel=(2, 3), crowd: bool = False, **extra):
     gi = kit.game_info()
     sha = hashlib.sha256(bytes([seed])).hexdigest()
     obs = []
@@ -133,10 +133,13 @@ def _write_game(folder, seed: int):
         enc.push(s, o)
     bundles = enc.finish()
     enc.close()
-    raws = [Raw(7 + 12 * k, 0x14, MOVE, False, [2, 3], -1, 640 + 32 * k, 320, bytes(3)) for k in range(5)]
+    raws = [Raw(7 + 12 * k, 0x14, MOVE, False, list(sel), -1, 640 + 32 * k, 320, bytes(3)) for k in range(5)]
+    if crowd:
+        raws = sorted(raws + [Raw(8, 0x14, MOVE, False, [k + 2], -1, 100 + 64 * k, 320, bytes(3)) for k in range(3)], key=lambda r: r.frame)
     ev = _event_blob([(41, 0, 1, 0, 0xFFFF, 6, -1, -1), (41, 1, 1, 0, 0xFFFF, 6, -1, -1)])
     meta = _meta(gi, sha)
     meta["last_frame"] = last
+    meta.update(extra)
     with sh.BundleFolder(folder) as bf:
         bf.append(sh.PerspectiveData(bytes.fromhex(sha), 0, 1, STEPS, bundles, cmd_blob(raws), ev, meta))
 
@@ -146,18 +149,23 @@ def _digest(rows) -> list:
     for lane, t, r in rows:
         e = hashlib.sha256(_tensors(r.enemy)).hexdigest() if r.enemy is not None else None
         out.append((r.item.key, r.step, hashlib.sha256(_tensors(r.obs)).hexdigest(), r.label.tobytes(), e,
-                    None if r.privileged is None else r.privileged.tobytes()))
+                    None if r.privileged is None else r.privileged.tobytes(), r.obs_step, hashlib.sha256(_tensors(r.label_obs)).hexdigest(),
+                    r.bc_weight, r.bc_excluded))
     return out
 
 
-def _run(items, s, state=None, stop=None):
-    fd = feed.BatchFeed(enemy=True, privileged=True, step_frames=s)
+def _opt(s=6, **kw):
+    return feed.Options(step_frames=s, enemy=True, privileged=True, **kw)
+
+
+def _run(items, s, state=None, stop=None, steps=4, collect=False, **kw):
+    fd = feed.BatchFeed(opt=_opt(s, **kw))
     got = []
-    L = ld.ShardLoader.resume(items, state, ARENA, depth=1) if state else ld.ShardLoader.create(items, 5, 2, 4, ARENA, depth=1, step_frames=s)
+    L = ld.ShardLoader.resume(items, state, ARENA, depth=1) if state else ld.ShardLoader.create(items, 5, 2, steps, ARENA, depth=1, step_frames=s)
     with L:
         n = 0
         for b in L:
-            got += _digest(fd.rows(b))
+            got += _digest(list(fd.rows(b))) if collect else _digest(fd.rows(b))
             b.release()
             n += 1
             if stop is not None and n == stop:
@@ -190,3 +198,86 @@ def test_batches_to_features_and_labels_resume_041_r40_048_r1_r10(tmp_path, s):
     rows = sorted((k for k in full if k[0] == e.key), key=lambda k: k[1])
     assert any(int(x["action"]) == MOVE for x in want)
     assert len(rows) == len(want)
+
+
+def test_rows_stay_valid_when_a_batch_is_collected_048_r10(tmp_path):
+    for g in (1, 2, 3):
+        _write_game(tmp_path / "f", g, crowd=True)
+    items = ld.catalog([tmp_path / "f"])
+    now, _ = _run(items, 6, steps=8)
+    kept, _ = _run(items, 6, steps=8, collect=True)
+    assert kept == now
+
+
+def test_row_obs_step_is_the_label_observation_048_r12(tmp_path):
+    _write_game(tmp_path / "f", 1, crowd=True)
+    items = ld.catalog([tmp_path / "f"])
+    fd = feed.BatchFeed(opt=_opt())
+    rows = []
+    with ld.ShardLoader.create(items, 5, 1, 32, ARENA, depth=1) as L:
+        for b in L:
+            rows += [r for _, _, r in fd.rows(b)]
+            b.release()
+    fd.close()
+    by = {r.step: r for r in rows}
+    deferred = [r for r in rows if r.obs_step != r.step]
+    assert deferred and all(r.obs_step < r.step for r in deferred)
+    for r in rows:
+        assert r.frame == 1 + 6 * r.step and r.obs.frame == r.frame and r.label_obs.frame == 1 + 6 * r.obs_step
+        assert _tensors(r.label_obs) == _tensors(by[r.obs_step].obs)
+        assert (r.label_obs is r.obs) == (r.obs_step == r.step)
+    assert any(_tensors(r.obs) != _tensors(r.label_obs) for r in deferred)
+
+
+def _weights(folder, **kw):
+    items = ld.catalog([folder])
+    fd = feed.BatchFeed(opt=feed.Options(**kw))
+    out = []
+    with ld.ShardLoader.create(items, 5, 1, 32, ARENA, depth=1) as L:
+        for b in L:
+            out += [(r.step, r.frame, r.bc_weight, int(r.label["weight"]), r.bc_excluded) for _, _, r in fd.rows(b)]
+            b.release()
+    fd.close()
+    return out
+
+
+def test_cutoff_and_teacher_drop_reach_rows_040_r21_048_r7_r10(tmp_path):
+    _write_game(tmp_path / "f", 1, teacher="terran_react")
+    assert feed.bc_cutoff_frame({"teacher": "terran_react"}) == 11_520 and feed.bc_cutoff_frame({"teacher": "terran_tp"}) == 14_400
+    assert feed.bc_cutoff_frame({"teacher": None}) == 0 and feed.bc_cutoff_frame({}) == 0
+    base = _weights(tmp_path / "f")
+    assert all(w == 1 for _, _, w, _, _ in base)
+    cut = _weights(tmp_path / "f", cutoff_of=lambda m: 37)
+    assert [w for _, f, w, _, _ in cut] == [1 if f < 37 else 0 for _, f, _, _, _ in cut]
+    drop = _weights(tmp_path / "f", teacher_drop_of=lambda m, n: np.array([k == 3 for k in range(n)], np.uint8))
+    assert [w for s, _, w, _, _ in drop] == [0 if s == 3 else 1 for s, _, _, _, _ in drop]
+
+
+def test_bc_exclusion_marks_every_row_040_r19_r30_048_r10(tmp_path):
+    _write_game(tmp_path / "a", 1, bc_excluded="old_model_world_only")
+    rows = _weights(tmp_path / "a")
+    assert all(w == 0 and x == ("old_model_world_only",) for _, _, w, _, x in rows)
+    assert any(lw == 1 for _, _, _, lw, _ in rows)
+    _write_game(tmp_path / "b", 2, sel=(999,))
+    rows = _weights(tmp_path / "b")
+    assert all(w == 0 and feed.INVALID_RATIO in x for _, _, w, _, x in rows)
+    assert all(x == () for *_, x in _weights(tmp_path / "b", validity_prepass=False))
+
+
+def test_enemy_race_mask_share_and_fixed_041_r8_030_r11():
+    shas = [hashlib.sha256(str(i).encode()).hexdigest() for i in range(4000)]
+    m = [feed.enemy_race_masked(h, 1, 0.05) for h in shas]
+    assert 0.035 < sum(m) / len(m) < 0.065
+    assert m == [feed.enemy_race_masked(h, 1, 0.05) for h in shas]
+    assert m != [feed.enemy_race_masked(h, 2, 0.05) for h in shas]
+    assert not any(feed.enemy_race_masked(h, 1, 0.0) for h in shas)
+
+
+def test_event_order_is_the_bridge_rule_010_r4():
+    ev = np.zeros(7, proto.EVENT)
+    rows = [(6, 3, 9), (5, -1, 40), (1, 7, 0), (7, 2, 5), (6, 1, 12), (5, -1, 10), (0, -1, 0)]
+    for i, (k, u, x) in enumerate(rows):
+        ev[i]["kind"], ev[i]["unit"], ev[i]["x"], ev[i]["y"] = k, u, x, 0
+    n = cpp.load().ur_events_sort(cpp._ptr(ev), ev.size)
+    got = [(int(e["kind"]), int(e["unit"]), int(e["x"])) for e in ev[:n]]
+    assert got == [(1, 7, 0), (5, -1, 10), (5, -1, 40), (6, 1, 12), (6, 3, 9), (7, 2, 5)]

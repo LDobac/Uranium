@@ -1,12 +1,23 @@
 #include "uranium/proto.h"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstring>
+#include <tuple>
 
 #include "uranium/proto_codec.hpp"
 
 namespace ur {
 namespace {
+
+std::tuple<int, int64_t, int64_t> event_key(const UrEventRec& e) {
+    switch (e.kind) {
+        case UR_EV_NUKE: return {e.kind, e.x, e.y};
+        case UR_EV_CMD_FAILED: return {e.kind, e.unit, e.x};
+        case UR_EV_UNIT_REJECTED: return {e.kind, e.x, static_cast<uint32_t>(e.unit)};
+        default: return {e.kind, static_cast<uint32_t>(e.unit), 0};
+    }
+}
 
 constexpr MsgSchema kSchemas[] = {
     {UR_MSG_HELLO, sizeof(UrHello), 0, {}},
@@ -97,4 +108,11 @@ UR_API int64_t ur_msg_reencode(const void* msg, uint64_t len, void* out, uint64_
     return static_cast<int64_t>(v.size());
 }
 
+}
+
+UR_API uint32_t ur_events_sort(UrEventRec* ev, uint32_t n) {
+    if (ev == nullptr) return 0;
+    UrEventRec* end = std::remove_if(ev, ev + n, [](const UrEventRec& e) { return e.kind <= UR_EV_EVADE && e.unit < 0; });
+    std::stable_sort(ev, end, [](const UrEventRec& a, const UrEventRec& b) { return ur::event_key(a) < ur::event_key(b); });
+    return static_cast<uint32_t>(end - ev);
 }
