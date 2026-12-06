@@ -26,6 +26,14 @@ def _replay(serial, names):
     return container.write_legacy(bytes(data), cmd.encode([cmd.Block(2, commands)]), b"MAP")
 
 
+def _write_automation_lists(root, hashes=(), accounts=()):
+    account_list, scanned, stamp = (root / p for p in (automation.ACCOUNT_LIST, automation.SCANNED_LIST, automation.LISTS_STAMP))
+    account_list.parent.mkdir(parents=True)
+    write_hash_list(account_list, accounts)
+    write_hash_list(scanned, hashes)
+    stamp.write_text(json.dumps(automation.lists_stamp(account_list, scanned)), encoding="utf-8")
+
+
 def test_final_build_list_and_ladder_winner_043_r8_040_r20_040_r28_048_r13(tmp_path):
     root, out = tmp_path / "shared", tmp_path / "local"
     ladder = root / automation.RAW / "scr_ladder"
@@ -60,19 +68,12 @@ def test_final_build_list_and_ladder_winner_043_r8_040_r20_040_r28_048_r13(tmp_p
     branch.write_text(f"branch\tr/f.rep\t{sha}\t0\t14400\t\t\tplan.toml\t{'b' * 64}\tworld_only\t600\n", encoding="utf-8")
     sources = (model, teacher, branch)
     hosts = (("first", 2, 2), ("second", 2, 1))
-    report = build_list.make_list(root, sources, out, 3, hosts, 1, dry_run=True)
-    assert report["rows"] == 4
+    _write_automation_lists(root, [*digests, hashlib.sha256(excluded).hexdigest()], [automation.account_key(b"b")])
+    report = build_list.make_list(root, sources, out, 3, hosts, 2)
     assert report["ladder"]["raw_files"] == {
         "matched": 1, "no_record": 1, "no_winner": 1, "unmatched": 2, "conflict": 1, "parse_error": 1,
     }
-    assert report["excluded"]["scr_ladder"] == {"automation_lists_missing": 6, "parse_error": 1}
-    assert report["excluded"]["community"] == {"automation_lists_missing": 1}
-    accounts, scanned, stamp = (root / p for p in (automation.ACCOUNT_LIST, automation.SCANNED_LIST, automation.LISTS_STAMP))
-    accounts.parent.mkdir(parents=True)
-    write_hash_list(accounts, [automation.account_key(b"b")])
-    write_hash_list(scanned, [*digests, hashlib.sha256(excluded).hexdigest()])
-    stamp.write_text(json.dumps(automation.lists_stamp(accounts, scanned)), encoding="utf-8")
-    report = build_list.make_list(root, sources, out, 3, hosts, 2)
+    assert report["excluded"]["scr_ladder"] == {"parse_error": 1}
     before = {p.name: p.read_bytes() for p in out.iterdir()}
     actual = before["all.tsv"].decode("utf-8").splitlines()
     assert all(len(line.split("\t")) == 11 for line in actual)
@@ -94,6 +95,55 @@ def test_final_build_list_and_ladder_winner_043_r8_040_r20_040_r28_048_r13(tmp_p
     assert len([r for r in rows if r.src == "self"]) == 2
     with pytest.raises(ShardError, match="must be local"):
         build_list.make_list(root, sources, root / "out", 3, hosts, 1)
+
+
+@pytest.mark.parametrize("src", ["community", "botgen"])
+def test_recorded_ladder_duplicate_joins_other_sources_043_r8(tmp_path, src):
+    root, out = tmp_path / "shared", tmp_path / "local"
+    (root / automation.RAW).mkdir(parents=True)
+    rel = automation.RAW / src / "only.rep"
+    (root / rel).parent.mkdir(parents=True)
+    data = _replay(1, (b"a", b"b", b"observer"))
+    (root / rel).write_bytes(data)
+    digest = hashlib.sha256(data).hexdigest()
+    (root / build_list.COLLECT).parent.mkdir()
+    record = {"status": "skipped", "reason": "duplicate", "sha256": digest, "winner": "b"}
+    (root / build_list.COLLECT).write_text(json.dumps(record) + "\n", encoding="utf-8")
+    sources = []
+    if src == "botgen":
+        manifest = tmp_path / "teacher.tsv"
+        manifest.write_text(f"botgen\t{rel.as_posix()}\t{digest}\t7\n", encoding="utf-8")
+        sources.append(manifest)
+    _write_automation_lists(root, [digest] if src == "community" else [])
+
+    report = build_list.make_list(root, sources, out, 1, build_list.DEFAULT_HOSTS, 1)
+    rows = [build.Row.parse(line) for line in (out / "all.tsv").read_text(encoding="utf-8").splitlines()]
+    assert [(row.src, row.sha256, row.player_id, row.recorded_winner_id) for row in rows] == (
+        [(src, digest, 5, 5), (src, digest, 7, 5)] if src == "community" else [(src, digest, 7, 5)]
+    )
+    assert report["ladder"]["raw_files"]["matched"] == 0
+    assert report["ladder"]["other_source_files"] == {"matched": 1}
+    assert report["ladder"]["emitted_rows"] == {"matched": len(rows)}
+
+
+@pytest.mark.parametrize("damage", [automation.ACCOUNT_LIST, automation.SCANNED_LIST, automation.LISTS_STAMP, "different"])
+@pytest.mark.parametrize("dry_run", [False, True])
+def test_invalid_automation_lists_preserve_outputs_040_r28(tmp_path, damage, dry_run):
+    root, out = tmp_path / "shared", tmp_path / "local"
+    (root / automation.RAW).mkdir(parents=True)
+    _write_automation_lists(root)
+    out.mkdir()
+    for name in ("all.tsv", "parts.tsv", "summary.json"):
+        (out / name).write_bytes(name.encode("utf-8"))
+    before = {p.name: p.read_bytes() for p in out.iterdir()}
+
+    if damage == "different":
+        write_hash_list(root / automation.ACCOUNT_LIST, ["a" * 64])
+    else:
+        (root / damage).unlink()
+    with pytest.raises(ShardError, match="040-R28"):
+        build_list.make_list(root, [], out, 1, build_list.DEFAULT_HOSTS, 1, dry_run=dry_run)
+    assert {p.name: p.read_bytes() for p in out.iterdir()} == before
 
 
 def test_collect_snapshot_partial_tail_043_r8(tmp_path):

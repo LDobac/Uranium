@@ -68,16 +68,15 @@ def match_winner(names, active):
 def human_replay(root, rel, winners, accounts, scanned):
     src = PurePosixPath(rel).parts[0]
     ladder = automation.is_ladder(src)
-    if accounts is None and not ladder:
-        return src, [], "automation_lists_missing", None
     data = (root / automation.RAW / rel).read_bytes()
     digest = hashlib.sha256(data).hexdigest()
+    joined = ladder or digest in winners
     try:
         rep = replay.parse(data)
     except automation.PARSE_ERRORS:
-        return src, [], "parse_error", "parse_error" if ladder else None
+        return src, [], "parse_error", "parse_error" if joined else None
     active = [p for p, _ in rep.active_players()]
-    winner, outcome = match_winner(winners.get(digest), active) if ladder else (None, None)
+    winner, outcome = match_winner(winners.get(digest), active) if joined else (None, None)
     terran = [p.id for p in active if p.race == header.RACE_TERRAN]
     if len(active) != 2 or len({p.id for p in active}) != 2:
         reason = "not_1v1"
@@ -87,8 +86,6 @@ def human_replay(root, rel, winners, accounts, scanned):
         reason = "map_too_large"
     elif build.map_excluded(hashlib.sha256(rep.map).hexdigest(), rep.header.map_name):
         reason = "excluded_map"
-    elif accounts is None:
-        reason = "automation_lists_missing"
     elif digest not in scanned:
         reason = "not_scanned"
     elif any(automation.account_key(p.name) in accounts for p in active):
@@ -98,6 +95,15 @@ def human_replay(root, rel, winners, accounts, scanned):
         rows = [build.Row(src, path, digest, pid, recorded_winner_id=winner) for pid in terran]
         return src, rows, None, outcome
     return src, [], reason, outcome
+
+
+def listed_winner(root, row, names):
+    data = build._read_checked(root, row.rel, row.sha256)
+    try:
+        rep = replay.parse(data)
+    except automation.PARSE_ERRORS:
+        return None, "parse_error"
+    return match_winner(names, [p for p, _ in rep.active_players()])
 
 
 def read_rows(path):
@@ -140,36 +146,47 @@ def part_table(row_count, parts, hosts):
 def make_list(root, sources, out, parts, hosts, jobs, dry_run=False):
     if build.on_shared(out) or out.resolve().is_relative_to(root.resolve()):
         raise ShardError("Build list output must be local")
+    accounts, scanned, stamp = automation.load_lists(
+        root / automation.ACCOUNT_LIST, root / automation.SCANNED_LIST, root / automation.LISTS_STAMP,
+    )
+    collect_path = root / COLLECT
+    winners, ignored_tail = collect_winners(collect_path, dry_run)
     rows = {}
     file_shas = {}
     source_counts = defaultdict(Counter)
     excluded = defaultdict(Counter)
     winner_counts = Counter(dict.fromkeys(WINNER_COUNTS, 0))
+    other_winner_counts = Counter()
     emitted_winners = Counter()
 
-    def add(row):
+    def add(row, outcome):
         if file_shas.setdefault(row.rel, row.sha256) != row.sha256:
             raise ShardError(f"{row.rel}: conflicting raw SHA values")
         key = (row.src, row.rel, row.player_id)
         previous = rows.setdefault(key, row)
         if previous is row:
             source_counts[row.src]["rows"] += 1
+            if outcome is not None:
+                emitted_winners[outcome] += 1
         elif previous == row:
             excluded[row.src]["repeated_input_row"] += 1
         else:
             raise ShardError(f"{row.rel}: conflicting metadata for one perspective")
 
+    checked = {}
     for path in sources:
         for row in read_rows(path):
             source_counts[row.src]["input_rows"] += 1
-            add(row)
+            outcome = None
+            if row.sha256 in winners:
+                if row.rel not in checked:
+                    checked[row.rel] = listed_winner(root, row, winners[row.sha256])
+                    other_winner_counts[checked[row.rel][1]] += 1
+                row.recorded_winner_id, outcome = checked[row.rel]
+            add(row, outcome)
 
-    paths = [root / p for p in (automation.ACCOUNT_LIST, automation.SCANNED_LIST, automation.LISTS_STAMP)]
-    accounts, scanned, stamp = automation.load_lists(*paths) if all(p.is_file() for p in paths) else (None, None, None)
     raw = root / automation.RAW
     files = automation.replay_files(raw, automation.human_sources(raw))
-    collect_path = root / COLLECT
-    winners, ignored_tail = collect_winners(collect_path, dry_run)
     with ThreadPoolExecutor(max_workers=jobs) as pool:
         for src, perspectives, reason, outcome in pool.map(
             lambda rel: human_replay(root, rel, winners, accounts, scanned),
@@ -177,12 +194,12 @@ def make_list(root, sources, out, parts, hosts, jobs, dry_run=False):
         ):
             source_counts[src]["raw_files"] += 1
             if outcome is not None:
-                winner_counts[outcome] += 1
-                emitted_winners[outcome] += len(perspectives)
+                counts = winner_counts if automation.is_ladder(src) else other_winner_counts
+                counts[outcome] += 1
             if reason is not None:
                 excluded[src][reason] += 1
             for row in perspectives:
-                add(row)
+                add(row, outcome)
     if not dry_run and any(c["not_scanned"] for c in excluded.values()):
         raise ShardError("Unscanned human replays: refresh the automation lists (040-R28)")
 
@@ -202,6 +219,7 @@ def make_list(root, sources, out, parts, hosts, jobs, dry_run=False):
             "collection_log_present": collect_path.is_file(),
             "ignored_partial_log_lines": ignored_tail,
             "raw_files": winner_counts,
+            "other_source_files": other_winner_counts,
             "emitted_rows": emitted_winners,
         },
     }
