@@ -189,3 +189,38 @@ def test_teacher_list_bc_exclude_column_040_r30(root, tmp_path):
     for bad in ({"datasets/replays/raw/botgen/none": "x"}, {run: "two words"}, {run: ""}):
         with pytest.raises(T.TeacherListError):
             T.build_list(root, tmp_path / "l2.tsv", tmp_path / "w2", {}, bc_exclude=bad)
+
+
+def test_teacher_list_include_run_mixed_builds_dp8(root, tmp_path):
+    d = root / "archive/t1c/out/run"
+    (d / "replays").mkdir(parents=True)
+    (d / "plan.toml").write_text(f'name = "x"\nmax_frames = 86400\n[[matchup]]\np0 = {REACT}\np1 = {{ kind = "oss" }}\n'
+                                 f'[[matchup]]\np0 = {TP}\np1 = {{ kind = "oss" }}\n', encoding="utf-8")
+    lines = [{"game_id": 1, "matchup": 0, "races": ["Terran", "Zerg"], "outcome": "Finished"},
+             {"game_id": 2, "matchup": 1, "races": ["Terran", "Protoss"], "outcome": "Finished"},
+             {"game_id": 3, "matchup": 1, "races": ["Terran", "Protoss"], "outcome": "Aborted"},
+             {"game_id": 4, "matchup": 1, "races": ["Terran", "Protoss"], "outcome": "Timeout"}]
+    (d / "games.jsonl").write_text("".join(json.dumps(x) + "\n" for x in lines), encoding="utf-8")
+    react, tp = (b"p0-T0-terran-terran_reac", RACE["Terran"]), (b"p0-T0-terran-terran_tp", RACE["Terran"])
+    (d / "replays/g1.rep").write_bytes(_rep([react, (b"p1-z", RACE["Zerg"])], 3000))
+    (d / "replays/g2.rep").write_bytes(_rep([tp, (b"p1-p", RACE["Protoss"])], 3001))
+    (d / "replays/g3.rep").write_bytes(_rep([tp, (b"p1-p", RACE["Protoss"])], 3002))
+    run = "archive/t1c/out/run"
+    T.build_list(root, tmp_path / "l.tsv", tmp_path / "w", {}, include=[("botgen", run)])
+    items = {x["game_id"]: x for x in _items(tmp_path / "w") if x["run"] == run}
+    assert items[1]["keep"] and items[1]["teacher"] == "terran_react" and items[1]["src"] == "botgen"
+    assert items[2]["keep"] and items[2]["teacher"] == "terran_tp"
+    assert items[3]["why"].startswith("outcome Aborted is not Finished") and items[4]["why"].startswith("outcome Timeout")
+    rows = [B.Row.parse(ln) for ln in (tmp_path / "l.tsv").read_text(encoding="utf-8").splitlines()]
+    assert {(r.rel, r.teacher) for r in rows if r.rel.startswith(run)} == {
+        (f"{run}/replays/g1.rep", "terran_react"), (f"{run}/replays/g2.rep", "terran_tp")}
+    T.build_list(root, tmp_path / "base.tsv", tmp_path / "b", {})
+    assert set((tmp_path / "base.tsv").read_text(encoding="utf-8").splitlines()) < set((tmp_path / "l.tsv").read_text(encoding="utf-8").splitlines())
+    with pytest.raises(T.TeacherListError):
+        T.build_list(root, tmp_path / "x.tsv", tmp_path / "x", {}, include=[("botgen", "datasets/replays/raw/botgen/tp/run")])
+    with pytest.raises(T.TeacherListError):
+        T.build_list(root, tmp_path / "y.tsv", tmp_path / "y", {}, include=[("dagger", run)])
+    lines[0].pop("matchup")
+    (d / "games.jsonl").write_text("".join(json.dumps(x) + "\n" for x in lines), encoding="utf-8")
+    with pytest.raises(T.TeacherListError, match="matchup index"):
+        T.build_list(root, tmp_path / "z.tsv", tmp_path / "z", {}, include=[("botgen", run)])

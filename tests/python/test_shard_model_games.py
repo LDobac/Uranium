@@ -170,3 +170,84 @@ def test_model_games_partial_rerun_invalidates_previous_tsv_040_r17(tmp_path):
     assert not out.exists()
     assert not (work / "decisions.jsonl").exists() and not (work / "summary.json").exists()
     assert build_list(root, out, work)["dagger_m2"]["kept"] == 2
+
+
+def _eval_job(root, job, stage, reps, lines, *, plan_name=None, max_frames=None, games_file=False):
+    base = root / "eval" / job
+    (base / "plans").mkdir(parents=True, exist_ok=True)
+    limit = "" if max_frames is None else f"max_frames = {max_frames}\n"
+    (base / "plans" / f"{stage}.toml").write_text(
+        f'name = "{plan_name or stage}"\n{limit}[[matchup]]\np0 = {{ kind = "model" }}\np1 = {{ kind = "t0" }}\n', encoding="utf-8")
+    run = base / stage
+    (run / "replays").mkdir(parents=True)
+    for i, data in reps.items():
+        (run / "replays" / f"g{i}.rep").write_bytes(data)
+    text = "".join(json.dumps(x) + "\n" for x in lines)
+    if games_file:
+        (run / "games.jsonl").write_text(text, encoding="utf-8")
+    else:
+        (base / "games").mkdir(exist_ok=True)
+        with (base / "games" / "host.jsonl").open("a", encoding="utf-8") as f:
+            f.write(text)
+    return run
+
+
+def test_model_games_eval_runs_dp8(tmp_path):
+    root = tmp_path / "share"
+    known_rep, known_same, branch_rep = _replay(50), _replay(51), _replay(52)
+    _run(root, "datasets/replays/raw/dagger_m2/r1", "dagger-r1", {1: _replay(1)})
+    _eval_job(root, "job-a", "stage", {1: _replay(10), 2: _replay(11), 3: _replay(12), 4: known_rep, 5: _replay(51, leave=True)},
+              [{"game_id": 100001, "stage": "stage", "outcome": "Aborted"},
+               {"game_id": 10100001, "stage": "stage", "outcome": "Finished"},
+               {"game_id": 100002, "stage": "stage", "outcome": "Aborted"},
+               {"game_id": 100003, "stage": "stage", "outcome": "Timeout"},
+               {"game_id": 100004, "stage": "stage", "outcome": "Finished"},
+               {"game_id": 100005, "stage": "stage", "outcome": "Finished"},
+               {"game_id": 100006, "stage": "stage", "outcome": "Aborted"},
+               {"game_id": 200001, "stage": "other", "outcome": "Finished"}])
+    _eval_job(root, "dagger-r1-20261107", "dagger-r1", {1: _replay(20)}, [{"game_id": 1, "outcome": "Finished"}],
+              max_frames=14400, games_file=True)
+    _eval_job(root, "branch-x", "b", {1: branch_rep}, [{"game_id": 1, "outcome": "Finished"}], games_file=True)
+    t0 = _eval_job(root, "t0-job", "out", {1: _replay(30)}, [{"game_id": 1, "outcome": "Finished"}], games_file=True)
+    (t0.parent / "plans" / "out.toml").write_text('name = "out"\n[[matchup]]\np0 = { kind = "t0" }\np1 = { kind = "oss" }\n',
+                                                  encoding="utf-8")
+    known = tmp_path / "teacher.tsv"
+    known_dir = root / "datasets/replays/raw/botgen/k"
+    known_dir.mkdir(parents=True)
+    (known_dir / "g1.rep").write_bytes(known_rep)
+    (known_dir / "g2.rep").write_bytes(known_same)
+    known.write_text("".join(f"botgen\tdatasets/replays/raw/botgen/k/g{i}.rep\t{hashlib.sha256(d).hexdigest()}\t1\t14400\t\tterran_tp\tp.toml\t\t\n"
+                             for i, d in ((1, known_rep), (2, known_same))), encoding="utf-8")
+    skip = {"eval/t0-job": "T0 games go to the teacher list", "eval/branch-x": "user decision 12-06"}
+
+    work, out = tmp_path / "w", tmp_path / "w" / "model.tsv"
+    assert build_list(root, out, work, eval_games=True, eval_skip=skip, known=[known], limit=3) is None
+    summary = build_list(root, out, work, eval_games=True, eval_skip=skip, known=[known])
+    fresh = tmp_path / "fresh"
+    build_list(root, fresh / "model.tsv", fresh, eval_games=True, eval_skip=skip, known=[known], jobs=2)
+    for name in ("model.tsv", "decisions.jsonl", "summary.json"):
+        assert (work / name).read_bytes() == (fresh / name).read_bytes()
+    assert summary["dagger_m2"]["kept"] == 1 and summary["dagger"]["kept"] == 1
+    items = {(x["run"], x["game_id"]): x for x in map(json.loads, (work / "decisions.jsonl").read_text(encoding="utf-8").splitlines())}
+    stage = lambda g: items["eval/job-a/stage", g]
+    assert stage(1)["keep"] and stage(1)["time_limit"] == 86400 and "executor default" in stage(1)["time_limit_source"]
+    assert stage(1)["src"] == "self" and stage(1)["bc_excluded"] == BC_EXCLUDED
+    assert stage(2)["why"].startswith("outcome Aborted")
+    assert stage(3)["keep"] and stage(3)["outcome_note"].startswith("outcome Timeout")
+    assert stage(4)["why"] == "same replay already listed (040-R20): botgen in teacher.tsv"
+    assert stage(5)["why"].startswith("duplicate game content already listed (040-R20)")
+    assert stage(6)["why"] == "no replay file (040-R27)"
+    assert ("eval/job-a/stage", 200001) not in items and ("eval/job-a/stage", 100001) not in items
+    dagger = items["eval/dagger-r1-20261107/dagger-r1", 1]
+    assert dagger["src"] == "dagger" and dagger["teacher"] == "terran_react" and dagger["time_limit"] == 14400
+    assert items["eval/t0-job/out", 1]["why"] == "run left out: T0 games go to the teacher list"
+    assert items["eval/branch-x/b", 1]["why"] == "run left out: user decision 12-06"
+    rows = [Row.parse(line) for line in out.read_text(encoding="utf-8").splitlines()]
+    assert sorted((r.src, r.rel) for r in rows) == [
+        ("dagger", "eval/dagger-r1-20261107/dagger-r1/replays/g1.rep"), ("dagger_m2", "datasets/replays/raw/dagger_m2/r1/g1.rep"),
+        ("self", "eval/job-a/stage/replays/g1.rep"), ("self", "eval/job-a/stage/replays/g3.rep")]
+
+    with pytest.raises(TeacherListError, match="no recorded teacher rule|several plans|names no run"):
+        build_list(root, out, tmp_path / "w2", eval_games=True, eval_skip={**skip, "eval/none": "x"})
+    with pytest.raises(TeacherListError, match="recorded rule needed"):
+        build_list(root, out, tmp_path / "w3", eval_games=True, eval_skip={"eval/branch-x": "x"})

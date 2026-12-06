@@ -77,16 +77,32 @@ def last_lines(path: Path, skip_cut_last: bool) -> dict[int, dict]:
     return out
 
 
-def run_kind(plan: dict, src: str) -> str | None:
-    p0 = {json.dumps(m.get("p0"), sort_keys=True) for m in plan.get("matchup", [])}
-    if len(p0) != 1:
-        return None
-    p = json.loads(p0.pop())
+def _p0_kind(p: dict | None, src: str) -> str | None:
+    p = p or {}
     if src == "iron":
         return "iron" if p == IRON_P0 else None
     if src == "botgen" and p.get("kind") == "t0" and p.get("race") == "terran" and p.get("build") in TEACHER_BUILDS:
         return p["build"]
     return None
+
+
+def matchup_kinds(plan: dict, src: str) -> list[str] | None:
+    kinds = [_p0_kind(m.get("p0"), src) for m in plan.get("matchup", [])]
+    return kinds if kinds and None not in kinds and (src == "botgen" or len(set(kinds)) == 1) else None
+
+
+def run_kind(plan: dict, src: str) -> str | None:
+    kinds = matchup_kinds(plan, src)
+    return kinds[0] if kinds and len(set(kinds)) == 1 else None
+
+
+def game_kind(kinds: list[str], line: dict | None) -> str:
+    if len(set(kinds)) == 1:
+        return kinds[0]
+    m = line.get("matchup") if line else None
+    if type(m) is not int or not 0 <= m < len(kinds):
+        raise TeacherListError(f"game {line.get('game_id') if line else None}: plan mixes teacher builds and the games.jsonl line has no matchup index")
+    return kinds[m]
 
 
 def game_id(rel: str) -> int | None:
@@ -110,7 +126,7 @@ def judge(kind: str, line: dict | None, scan: dict | None, max_frames: int | Non
             return None, "no games.jsonl line (040 botgen row, 022-R12)"
         raise TeacherListError("terran_react game without a games.jsonl line: no written rule")
     elif line.get("outcome") != "Finished":
-        raise TeacherListError(f"{kind} game with outcome {line.get('outcome')}: no written rule")
+        return None, f"outcome {line.get('outcome')} is not Finished (047-R6 ④ rule for teacher games, coordinator 12-06)"
     if scan is None:
         return None, "no replay file"
     if "error" in scan:
@@ -193,17 +209,20 @@ def src_of(root: Path, run: Path) -> str:
     return run.relative_to(root / RAW).parts[0]
 
 
-def decide(root: Path, runs: list[Path], loose: list[str], skip: dict[str, str], scans: dict[str, dict]) -> list[dict]:
+def decide(root: Path, runs: list[Path], loose: list[str], skip: dict[str, str], scans: dict[str, dict],
+           srcs: dict[str, str] | None = None) -> list[dict]:
+    srcs = srcs or {}
     out = []
     for rel in loose:
         out.append({"src": src_of(root, root / rel), "rel": rel, "run": None, "game_id": game_id(rel), "keep": False,
                     "why": "replay outside a run folder: no games.jsonl line or plan, the teacher is not identified (040 botgen row: no guessing)"})
     for run in runs:
         run_rel = run.relative_to(root).as_posix()
-        src = src_of(root, run)
+        src = srcs.get(run_rel) or src_of(root, run)
         plan_path = run / "plan.toml"
         plan = tomllib.loads(plan_path.read_text(encoding="utf-8")) if plan_path.is_file() else {}
-        kind = run_kind(plan, src)
+        kinds = matchup_kinds(plan, src)
+        kind = kinds[0] if kinds else None
         lines = last_lines(run / "games.jsonl", src == "iron")
         if kind is not None and run_rel not in skip and not isinstance(plan.get("max_frames"), int):
             raise TeacherListError(f"{plan_path}: no integer max_frames (040-R21 ②, 047-R6 ③)")
@@ -220,9 +239,10 @@ def decide(root: Path, runs: list[Path], loose: list[str], skip: dict[str, str],
             item = {**base, "rel": rel, "game_id": g, "keep": False}
             if run_rel in skip:
                 item["why"] = f"run left out: {skip[run_rel]}"
-            elif kind is None:
+            elif kinds is None:
                 item["why"] = "plan players[0] is not a teacher (botgen terran_react / terran_tp, iron)"
             else:
+                kind = game_kind(kinds, lines.get(g))
                 p0, why = judge(kind, lines.get(g), scans.get(rel) if rel else None, plan.get("max_frames"))
                 item["why"] = why
                 if p0 is not None:
@@ -268,11 +288,29 @@ def write_atomic(path: Path, text: str) -> None:
     tmp.replace(path)
 
 
+def included_runs(root: Path, include) -> dict[str, str]:
+    out: dict[str, str] = {}
+    base = root.resolve()
+    for src, rel in include:
+        path = (root / rel).resolve()
+        if src not in SOURCES:
+            raise TeacherListError(f"--include-run source must be one of {SOURCES}: {src}")
+        if Path(rel).is_absolute() or not path.is_relative_to(base) or not (path / "games.jsonl").is_file():
+            raise TeacherListError(f"--include-run needs a run folder with games.jsonl under --root: {rel}")
+        name = path.relative_to(base).as_posix()
+        if path.is_relative_to((root / RAW).resolve()) or name in out:
+            raise TeacherListError(f"--include-run repeats a run or names one under {RAW.as_posix()}: {rel}")
+        out[name] = src
+    return out
+
+
 def build_list(root: Path, out: Path, work: Path, skip: dict[str, str], jobs: int = 1, limit: int | None = None,
-               sources=SOURCES, bc_exclude: dict[str, str] | None = None) -> dict | None:
+               sources=SOURCES, bc_exclude: dict[str, str] | None = None, include=()) -> dict | None:
     bc_exclude = bc_exclude or {}
     work.mkdir(parents=True, exist_ok=True)
+    srcs = included_runs(root, include)
     runs, loose = find_runs(root, sources)
+    runs = sorted(runs + [root / r for r in srcs], key=lambda p: p.relative_to(root).as_posix())
     names = {r.relative_to(root).as_posix() for r in runs}
     for opt, runs_named in (("--skip", skip), ("--bc-exclude", bc_exclude)):
         unknown = sorted(set(runs_named) - names)
@@ -285,7 +323,7 @@ def build_list(root: Path, out: Path, work: Path, skip: dict[str, str], jobs: in
     scans = scan_files(root, files, work, jobs, limit)
     if not all(current(scans.get(f[0]), f) for f in files):
         return None
-    items = decide(root, runs, loose, skip, scans)
+    items = decide(root, runs, loose, skip, scans, srcs)
     for x in items:
         if x["keep"]:
             x["bc_excluded"] = bc_exclude.get(x["run"], "")
@@ -309,6 +347,8 @@ def main(argv: list[str] | None = None) -> int:
                    help="run folder under --root left out with its recorded reason (a user decision)")
     p.add_argument("--bc-exclude", nargs=2, action="append", default=[], metavar=("RUN", "REASON"),
                    help="run folder under --root whose kept views get this BC exclusion reason (040-R30, world model only; a user decision)")
+    p.add_argument("--include-run", nargs=2, action="append", default=[], metavar=("SOURCE", "RUN"),
+                   help="teacher run folder under --root outside the raw folders, with plan.toml and games.jsonl (a user decision)")
     p.add_argument("--jobs", type=int, default=1, help="header reading processes")
     p.add_argument("--limit", type=int, default=None, help="read at most this many new or changed replays; outputs only when all are read")
     a = p.parse_args(argv)
@@ -318,7 +358,7 @@ def main(argv: list[str] | None = None) -> int:
     if a.jobs < 1:
         p.error("--jobs must be >= 1")
     try:
-        summary = build_list(root, a.out, a.work, dict(a.skip), a.jobs, a.limit, tuple(a.sources), dict(a.bc_exclude))
+        summary = build_list(root, a.out, a.work, dict(a.skip), a.jobs, a.limit, tuple(a.sources), dict(a.bc_exclude), a.include_run)
     except TeacherListError as e:
         print(f"error: {e}", file=sys.stderr)
         return 2
