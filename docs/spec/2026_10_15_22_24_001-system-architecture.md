@@ -1,6 +1,6 @@
 # 001 — System Architecture
 
-- **Status**: Approved (2026-10-15, **2026-12-05 전면 개정**: Rust 제거, Python + C++ 구성(062), 같은 장비 공유 메모리·원격 TCP(R2), 에이전트 서버 C++ 소켓·배치 묶기·feature + Python 추론·MCTS 파동 루프(R6), `PrivilegedSummary`·상대 시야 관측 쓰임(R7), 브리지 안 재생 build(R3), 빌드 매트릭스(R8), `.env` 읽기(R9), 구성·의존 방향·데이터 흐름·인터페이스, AC2 탐색 판 재현 범위, AMB-001-2 재결정. **2026-11-16 개정(crate 재배치, 사용자 확인 2026-11-16)**: shard 형식·분할 규칙을 `uranium-data`로, 호스트 배치 레이아웃을 `uranium-env`로, 분기 게임·운영 지표·양보·항복 판정을 새 crate `uranium-match`로 옮김(Cargo Workspace·의존 방향·R8). **2026-11-09 개정(모델 2)**: R7 privileged를 learner 안 보조 목표 정답으로도 사용(032-R24), 사용자 확인 2026-11-09. 2026-10-23 개정: 학습·추론을 Python + PyTorch로 전환(AMB-000-4) — 구성도, R6 batch broker, R8 빌드 매트릭스, R9 Python, R10 ROCm 표기, Cargo Workspace·Python 패키지, 데이터 흐름, 의존 방향. 2026-10-17 개정: 스케줄러를 `uranium-runner` crate로 분리(AMB-001-3), 에이전트 서버의 모델 정책·배치 추론 / `uranium-runner` 라이브러리화, `uranium-train rl`(3단계 계획 승인). 2026-10-22 개정: R1·Cargo Workspace에서 `uranium-adapter` 계획 삭제, `bridge/scr` 자체 workspace(AMB-001-5, 사용자 결정). 2026-10-19 개정: 001-R10 장비 표기 규칙(G-D9, 사용자 결정), R1·Cargo Workspace 표기 정정: 현재 매핑 테이블 위치를 적고 `uranium-adapter`를 M7 예정으로 표시)
+- **Status**: Approved (**2026-12-06 개정 2(코디네이터 판단 2026-12-06)**: 12-06 결정 기록과 대조해 바로잡음 — step 길이를 S(현재 6)로. 2026-10-15, **2026-12-05 전면 개정**: Rust 제거, Python + C++ 구성(062), 같은 장비 공유 메모리·원격 TCP(R2), 에이전트 서버 C++ 소켓·배치 묶기·feature + Python 추론·MCTS 파동 루프(R6), `PrivilegedSummary`·상대 시야 관측 쓰임(R7), 브리지 안 재생 build(R3), 빌드 매트릭스(R8), `.env` 읽기(R9), 구성·의존 방향·데이터 흐름·인터페이스, AC2 탐색 판 재현 범위, AMB-001-2 재결정. **2026-11-16 개정(crate 재배치, 사용자 확인 2026-11-16)**: shard 형식·분할 규칙을 `uranium-data`로, 호스트 배치 레이아웃을 `uranium-env`로, 분기 게임·운영 지표·양보·항복 판정을 새 crate `uranium-match`로 옮김(Cargo Workspace·의존 방향·R8). **2026-11-09 개정(모델 2)**: R7 privileged를 learner 안 보조 목표 정답으로도 사용(032-R24), 사용자 확인 2026-11-09. 2026-10-23 개정: 학습·추론을 Python + PyTorch로 전환(AMB-000-4) — 구성도, R6 batch broker, R8 빌드 매트릭스, R9 Python, R10 ROCm 표기, Cargo Workspace·Python 패키지, 데이터 흐름, 의존 방향. 2026-10-17 개정: 스케줄러를 `uranium-runner` crate로 분리(AMB-001-3), 에이전트 서버의 모델 정책·배치 추론 / `uranium-runner` 라이브러리화, `uranium-train rl`(3단계 계획 승인). 2026-10-22 개정: R1·Cargo Workspace에서 `uranium-adapter` 계획 삭제, `bridge/scr` 자체 workspace(AMB-001-5, 사용자 결정). 2026-10-19 개정: 001-R10 장비 표기 규칙(G-D9, 사용자 결정), R1·Cargo Workspace 표기 정정: 현재 매핑 테이블 위치를 적고 `uranium-adapter`를 M7 예정으로 표시)
 - **Related**: [010](2026_10_15_22_24_010-game-protocol.md), [011](2026_10_15_22_24_011-bridge-openbw.md), [012](2026_10_15_22_24_012-bridge-remastered.md), [020](2026_10_15_22_24_020-env-orchestration.md), [060](2026_10_15_22_24_060-infra.md), [061](2026_10_15_22_24_061-shared-storage.md), [062](2026_12_05_08_06_062-rust-migration-cpp.md)
 
 ## Purpose
@@ -46,11 +46,11 @@
 - 삭제(2026-12-05): Rust crate 전부(`uranium-proto`·`env`·`match`·`data`·`store`·`league`·`train`·`replay`·`hostd`·`agent`·`runner`·`py`·`scripted`·`ladder`·`bridge-openbw`), `bridge/scr`(SC:R 재개 때 C++로 새로, 012), `tools/casc-extract`(추출물 유지, 011-R13). `uranium-league`·증류·`bc-epoch`는 옮기지 않는다(리그는 [042](2026_10_15_22_24_042-rl-training.md)에서 새로 구현).
 
 ## 데이터 흐름 (학습 판 1 step)
-1. 브리지가 프레임 `f = 1 + 6k`에서 `RawFrame`을 보낸다(step 6프레임 고정, 011-R15).
+1. 브리지가 프레임 `f = 1 + Sk`에서 `RawFrame`을 보낸다(step 길이 S, 현재 6, 031-R9·011-R15).
 2. 에이전트 쪽 C++ 라이브러리가 여러 세션의 관측을 feature로 바꿔 pinned 배치 버퍼에 쓴다([030](2026_10_15_22_24_030-observation.md)).
 3. Python이 배치를 한 번에 추론하고, 탐색을 쓰면 MCTS 파동 루프로 C++ 트리를 펼쳐 행동을 고른다.
 4. executor(C++)가 의미 단위 행동을 `Command` 목록으로 바꿔 브리지로 보낸다.
-5. 브리지가 명령을 실행하고 6프레임 진행한 뒤 1로 돌아간다.
+5. 브리지가 명령을 실행하고 S프레임 진행한 뒤 1로 돌아간다.
 6. 판 중 기록은 에이전트가 본 것·행동 확률·가치뿐이다. 판 뒤 `.rep`을 재생 build해 두 시야·privileged를 만들고 프레임으로 합친다([048](2026_12_05_08_06_048-six-frame-shard.md)).
 
 - **의존 방향 (2026-12-05)**: Python → C++(ctypes, C 함수). C++ 라이브러리는 Python을 부르지 않는다. 브리지와 에이전트 쪽 라이브러리는 프로토콜 코덱만 함께 쓰고 서로 링크하지 않는다. T0는 에이전트 쪽 라이브러리다(001-R3). RL 프로세스 구성은 [042](2026_10_15_22_24_042-rl-training.md).
