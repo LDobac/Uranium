@@ -5,8 +5,10 @@ from pathlib import Path
 import numpy as np
 
 from uranium import cpp, feat, label, maps, proto
+from uranium import step as step_len
+from uranium.step import STEP_FRAMES
 
-from . import STEP_FRAMES, Obs, Reader, ShardError, parse_obs, parse_obs_stream
+from . import GRID_FRAMES, Obs, Reader, ShardError, needs_mid, parse_obs, parse_obs_stream
 from .loader import ROW_VALID, Batch, Item
 
 SELF, ENEMY = 0, 1
@@ -112,8 +114,11 @@ class Row:
 
 
 class ViewFeed:
-    def __init__(self, item: Item, pre_of, enemy: bool = False, privileged: bool = False, cutoff_frame: int = 0, teacher_drop=None):
+    def __init__(self, item: Item, pre_of, enemy: bool = False, privileged: bool = False, cutoff_frame: int = 0, teacher_drop=None,
+                 step_frames: int = STEP_FRAMES):
         self.item = item
+        self.step_frames = step_len.check(step_frames)
+        self.n_steps = item.steps(self.step_frames)
         self.reader = Reader(item.folder)
         meta = item.meta
         gi = meta.get("game_info") or {}
@@ -124,9 +129,9 @@ class ViewFeed:
         self.fe = feat.Features()
         self.fe.begin(game_info_msg(meta, SELF), pre, family, replay_labels=True)
         cmds = label.Commands.from_blob(self.reader.cmd(item.entry))
-        labels, self.counts = label.steps(self.fe, cmds, int(item.entry.n_steps), cutoff_frame, teacher_drop)
+        labels, self.counts = label.steps(self.fe, cmds, self.n_steps, cutoff_frame, teacher_drop, self.step_frames)
         self.validity = label.Validity()
-        self.labeler = label.Labeler(self.fe, labels, self.validity)
+        self.labeler = label.Labeler(self.fe, labels, self.validity, self.step_frames)
         self.fe_enemy = None
         if enemy:
             self.fe_enemy = feat.Features()
@@ -143,10 +148,10 @@ class ViewFeed:
     def push(self, step: int, own: Obs, opp: Obs) -> Row:
         if step != self.next_step:
             raise ShardError(f"{self.item.key}: step {step} after {self.next_step - 1}")
-        frame = 1 + STEP_FRAMES * step
+        frame = step_len.frame_of(step, self.step_frames)
         if own.frame != frame or opp.frame != frame:
             raise ShardError(f"{self.item.key}: step {step} observation frames {own.frame}, {opp.frame}")
-        lo = frame - STEP_FRAMES if step else -1
+        lo = frame - self.step_frames if step else -1
         o, h = self.labeler.push(raw_frame_msg(own, self.events.window(SELF, lo, frame), self.w, self.h))
         e = None
         if self.fe_enemy is not None:
@@ -157,14 +162,18 @@ class ViewFeed:
 
     def catch_up(self, step: int) -> None:
         e = self.item.entry
+        mid = needs_mid(self.step_frames)
+        first = step_len.frame_of(self.next_step, self.step_frames)
         for i, b in enumerate(e.bundles):
             if self.next_step >= step:
                 return
-            if b.first_step + b.n_steps <= self.next_step:
+            if step_len.frame_of(b.first_step + b.n_steps, GRID_FRAMES) <= first:
                 continue
-            views = [parse_obs_stream(x) for x, _ in cpp.shard_decode_both(*self.reader.bundle(e, i, False))]
+            views = [parse_obs_stream(x) for x, _ in cpp.shard_decode_both(*self.reader.bundle(e, i, mid))]
             for own, opp in zip(*views):
-                s = (own.frame - 1) // STEP_FRAMES
+                if (own.frame - 1) % self.step_frames:
+                    continue
+                s = step_len.step_of(own.frame, self.step_frames)
                 if self.next_step <= s < step:
                     self.push(s, own, opp)
         if self.next_step < step:
@@ -172,7 +181,8 @@ class ViewFeed:
 
 
 class BatchFeed:
-    def __init__(self, pre_of=None, enemy: bool = False, privileged: bool = False):
+    def __init__(self, pre_of=None, enemy: bool = False, privileged: bool = False, step_frames: int = STEP_FRAMES):
+        self.step_frames = step_len.check(step_frames)
         self.pre_of = pre_of
         self.enemy = enemy
         self.privileged = privileged
@@ -189,13 +199,15 @@ class BatchFeed:
             f.close()
             f = None
         if f is None:
-            f = ViewFeed(item, self.pre_of, self.enemy, self.privileged)
+            f = ViewFeed(item, self.pre_of, self.enemy, self.privileged, step_frames=self.step_frames)
             self.lanes[lane] = f
         if f.next_step < step:
             f.catch_up(step)
         return f
 
     def rows(self, batch: Batch):
+        if batch._loader.step_frames != self.step_frames:
+            raise ShardError(f"loader step length {batch._loader.step_frames} frames, feed {self.step_frames}")
         for lane in range(batch.rows.shape[0]):
             for t in range(batch.rows.shape[1]):
                 r = batch.rows[lane, t]

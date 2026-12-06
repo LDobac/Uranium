@@ -123,7 +123,8 @@ def _write_game(folder, seed: int):
     gi = kit.game_info()
     sha = hashlib.sha256(bytes([seed])).hexdigest()
     obs = []
-    for f in range(1, 1 + 6 * (STEPS - 1) + 1, 2):
+    last = 1 + 6 * (STEPS - 1) + 2 * (seed % 3)
+    for f in range(1, last + 1, 2):
         own = _shard_obs(_live(f, _units(f), f // 6))
         opp = _shard_obs(_live(f, _units(f + seed), 1))
         obs.append((own.to_bytes(), opp.to_bytes()))
@@ -135,6 +136,7 @@ def _write_game(folder, seed: int):
     raws = [Raw(7 + 12 * k, 0x14, MOVE, False, [2, 3], -1, 640 + 32 * k, 320, bytes(3)) for k in range(5)]
     ev = _event_blob([(41, 0, 1, 0, 0xFFFF, 6, -1, -1), (41, 1, 1, 0, 0xFFFF, 6, -1, -1)])
     meta = _meta(gi, sha)
+    meta["last_frame"] = last
     with sh.BundleFolder(folder) as bf:
         bf.append(sh.PerspectiveData(bytes.fromhex(sha), 0, 1, STEPS, bundles, cmd_blob(raws), ev, meta))
 
@@ -148,10 +150,10 @@ def _digest(rows) -> list:
     return out
 
 
-def _run(items, state=None, stop=None):
-    fd = feed.BatchFeed(enemy=True, privileged=True)
+def _run(items, s, state=None, stop=None):
+    fd = feed.BatchFeed(enemy=True, privileged=True, step_frames=s)
     got = []
-    L = ld.ShardLoader.resume(items, state, ARENA, depth=1) if state else ld.ShardLoader.create(items, 5, 2, 4, ARENA, depth=1)
+    L = ld.ShardLoader.resume(items, state, ARENA, depth=1) if state else ld.ShardLoader.create(items, 5, 2, 4, ARENA, depth=1, step_frames=s)
     with L:
         n = 0
         for b in L:
@@ -167,20 +169,24 @@ def _run(items, state=None, stop=None):
     return got, st
 
 
-def test_batches_to_features_and_labels_resume_041_r40_048_r10(tmp_path):
-    for s in (1, 2, 3):
-        _write_game(tmp_path / "f", s)
+@pytest.mark.parametrize("s", [6, 12, 8, 4])
+def test_batches_to_features_and_labels_resume_041_r40_048_r1_r10(tmp_path, s):
+    for g in (1, 2, 3):
+        _write_game(tmp_path / "f", g)
     items = ld.catalog([tmp_path / "f"])
-    full, _ = _run(items)
-    assert len(full) == 3 * STEPS and {k[0] for k in full} == {it.key for it in items}
-    head, st = _run(items, stop=2)
-    tail, _ = _run(items, state=st)
+    full, _ = _run(items, s)
+    assert len(full) == sum(it.steps(s) for it in items) and {k[0] for k in full} == {it.key for it in items}
+    assert sorted({k[1] for k in full}) == list(range(max(it.steps(s) for it in items)))
+    head, st = _run(items, s, stop=2)
+    tail, _ = _run(items, s, state=st)
     assert head + tail == full
+    with pytest.raises(sh.ShardError, match="step length"):
+        _run(items, 6 if s != 6 else 12, state=st)
     with feat.Features() as fe:
         r = sh.Reader(tmp_path / "f")
         e = r.entries[0]
         fe.begin(feed.game_info_msg(r.meta(e)), replay_labels=True)
-        want, _ = label.steps(fe, label.Commands.from_blob(r.cmd(e)), STEPS)
+        want, _ = label.steps(fe, label.Commands.from_blob(r.cmd(e)), ld.Item(tmp_path / "f", e, r.meta(e)).steps(s), step_frames=s)
     rows = sorted((k for k in full if k[0] == e.key), key=lambda k: k[1])
     assert any(int(x["action"]) == MOVE for x in want)
-    assert len(rows) == STEPS
+    assert len(rows) == len(want)
