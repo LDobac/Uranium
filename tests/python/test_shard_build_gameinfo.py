@@ -20,3 +20,12 @@ def test_gameinfo_keeps_cp949_slot_name_bytes_048_r3_048_r13(tmp_path, monkeypat
 
     assert names == {0: b"Terran", 3: name}
     assert json.loads(json.dumps(meta))["players"][1]["name"] == name.decode("utf-8", errors="replace")
+
+
+def test_openbw_name_drops_color_bytes_like_replay_loader_048_r3_048_r13():
+    assert build.openbw_name(b"\x03chu\x04n\x03an\x02") == b"chunan"
+    assert build.openbw_name(b"\x05Hei Wu chAng ") == b"Hei Wu chAng "
+    assert build.openbw_name(b"Bai Wu chAng") == b"Bai Wu chAng"
+    assert build.openbw_name(bytes(range(1, 21)) + b"\x15\x1f a") == b"\x15\x1f a"
+    name = "\ud14c\ub780".encode("cp949")
+    assert build.openbw_name(b"\x06" + name) == name

@@ -197,6 +197,10 @@ def read_gameinfo(path: Path) -> tuple[dict, dict[int, bytes]]:
                         for p in players]}, names
 
 
+def openbw_name(raw: bytes) -> bytes:
+    return bytes(b for b in raw if b >= 21)
+
+
 def own_cmds(rep: rp.Replay, player_id: int) -> list:
     out = []
     for c in rep.cmds():
@@ -398,7 +402,7 @@ def build_perspective(rep_bytes: bytes, src: str, player_id: int, folder: Bundle
     run = work / "run"
     r = play(rep_file, slot, enemy_slot, rep.header.frames, run, cfg, unit_frames=frames_needed)
     gi, names = read_gameinfo(run / "gameinfo.bin")
-    if names.get(slot, b"")[:24] != me.name[:24] or names.get(enemy_slot, b"")[:24] != enemy.name[:24]:
+    if names.get(slot, b"")[:24] != openbw_name(me.name)[:24] or names.get(enemy_slot, b"")[:24] != openbw_name(enemy.name)[:24]:
         raise ShardError(f"player slots do not match the header: {names} vs {me.name!r}/{enemy.name!r}")
     units_at = read_units(run / "units.bin")
     tracker = track(cmds, units_at, slot)
