@@ -1,5 +1,6 @@
 import argparse
 import json
+import os
 import re
 import sys
 from pathlib import Path
@@ -20,6 +21,13 @@ def _positive(s: str) -> int:
     if v < 0:
         raise argparse.ArgumentTypeError("must be >= 0")
     return v
+
+
+def _jobs(s: str) -> int:
+    n = int(s)
+    if n < 1:
+        raise argparse.ArgumentTypeError("must be >= 1")
+    return n
 
 
 def _restart_args(p: argparse.ArgumentParser) -> None:
@@ -50,9 +58,9 @@ def cmd_manifest(a) -> int:
     from uranium.storage.manifest import Manifest, verify_dir
 
     if a.verify:
-        m = verify_dir(a.dir)
+        m = verify_dir(a.dir, a.jobs)
     else:
-        m = Manifest.build(a.dir)
+        m = Manifest.build_dataset(a.dir, a.jobs, a.work)
         m.write(a.dir)
     print(json.dumps({"dir": str(a.dir), "files": len(m.files), "bytes": sum(f.bytes for f in m.files.values()), "verified": a.verify}))
     return 0
@@ -101,6 +109,8 @@ def add_parsers(sub) -> None:
     p = sub.add_parser("manifest", help="write <dir>/manifest.json (sha256 and size per file), or check it with --verify (061)")
     p.add_argument("dir", type=Path)
     p.add_argument("--verify", action="store_true")
+    p.add_argument("--jobs", type=_jobs, default=min(os.cpu_count() or 1, 4), help="concurrent verification files (040-R17)")
+    p.add_argument("--work", type=Path, default=Path("local/work/manifest"), help="local verification cache outside the dataset")
     p.set_defaults(fn=_guard(cmd_manifest))
     p = sub.add_parser("devices", help="updates per host of a run from runs/<id>/devices.jsonl (061-R15)")
     p.add_argument("--run", required=True)

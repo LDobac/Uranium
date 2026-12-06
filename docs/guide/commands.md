@@ -11,7 +11,7 @@
 | `uranium-env run`·`calibrate` | `python -m uranium run`·`calibrate` |
 | `uranium-agent serve --listen --out` | `python -m uranium agent --listen <주소> [--policy t0\|random] [--results <jsonl>]`(모델 정책 없음) |
 | `uranium-agent summarize` | 이관 안 됨(`run`이 `summary.md`를 씀) |
-| `uranium-train worker`·`supervise`·`manifest` | `python -m uranium worker`·`supervise`·`manifest <dir> [--verify]`(자식 `bc`·`rl`은 없음, 8절) |
+| `uranium-train worker`·`supervise`·`manifest` | `python -m uranium worker`·`supervise`·`manifest <dir> [--verify] [--jobs N] [--work <로컬>]`(자식 `bc`·`rl`은 없음, 8절) |
 | 이관 안 됨 `bc-epoch`·`split-stats`·`eval-games`·`feed-digest`·`label-check`·`mix-fractions`·`z-table` | 이관 안 됨 |
 | `uranium-replay build` | `python -m uranium.shard.build --manifest <목록 TSV> --out <로컬> --work <로컬>`(048). 목록은 `uranium.shard.teacher`·`model_games`가 만듦. 옛 `--src`·`--records`·`--until-frame`·`--time-limit`·`--relabel`·`--memory-log` 인자는 없음(6절) |
 | `uranium-replay cmddump`·`opsdump` | `python -m uranium cmddump`·`opsdump` |
@@ -501,7 +501,7 @@ URANIUM_BC_FEED_THREADS=2                # 공급 스레드 (이 호스트는 3�
   - `eval-games --split <train|val|test> --games <n> [--seed 1] [--target-maps]`: `bc-eval --split <s> --games <n> --seed <k>`가 채점하는 게임, 게임마다 JSON 한 줄(키 `map_family`·`matchup`·`perspective_slot`·`replay_sha256`·`split`·`src`, 이름순). `--target-maps` = 그 분할의 대상 맵 게임만 같은 방식으로 섞음. 훑기 캐시만 읽음(스텝 안 읽음).
   - `feed-digest [--stage s1|s2] [--batches 3] [--group 1] [--pack]`: 첫 BC batch 레인 그룹별 SHA-256, batch마다 JSON 한 줄. `python -m uranium feed-digest --shards <dir>`(같은 인자)와 같아야 함(Rust·Python 공급 일치, [AMB-000-4](../spec/README.md)).
   - `label-check [--games N]`([034-AC3](../spec/2026_10_15_22_24_034-action-table.md)): `target_causes`(대상 없음·위치 거절 원인: 이전 목격 여부·경과 프레임, 건물 종류별 막는 조건, 실제로 지어졌는지), `per_game`(게임별 무효 수).
-  - `python -m uranium manifest <dir> [--verify]`([061-R7](../spec/2026_10_15_22_24_061-shared-storage.md)): shard 파일의 sha256·크기 `manifest.json`을 쓰거나 `--verify`로 대조. 옛 `--jobs`·끝까지 디코드 검사는 새 명령 인자에 없음.
+  - `python -m uranium manifest <dir> [--verify] [--jobs N] [--work <로컬>]`([061-R7](../spec/2026_10_15_22_24_061-shared-storage.md)): shard 파일의 sha256·크기 `manifest.json`을 쓰거나 `--verify`로 대조. 작성 전 격자·사이 관측·명령·사건·메타 전수 검사. 실패 파일 모두 출력, manifest 미작성. `--jobs` 기본 min(CPU 수, 4), 1 이상. 같은 `--work`(기본 `local/work/manifest`)로 변경 없는 파일의 검사 결과·해시 재사용([040-R17](../spec/2026_10_15_22_24_040-replay-dataset.md)).
 
 ### 큐 운영 ([060-R8](../spec/2026_10_15_22_24_060-infra.md))
 - Linux ROCm 호스트: 작업자 24시간(우선순위 1). CUDA 호스트: 쉬는 동안만 사용자가 켬(우선순위 10). PC를 써야 하면 **Ctrl+C** → `ckpt-N Pushed` 출력 후 종료까지 대기(약 30초).

@@ -1,3 +1,9 @@
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+
 import numpy as np
 import pytest
 
@@ -107,9 +113,12 @@ def test_pack_unpack_and_checksum_048_r8():
 
 def _perspective(seed: int, steps: int) -> sh.PerspectiveData:
     obs = _game(seed, steps)
-    meta = {"src": "test", "end_reason": "natural", "bc_apm_low": True, "bc_short": False, "automation_frames": seed % 3}
-    cmd = cpp.shard_pack({"c.frame": np.arange(seed, seed + 5, dtype="<u4").tobytes()}, 9)
-    ev = cpp.shard_pack({"e.frame": np.arange(3, dtype="<u4").tobytes()}, 9)
+    from uranium.shard.build import cmd_blob
+
+    meta = {"src": "test", "end_reason": "natural", "bc_apm_low": True, "bc_short": False, "automation_frames": seed % 3,
+            "observations": len(obs)}
+    cmd = cmd_blob([])
+    ev = cpp.shard_pack({f"e.{k}": b"" for k in ("frame", "view", "kind", "command", "unit_type", "unit", "x", "y")}, 9)
     return sh.PerspectiveData(bytes([seed]) * 32, seed % 8, 1, steps, _encode(obs), cmd, ev, meta), obs
 
 
@@ -136,27 +145,102 @@ def _snapshot(p):
     return {n: (p / n).read_bytes() for n in (sh.INDEX, *sh.DATA_FILES)}
 
 
-def test_resume_after_kill_048_ac7(tmp_path):
+def _wait_for_cut(marker):
+    marker.touch()
+    while True:
+        time.sleep(0.1)
+
+
+def _cut_append(folder, marker, cut):
+    from builtins import open as builtin_open
+
+    class CutWrite:
+        def __init__(self, f):
+            self.f = f
+
+        def __getattr__(self, key):
+            return getattr(self.f, key)
+
+        def write(self, data):
+            self.f.write(data[:len(data) // 2])
+            self.f.flush()
+            _wait_for_cut(marker)
+
+    def cut_open(path, mode):
+        f = builtin_open(path, mode)
+        return CutWrite(f) if Path(path).name == sh.GRID and mode == "r+b" else f
+
+    with sh.BundleFolder(folder) as writer:
+        if cut == "write":
+            sh.open = cut_open
+        writer.append(_perspective(2, 30)[0], lambda: _wait_for_cut(marker))
+
+
+def _start_cut(*args):
+    exe, env = sys.executable, None
+    if sys.platform == "win32":
+        exe = sys._base_executable
+        env = dict(os.environ, PYTHONPATH=os.pathsep.join(sys.path))
+    return subprocess.Popen([exe, str(Path(__file__).resolve()), *map(str, args)], env=env)
+
+
+def _kill_at_marker(p, marker):
+    try:
+        deadline = time.monotonic() + 30
+        while not marker.exists() and p.poll() is None and time.monotonic() < deadline:
+            time.sleep(0.03)
+        assert marker.is_file(), f"child did not reach the cut point (status {p.poll()})"
+    finally:
+        if p.poll() is None:
+            p.kill()
+        p.wait(timeout=10)
+
+
+@pytest.mark.parametrize("stage", ["write", "fsync"])
+def test_resume_after_kill_048_ac7(tmp_path, stage):
     data = [_perspective(s, n)[0] for s, n in ((1, 260), (2, 30), (3, 100))]
     ref = tmp_path / "ref"
-    f = sh.BundleFolder(ref)
-    for d in data:
-        f.append(d)
+    with sh.BundleFolder(ref) as f:
+        for d in data:
+            f.append(d)
     cut = tmp_path / "cut"
-    f = sh.BundleFolder(cut)
-    f.append(data[0])
-
-    for name in (sh.GRID, sh.MID, sh.CMD, sh.META):
-        with open(cut / name, "ab") as x:
-            x.write(b"half written perspective")
-    with open(cut / sh.INDEX, "ab") as x:
-        x.write(b"\x10\x00\x00\x00partial")
-    f = sh.BundleFolder(cut)
-    assert f.done() == {(data[0].rep_sha256.hex(), data[0].perspective)}
-    for d in data[1:]:
-        if (d.rep_sha256.hex(), d.perspective) not in f.done():
+    with sh.BundleFolder(cut) as f:
+        f.append(data[0])
+    marker = tmp_path / "ready"
+    child = _start_cut("append", cut, marker, stage)
+    _kill_at_marker(child, marker)
+    assert (cut / sh.GRID).stat().st_size > sh.Reader(cut).entries[0].ends()[sh.GRID]
+    with sh.BundleFolder(cut) as f:
+        assert f.done() == {(data[0].rep_sha256.hex(), data[0].perspective)}
+        for d in data[1:]:
             f.append(d)
     assert _snapshot(cut) == _snapshot(ref)
+
+
+def test_append_reread_and_short_indexed_file_048_r15(tmp_path):
+    def corrupt():
+        with (tmp_path / sh.MID).open("r+b") as f:
+            f.seek(-1, os.SEEK_END)
+            value = f.read(1)[0]
+            f.seek(-1, os.SEEK_END)
+            f.write(bytes([value ^ 1]))
+
+    with sh.BundleFolder(tmp_path) as f:
+        first, _ = _perspective(1, 2)
+        second, _ = _perspective(2, 2)
+        f.append(first)
+        before = _snapshot(tmp_path)
+        with pytest.raises(sh.ShardError, match="perspective reread differs"):
+            f.append(second, corrupt)
+        assert _snapshot(tmp_path) == before
+    p = tmp_path / sh.GRID
+    with p.open("r+b") as grid:
+        grid.truncate(len(before[sh.GRID]) - 1)
+    damaged = _snapshot(tmp_path)
+    for _ in range(2):
+        with pytest.raises(sh.ShardError, match="shorter than completed index"):
+            sh.BundleFolder(tmp_path)
+        assert _snapshot(tmp_path) == damaged
 
 
 def test_publish_verified_copy_040_r17(tmp_path):
@@ -173,6 +257,79 @@ def test_publish_verified_copy_040_r17(tmp_path):
     assert not local.exists()
     assert _snapshot(shared) == want and set(hashes) == {sh.INDEX, *sh.DATA_FILES}
     assert not (shared / (sh.MID + ".tmp")).exists()
+
+
+def test_manifest_jobs_and_all_bad_files_040_r17(tmp_path, capsys):
+    from uranium.__main__ import main
+    from uranium.shard.publish import publish
+    from uranium.storage.manifest import MANIFEST_FILE, Manifest
+
+    root = tmp_path / "dataset"
+    part = root / "part_0"
+    with sh.BundleFolder(part) as writer:
+        writer.append(_perspective(1, 20)[0])
+    (root / "pending.tmp").write_bytes(b"partial")
+    (part / "mid.zst.tmp").write_bytes(b"partial")
+    args = ["manifest", str(root), "--work", str(tmp_path / "verify")]
+    with pytest.raises(SystemExit) as exc:
+        main(args + ["--jobs", "0"])
+    assert exc.value.code == 2
+    assert main(args + ["--jobs", "1"]) == 0
+    expected = (root / MANIFEST_FILE).read_bytes()
+    assert not any(p.endswith(".tmp") for p in Manifest.read(root).files)
+    assert main(args + ["--jobs", "3"]) == 0
+    assert (root / MANIFEST_FILE).read_bytes() == expected
+    (root / MANIFEST_FILE).unlink()
+    for filename in (sh.CMD, sh.EVENT, sh.MID, sh.META):
+        p = part / filename
+        p.write_bytes(b"!" + p.read_bytes()[1:])
+    with pytest.raises(sh.ShardError) as error:
+        publish(part, tmp_path / "published")
+    assert all(filename in str(error.value) for filename in (sh.CMD, sh.EVENT, sh.MID, sh.META))
+    assert not (tmp_path / "published").exists() and part.exists()
+    assert main(args + ["--jobs", "3"]) == 1
+    err = capsys.readouterr().err
+    assert all(filename in err for filename in (sh.CMD, sh.EVENT, sh.MID, sh.META))
+    assert not (root / MANIFEST_FILE).exists()
+
+
+def _cut_manifest(root, marker, work):
+    from uranium.shard import verify
+    from uranium.storage.manifest import Manifest
+
+    write_atomic = verify.write_atomic
+
+    def cut_write(path, data):
+        write_atomic(path, data)
+        _wait_for_cut(marker)
+
+    verify.write_atomic = cut_write
+    Manifest.build_dataset(root, 1, work).write(root)
+
+
+def test_manifest_resumes_after_kill_040_r17(tmp_path, monkeypatch):
+    from uranium.shard import verify
+    from uranium.storage.manifest import MANIFEST_FILE, Manifest
+
+    root, work = tmp_path / "dataset", tmp_path / "verify"
+    part = root / "part_0"
+    with sh.BundleFolder(part) as writer:
+        writer.append(_perspective(1, 20)[0])
+    (part / sh.LOCK).unlink()
+    expected = Manifest.build_dataset(root, 3, tmp_path / "ref").compact_bytes()
+    marker = tmp_path / "ready"
+    child = _start_cut("manifest", root, marker, work)
+    _kill_at_marker(child, marker)
+    assert len(list(work.glob("*.json"))) == 1
+    assert not (root / MANIFEST_FILE).exists()
+
+    def check_hash(path):
+        assert path.name != sh.CMD
+        return hash_file(path)
+
+    hash_file = verify.sha256_file
+    monkeypatch.setattr(verify, "sha256_file", check_hash)
+    assert Manifest.build_dataset(root, 2, work).compact_bytes() == expected
 
 
 def test_rewrite_meta_keeps_data_and_resumes_048_r13(tmp_path):
@@ -274,3 +431,11 @@ def test_remeta_only_listed_and_no_lifting_040_r21(tmp_path):
     with pytest.raises(sh.ShardError, match="040-R21"):
         remeta.main(["--manifest", str(man), str(folder)])
     assert [r.meta(e)["time_limit"] for e in sh.Reader(folder).entries] == [14400, None, 14400]
+
+
+if __name__ == "__main__":
+    _, action, folder, marker, stage = sys.argv
+    if action == "append":
+        _cut_append(Path(folder), Path(marker), stage)
+    elif action == "manifest":
+        _cut_manifest(Path(folder), Path(marker), Path(stage))

@@ -813,7 +813,11 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     record = {"manifest_sha256": hashlib.sha256(a.manifest.read_bytes()).hexdigest(), "part": a.part, "rows": len(picked),
               "excluded_errors": errors, "automation_lists": lists}
-    publish(a.out, a.publish, record=record)
+    try:
+        publish(a.out, a.publish, record=record, work=a.work / "publish_verify")
+    except ShardError as e:
+        print(str(e), file=sys.stderr)
+        return 1
     print(json.dumps({"publish": str(a.publish)}), flush=True)
     return 0
 

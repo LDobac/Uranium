@@ -2,6 +2,7 @@ import hashlib
 import json
 import os
 import shutil
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -53,13 +54,21 @@ def _walk(root: Path, d: Path, out: list[str]) -> None:
     with os.scandir(d) as it:
         entries = list(it)
     for e in entries:
+        if e.name.endswith((".part", ".tmp")):
+            continue
         p = Path(e.path)
         if e.is_dir(follow_symlinks=False):
             _walk(root, p, out)
         else:
             rel = p.relative_to(root).as_posix()
-            if rel != MANIFEST_FILE and not rel.endswith(".part"):
+            if rel != MANIFEST_FILE:
                 out.append(rel)
+
+
+def manifest_paths(root: Path) -> list[str]:
+    rels: list[str] = []
+    _walk(root, root, rels)
+    return sorted(rels)
 
 
 def _pretty(v) -> bytes:
@@ -83,9 +92,20 @@ class Manifest:
     @classmethod
     def build(cls, d: Path) -> "Manifest":
         d = Path(d)
-        rels: list[str] = []
-        _walk(d, d, rels)
-        return cls({r: sha256_file(d / r) for r in rels})
+        return cls({r: sha256_file(d / r) for r in manifest_paths(d)})
+
+    @classmethod
+    def build_dataset(cls, d: Path, jobs: int, work: Path) -> "Manifest":
+        from uranium.shard.verify import verified_files
+
+        d = Path(d)
+        if work.resolve().is_relative_to(d.resolve()):
+            raise ValueError("--work must be outside the dataset")
+        rels = manifest_paths(d)
+        files = verified_files(d, rels, jobs, work)
+        if manifest_paths(d) != rels:
+            raise ManifestMismatch("dataset file list changed during verification (040-R17)")
+        return cls(files)
 
     @classmethod
     def read(cls, d: Path) -> "Manifest":
@@ -101,11 +121,21 @@ class Manifest:
     def write(self, d: Path) -> None:
         write_atomic(Path(d) / MANIFEST_FILE, _pretty(self.to_json()))
 
-    def verify(self, d: Path) -> None:
+    def verify(self, d: Path, jobs: int = 1) -> None:
         d = Path(d)
-        for rel, want in self.files.items():
+
+        def check(item):
+            rel, want = item
             if sha256_file(d / rel) != want:
                 raise ManifestMismatch(f"{d / rel} does not match its manifest (061-R7)")
+
+        if jobs == 1:
+            for item in self.files.items():
+                check(item)
+        else:
+            with ThreadPoolExecutor(max_workers=jobs) as pool:
+                for _ in pool.map(check, self.files.items()):
+                    pass
 
     def verify_on_server(self, d: Path) -> None:
         d = Path(d)
@@ -118,9 +148,9 @@ class Manifest:
                 raise ManifestMismatch(f"{p} on the share does not match its manifest (061-R4)")
 
 
-def verify_dir(d: Path) -> Manifest:
+def verify_dir(d: Path, jobs: int = 1) -> Manifest:
     m = Manifest.read(d)
-    m.verify(d)
+    m.verify(d, jobs)
     return m
 
 

@@ -72,9 +72,14 @@ class Events:
         c = cpp.shard_unpack(blob)
         frame = np.frombuffer(c["e.frame"], "<u4")
         view = np.frombuffer(c["e.view"], np.uint8)
+        if view.size != frame.size or np.any(view > ENEMY):
+            raise ShardError("invalid event views (048-R4)")
         rec = np.zeros(frame.size, proto.EVENT)
         for k, dt in (("kind", np.uint8), ("command", np.uint8), ("unit_type", "<u2"), ("unit", "<i4"), ("x", "<i4"), ("y", "<i4")):
-            rec[k] = np.frombuffer(c[f"e.{k}"], dt)
+            values = np.frombuffer(c[f"e.{k}"], dt)
+            if values.size != frame.size:
+                raise ShardError(f"event column {k} differs in length (048-R4)")
+            rec[k] = values
         self._by_view = []
         for v in (SELF, ENEMY):
             m = view == v

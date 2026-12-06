@@ -306,8 +306,9 @@ def _cutover(tmp_path, monkeypatch):
         seen.append(None if accounts is None else au.account_key(b"bot") in accounts)
         if (hashlib.sha256(data).hexdigest(), pid) in folder.done():
             return {"status": "done"}
-        blob = cpp.shard_pack({"c.frame": b"\0\0\0\0"}, 9)
-        folder.append(sh.PerspectiveData(hashlib.sha256(data).digest(), pid, 1, 0, [], blob, blob, {"src": src}))
+        cmd = B.cmd_blob([])
+        ev = cpp.shard_pack({f"e.{k}": b"" for k in ("frame", "view", "kind", "command", "unit_type", "unit", "x", "y")}, 9)
+        folder.append(sh.PerspectiveData(hashlib.sha256(data).digest(), pid, 1, 0, [], cmd, ev, {"src": src}))
         return {"status": "written"}
 
     monkeypatch.setattr(B, "build_perspective", fake)

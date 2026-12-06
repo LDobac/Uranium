@@ -6,6 +6,7 @@ import sys
 from pathlib import Path
 
 from . import DATA_FILES, INDEX, ShardError
+from .verify import BUNDLE_FILES, verified_files
 
 CHUNK = 1 << 20
 RETRIES = 3
@@ -87,8 +88,7 @@ def sha_from_server(p: Path) -> str:
     return _sha_uncached_windows(p) if sys.platform == "win32" else _sha_uncached_linux(p)
 
 
-def publish_file(src: Path, dst: Path) -> str:
-    want = _sha_cached(src)
+def publish_file(src: Path, dst: Path, want: str) -> str:
     if dst.is_file() and sha_from_server(dst) == want:
         return want
     tmp = dst.with_name(dst.name + ".tmp")
@@ -107,15 +107,17 @@ def publish_file(src: Path, dst: Path) -> str:
 PUBLISH_RECORD = "publish.json"
 
 
-def publish(local: Path, shared: Path, remove_local: bool = True, record: dict | None = None) -> dict[str, str]:
+def publish(local: Path, shared: Path, remove_local: bool = True, record: dict | None = None,
+            work: Path | None = None) -> dict[str, str]:
+    verified = verified_files(local, BUNDLE_FILES, 1, work)
     shared.mkdir(parents=True, exist_ok=True)
     out = {}
     for name in DATA_FILES:
-        out[name] = publish_file(local / name, shared / name)
+        out[name] = publish_file(local / name, shared / name, verified[name].sha256)
     if record is not None:
         (local / PUBLISH_RECORD).write_text(json.dumps(record, ensure_ascii=False, sort_keys=True, indent=1) + "\n", encoding="utf-8")
-        out[PUBLISH_RECORD] = publish_file(local / PUBLISH_RECORD, shared / PUBLISH_RECORD)
-    out[INDEX] = publish_file(local / INDEX, shared / INDEX)
+        out[PUBLISH_RECORD] = publish_file(local / PUBLISH_RECORD, shared / PUBLISH_RECORD, _sha_cached(local / PUBLISH_RECORD))
+    out[INDEX] = publish_file(local / INDEX, shared / INDEX, verified[INDEX].sha256)
     if remove_local:
         shutil.rmtree(local)
     return out

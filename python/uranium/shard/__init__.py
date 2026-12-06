@@ -278,11 +278,22 @@ class BundleFolder:
         self.folder = Path(folder)
         self.folder.mkdir(parents=True, exist_ok=True)
         self._lock = acquire_folder(self.folder)
+        try:
+            self._recover()
+        except BaseException:
+            self.close()
+            raise
+
+    def _recover(self) -> None:
         self.entries, valid = read_index(self.folder)
         ends = {k: 0 for k in DATA_FILES}
         for e in self.entries:
             for k, v in e.ends().items():
                 ends[k] = max(ends[k], v)
+        sizes = {k: p.stat().st_size if (p := self.folder / k).exists() else 0 for k in DATA_FILES}
+        short = [f"{k}: {sizes[k]} < {ends[k]}" for k in DATA_FILES if sizes[k] < ends[k]]
+        if short:
+            raise ShardError(f"{self.folder}: files shorter than completed index (048-R15): " + ", ".join(short))
         idx = self.folder / INDEX
         if not idx.is_file() or idx.stat().st_size < len(INDEX_MAGIC) + 4:
             with open(idx, "wb") as f:
@@ -296,7 +307,7 @@ class BundleFolder:
             p = self.folder / k
             if not p.exists():
                 p.touch()
-            if p.stat().st_size != end:
+            if sizes[k] > end:
                 with open(p, "r+b") as f:
                     f.truncate(end)
                     _fsync(f)
@@ -327,13 +338,15 @@ class BundleFolder:
         except BaseException:
             for k, end in start.items():
                 with open(self.folder / k, "r+b") as f:
-                    f.truncate(end)
-                    _fsync(f)
+                    if os.fstat(f.fileno()).st_size > end:
+                        f.truncate(end)
+                        _fsync(f)
             del start[INDEX]
             self.ends = start
             raise
 
     def _append(self, d: PerspectiveData, after_data=None) -> Entry:
+        starts = self.ends.copy()
         files = {k: open(self.folder / k, "r+b") for k in DATA_FILES}
         try:
             for f in files.values():
@@ -354,7 +367,8 @@ class BundleFolder:
                 refs.append(BundleRef(first, n, go, gl, mo, ml))
             cmd = put(CMD, d.cmd)
             event = put(EVENT, d.event)
-            meta = put(META, (json.dumps(d.meta, sort_keys=True, separators=(",", ":")) + "\n").encode())
+            meta_bytes = (json.dumps(d.meta, sort_keys=True, separators=(",", ":")) + "\n").encode()
+            meta = put(META, meta_bytes)
             for f in files.values():
                 _fsync(f)
         finally:
@@ -363,6 +377,20 @@ class BundleFolder:
         if after_data:
             after_data()
         e = Entry(d.rep_sha256, d.perspective, d.enemy, d.n_steps, refs, cmd, event, meta)
+        for name, blocks in (
+            (GRID, (g for _, _, g, _ in d.bundles)),
+            (MID, (m for _, _, _, m in d.bundles)),
+            (CMD, (d.cmd,)),
+            (EVENT, (d.event,)),
+            (META, (meta_bytes,)),
+        ):
+            with open(self.folder / name, "rb") as f:
+                if os.fstat(f.fileno()).st_size != self.ends[name]:
+                    raise ShardError(f"{name}: perspective file length differs (048-R15)")
+                f.seek(starts[name])
+                for block in blocks:
+                    if f.read(len(block)) != block:
+                        raise ShardError(f"{name}: perspective reread differs (048-R15)")
         with open(self.folder / INDEX, "ab") as f:
             f.write(e.encode())
             _fsync(f)
