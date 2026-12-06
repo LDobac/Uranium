@@ -6,6 +6,8 @@
 
 ## 파일
 
+지금 `tools/eval/`에 있는 도구: `protocol.py`·`tables.py`·`granularity.py`·`rush_check_plan.py`·`iron_botgen_plan.py`. 아래 표의 `regression_gate.py`·`distill_verdict.py`·`per_action*.py`·`diag_table.py`·`spatial_logs.py`·`ops_sets.py`·`branch_plan.py`·`branch_collect.py`와 `bc-eval`·`diag`·모델 학습 지표(`val500`·`cue_diag`·`dead_channels` 등)는 옛 모델 코드 삭제(P3.7)로 없음, 이관 안 됨.
+
 | 파일 | 내용 |
 |---|---|
 | `config/protocol/lineage.toml` | 지점(`s1e1` … `rl-s3`), 지점별 지표 메뉴, 지표별 고정 조건, plan 템플릿 조건 해시, Checkpoint 1 결과 위치(`ck1_outputs`), Checkpoint 1 보충 측정 칸(`ck1_supplement`), T1 플랫폼(`t1_platforms`) |
@@ -65,7 +67,7 @@
 | `t0_100`·`t0_300`·`t0_600` | T0 3종족 | seed_base 42000 / 41300 / 41000, true(BC 계열만) |
 | `t0_tp` | T0 표준 테란·프로토스 각 32판(050-R10 ①) | T0 300 맵 블록마다 첫 16 seed: T 41301–41316·41351–41366, P 41401–41416·41451–41466. stochastic, 60분, true |
 | `t0_tp`(RL) | 같은 64판, RL 점검용 plan `t0_tp_rl` | 같은 seed·조건, `zero_last_failed` false(050-R9 RL 규칙) |
-| `teacher_mode` | 교사 모드 판 비율(050-R10, 기록만). job이 아니라 `tables.py`가 T0·T1 단계의 테란·프로토스 상대 판마다 셈(아래 "지표 정의") | 명령 스트림(`uranium-replay cmddump`) |
+| `teacher_mode` | 교사 모드 판 비율(050-R10, 기록만). job이 아니라 `tables.py`가 T0·T1 단계의 테란·프로토스 상대 판마다 셈(아래 "지표 정의") | 명령 스트림(`python -m uranium cmddump`) |
 | `zerg_build`·`tp_style` | 저그전 교사 빌드 판·022 교사 방식 판(050-R10 2026-11-17, [044-R13][s044] 판정). `teacher_mode`처럼 `tables.py`가 셈 | 명령 스트림 |
 | `t1` | T1 봇 6종 × 50판 | seed_base 46000, BC 계열 true / RL false, NDEBUG 봇, 플랫폼 고정 |
 | `ac1` | [042-AC1][s042] 200판 | seed_base 42000(argmax 42200), BC 기준선은 a·b·c 세 plan |
@@ -247,7 +249,7 @@
 | `runs/dagger/t1_table.py`, `ac1_table.py` | `tables.py`(t1, winrate) |
 | `runs/dagger/make_test_job.py`, `runs/mix/make_jobs.py`, `runs/tclone/make_jobs.py` | `protocol.py job` |
 | `runs/mix/per_action.py`, `runs/mix/table.py` | `per_action.py`, `per_action_table.py` |
-| `rl-cmddump` | `uranium-replay cmddump` |
+| `rl-cmddump` | `python -m uranium cmddump` |
 | λ run `scripts/spatial_logs.py` | `spatial_logs.py`(같은 값, `m2-lam-base` 로그로 확인) |
 | λ run `scripts/summary.py`의 probe 표·공간 표 | `diag_table.py`(같은 칸, `m2-lam-base` probe 값 같음) |
 | λ run 호스트 스크립트(`worker.sh` 등의 dump·probes 줄) | `protocol.py diag`(교사 보관분 설정 같고 `--cf` 추가, 사람 보관분 추가) |
@@ -276,14 +278,14 @@
     - 그 밖의 값(`per_action`, `by_class`, 러시 벙커 top-1)은 채점한 보관분(프로토콜 값 `orig`) 그대로.
 - `per_action_table.py`: 나눈 출력이면 러시 벙커 top-1과 열 사이 변화, 운영형 p(벙커)를 행으로 더함. 나누지 않은 열은 `-`.
 - Checkpoint 1 경로 `bc-mix` 벙커 top-1은 러시·운영형 합친 보관분 값 → 경로 2와 비교 때 정의 차이를 표에 적음.
-- `uranium._core`의 `Batch.lane_games`(판 `replay_sha256`) 필요 → 이 변경 이후 빌드한 확장.
+- `uranium._core`(`Batch.lane_games`)는 삭제됨: `per_action.py` 채점은 이관 안 됨.
 
 ## 회귀 게이트 (050-R10)
 
 - 명령: `python tools/eval/regression_gate.py --baseline-val <m2-s2e2 val500 json> --candidate-val <지점 val500 json> --baseline-games <m2-s2e2 t0_tp job> --candidate-games <지점 t0_tp job> [--json <파일>]`
 - 입력([050-R10][s050]):
   - val500 출력: `protocol.py bc-eval --metric val500_race`(또는 `val500`, 같은 출력 파일)가 내는 명령. `--bunker-before 5760` 포함(`bunker_before` 필드만 더하고 나머지 출력은 같음). 이 필드 없으면 `check-bc-eval` 경고(3a MISSING).
-  - 게임: 프로토콜 plan `t0_tp` 단계가 있는 평가 job. 명령 스트림은 `tables.py`처럼 `uranium-replay cmddump`.
+  - 게임: 프로토콜 plan `t0_tp` 단계가 있는 평가 job. 명령 스트림은 `tables.py`처럼 `python -m uranium cmddump`.
 - 검사(문턱 [AMB-050-3][amb] 결정, 경계는 통과)
 
 | 검사 | 내용 | 통과 |

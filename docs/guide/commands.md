@@ -2,14 +2,35 @@
 
 옵션·동작·운영 주의. 요구사항은 괄호 안 spec ID.
 
-목차: [1 설치·설정](#1-설치설정) · [2 벤치·프로파일](#2-벤치프로파일) · [3 게임 실행](#3-게임-실행) · [4 교사·DAgger·증류 데이터](#4-교사dagger증류-데이터) · [5 분기 게임·경로 측정](#5-분기-게임경로-측정) · [6 리플레이](#6-리플레이) · [7 BC](#7-bc) · [8 감시·작업자](#8-감시작업자) · [9 RL](#9-rl) · [10 단서 진단](#10-단서-진단) · [11 계획 JEPA S0](#11-계획-jepa-s0) · [12 래더 수집](#12-래더-수집) · [13 Windows](#13-windows) · [14 여러 호스트](#14-여러-호스트) · [15 문제 해결](#15-문제-해결)
+## 0. 명령 현황 (2026-12-06, Rust 삭제 뒤)
+`python -m uranium <명령> --help`로 확인한 명령: `ladder`·`hostd serve`·`agent`·`supervise`·`worker`·`manifest`·`devices`·`plan-check`·`run`·`cmddump`·`opsdump`·`eval-worker`·`eval-status`·`calibrate`. 그 밖에 `python -m uranium.shard.{build,teacher,model_games,automation,remeta,split}`, `tools/eval/{protocol,tables,granularity,rush_check_plan,iron_botgen_plan}.py`.
+
+| 옛 명령 (Rust, 삭제) | 지금 |
+|---|---|
+| `uranium-hostd serve` | `python -m uranium hostd serve` |
+| `uranium-env run`·`calibrate` | `python -m uranium run`·`calibrate` |
+| `uranium-agent serve --listen --out` | `python -m uranium agent --listen <주소> [--policy t0\|random] [--results <jsonl>]`(모델 정책 없음) |
+| `uranium-agent summarize` | 이관 안 됨(`run`이 `summary.md`를 씀) |
+| `uranium-train worker`·`supervise`·`manifest` | `python -m uranium worker`·`supervise`·`manifest <dir> [--verify]`(자식 `bc`·`rl`은 없음, 8절) |
+| 이관 안 됨 `bc-epoch`·`split-stats`·`eval-games`·`feed-digest`·`label-check`·`mix-fractions`·`z-table` | 이관 안 됨 |
+| `uranium-replay build` | `python -m uranium.shard.build --manifest <목록 TSV> --out <로컬> --work <로컬>`(048). 목록은 `uranium.shard.teacher`·`model_games`가 만듦. 옛 `--src`·`--records`·`--until-frame`·`--time-limit`·`--relabel`·`--memory-log` 인자는 없음(6절) |
+| `uranium-replay cmddump`·`opsdump` | `python -m uranium cmddump`·`opsdump` |
+| `uranium-replay inspect`·`convert`·`check-screp`·`ophist`·`play`·`roundtrip`·`shard-stats`·`dataset-stats`·`granularity`·`mapgen` | 이관 안 됨(헤더·명령 읽기는 라이브러리 `uranium.replay`뿐) |
+| `casc-extract` | 이관 안 됨 |
+| `cargo build` | 없음. C++는 `tools/cpp/build.sh`·`build.ps1`, 브리지는 `tools/openbw/build_bridge.*` |
+| `cargo test` | `python -m pytest tests/python`(C++ 시험은 라이브러리 필요) |
+
+- 옛 Python 모델 명령(`bc`·`bc-eval`·`bc-profile`·`bench`·`rl`·`serve`·`scr`·`random-checkpoint`·`distill-label`·`diag`, 도구 `branch_plan.py`·`explore_plan.py`·`per_action.py` 등)도 지금은 없음. 7·9·10·11절과 2절은 기록용.
+
+
+목차: [0 명령 현황](#0-명령-현황-2026-12-06-rust-삭제-뒤) · [1 설치·설정](#1-설치설정) · [2 벤치·프로파일](#2-벤치프로파일) · [3 게임 실행](#3-게임-실행) · [4 교사·DAgger·증류 데이터](#4-교사dagger증류-데이터) · [5 분기 게임·경로 측정](#5-분기-게임경로-측정) · [6 리플레이](#6-리플레이) · [7 BC](#7-bc) · [8 감시·작업자](#8-감시작업자) · [9 RL](#9-rl) · [10 단서 진단](#10-단서-진단) · [11 계획 JEPA S0](#11-계획-jepa-s0) · [12 래더 수집](#12-래더-수집) · [13 Windows](#13-windows) · [14 여러 호스트](#14-여러-호스트) · [15 문제 해결](#15-문제-해결)
 
 ## 1. 설치·설정
 
 ### .env·작업 파일
 - `cp .env.example .env` 후 값 입력. 새 키는 `.env.example`에도. 프로세스 환경변수 우선.
-- Rust 바이너리는 시작 시 읽음, 셸 스크립트는 `tools/env.sh`(Windows `tools\env.ps1`). Windows 경로는 작은따옴표.
-- `URANIUM_ENV_FILE`(프로세스 환경변수로 지정): `<repo>/.env` 대신 그 파일을 읽음. Rust 바이너리·`python -m uranium`·셸 스크립트 공통, 파일이 없으면 아무것도 안 읽음([001-R9](../spec/2026_10_15_22_24_001-system-architecture.md)).
+- `python -m uranium`은 시작 시 읽음, 셸 스크립트는 `tools/env.sh`(Windows `tools\env.ps1`). Windows 경로는 작은따옴표.
+- `URANIUM_ENV_FILE`(프로세스 환경변수로 지정): `<repo>/.env` 대신 그 파일을 읽음. `python -m uranium`·셸 스크립트 공통, 파일이 없으면 아무것도 안 읽음([001-R9](../spec/2026_10_15_22_24_001-system-architecture.md)).
 - 학습 호스트 필수: `URANIUM_SHARED_DIR`, `URANIUM_MAPS_DIR`, `URANIUM_CACHE_DIR`, `URANIUM_PYTHON`(venv python, 작업자·감시가 학습 자식을 띄울 때 씀). Linux ROCm 호스트는 `MIOPEN_USER_DB_PATH`(고정 로컬 폴더)도.
 - 작업 로그·생성 파일·일회용 스크립트: `<repo>/local/work/<작업>/`. 호스트별 스크립트: `<repo>/local/scripts/`. 게임 데이터: `<repo>/local/sc_data/`(`openbw/`, `maps/`).
 
@@ -19,7 +40,7 @@
 ### Python·PyTorch ([AMB-000-4](../spec/README.md), [001-R8](../spec/2026_10_15_22_24_001-system-architecture.md))
 - 학습·추론은 Python 3.14 + PyTorch 2.14(`python/uranium`). `uranium` 패키지 = 순수 Python(setuptools, [062-R6](../spec/2026_12_05_08_06_062-rust-migration-cpp.md)) + C++ 라이브러리(`cpp/`, ctypes `uranium.cpp`).
 - C++ 라이브러리: `tools/cpp/build.sh`(Linux GCC) / `tools\cpp\build.ps1`(Windows MSVC, Visual Studio 생성기) → `build/cpp/lib/liburanium_cpp.so` / `uranium_cpp.dll`. 다른 폴더면 `.env` `URANIUM_CPP_LIB_DIR`. C++를 고치면 다시 빌드. zstd는 `cpp/extern/zstd`(버전 `tools/pins.txt`), 호스트 설치 없음.
-- 이관 중: Rust 확장 `uranium._core`는 `-e .`로 더는 빌드되지 않음. 기존 `_core` pyd·Rust 실행 파일은 대체될 때까지 그대로 씀([062-R10](../spec/2026_12_05_08_06_062-rust-migration-cpp.md)).
+- Rust 확장 `uranium._core`·Rust 실행 파일(cargo 빌드)은 삭제됨(2026-12-06, [062-R10](../spec/2026_12_05_08_06_062-rust-migration-cpp.md)). 아래에 `uranium._core`·`target/release/*`·`cargo`가 남은 문구는 이관 안 됨으로 읽음.
 - 호스트마다 venv → torch(Linux ROCm은 그 GPU용 빌드) → 저장소 루트에서 `-e .` 설치 → C++ 라이브러리 빌드. 명령은 아래 블록.
 
 ```powershell
@@ -30,14 +51,12 @@ uv pip install --python .venv\Scripts\python.exe "torch==2.14.*" --index-url htt
 uv pip install --python .venv\Scripts\python.exe numpy safetensors pytest   # 처음 한 번
 uv pip install --python .venv\Scripts\python.exe -e ".[compile]"   # 의존성이 바뀔 때 ([compile] = triton-windows: CUDA 기본 torch.compile에 필요)
 tools\cpp\build.ps1                                            # C++ 라이브러리
-cargo build --release -p uranium-train                         # 작업자·감시 바이너리 (이관 전까지)
 ```
 ```bash
 # Linux ROCm 호스트: 그 GPU용으로 빌드한 PyTorch가 든 venv에 설치
 git pull --ff-only
 uv pip install --python <venv>/bin/python -e .
 tools/cpp/build.sh
-cargo build --release -p uranium-train
 ```
 - 작업자가 도는 중에는 재설치·빌드 금지. 먼저 멈추고(Ctrl+C / `kill -INT <pid>`) 갱신 → 다시 띄움([8 감시·작업자](#8-감시작업자) "코드 교체").
 - 평가·RL용 게임 호스트는 OpenBW·BWAPI·브리지도 같은 커밋으로 다시 빌드하고 hostd 재시작.
@@ -49,7 +68,7 @@ cargo build --release -p uranium-train
 
 ### OpenBW·브리지·T1 봇 ([spec 011](../spec/2026_10_15_22_24_011-bridge-openbw.md), [spec 021](../spec/2026_10_15_22_24_021-opponent-pool.md))
 - OpenBW/BWAPI: `tools/openbw/build.sh` → `third_party/bwapi/build/bin/BWAPILauncher`. 패치 `third_party/patches/`(0001~0017) 순서대로. `URANIUM_OPENBW_TREE=<폴더>`면 `third_party` 대신 `<폴더>/openbw`·`<폴더>/bwapi`에 받아(없으면 clone) 패치·빌드(`<폴더>/bwapi/build`), 쓰고 있는 빌드는 그대로. OpenBW·BWAPI·T1 봇의 URL·커밋·sha256·패치 이름은 `tools/pins.txt`(`<키> <값>` 줄, 두 셸이 같이 읽음).
-- 브리지: `tools/openbw/build_bridge.sh` → `bridge/openbw/build/liburanium_bridge.so`. C++ 하나(`bridge/openbw/src`, 프로토콜·전송은 `cpp/`의 `uranium_proto`를 같이 빌드). 프로토콜 버전 6(고정 레이아웃, [010-R1](../spec/2026_10_15_22_24_010-game-protocol.md)) — 옛 Rust 에이전트·hostd(postcard)와는 통하지 않음, 새 에이전트 쪽은 이관 중. 브리지·에이전트는 모든 PC에서 같은 커밋으로 빌드.
+- 브리지: `tools/openbw/build_bridge.sh` → `bridge/openbw/build/liburanium_bridge.so`. C++ 하나(`bridge/openbw/src`, 프로토콜·전송은 `cpp/`의 `uranium_proto`를 같이 빌드). 프로토콜 버전 6(고정 레이아웃, [010-R1](../spec/2026_10_15_22_24_010-game-protocol.md)). 에이전트 서버는 `python -m uranium agent`(정책 `t0`·`random`만). 브리지·에이전트는 모든 PC에서 같은 커밋으로 빌드.
 - Windows: `tools\openbw\build.ps1` → `tools\openbw\build_bridge.ps1` → `tools\oss\build_<bot>.ps1`([13 Windows](#13-windows)).
 - T1 봇: `tools/oss/build_<bot>.sh`(`ualbertabot`, `steamhammer`, `zzzkbot`, `stardust`, `mcrave`, `iron`) → `<URANIUM_OSS_BOTS_DIR>/<bot>/{module.so, VERSION}`. 상대 ID `<bot>@<버전>`([021-R3](../spec/2026_10_15_22_24_021-opponent-pool.md)).
   - `-DNDEBUG`(원본 Release·Windows 빌드와 같음). 플래그가 바뀌면 오브젝트 재생성(`build/obj/<bot>/.flags`).
@@ -59,7 +78,7 @@ cargo build --release -p uranium-train
   - 게임 호스트마다 같은 인자로(Windows는 venv python). 예시는 스크립트 머리말.
 
 ### 게임 데이터·표
-- 추출([011-R13](../spec/2026_10_15_22_24_011-bridge-openbw.md)): `cargo install casc --version 0.1.6 --locked` 후 `cargo run -p casc-extract -- <SC:R Data> local/sc_data/openbw` → `.env` `URANIUM_DATA_DIR`.
+- 추출([011-R13](../spec/2026_10_15_22_24_011-bridge-openbw.md)): 추출기(Rust `casc-extract`)는 삭제, 이관 안 됨. 이미 추출한 `local/sc_data/openbw`를 장비 사이 복사해 씀 → `.env` `URANIUM_DATA_DIR`.
 - BWAPI 타입 표([013-R1](../spec/2026_10_15_22_24_013-version-mapping.md)): `python tools/bwapi-tables/bwapi_tables.py tables [--bwapi third_party/bwapi/bwapi]`(기본 소스 `URANIUM_BWAPI_SRC`).
 - 맵 사전계산(v2): 학습 호스트는 build 산출물을 `URANIUM_MAPS_DIR`에 복사. 없으면 `bc` 시작 검사에서 "map hash(es) ... have no map precompute v2"로 끝나고 작업자가 재시작 반복.
 ```bash
@@ -115,6 +134,8 @@ URANIUM_BC_FEED_THREADS=2                # 공급 스레드 (이 호스트는 3�
 - 각 키 설명은 [7 BC](#7-bc) "메모리·공급 환경변수".
 
 ## 2. 벤치·프로파일
+
+옛 모델 코드 삭제(P3.7)로 `python -m uranium`에 없는 명령 — 기록용, 이관 안 됨. `pytest -m gpu`만 있음.
 - 벤치 스위트([060-R2](../spec/2026_10_15_22_24_060-infra.md)): `python -m uranium bench suite [--suite kernels,model,infer] [--filter <regex>] [--precision f32|bf16] [--budget 10] [--out docs/report/bench/<YYYY_MM_DD_HH_mm>_bench_<backend>.md] [--json local/work/bench/<name>.json]`
   - 커널·모델·추론 케이스 forward / forward+backward 중앙값·p95, CPU f32 대비 오차, 최대 GPU 할당.
   - 반복은 표준오차 < 평균 1%까지(워밍업 제외, 케이스당 `--budget`초까지).
@@ -149,9 +170,9 @@ URANIUM_BC_FEED_THREADS=2                # 공급 스레드 (이 호스트는 3�
   - `on`: 판정 성립 시 채팅 1초 뒤 퇴장(패배). win_open 헤드 있는 체크포인트 필요([032-R18](../spec/2026_10_15_22_24_032-model-architecture.md)).
   - 에이전트 서버 단독: `--surrender on --surrender-chat gg`. 테스트 전용 `URANIUM_TEST_SURRENDER_FRAME=<프레임>`: `on`에서 그 프레임 뒤 첫 결정에 무조건 항복.
 - `zero_last_failed`: 옛 plan 키(옛 모델 `last_failed` 입력 0 고정, [030-R10](../spec/2026_10_15_22_24_030-observation.md)). 2026-12-05 protocol plan에서 삭제, Python 스케줄러는 읽지 않음.
-- 맵 사전계산 형식 `version = 2`(자원 목록 포함, [spec 030](../spec/2026_10_15_22_24_030-observation.md)). 옛 `<hash>.toml`·`<hash>.resources.toml`은 없는 것으로 봄 → 재build·`uranium-replay mapgen`. 대상 맵 사전계산 `uranium-replay mapgen <맵 파일>...`([AMB-031-4](../spec/README.md)).
+- 맵 사전계산 형식 `version = 2`(자원 목록 포함, [spec 030](../spec/2026_10_15_22_24_030-observation.md)). 옛 `<hash>.toml`·`<hash>.resources.toml`은 없는 것으로 봄 → 생성기(옛 `uranium-replay mapgen`)는 삭제, 이관 안 됨 → 있는 v2 `<hash>.toml`만 복사해 씀([AMB-031-4](../spec/README.md)).
 - 플레이어 이름([020-R16](../spec/2026_10_15_22_24_020-env-orchestration.md)): 리플레이에서 `p<i>-<run 폴더 이름>`(모델), `p<i>-T0-<종족>`, OSS 봇 이름(24바이트 자름). plan 플레이어 `name`으로 바꿈.
-- 예시 plan: 스모크 `config/plans/smoke-model.toml`(체크포인트 `python -m uranium random-checkpoint --out <dir> [--core lstm|gtrxl] [--win-open]`), [041-AC2](../spec/2026_10_15_22_24_041-imitation-learning.md) `config/plans/bc-vs-t0.toml`.
+- 예시 plan: 스모크 `config/plans/smoke-model.toml`(체크포인트 생성기 `random-checkpoint` 삭제, 모델 plan은 이관 안 됨), [041-AC2](../spec/2026_10_15_22_24_041-imitation-learning.md) `config/plans/bc-vs-t0.toml`.
 
 ### 평가 작업 eval-worker ([020-R15](../spec/2026_10_15_22_24_020-env-orchestration.md))
 긴 평가를 추론 장비가 빠졌다 합류하며 이어 감.
@@ -172,47 +193,47 @@ URANIUM_BC_FEED_THREADS=2                # 공급 스레드 (이 호스트는 3�
 - 집계: `python -m uranium eval-status --job eval/<job> [--no-write]` → 단계별 진행 표, `<stage>/games.jsonl`·`results.jsonl`(plan 판 번호, 마지막 시도만)·`summary.md`(추론 backend별 판 수·게임 호스트별 `host_games` 포함) 재작성. 리그전 `tools/ablation/league_table.py --run <job>/<stage> <plan>`.
 
 ### 러시·교사 점검 plan (050-R6, [050-R8](../spec/2026_10_15_22_24_050-evaluation.md))
-- 조건 통제 러시 점검([050-R6](../spec/2026_10_15_22_24_050-evaluation.md), [020-R20](../spec/2026_10_15_22_24_020-env-orchestration.md)·R21): `python tools/eval/rush_check_plan.py` → `config/plans/rush5_check.toml`(128판, 생성기 시드 목록). 점검 job용 모델 교체 plan: `python tools/eval/rush_check_plan.py --checkpoint <ckpt>/agents/main --name <단계 이름> --out eval/<job>/plans/01-rush.toml`(venv python, `uranium._core` 필요).
-- 정찰 반응형 테란 교사(050-R8, [021-R8](../spec/2026_10_15_22_24_021-opponent-pool.md)): `uranium-env run --plan <plan> --out runs/<dir>`로(스크립트·OSS 봇만, GPU 불필요, 게임 호스트에 `URANIUM_MAPS_DIR` 사전계산 필요 — 대상 맵에서 없으면 세션 거부)
+- 조건 통제 러시 점검([050-R6](../spec/2026_10_15_22_24_050-evaluation.md), [020-R20](../spec/2026_10_15_22_24_020-env-orchestration.md)·R21): `python tools/eval/rush_check_plan.py` → `config/plans/rush5_check.toml`(128판, 생성기 시드 목록). 점검 job용 모델 교체 plan: `python tools/eval/rush_check_plan.py --checkpoint <ckpt>/agents/main --name <단계 이름> --out eval/<job>/plans/01-rush.toml`(venv python).
+- 정찰 반응형 테란 교사(050-R8, [021-R8](../spec/2026_10_15_22_24_021-opponent-pool.md)): `python -m uranium run --plan <plan> --out runs/<dir>`로(스크립트·OSS 봇만, GPU 불필요, 게임 호스트에 `URANIUM_MAPS_DIR` 사전계산 필요 — 대상 맵에서 없으면 세션 거부)
   - `config/plans/teacher_check.toml`(050-R6과 같은 128판·시드, p0 = T0 `terran_react`, `python tools/eval/rush_check_plan.py --teacher`로 재작성)
   - `config/plans/teacher_macro_check.toml`(운영형 4상대 × 10판), `config/plans/teacher_t0zerg_check.toml`(T0 표준 저그 10판)
   - T0 테란 세션 `results.jsonl` 행에 `scripted`(키: [050 "T0 테란 세션 지표"](../spec/2026_10_15_22_24_050-evaluation.md), 교사 `react`는 021-R8 기록).
   - `summary.md` "T0 Terran sessions" 표: matchup·맵별 막음(`scv_min_1m > 4`)·승·4:00 전 벙커·선제 벙커·①②④′ 발화·4:00까지 확장·8:00 SCV ≥ 16/≥ 14·첫 규칙(상대별 기준 050-R8).
-  - 적중·빗나감 조건별 집계: plan 시드로 생성기(`uranium._core`)를 돌려 나눔(`scripted` 행).
+  - 적중·빗나감 조건별 집계: plan 시드 생성기(`uranium._core`) 집계는 이관 안 됨.
 
 ### 테란·프로토스전 교사 ([spec 022](../spec/2026_11_14_08_18_022-matchup-teacher.md), [021-R9](../spec/2026_10_15_22_24_021-opponent-pool.md))
 - plan `p0 = { kind = "t0", race = "terran", build = "terran_tp" }`(상대 ID `t0-terran-tp`). 로비 상대가 저그면 그 세션은 021-R8 교사(`terran_react`)([022-R2](../spec/2026_11_14_08_18_022-matchup-teacher.md)).
 - 맵 사전계산은 021-R8 교사와 같이 읽음. 결과 `scripted.tp`([022-R10](../spec/2026_11_14_08_18_022-matchup-teacher.md): 첫 R 시각·규칙, 리파이너리·팩토리·머신샵·시즈 연구·첫 탱크·앞마당 지시 시각, 첫 웨이브, 끝 가지).
 - 022 교사 판 구분은 `t0_build`가 아니라 `scripted.tp` 유무(로비 저그 판은 `t0_build = "terran_tp"`여도 `scripted.react`만).
-- 점검([022-R11](../spec/2026_11_14_08_18_022-matchup-teacher.md)·[022-AC2](../spec/2026_11_14_08_18_022-matchup-teacher.md)): `python tools/eval/rush_check_plan.py --teacher-tp` → `config/plans/teacher_tp_check.toml`(교사 대 T0 표준 프로토스·테란 2맵 × 32 = 128판 + T1 UAlbertaBot P·Stardust·UAlbertaBot T·Iron 2맵 × 10 = 80판(기록만), 60분 상한, 리플레이 저장). 실행 `uranium-env run --plan config/plans/teacher_tp_check.toml --out <폴더>`(T1은 [050-R9](../spec/2026_10_15_22_24_050-evaluation.md) NDEBUG 규칙). 합격 프로토스·테란 각 ≥ 44/64, 한 번에 잼(개발 조정은 다른 seed).
+- 점검([022-R11](../spec/2026_11_14_08_18_022-matchup-teacher.md)·[022-AC2](../spec/2026_11_14_08_18_022-matchup-teacher.md)): `python tools/eval/rush_check_plan.py --teacher-tp` → `config/plans/teacher_tp_check.toml`(교사 대 T0 표준 프로토스·테란 2맵 × 32 = 128판 + T1 UAlbertaBot P·Stardust·UAlbertaBot T·Iron 2맵 × 10 = 80판(기록만), 60분 상한, 리플레이 저장). 실행 `python -m uranium run --plan config/plans/teacher_tp_check.toml --out <폴더>`(T1은 [050-R9](../spec/2026_10_15_22_24_050-evaluation.md) NDEBUG 규칙). 합격 프로토스·테란 각 ≥ 44/64, 한 번에 잼(개발 조정은 다른 seed).
 - botgen·보충·재레이블·t1: [4 교사·DAgger·증류 데이터](#4-교사dagger증류-데이터).
 
 ### 에이전트 서버·기타
-- 에이전트 서버: 스크립트 봇 `uranium-agent serve --listen 127.0.0.1:7600 --out runs/x.jsonl`, 모델 `python -m uranium serve --listen 127.0.0.1:7600 --out runs/x.jsonl --policy model --checkpoint <dir> [--backend <b>] [--sample argmax]`, 요약 `uranium-agent summarize <jsonl> --out <md>`.
-- 셀프매치: `tools/openbw/selfmatch.sh <map> <games> [parallel] [seed_base] [agent args...]`. `SAME_SEED=1` = 같은 seed, `URANIUM_MAX_FRAMES` = 길이 제한.
+- 에이전트 서버: `python -m uranium agent --listen 127.0.0.1:7600 [--policy t0|random] [--results runs/x.jsonl]`(스크립트 정책만, `--help`). 모델 정책 서버(`serve --policy model`)·`uranium-agent summarize`는 이관 안 됨(`run`은 `summary.md`를 씀).
+- 셀프매치: `tools/openbw/selfmatch.sh`는 삭제됨. 같은 일은 `python -m uranium run --plan <plan>`.
 - OpenBW LAN 매칭([011-R16](../spec/2026_10_15_22_24_011-bridge-openbw.md)): Linux `$XDG_RUNTIME_DIR/uranium/` LOCAL 소켓(경로 108바이트 제한), Windows `URANIUM_HOSTD_PORT_BASE`부터 TCP 포트 쌍.
-- SC:R 실전([spec 012](../spec/2026_10_15_22_24_012-bridge-remastered.md), 설치·절차 [scr.md](scr.md)): `tools\scr\build.ps1`(테스트·빌드·모드 폴더 설치) → `python -m uranium scr --checkpoint <ckpt> [--backend cuda] [--sample stochastic] [--listen 127.0.0.1:7700] [--out runs/scr/sessions.jsonl]`(realtime: Act 기한 관측 + 24프레임 [012-R7](../spec/2026_10_15_22_24_012-bridge-remastered.md), `last_failed` 0 [012-R14](../spec/2026_10_15_22_24_012-bridge-remastered.md), 항복 기본 `on` [012-R11](../spec/2026_10_15_22_24_012-bridge-remastered.md)) → `tools\scr\run.ps1`(samase64 해시 확인 후 실행) → 게임 시작은 사람.
-- 액션 시나리오([031-AC1](../spec/2026_10_15_22_24_031-action-space.md)): hostd를 띄운 뒤 `URANIUM_TEST_HOSTD=<hostd 주소> [URANIUM_MAPS_DIR=<투혼 자원 파일이 있는 폴더>] cargo test -p uranium-env --test openbw_actions -- --ignored --nocapture`
-  - 사전계산은 라이브 에이전트 규칙으로 읽음(없으면 CC 자리 규칙이 BWAPI와 다를 수 있음, `uranium-replay mapgen <투혼 .scx>`).
+- SC:R 실전(보류, 재개 때 C++ 플러그인 새로 작성, `tools\scr\`·`python -m uranium scr`는 지금 없음 — 아래는 옛 절차 기록, [spec 012](../spec/2026_10_15_22_24_012-bridge-remastered.md), 설치·절차 [scr.md](scr.md)): `tools\scr\build.ps1`(테스트·빌드·모드 폴더 설치) → `python -m uranium scr --checkpoint <ckpt> [--backend cuda] [--sample stochastic] [--listen 127.0.0.1:7700] [--out runs/scr/sessions.jsonl]`(realtime: Act 기한 관측 + 24프레임 [012-R7](../spec/2026_10_15_22_24_012-bridge-remastered.md), `last_failed` 0 [012-R14](../spec/2026_10_15_22_24_012-bridge-remastered.md), 항복 기본 `on` [012-R11](../spec/2026_10_15_22_24_012-bridge-remastered.md)) → `tools\scr\run.ps1`(samase64 해시 확인 후 실행) → 게임 시작은 사람.
+- 액션 시나리오([031-AC1](../spec/2026_10_15_22_24_031-action-space.md)): 옛 Rust 시험 `cargo test -p uranium-env --test openbw_actions`는 삭제, 대체 시험 없음(이관 안 됨). 아래는 그 시험이 확인하던 내용
+  - 사전계산은 라이브 에이전트 규칙으로 읽음(없으면 CC 자리 규칙이 BWAPI와 다를 수 있음, 옛 `mapgen`은 이관 안 됨).
   - 투혼에서 스크립트 테란 p0가 [034](../spec/2026_10_15_22_24_034-action-table.md)의 101개 action_type을 실제 마스크·executor로 한 번 이상 실행, `CommandFailed` 없음 확인. 허용 거절: 유닛이 선 건물 자리 Unbuildable_Location, 한 Act 여러 지출 명령 자원 부족. 시야 밖 한 번 본 미네랄 Smart_Unit·Gather_Unit([011-R20](../spec/2026_10_15_22_24_011-bridge-openbw.md)), 비무장 유닛 Attack_Pos → Move([AMB-041-1](../spec/README.md))도 확인. p1은 가만히 있는 테란.
-  - 다 덮으면 `StopGame`(게임 약 19분, 벽시계 약 1분). 출력 `target/tmp/openbw_actions_031_ac1.{md,rep}`.
+  - 다 덮으면 `StopGame`(게임 약 19분, 벽시계 약 1분).
   - hostd가 다른 PC면 `URANIUM_TEST_AGENT_LISTEN=0.0.0.0:0`과 `URANIUM_AGENT_PUBLIC_ADDR`.
 
 ## 4. 교사·DAgger·증류 데이터
-공통: plan 생성기는 venv python. build 전 브리지·`uranium-replay`는 같은 커밋([011-R10](../spec/2026_10_15_22_24_011-bridge-openbw.md)). records 이어 하기는 같은 폴더의 `<출처>*.jsonl`을 모두 읽으므로 다시 build하려면 새 records 폴더·새 shard 폴더.
+공통: plan 생성기는 venv python. build 전 브리지·C++ 라이브러리는 같은 커밋([011-R10](../spec/2026_10_15_22_24_011-bridge-openbw.md)). records 이어 하기는 같은 폴더의 `<출처>*.jsonl`을 모두 읽으므로 다시 build하려면 새 records 폴더·새 shard 폴더.
 
 ### 교사 데이터 절단·021-R8 교사 botgen
-- 절단([040-R21](../spec/2026_10_15_22_24_040-replay-dataset.md)): `uranium-replay build <dir> --src botgen --records <jsonl> --until-frame 11520` → 8:00(11,520 프레임) 뒤 스텝은 안 씀(레코드 `until_frame`).
+- 절단([040-R21](../spec/2026_10_15_22_24_040-replay-dataset.md)): 옛 `uranium-replay build --until-frame 11520`(8:00 뒤 스텝 안 씀)은 삭제. 새 build(`python -m uranium.shard.build`)에는 이 인자가 없고 시간 상한은 목록 TSV 열([6](#6-리플레이)). 8:00 절단의 새 대응은 확인 안 됨.
 - `--time-limit`: 길이가 plan `max_frames` 이상인 판(시간 상한 퇴장)은 [040-R8](../spec/2026_10_15_22_24_040-replay-dataset.md) ③ 디싱크 신호를 보지 않고 판정 불가(`result` 0·`result_source` `none`)(040-R21).
 - 교사 botgen([040-R14](../spec/2026_10_15_22_24_040-replay-dataset.md)·[050-R8](../spec/2026_10_15_22_24_050-evaluation.md)): `python tools/eval/rush_check_plan.py --botgen` → `config/plans/teacher_botgen_rush.toml`(러시 4상대 × 2맵 × 200)·`teacher_botgen_macro.toml`(운영형 5상대 × 2맵 × 40, 판 번호 해시 시드).
-  1. `uranium-env run --plan <plan> --out <폴더>`
+  1. `python -m uranium run --plan <plan> --out <폴더>`
   2. 리플레이·plan·결과를 `<shared>/datasets/replays/raw/botgen/teacher-<날짜>/<plan>/`로
-  3. `uranium-replay build <그 폴더> --src botgen --out <shared>/datasets/replays/shards/botgen/teacher-<날짜> --records <shared>/datasets/replays/records/botgen_teacher-<날짜>.jsonl --until-frame 11520 --time-limit 14400`(`URANIUM_MAPS_DIR` = `datasets/replays/build/maps`)
-  4. `uranium-train manifest <shared>/datasets/replays/shards/botgen`
+  3. 목록 `python -m uranium.shard.teacher --out <목록 TSV> --work <로컬> --sources botgen` → `python -m uranium.shard.build --manifest <목록 TSV> --out <로컬> --work <로컬>` → 공용 `<shared>/datasets/replays/shards/botgen/teacher-<날짜>`로(옛 `--records`·`--until-frame 11520`·`--time-limit 14400`는 인자 없음, 대응 확인 안 됨)
+  4. `python -m uranium manifest <shared>/datasets/replays/shards/botgen`
 
 ### [022](../spec/2026_11_14_08_18_022-matchup-teacher.md) 교사 botgen·보충
 - botgen plan([022-R12](../spec/2026_11_14_08_18_022-matchup-teacher.md)·[044-R8](../spec/2026_11_14_08_18_044-self-game-distillation.md), 점검 통과 뒤): `python tools/eval/rush_check_plan.py --botgen-tp` → `config/plans/teacher_botgen_tp.toml`(점검과 같은 상대, T0 2맵 × 150 + T1 2맵 × 25 = 800판, 10분 상한).
-- build는 plan(stage) 폴더 하나씩: `uranium-replay build <폴더>/replays --src botgen --games <폴더>/games.jsonl --until-frame 14400 --time-limit 14400 --out <shared>/datasets/replays/shards/botgen/teacher-tp-<날짜>`
+- build는 `python -m uranium.shard.teacher`가 만든 목록으로 `python -m uranium.shard.build`(옛 `uranium-replay build <폴더>/replays --src botgen --games <폴더>/games.jsonl --until-frame 14400 --time-limit 14400`의 `--games`·`--until-frame`·`--time-limit`은 인자 없음, 대응 확인 안 됨)
   - `--games`: 교사(plan players[0], hostd 이름 `p0-...`) 시점만 데이터(TvT 상대 테란 시점 제외), 상대 로비 종족은 games.jsonl에서. players[0]가 hostd 이름 `p0-T0-terran-terran_tp`인 022 교사가 아닌 판(plan `name` 덮어쓰기 포함)은 거부. `--games` 없는 botgen build는 022 교사 판을 `filtered`.
   - 교사 + dagger 안 종족 비율(저그 : 프로토스 : 테란 = 50 : 30 : 20)은 학습 혼합이 정함(plan에 없음).
 - seed(두 plan, [022-R2](../spec/2026_11_14_08_18_022-matchup-teacher.md) 종족 고정·Random 없음): `splitmix64(1,000,000 + n) >> 32`, 점검 n = 1..208, botgen 1,001..1,800. 서로·`--out-dir` 아래 모든 plan(`protocol/` 포함)·botgen·점검 seed·아직 안 만든 DAgger·증류 라운드 블록(1..10, 증류 보충)·교사 라운드 t1 블록·022 botgen 보충 블록·교사 개발 seed 77,001..77,264와 겹치면 생성기 멈춤.
@@ -225,10 +246,10 @@ URANIUM_BC_FEED_THREADS=2                # 공급 스레드 (이 호스트는 3�
 - plan: `python tools/eval/iron_botgen_plan.py plan` → `config/plans/iron_botgen.toml`(Iron 대 공개 봇 11칸 × 2맵 × 20 = 440판, `max_frames` 86,400, `wall_timeout_s` 7,200).
 - 상태: `python tools/eval/iron_botgen_plan.py status --runs <지금까지 모든 run 폴더> [--cut <끊고 안 이을 run>]`. 종료 코드 2 = 무효 > 25%(멈추고 보고), 3 = 시도 40번(또는 예약 seed 80개)을 다 써 모자란 칸(보고). `summary.md`가 없는 run은 진행 상황만.
 - 보충: `python tools/eval/iron_botgen_plan.py topup --runs … --part K` → `config/plans/iron_botgen_extra<K>.toml`(plan 이름 `iron-botgen-extra<K>`, 무효 판 수만큼 같은 칸·맵 새 seed). 종료 코드는 `status`와 같음. 3이어도 plan이 쓰였으면 그 plan을 실행하고, 모자란 칸은 보고.
-- 유효 = `Finished` + 리플레이 + 리플레이 머리 프레임 ≤ `max_frames`(넘으면 무효, 못 읽으면 `status`·`topup`이 경로와 오류를 내고 종료 코드 1, `status`·`topup`이 `uranium-replay inspect`로 읽음(`target/release` 또는 `URANIUM_REPLAY_BIN`), build는 `filtered` `longer than --time-limit`, [047-R6](../spec/2026_11_29_15_10_047-iron-teacher-data.md) ③). `Stopped`·hostd 끊김·끝난 run의 기록 없는 판은 시도가 아니고 다시 둠. `Rejected`(hostd가 받기 거부)와 그 밖의 기록된 판은 무효.
+- 유효 = `Finished` + 리플레이 + 리플레이 머리 프레임 ≤ `max_frames`(넘으면 무효, 못 읽으면 `status`·`topup`이 경로와 오류를 내고 종료 코드 1(리플레이 머리는 Python `uranium.replay`가 읽음), build는 `filtered` `longer than --time-limit`, [047-R6](../spec/2026_11_29_15_10_047-iron-teacher-data.md) ③). `Stopped`·hostd 끊김·끝난 run의 기록 없는 판은 시도가 아니고 다시 둠. `Rejected`(hostd가 받기 거부)와 그 밖의 기록된 판은 무효.
 - build `--src iron`: 규칙 옵션 `--iron-dedupe off|d1` 필수(`off` = 명령 전부, 옛 변환; `d1` = 반복 명령 제거, `--out`에 `iron_d1…` 폴더·`--records` 이름 `iron_d1…`, 옛 트리 거부; [040-R26](../spec/2026_10_15_22_24_040-replay-dataset.md) ⑥, [047-R18](../spec/2026_11_29_15_10_047-iron-teacher-data.md)). records 재개는 같은 규칙 줄만 셈. game_id별 마지막 줄 `outcome`이 `Finished`(대소문자 구분)가 아니면 `filtered` `games.jsonl outcome is not Finished`, 줄이 없으면 `no games.jsonl line`. 쓰다 잘린 마지막 줄은 건너뜀(`status`와 같음), 마지막이 아닌 깨진 줄은 오류([047-R6](../spec/2026_11_29_15_10_047-iron-teacher-data.md) ④).
 - seed: `splitmix64(12,000,000 + n) >> 32`, 칸·맵마다 80개(n 1..1,760), 다른 plan·예약 블록과 겹치면 생성기 멈춤.
-- 절차: run마다 새 출력 폴더(`uranium-env run --plan <plan> --out <새 폴더>`) → 본 plan 끝 → `status` → 2면 멈춤, 아니면 `topup` → 보충 plan 실행 → `status`부터 반복.
+- 절차: run마다 새 출력 폴더(`python -m uranium run --plan <plan> --out <새 폴더>`) → 본 plan 끝 → `status` → 2면 멈춤, 아니면 `topup` → 보충 plan 실행 → `status`부터 반복.
 - 대량 생성([047-R15](../spec/2026_11_29_15_10_047-iron-teacher-data.md)):
   - plan: `python tools/eval/iron_botgen_plan.py mass-plan` → `config/plans/iron_mass_p01.toml`~`p10.toml`(7칸 × 2맵 × 43 = 602판씩, 칸·맵이 한 판씩 돌아가며, 늘 전체 602판, 다시 쓰지 않음). seed는 `splitmix64(13,000,000 + n) >> 32`, 칸·맵마다 1,720개, 건너뛰는 n은 고정(4865, 16972, 20701).
   - 실행용 plan: `python tools/eval/iron_botgen_plan.py mass-plan --part K --runs <원본 run 폴더들> [--cut …] --out <추적하지 않는 파일>` → 멈춘 칸·맵을 뺀 그 부분 plan(멈춘 칸이 없으면 추적 파일과 같은 내용). 그 파일로 `python -m uranium run --plan <그 파일> --out <새 run 폴더>`.
@@ -248,42 +269,42 @@ URANIUM_BC_FEED_THREADS=2                # 공급 스레드 (이 호스트는 3�
   - 기본 러시 4상대 × 2맵 × 40 + 운영형 5상대 × 2맵 × 28 = 600판, `--half` × 20·× 14 = 300판.
   - seed 판 번호는 라운드마다 600 폭: 라운드 R은 n = (R − 1) × 600 + 1부터(2라운드 `--half` 601..900). 다른 plan(`--out-dir` 안 전부)과 겹침 검사.
 - 기억 기록 `--memory-log`(모델 2 경로 [041-R29](../spec/2026_10_15_22_24_041-imitation-learning.md) ④, [041-R28](../spec/2026_10_15_22_24_041-imitation-learning.md) ①): plan에 `memory_log = true`. 기억에 기록하는 결정마다 (라이브 관측 프레임, action, delay bucket, 선택 유닛 id)를 `memory/g<id>.jsonl`(평가 job은 `<stage>/memory/`, `replays/g<id>.rep` 옆, 다시 둔 판은 덮어씀)에. 끝 줄(결정 수·마지막 프레임·자기 플레이어 id)은 `GameEnd` 때만(오류·끊김이면 없음 → 재레이블 incomplete). 기본 꺼짐, `save_replay` 필요, 판마다 모델 플레이어 하나.
-- 재레이블: `uranium-replay build <폴더> --src dagger --relabel terran_react --out <shared>/datasets/replays/shards/dagger/<라운드> --records <shared>/datasets/replays/records/dagger_<라운드>.jsonl --until-frame 11520 --time-limit 14400`
+- 재레이블: 옛 `uranium-replay build --src dagger --relabel terran_react --records … --until-frame 11520 --time-limit 14400`은 삭제. 새 build에 `--relabel`·`--records` 인자가 없어 이관 안 됨(영역 ②). 아래 설명은 옛 동작 기록.
   - 레이블 = 테란 시점 관측에 그림자로 돌린 [021-R8](../spec/2026_10_15_22_24_021-opponent-pool.md) 교사 명령(라이브 프레임 L의 재생 프레임 L − 2를 먹이고 명령은 L + 2). 모델 명령은 디싱크 검사만. 5분 미만 판도 씀. records에 `relabel`.
 - 기억 붙이기 `--memory-log <판 생성 폴더>/memory`(041-R28, 재레이블 없는 build에도 가능 → 분기 줄기): 스텝마다 [040-R22](../spec/2026_10_15_22_24_040-replay-dataset.md) `memory_action`(shard schema 7).
   - 스텝 i 관측(재생 프레임 obs_i) = 라이브 live_i = obs_i + 2(게임 시작 1은 1). live_{i−1} ≤ L < live_i인 모델 결정이 순서대로(그 관측에서 내린 결정은 다음 스텝).
   - 판 전체 비움: 기록 없음, 끝 줄 없음, 끝 줄 플레이어가 이 시점 아님(`other_player`), 끝 프레임이 리플레이 길이와 8프레임 넘게 다름, 선택 유닛이 재생 프레임(L − 2) 자기 유닛 아닌 결정 > 1%. records `memory`: `status` ok·missing·incomplete·other_player·unit_mismatch, `reason`, `decisions`·`checked`·`mismatched`.
   - 리플레이 파일 이름으로 기록을 찾음 → 같은 이름 리플레이가 둘이면 거부: plan(stage) 폴더 하나씩 build.
   - records에 남은 시점은 상태와 무관하게 끝난 것으로 봄 → 고쳐 다시 build하면 새 records·shard 폴더.
-- ignored 테스트: `URANIUM_TEST_DAGGER_REP=<모델 판 .rep> cargo test -p uranium-replay --lib relabel_is_deterministic -- --ignored`(두 번 같음·교사 액션만), `URANIUM_TEST_TEACHER_REP=<교사 botgen 판 .rep> cargo test -p uranium-replay --lib relabel_of_a_teacher -- --ignored --nocapture`(botgen 레이블 일치율, `URANIUM_TEST_VERBOSE=1`이면 차이 목록).
+- ignored 테스트(옛 `cargo test -p uranium-replay --lib relabel_*`: 재레이블 결정성·교사 레이블 일치율): 삭제, 이관 안 됨.
 - 모델 2 경로 라운드(041-R29 ④):
   - plan `python tools/eval/rush_check_plan.py --dagger --round R [--half] --memory-log --checkpoint <ckpt> --out config/plans/dagger_m2_r<R>.toml`. seed는 Checkpoint 1 경로 같은 라운드와 같음(겹침 검사에서 같은 라운드 `dagger_r<R>.toml`만 뺌 → 이 파일이 생긴 뒤 `dagger_r<R>.toml`을 다시 만들려면 `--out-dir`을 따로).
   - 판 생성 job의 `<stage>/{replays,memory}`를 `<shared>/datasets/replays/raw/dagger_m2/r<R>/`로 복사.
-  - 재레이블 `--out <shared>/datasets/replays/shards/dagger_m2/r<R> --records <shared>/datasets/replays/records/dagger_m2/dagger_r<R>.jsonl --memory-log <raw>/memory`(records 폴더를 따로 둬 Checkpoint 1 records와 분리) → `uranium-train manifest <shared>/datasets/replays/shards/dagger_m2`.
-  - 학습 설정 `config/bc_m2_dagger_r<R>.toml`(`chain_start_sources = ["botgen"]`, `keep_sources = ["botgen", "dagger"]`: shard 출처 태그는 `dagger`). 몫 `uranium-train mix-fractions --teacher-share <몫>`(r1 실현 몫 0.5954).
+  - 재레이블 `--out <shared>/datasets/replays/shards/dagger_m2/r<R> --records <shared>/datasets/replays/records/dagger_m2/dagger_r<R>.jsonl --memory-log <raw>/memory`(records 폴더를 따로 둬 Checkpoint 1 records와 분리) → `python -m uranium manifest <shared>/datasets/replays/shards/dagger_m2`.
+  - 학습 설정 `config/bc_m2_dagger_r<R>.toml`(`chain_start_sources = ["botgen"]`, `keep_sources = ["botgen", "dagger"]`: shard 출처 태그는 `dagger`). 몫 이관 안 됨 `mix-fractions --teacher-share <몫>`(r1 실현 몫 0.5954).
   - `mix-fractions`는 교사(+ dagger) 몫을 `--teacher-share`(없으면 0.5) ± 3%로 판정(출력 `s2_mix.teacher_share_target`; `bc-epoch`의 `s2_mix`는 늘 0.5 기준).
   - 데이터: 사람 4출처 + `botgen` + `dagger_m2`만(`replays/shards/dagger` 제외).
 
 ### 그림자 재레이블 terran_tp ([022-R9](../spec/2026_11_14_08_18_022-matchup-teacher.md), 041-R22)
-- `uranium-replay build <모델 판 폴더> --src dagger --relabel terran_tp --games <판 생성 폴더>/games.jsonl ...`(`--games` 필수, 나머지는 `terran_react` 재레이블과 같음, shard `dagger_m2/t<R>`).
+- 삭제된 `uranium-replay build <모델 판 폴더> --src dagger --relabel terran_tp --games <판 생성 폴더>/games.jsonl ...`(`--games` 필수, 나머지는 `terran_react` 재레이블과 같음, shard `dagger_m2/t<R>`).
 - 모델(players[0]) 시점만(TvT 상대 시점 제외). 상대 로비 종족은 리플레이 헤더가 아니라 games.jsonl.
 - 재생 없이 `filtered`(이유 `lobby Zerg opponent ...`·`lobby Random opponent ...`·`no games.jsonl line ...` 등): 저그([022-AC3](../spec/2026_11_14_08_18_022-matchup-teacher.md))·Random(022-R2, 저그로 나온 판 포함), games.jsonl 줄 없음, 로비·헤더 종족 다름, players[0] 이름(`p0-...`·`uranium-p0`)이 정확히 하나가 아님, players[0] 로비 종족이 테란 아님.
 - 게임 id는 파일 이름(`g<id>.rep`, `g<id>-s<seed>-p0.rep`)에서 → 같은 id 두 파일이면 시작 안 함(plan(stage) 폴더 하나씩).
-- ignored 테스트: `URANIUM_TEST_TEACHER_TP_REP=<022 교사 botgen 판 .rep> cargo test -p uranium-replay --lib relabel_of_a_tp_teacher -- --ignored --nocapture`(botgen 레이블 일치율 ≥ 95%, 022-AC3).
+- ignored 테스트(옛 `relabel_of_a_tp_teacher`, 일치율 ≥ 95%, 022-AC3): 삭제, 이관 안 됨.
 
 ### 자기 판 증류 ([spec 044](../spec/2026_11_14_08_18_044-self-game-distillation.md), [041-R31](../spec/2026_10_15_22_24_041-imitation-learning.md))
 - 판 생성 plan([044-R1](../spec/2026_11_14_08_18_044-self-game-distillation.md)): `python tools/eval/rush_check_plan.py --distill --round R [--half] --checkpoint <ckpt>` → `config/plans/distill_m2_d<R>.toml`(plan 이름 `distill-m2-d<R>`). 기본 체크포인트 없음(d1 = 041-R29 ④ 선택 S, d2 = d1 모델).
   - 모델 stochastic 대 T0 표준 프로토스 2맵 × 120 + T0 표준 테란 2맵 × 60 + T1 UAlbertaBot P·Stardust·UAlbertaBot T·Iron 각 2맵 × 30 = 600판, `--half`(d2) 블록마다 절반 = 300판.
   - 종족 고정, 10분 상한, 리플레이 저장, `memory_log` 늘 켬(`--memory-log`는 받아도 같음). T1은 [050-R9](../spec/2026_10_15_22_24_050-evaluation.md) T1 규칙(NDEBUG 해시, 상대 크래시 판 무효).
   - seed `splitmix64(80,000 + n) >> 32`, 라운드마다 600 폭(d2 `--half` n = 601..900). botgen·점검·dagger seed, `--out-dir` 아래 하위 폴더까지 모든 plan(`config/plans/protocol/` 050-R9 템플릿, 특히 `t0_tp`)과 겹치면 멈춤.
-- 결정 스텝 build([044-R2](../spec/2026_11_14_08_18_044-self-game-distillation.md), [040-R24](../spec/2026_10_15_22_24_040-replay-dataset.md)): `uranium-replay build <raw>/replays --src distill --memory-log <raw>/memory --until-frame 14400 --time-limit 14400 --out <shared>/datasets/replays/distill_pre/d<R> --records <records 폴더>/distill_d<R>.jsonl`
+- 결정 스텝 build([044-R2](../spec/2026_11_14_08_18_044-self-game-distillation.md), [040-R24](../spec/2026_10_15_22_24_040-replay-dataset.md)): 삭제된 `uranium-replay build <raw>/replays --src distill --memory-log <raw>/memory --until-frame 14400 --time-limit 14400 --out <shared>/datasets/replays/distill_pre/d<R> --records <records 폴더>/distill_d<R>.jsonl`
   - 스텝 = 게임 시작 관측 + 기록된 모델 결정마다 하나(재생 프레임 L − 2, NoOp 포함). 리플레이 명령은 040-R8 검사만. 라이브 1·3 결정은 둘 다 재생 1이라 한 스텝(보통 스텝 수 = 결정 수 − 1).
   - 레이블 칸 모두 `unknown`([044-R3](../spec/2026_11_14_08_18_044-self-game-distillation.md) 레이블러가 채움). 스텝 i `memory_action` = [obs_{i−1}, obs_i)의 결정(자기 결정은 다음 스텝 기억).
   - 041-R28 ④·⑤ 실패 시점(기록 없음·불완전·다른 플레이어(TvT 상대)·유닛 불일치)은 `filtered`(사유 `decision_log <status> …`).
   - 거부: `--memory-log`·BC shard 폴더 밖 `--out`·`--time-limit`·이름이 `distill`로 시작하는 records 중 하나라도 없음. `stage` B, APM·5분 기준 없음. records `memory.decision_steps` = 결정 프레임 스텝 수, `coverage`는 리플레이(모델) 명령 기준.
   - 레이블러와의 약속: 스텝 식별자 (`meta.replay_sha256`, `meta.perspective_slot`, `raw_frame.frame`), 판 안 프레임은 겹치지 않고 증가(첫 스텝 1, 라이브 = 프레임 + 2, 프레임 1은 라이브 1). 레이블러는 `action_label` 전체(delay 포함)만 바꾸고 `action_label.frame == raw_frame.frame` 유지, `raw_frame`·`privileged`·`memory_action`·`meta`(`src` = `distill`, `stage` = B, 결과) 그대로. 모든 스텝에 `memory_action` 있음.
-  - d1 같은 큰 배치 전 표본 build로([044-R12](../spec/2026_11_14_08_18_044-self-game-distillation.md)): `URANIUM_TEST_DISTILL_SHARD=<shard_*.bin.zst> URANIUM_TEST_DISTILL_MEMORY=<memory 폴더> URANIUM_TEST_DISTILL_REPLAYS=<replays 폴더> cargo test -p uranium-replay --lib distill_shard_matches_its_logs -- --ignored`(테스트 `distill_shard_matches_its_logs_044_r2`: 스텝 프레임·`unknown` 칸·기억이 결정 기록과 맞는지).
-- 정책 레이블(044-R3, 040-R24): `python -m uranium distill-label --checkpoint <shared>/checkpoints/m2-s2e2/ckpt-11387 --mode sample --label-seed <s> --in <shared>/datasets/replays/distill_pre/d<R> --out <shared>/datasets/replays/shards/distill_m2/d<R> --records <records 폴더>/label_d<R>.jsonl [--config config/bc_m2.toml] [--backend cuda]` → `uranium-train manifest <shared>/datasets/replays/shards/distill_m2`
+  - d1 같은 큰 배치 전 표본 build 확인([044-R12](../spec/2026_11_14_08_18_044-self-game-distillation.md)): 옛 `cargo test -p uranium-replay --lib distill_shard_matches_its_logs`는 삭제, 이관 안 됨.
+- 정책 레이블(044-R3, 040-R24): 삭제된 `python -m uranium distill-label --checkpoint <shared>/checkpoints/m2-s2e2/ckpt-11387 --mode sample --label-seed <s> --in <shared>/datasets/replays/distill_pre/d<R> --out <shared>/datasets/replays/shards/distill_m2/d<R> --records <records 폴더>/label_d<R>.jsonl [--config config/bc_m2.toml] [--backend cuda]` → `python -m uranium manifest <shared>/datasets/replays/shards/distill_m2`
   - 입력은 BC 로더(`uranium._core`)와 같음([030](../spec/2026_10_15_22_24_030-observation.md) feature·[034](../spec/2026_10_15_22_24_034-action-table.md) 마스크, 관측 전 `memory_action`으로 기억 기록·레이블은 기억에 안 씀, 맵 사전계산, `last_failed` 0). z·대칭·종족 가림·체인 시작 관측 없음, 시점 첫 스텝부터 core 상태 이음.
   - `--mode sample`: 스텝마다 분포에서 하나(온도 1, 헤드 순서·마스크는 라이브와 같음). 잡음은 (시점 seed, 스텝 프레임, 헤드 표집 순번, 열) 정수 해시(`uranium.distill.noise`, `label_policy.noise` = `rowhash-1`), 시점 seed는 `_core.distill_game_seed`(SHA-256 `044-R3/<replay_sha256>/<perspective_slot>/<label seed>`).
   - 레인 수·`micro_lanes`·`pad_entities`·`seq_len`과 무관하게 같은 레이블(CPU 비트 동일; GPU는 같은 배치 모양일 때만).
@@ -294,7 +315,7 @@ URANIUM_BC_FEED_THREADS=2                # 공급 스레드 (이 호스트는 3�
   - 새 records면 `--out`에 shard가 없어야 함. 기존 records를 주면 이어 함([044-R5](../spec/2026_11_14_08_18_044-self-game-distillation.md) ③ 보충, 멈춘 run): records에 있는 입력 파일은 건너뛰고 같은 체크포인트·방식·레이블 seed로(다르면 오류). 배치 모양·장치는 달라도 됨. 출력 파일이 이미 있는데 records 줄이 없으면 지우고 다시.
   - 입력 shard 머리(schema·feature·action·레이블러 버전)가 지금 build와 다르면 거부, 범위 밖 헤드 값은 오류. 보충 뒤 manifest 재생성.
 - 학습 몫(044-R5): 설정 `config/bc_m2_distill_d<R>.toml`(`data.seed` d1 = 15·d2 = 16, `keep_sources = ["botgen", "dagger"]`, 증류 출처 `distill`은 `[data.subsample.fraction_by_source] distill`). 세기:
-  `uranium-train mix-fractions --config config/bc_m2_distill_d<R>.toml --share teacher=0.45,distill=0.2 --dataset-group replays/shards/stardata,replays/shards/community,replays/shards/scr_ladder,replays/shards/personal --dataset-group replays/shards/botgen,replays/shards/dagger_m2,replays/shards/distill_m2`
+  이관 안 됨 `mix-fractions --config config/bc_m2_distill_d<R>.toml --share teacher=0.45,distill=0.2 --dataset-group replays/shards/stardata,replays/shards/community,replays/shards/scr_ladder,replays/shards/personal --dataset-group replays/shards/botgen,replays/shards/dagger_m2,replays/shards/distill_m2`
   - 교사 + dagger 전부(epoch = 교사 스텝 / 0.45), 증류는 epoch 20%에 가장 가까운 게임 수(모자라면 전부 = 1.0), 사람은 나머지 35%를 [041-R26](../spec/2026_10_15_22_24_041-imitation-learning.md) 종족 비율로.
   - 실패(0 아닌 코드): 세 몫(각 ± 3%p, `s2_mix.teacher_ok`·`s2_mix.sources.distill.ok`·`s2_mix.human.ok`)이나 사람 종족 비율(`race_ok`) 중 하나(증류 부족 포함).
   - 출력 `fractions`(사람 `fraction`·`fraction_by_race`), `source_fractions.fraction_by_source`, `s2.updates`·`s2_warmup`을 설정에 옮김. 자리 표시(0) 설정은 로더가 거부 → 세기는 `fraction_by_race`·`fraction_by_source` 두 표를 뺀 사본으로(증류 실행 스크립트 몫).
@@ -310,7 +331,7 @@ URANIUM_BC_FEED_THREADS=2                # 공급 스레드 (이 호스트는 3�
   - T0 표준 프로토스 2맵 × 60 + T0 표준 테란 2맵 × 30 + T1 UAlbertaBot P·Stardust·UAlbertaBot T·Iron 2맵 × 15 = 300판. 종족 고정, 10분 상한, 리플레이 저장, `memory_log` 늘 켬, `zero_last_failed = false`, 기본 체크포인트 없음.
   - seed `splitmix64(3,000,000 + n) >> 32`, n = 1..300(블록 1..600 예약). 모든 plan·botgen·점검·DAgger·증류 블록·증류 보충·022 botgen 보충·교사 개발 seed와 겹치면 멈춤(`--teacher-tp`·`--botgen-tp`도 이 블록을 피함).
   - build: 그림자 재레이블(`--games <판 생성 폴더>/games.jsonl`, `--memory-log <판 생성 폴더>/memory`, `--until-frame 14400 --time-limit 14400`) → `dagger_m2/t1`.
-- 몫: 증류 없음(교사 + dagger 65 / 사람 35). `uranium-train mix-fractions --config <t1 설정> --teacher-share 0.65 --teacher-races Z=0.5,P=0.3,T=0.2`. 데이터 사람 4출처 + `botgen`(021-R8·022 교사) + `dagger_m2`(r1·r2·r3·t1), `distill_m2` 제외(`--teacher-races`를 `--share` 없이 쓰면 증류 게임 있는 데이터 거부).
+- 몫: 증류 없음(교사 + dagger 65 / 사람 35). 이관 안 됨 `mix-fractions --config <t1 설정> --teacher-share 0.65 --teacher-races Z=0.5,P=0.3,T=0.2`. 데이터 사람 4출처 + `botgen`(021-R8·022 교사) + `dagger_m2`(r1·r2·r3·t1), `distill_m2` 제외(`--teacher-races`를 `--share` 없이 쓰면 증류 게임 있는 데이터 거부).
   - `--teacher-races`(022-R12, [AMB-022-7](../spec/README.md); 세 종족·합 1, `--share`와 병용 가능): 교사 + dagger 게임을 줄이지 않고 그 안 종족별 몫 판정(`s2_mix.teacher_races`, 각 ± 3%p).
   - 출력 `teacher_races`: 종족별·출처별 스텝, `anchor`(몫 대비 스텝 최다 종족)와 기준 목표 스텝, 실패 종족 `short.<종족>`(모자란 스텝, 판당 스텝·선택 몫, 판 수 추정; 범위 안 미달은 `below_target`), 프로토스·테란 부족 시 `extra_botgen_tp`(종족별 보충 판 수, 16의 배수 올림, 다른 종족 보충 뒤 범위 밖으로 밀리는 종족 포함). stderr 안내(`--botgen-tp --extra-p N --extra-t M`) + 0 아닌 코드.
   - 보충은 위 `--botgen-tp --extra-p N --extra-t M --part K` → build → 다시 셈. `teacher_races.after_top_up` = 보충 뒤 예상 스텝·몫·판정, `--part` 나눔(한 번 992판까지).
@@ -320,8 +341,10 @@ URANIUM_BC_FEED_THREADS=2                # 공급 스레드 (이 호스트는 3�
 
 ## 5. 분기 게임·경로 측정
 
+`branch_plan.py`·`branch_collect.py`·`explore_plan.py`·`per_action*.py`·`diag`, 모델 plan 단계는 삭제(P3.7)돼 없음 — 줄기·분기·탐색 판 절차는 기록용, 이관 안 됨. `eval-worker`·`eval-status`·`protocol.py`·`tables.py`는 있음.
+
 ### 분기 게임 줄기 판 build ([051-R13](../spec/2026_11_12_12_39_051-branch-games.md) ④)
-- `uranium-replay build <job>/<단계>/replays --src branch --out <shared>/eval/branch-<날짜>/shards/trunks --records <shared>/eval/branch-<날짜>/build/branch_build.jsonl --memory-log <job>/<단계>/acts --time-limit 11568`(재레이블 없음, 레이블은 리플레이 명령 그대로)
+- 삭제된 `uranium-replay build <job>/<단계>/replays --src branch --out <shared>/eval/branch-<날짜>/shards/trunks --records <shared>/eval/branch-<날짜>/build/branch_build.jsonl --memory-log <job>/<단계>/acts --time-limit 11568`(재레이블 없음, 레이블은 리플레이 명령 그대로)
 - 거부: `--time-limit` 없음(줄기 plan `max_frames` = H + 48, 줄기는 모두 시간 상한으로 끝나 없으면 [040-R8](../spec/2026_10_15_22_24_040-replay-dataset.md) 디싱크 검사가 시점을 버릴 수 있음), records 이름이 `branch`로 시작하지 않음(이어 하기 검사), records 폴더가 `branches.jsonl`·`points.jsonl`이 있는 [051-R12](../spec/2026_11_12_12_39_051-branch-games.md) 출력 폴더. records는 자기 폴더(`build/`, 미리 만듦).
 - 스텝 기억을 라이브 세션 것으로 채우고, 기록된 결정마다(NoOp 포함) 재생 프레임 L − 2에 관측·기억 전용 스텝(`unknown` 레이블, BC 가중치 0, delay는 다음 스텝까지·마지막은 판 끝까지, records `memory.decision_steps`)을 더해 결정 시점 덤프 행 보장([041-R28](../spec/2026_10_15_22_24_041-imitation-learning.md)).
 - BC 학습 데이터 아님: 재레이블 없는 `--memory-log`는 `--src branch`만, BC shard 폴더(`<shared>/datasets/replays/shards`) 밖 `--out` 필수(APM·5분 기준 없음).
@@ -332,7 +355,7 @@ URANIUM_BC_FEED_THREADS=2                # 공급 스레드 (이 호스트는 3�
 ### 분기 게임 B1 실행 순서 ([spec 051](../spec/2026_11_12_12_39_051-branch-games.md))
 - B1 체크포인트 `m2-gn-t1e2/ckpt-2844`([051-R1](../spec/2026_11_12_12_39_051-branch-games.md) ②, 사용자 결정 2026-11-17, `config/branch_b1.toml`). 누출 수정 최종 가중치 F가 다르면 S0b·줄기 덤프를 F로 다시(게임은 그대로).
 - 기호: `<S>` = `URANIUM_SHARED_DIR`, `<D>` = 실행 날짜, `<T>` = `eval/branch-b1-<D>/trunks`(줄기 job, 공용 드라이브 기준), `<O>` = `<S>/eval/branch-b1-<D>`(분기 job = 051-R12 출력 폴더).
-- 줄기·분기 판을 두는 모든 PC는 같은 커밋의 hostd·에이전트·`_core`.
+- 줄기·분기 판을 두는 모든 PC는 같은 커밋의 hostd·에이전트·C++ 라이브러리.
 - 경로 측정([050-R9](../spec/2026_10_15_22_24_050-evaluation.md)) 게임과 hostd 자리·추론 GPU 공유 금지([051-R14](../spec/2026_11_12_12_39_051-branch-games.md)): 측정 전에 분기 작업자를 Ctrl+C 한 번으로 멈추고, 끝나면 같은 명령으로 재시작(남은 판부터).
 1. 줄기 plan(아무 PC, venv python): `python tools/eval/branch_plan.py trunk --config config/branch_b1.toml --out <S>/<T>/plans/01-trunk.toml`(맵마다 첫 목표 적중 10·빗나감 10, stage `branch-b1-trunk`). `<S>/<T>/job.toml`: `stages = ["plans/01-trunk.toml"]`, `hosts = "hosts.toml"`, hosts는 경로 측정과 겹치지 않는 게임 호스트(`[[host]] addr = "<LAN 주소>:<포트>"`, `max_games`).
 2. 줄기 판(추론 PC): `python -m uranium eval-worker --job <T> --priority <n> [--backend cuda|rocm]`(게임 호스트마다 hostd, 그 PC hostd를 띄우면 `--local-hostd`·`--hostd`) → `python -m uranium eval-status --job <T>`(병합 `games.jsonl`·`results.jsonl`). 40판 GPU 약 0.5시간.
@@ -342,7 +365,7 @@ URANIUM_BC_FEED_THREADS=2                # 공급 스레드 (이 호스트는 3�
    - 첫 시점이 2:45 뒤라 두 규칙이 같은 결정에 걸리면 둘째 시점은 첫 시점 + 30초 이상 첫 결정으로(`b1-p2`의 `after_rule = "b1-p1"`, `after_s = 30`).
    - 둘째 시점이 4:00 전에 없거나(`rule did not fire`) 다른 검사에 걸린 줄기는 교체, (맵, 조건) 칸이 모자라면 교체 plan 작성 → `<T>/job.toml` `stages`에 덧붙여 2번 재실행(남은 판만) → 3번을 모든 줄기 stage(`--stage branch-b1-trunk --stage branch-b1-trunk-r ...`)와 새 `--replacements <S>/<T>/plans/03-trunk-r2.toml`로 재실행(교체 stage 이름 `-r`, `-r2`, … 자동). 칸이 다 차면 교체 plan 없음.
 4. 분기 판(추론 PC): `python -m uranium eval-worker --job eval/branch-b1-<D> --priority <n> [--backend ...]` → `python -m uranium eval-status --job eval/branch-b1-<D>` → `python tools/eval/branch_collect.py --job eval/branch-b1-<D>`(`<O>/branches.jsonl`, `branch_collect.json`: 무효 사유별·대안별 수·빠진 판). plan 경로는 공용 드라이브 기준이라 작업자마다 `URANIUM_SHARED_DIR` 필요. 1,280판 4~6시간(경로 측정 틈에 나눠).
-5. 줄기 shard(Linux CPU 호스트, 저장소 루트, `URANIUM_MAPS_DIR=<S>/datasets/replays/build/maps`, `mkdir -p <O>/build`): 줄기 stage마다 같은 `--out`·records로 `target/release/uranium-replay build <S>/<T>/<stage>/replays --src branch --out <O>/shards/trunks --records <O>/build/branch_build.jsonl --memory-log <S>/<T>/<stage>/acts --time-limit 11568 --jobs 4`. shard는 출처 폴더 아래 한 단계(`<O>/shards/trunks/shard_*.bin.zst`)여야 덤프가 `--shards <O>/shards`로 읽음(`<O>/shards`에 바로 쓰면 [040-R13](../spec/2026_10_15_22_24_040-replay-dataset.md) 깊이 검사로 거부).
+5. 줄기 shard(Linux CPU 호스트, 저장소 루트, `URANIUM_MAPS_DIR=<S>/datasets/replays/build/maps`, `mkdir -p <O>/build`): 줄기 stage마다 같은 `--out`·records로 삭제된 `uranium-replay build <S>/<T>/<stage>/replays --src branch --out <O>/shards/trunks --records <O>/build/branch_build.jsonl --memory-log <S>/<T>/<stage>/acts --time-limit 11568 --jobs 4`. shard는 출처 폴더 아래 한 단계(`<O>/shards/trunks/shard_*.bin.zst`)여야 덤프가 `--shards <O>/shards`로 읽음(`<O>/shards`에 바로 쓰면 [040-R13](../spec/2026_10_15_22_24_040-replay-dataset.md) 깊이 검사로 거부).
 6. 덤프(CPU로 충분): `python -m uranium diag plan-dump --checkpoint <S>/checkpoints/m2-gn-t1e2/ckpt-2844 --shards <O>/shards --splits train,val,test --config config/bc.toml --backend cpu --out <O>/dump`. 기본 `--splits val,test`는 줄기 대부분을 뺌(manifest 없는 줄기 shard는 모두 `train`) → 셋 다 줌. 줄기 4판 CPU 약 2분 반.
 7. 분석: `python -m uranium diag plan-branch --dir <O> --dump <O>/dump --s0 <S>/eval/jepa-plan-feas-<날짜>/s0b`(`--s0` = S0b 예측기 A `models/A_k8.pt`·`A_k32.pt`가 있는 `plan-s0` 출력 폴더, B1 체크포인트 `m2-gn-t1e2/ckpt-2844`로 다시 학습한 것 — 아래 "둘째 실행 S0b" 끝. 11-12 S0b(`m2-s1/ckpt-39096`)는 sha256이 달라 쓰지 않음) → `<O>/analysis/plan-branch.md`·`analysis.json`, 리포트 `docs/report/experiment/<YYYY_MM_DD_HH_mm>_branch_b1.md`([051-AC7](../spec/2026_11_12_12_39_051-branch-games.md)).
 - [051-AC6](../spec/2026_11_12_12_39_051-branch-games.md) 작은 확인(Linux CPU 호스트 하나, CPU 추론): 1번에 `--hit 1 --miss 0`(맵마다 1판), 3번에 `--hit 1 --miss 0 --alts none,force_bunker --repeats 1 --verify-state`, 작업자 `--backend cpu --local-hostd <주소> --hostd`(모델 단계는 모델 추론 이관 뒤).
@@ -361,45 +384,47 @@ URANIUM_BC_FEED_THREADS=2                # 공급 스레드 (이 호스트는 3�
   - B1 7번: 짝 효과만이면 `--outcomes held_8m,held_s,labels.alive_10m,labels.win,ops.inc_10m,end.before_horizon --own-samples t60,t120,t240,horizon`. M3u·M2c의 강제 행동은 시점마다 그 분기 규칙의 행동.
 
 ### 탐색 판 ([spec 054](../spec/2026_11_18_08_58_054-exploration-games.md))
-- plan(venv python, `uranium._core` 필요): `python tools/eval/explore_plan.py --checkpoint <F> --zero-last-failed <true|false> --surrender <off|shadow|on> [--games 1000 --first 1 --name explore-pilot --out <파일>]`. 두 설정은 F의 050 평가 plan 값([054-R1](../spec/2026_11_18_08_58_054-exploration-games.md)), 기본값 없음.
+- plan(venv python): `python tools/eval/explore_plan.py --checkpoint <F> --zero-last-failed <true|false> --surrender <off|shadow|on> [--games 1000 --first 1 --name explore-pilot --out <파일>]`. 두 설정은 F의 050 평가 plan 값([054-R1](../spec/2026_11_18_08_58_054-exploration-games.md)), 기본값 없음.
 - 상대 몫·맵 반반은 판 수에 맞춰 최대 나머지로 반올림(160의 배수면 정확). 시드는 탐색 블록(키 7,000,000, 게임 번호 1~10,100), 다음 plan은 `--first`를 앞 plan 뒤로.
 - plan `[explore]`([020-R22](../spec/2026_10_15_22_24_020-env-orchestration.md) ⑤)이 있으면 `players[0]` 모델 세션이 판 시드로 시점 3개를 정하고 행동 기록 줄 `explore`, 끝 줄 `explore`(`taus`·`missed`), 세션 결과 `explore`를 남긴다. 실행은 평가 작업(`python -m uranium eval-worker --job <job>`), 경로 측정과 hostd 자리·추론 GPU 공유 금지([054-R7](../spec/2026_11_18_08_58_054-exploration-games.md)).
 
 ### 경로 측정·결정 단위 측정
-- 경로 측정 프로토콜(050-R9, [measurement_protocol](measurement_protocol.md)): Checkpoint 1 job 재집계 `python tools/eval/protocol.py tables --lineage ck1 --point <지점>`, 새 평가 job `python tools/eval/protocol.py job --lineage <ck1|m2> --point <지점> --checkpoint <ckpt> --metrics <지표,...> --job <이름>`, 결과 표 `python tools/eval/tables.py <job>... [--json <파일>]`(러시·운영형·T1·승률; 명령 스트림 `uranium-replay cmddump`), 교사 보관분 행동별 채점 `tools/eval/per_action.py`·`per_action_table.py`. 호스트 목록 git 미추적 `tools/eval/hosts.toml`(예시 `hosts.example.toml`).
+- 경로 측정 프로토콜(050-R9, [measurement_protocol](measurement_protocol.md)): Checkpoint 1 job 재집계 `python tools/eval/protocol.py tables --lineage ck1 --point <지점>`, 새 평가 job `python tools/eval/protocol.py job --lineage <ck1|m2> --point <지점> --checkpoint <ckpt> --metrics <지표,...> --job <이름>`, 결과 표 `python tools/eval/tables.py <job>... [--json <파일>]`(러시·운영형·T1·승률; 명령 스트림 `python -m uranium cmddump`), 교사 보관분 행동별 채점(`per_action.py`·`per_action_table.py`는 삭제, 이관 안 됨). 호스트 목록 git 미추적 `tools/eval/hosts.toml`(예시 `hosts.example.toml`).
 - 결정 단위 측정(G0, 분석 전용):
-  - 저장된 레이블·관측: `uranium-replay granularity <shard 폴더…> --matchup TvZ --stage S2 --families fighting_spirit,circuit_breaker --lo 2400 --out <out>/human.jsonl.gz`
-  - 리플레이 자체 명령([040](../spec/2026_10_15_22_24_040-replay-dataset.md) 레이블러, 5분 기준·디싱크 검사 없음, `.env` 런처·브리지 필요): `uranium-replay granularity --replays --list <리플레이 목록> --source <태그> --lo 2400 --out <out>/<태그>.jsonl.gz`
+  - 저장된 레이블·관측 덤프 생성기(옛 `uranium-replay granularity <shard 폴더…>`): 삭제, 이관 안 됨. 기존 `.jsonl.gz`만 아래 표로.
+  - 리플레이 자체 명령 덤프(옛 `granularity --replays`): 같음, 이관 안 됨.
   - 표: `python tools/eval/granularity.py --human … --teacher <dump> <plan> --model <dump> <plan> <job 폴더> <stage 번호> --out <md> --json <json>`(2:30~4:30 지연 분포·12기 포화율·같은 프레임 연타·SCV 미세 조작·명령 빈도, venv python, plan 판은 시드 조건으로 이른/늦은).
   - 결과·12기 포화·사람 러시 규칙·막음 구분: [model2](../report/plan/2026_11_09_22_18_model2.md) 3절. 지연 = 다음 명령 레이블까지 프레임, 연타 = 앞 레이블 뒤 2프레임 이내, 명령 빈도 = 창 안 1,000프레임당 레이블.
   - SCV 미세 조작: 본진 근처 적 병력이 있는 5초 구간마다 전투 명령(move·attack·smart·repair·hold·stop·patrol, 중립 유닛 우클릭은 채취) 받은 SCV 수, 벙커 완성 → 첫 탑승(Load_Unit·마린 벙커 우클릭), 첫 피격 → 첫 수리(Repair_Unit·SCV 벙커 우클릭, 창 안 없으면 censored).
   - plan 판: "이른" = 상대 첫 목표가 우리 본진인 seed 조건([050-R6](../spec/2026_10_15_22_24_050-evaluation.md)). 리플레이 이름 `g<n>`으로 seed(`seeds[n − 1]`, matchup 순)에 맞춤. `--opponents` 기본 `t0 zerg_rush,ualbertabot12poollings`(빈 값 = 전부).
 
 ## 6. 리플레이
-`uranium-replay`([spec 040](../spec/2026_10_15_22_24_040-replay-dataset.md)):
-- `inspect <rep>`, `convert <rep> <out>`(SC:R → 1.16.1, 맵 CHK 정규화, [spec 013](../spec/2026_10_15_22_24_013-version-mapping.md)), `check-screp <dir> --screp <exe>`([040-AC1](../spec/2026_10_15_22_24_040-replay-dataset.md)), `ophist <dir>`, `play <rep>`(재생·디싱크 신호), `mapgen`, `roundtrip <dir>`([013-R7](../spec/2026_10_15_22_24_013-version-mapping.md)).
-- `shard-stats <dir>`: 하위 폴더 포함. GameInfo `is_enemy`가 정확히 1명이 아닌 게임이나 같은 (리플레이, 시점) 게임이 두 번([040-R20](../spec/2026_10_15_22_24_040-replay-dataset.md))이면 실패.
-- `cmddump <rep>...`: 리플레이마다 명령 스트림 JSON 한 줄(`tools/eval/tables.py`용).
+옛 `uranium-replay`([spec 040](../spec/2026_10_15_22_24_040-replay-dataset.md), Rust 삭제)의 하위 명령 대응:
+- `inspect`·`convert`·`check-screp`·`ophist`·`play`·`mapgen`·`roundtrip`: 이관 안 됨(CLI 없음). 헤더·명령 읽기는 라이브러리 `uranium.replay`(`header`·`cmd`·`container`·`chk`).
+- `shard-stats <dir>`: 이관 안 됨.
+- `python -m uranium cmddump <rep>...`: 리플레이마다 명령 스트림 JSON 한 줄(`tools/eval/tables.py`용).
   - 형식 `{"rep", "frames", "players": [{"id", "race"}], "cmds": [[frame, player, opcode, payload hex]]}`.
-- `opsdump <rep>... [--perspective <slot>] [--until-frame 14400] [--stride 8] [--field-check]`([052-R7](../spec/2026_11_13_17_19_052-ops-metrics.md)): OpenBW 재생으로 우리 시점(세션 행 `slot`, 없으면 테란 플레이어마다)에서 8프레임마다 [052](../spec/2026_11_13_17_19_052-ops-metrics.md) `ops`·`rush_combat` 집계.
+- `python -m uranium opsdump <rep>... --shards <048 shard 폴더> --cache <폴더> [--perspective <slot>] [--until-frame 14400] [--stride 8] [--field-check]`([052-R7](../spec/2026_11_13_17_19_052-ops-metrics.md)): 048 shard에서 우리 시점(세션 행 `slot`, 없으면 테란 플레이어마다)에서 8프레임마다 [052](../spec/2026_11_13_17_19_052-ops-metrics.md) `ops`·`rush_combat` 집계.
   - 시점마다 JSON 한 줄 `{"rep", "perspective", "frames", "ops", "rush_combat"}`, 실패면 둘 다 null + `error`. 10:00과 러시 전투 창 끝 중 늦은 쪽에서 끊음.
   - `--field-check`([052-AC2](../spec/2026_11_13_17_19_052-ops-metrics.md) 리허설): `field_check` = `depleted`(창 안 우리 SCV가 반납한 필드의 초기량 − 마지막 잔량 합), `fields`, `unknown_fields`, `scvs`(창 안 마지막 관측 SCV 수), `scvs_max`, `carrying`(마지막 관측 미네랄 운반 중), `lost_cargo`(운반 중 죽은 SCV마다 8). 기준 |`depleted` − 8 × `carrying` − `lost_cargo` − `mined`| ≤ 8 × `scvs_max`.
-- `granularity <shard 폴더…> | --replays <rep…>`: 결정 단위 측정 G0·[AMB-031-7](../spec/README.md)용 판마다 레이블·압축 상태 `.jsonl.gz`(분석 전용, [5](#경로-측정결정-단위-측정)).
-- `dataset-stats <records.jsonl 또는 폴더>... --out docs/report/survey/<YYYY_MM_DD_HH_mm>_dataset_stats.md`: 맵·매치업·src·stage·분할별 게임·시점 수, 디싱크 폐기율, `result_source` 분포([040-R6](../spec/2026_10_15_22_24_040-replay-dataset.md), [040-AC2](../spec/2026_10_15_22_24_040-replay-dataset.md), [040-AC4](../spec/2026_10_15_22_24_040-replay-dataset.md)).
-- `build <dir> --src <tag> --records <jsonl> [--jobs N --limit N --part i --parts N --ladder-records <collect.jsonl>]`: 필터 → 013-R7 왕복 검증 → 재생 → 레이블 → shard.
+- `granularity` 덤프 생성기(옛 `uranium-replay granularity`)는 이관 안 됨. 기존 `.jsonl.gz`만 `tools/eval/granularity.py`가 읽음([5](#경로-측정결정-단위-측정)).
+- `dataset-stats`: 이관 안 됨.
+- `python -m uranium.shard.build --manifest <목록 TSV> --out <로컬 폴더> --work <로컬 폴더> [--root <기준>] [--check-rate N] [--part i/n] [--limit N] [--content-keys <표>] [--retry-skipped] [--publish <공용 경로>] [--allow-errors]`(048): 목록의 시점마다 재생 → 레이블 → shard 묶음. 옛 `--src`·`--records`·`--jobs`·`--parts`·`--ladder-records`·`--until-frame`·`--time-limit`·`--relabel`·`--memory-log`는 인자에 없음(`src`·시간 상한은 목록 열). 아래 세부는 옛 build 기록이라 새 build와 다를 수 있음.
   - 기본 출력 `<URANIUM_SHARED_DIR>/datasets/replays/shards/<src>`, 원본 `datasets/replays/raw/<src>/`([040-R13](../spec/2026_10_15_22_24_040-replay-dataset.md)), 맵 사전계산은 `URANIUM_MAPS_DIR`에 씀.
   - 쓰기([040-R17](../spec/2026_10_15_22_24_040-replay-dataset.md)): `URANIUM_SHARD_STAGING_DIR`(로컬) → 공용 경로 `<이름>.tmp` 복사·fsync → 캐시 없이 다시 읽은 SHA-256 일치 → rename. 불일치 3회 재시도, 실패하면 오류로 멈추고 로컬 사본 남김.
   - 승패 `result`([040-R8](../spec/2026_10_15_22_24_040-replay-dataset.md)): 브리지 승자 → 첫 LEAVE 이탈자 패배 → 기록 승자(`--ladder-records`, `--src scr_ladder`이면 기본 `datasets/replays/ladder/collect.jsonl`) → 판정 불가(0).
   - 재개: records 폴더에서 이름이 `<src>`로 시작하는 `.jsonl`을 모두 읽어 건너뜀. 표본·시험 records는 하위 폴더에.
   - 중복(040-R20): 같은 SHA-256 파일은 출처 전체 정렬 목록(`--part` 분할 전) 첫 파일만, 나머지 `duplicate file in this source (040-R20): same file as global index <n>`. 파트마다 출처 전체 크기 목록을 읽음. 일부 파트만 돌리면 원본이 안 돌린 파트에 있는 리플레이는 빠짐.
   - `config/map_exclude.toml` 맵(디싱크 10% 초과, [040-R16](../spec/2026_10_15_22_24_040-replay-dataset.md))은 재생 전 제외. 대상 맵은 넣을 수 없음.
-  - 브리지와 `uranium-replay`는 같은 커밋([011-R10](../spec/2026_10_15_22_24_011-bridge-openbw.md)).
+  - 브리지와 C++ 라이브러리는 같은 커밋([011-R10](../spec/2026_10_15_22_24_011-bridge-openbw.md)).
 - 자동화 의심 계정 명단([040-R28](../spec/2026_10_15_22_24_040-replay-dataset.md), 사람 출처 build 전 필수, 래더 수집 정지 뒤 한 번): `python -m uranium.shard.automation [--root <shared>] [--jobs N] [--sources <출처>...] [--limit N]` → `datasets/replays/build/hashes/automation_accounts.txt`·`automation_scanned.txt`, 근거 `datasets/replays/build/automation/`. 다시 돌리면 이미 훑은 파일(크기·수정 시각 같음)은 건너뜀. `--sources`는 이번에 훑을 출처만 고름: 명단은 늘 사람 출처 전부로 만들고, 안 훑은 파일이 남으면 쓰지 않음.
 - 같은 판 판정 표([040-R20](../spec/2026_10_15_22_24_040-replay-dataset.md), 전체 build 전 한 장비에서 한 번): `python -m uranium.shard.build --manifest <전체 manifest> --out <로컬> --work <로컬> --limit 0 --content-keys <로컬 표>` → 공용 드라이브에 복사, 파트마다 그 표를 로컬로 받아 같은 `--content-keys`로(없으면 파트마다 manifest 전 파일을 다시 읽음).
 - 교사·DAgger·증류·분기 build 옵션: [4](#4-교사dagger증류-데이터), [5](#5-분기-게임경로-측정).
 
 ## 7. BC
-학습 `python -m uranium`(PyTorch 학습기 + Rust 공급·실행 루프, [AMB-000-4](../spec/README.md)), 데이터 확인 `uranium-train`. 결과·경위: [m6_bc_eval](../report/experiment/2026_10_29_15_37_m6_bc_eval.md), [bc_ablation](../report/experiment/2026_10_29_15_37_bc_ablation.md), [m6_core_ablation](../report/experiment/2026_10_18_18_43_m6_core_ablation.md).
+
+옛 모델 코드 삭제(P3.7)로 `python -m uranium`에 없는 명령 — 기록용, 이관 안 됨.
+학습기·공급은 삭제(옛 `python -m uranium bc` + Rust 공급·실행 루프, [AMB-000-4](../spec/README.md)). 결과·경위: [m6_bc_eval](../report/experiment/2026_10_29_15_37_m6_bc_eval.md), [bc_ablation](../report/experiment/2026_10_29_15_37_bc_ablation.md), [m6_core_ablation](../report/experiment/2026_10_18_18_43_m6_core_ablation.md).
 
 ### bc 명령
 `python -m uranium bc (--dataset <rel> | --shards <dir>)... (--out <ckpt> | --run <id> [--take-over]) [--backend cuda|rocm|cpu] [--core lstm|gtrxl] [--s2 | --stage s2] [--resume <ckpt> | --init <ckpt|run>] [--steps N]`
@@ -416,10 +441,10 @@ URANIUM_BC_FEED_THREADS=2                # 공급 스레드 (이 호스트는 3�
 - 하이퍼파라미터 `config/bc.toml`(GPU 메모리: `micro_lanes`, `pad_entities`, `grad_checkpointing`), 코어 비교 `config/bc_core_ablation.toml`, 보상 `config/reward.toml`. `grad_clip` = 전 파라미터 한 벡터 전역 L2 norm, 레인 그룹 gradient 합친 뒤 optimizer step 전 한 번([041-R3](../spec/2026_10_15_22_24_041-imitation-learning.md), RL `config/rl.toml`도 같음).
 
 ### 일부 게임만·혼합 몫 ([041-R21](../spec/2026_10_15_22_24_041-imitation-learning.md), [041-R26](../spec/2026_10_15_22_24_041-imitation-learning.md))
-- 설정 `[data.subsample]`(`fraction` = 남길 몫, `keep_sources` = 통째로 두는 출처): 단계 선택 뒤 게임마다 `replay_sha256`·`data.seed` 해시로 고름. `bc`·`bc-epoch`·`feed-digest`가 같은 게임 → `[steps]`는 `uranium-train bc-epoch --config <설정>` 값.
+- 설정 `[data.subsample]`(`fraction` = 남길 몫, `keep_sources` = 통째로 두는 출처): 단계 선택 뒤 게임마다 `replay_sha256`·`data.seed` 해시로 고름. `bc`·`bc-epoch`·`feed-digest`가 같은 게임 → `[steps]`는 이관 안 됨 `bc-epoch --config <설정>` 값.
 - `[data.subsample.fraction_by_race]` `T`·`P`·`Z` = 그 상대 종족 사람 게임 몫(없으면 `fraction`).
 - `bc-epoch` 출력 `by_source`(단계별 출처·상대 종족별 게임·스텝). `[data.subsample]`이 있으면 `s2_mix`: 교사(`keep_sources`) 몫 50 ± 3%(`teacher_ok`), 사람 몫 안 종족 비율 대 S2 사람 데이터 비율 ± 3%p(`race_ok`).
-- `uranium-train mix-fractions --config <혼합 설정> [--teacher-share 0.5]`: 설정의 `data.seed`·`keep_sources`로 두 조건을 맞추는 `fraction_by_race` 계산 + 그 값으로 센 S2 epoch(`[steps] s2`·warmup·`s2_mix`). seed마다 다시 셈(예 `config/bc_m2_mix_e1.toml`). 조건 불충족이면 0 아닌 코드.
+- 이관 안 됨 `mix-fractions --config <혼합 설정> [--teacher-share 0.5]`: 설정의 `data.seed`·`keep_sources`로 두 조건을 맞추는 `fraction_by_race` 계산 + 그 값으로 센 S2 epoch(`[steps] s2`·warmup·`s2_mix`). seed마다 다시 셈(예 `config/bc_m2_mix_e1.toml`). 조건 불충족이면 0 아닌 코드.
   - 데이터: `--dataset`·`--shards`, `--dataset-group replays/shards/a,replays/shards/b`(manifest로 받거나 확인한 묶음), `--group a,b,c`(그대로 읽는 shard 폴더 묶음, 묶음마다 훑기 캐시 따로 → 사람 4출처와 교사를 나누면 교사 shard가 바뀌어도 사람 캐시 재사용, `bc-epoch`도 같음).
   - `--share`·`--teacher-races`: [4](#4-교사dagger증류-데이터).
 - 체인 시작 관측([041-R30](../spec/2026_10_15_22_24_041-imitation-learning.md)): `[data] chain_start_sources = ["botgen"]`(허용 `botgen`·`dagger`) → 그 출처의 체인 스텝(프레임 ≤ 앞 스텝 + 1이고 앞 레이블이 NoOp 아님)은 체인 시작 스텝 RawFrame으로 관측(그 events 비우고, 체인 스텝 자신의 events는 다음 체인 아닌 스텝에). 레이블·delay·스텝 수·`[steps]` 그대로, 키가 있을 때만 설정 지문에(경로 2 `config/bc_m2_mix_e1.toml`).
@@ -430,7 +455,7 @@ URANIUM_BC_FEED_THREADS=2                # 공급 스레드 (이 호스트는 3�
 모두 batch 내용·순서를 바꾸지 않음 → 값이 다른 호스트끼리 같은 run 이어 하기 가능. 시작 줄 `{"prefetch": N, ...}`, `entity_chunk`·`pack_batch`·`micro_lanes`로 확인. 호스트별 값은 [1](#호스트-메모리-설정-env).
 - `URANIUM_BC_PREFETCH`([041-R16](../spec/2026_10_15_22_24_041-imitation-learning.md), 기본 2): batch 하나 약 4 GB, 깊이 + 2개까지 메모리. Linux ROCm 호스트도 `URANIUM_MALLOC_MMAP_THRESHOLD=1048576`과 함께 2(최대 상주 약 10 → 6.3 GiB, 데이터 대기 0). `0` = 데이터 스레드 없이 batch 1개(대기 약 4~6초/update). 다음 레인 그룹 collate는 늘 작업 스레드에서 미리.
 - `URANIUM_BC_FILE_AHEAD`([041-R16](../spec/2026_10_15_22_24_041-imitation-learning.md)·R32, 기본 0 = 끔, CUDA 호스트 2, Linux ROCm 호스트는 두지 않음(끔)): 다음 shard 파일의 압축 바이트만 읽기 스레드가 미리 읽어 두는 파일 수(디코드 안 함, 게임은 창 단위로 풀어 읽음). 켜면 압축 파일(하나당 수십 MB)이 그 수만큼 더 메모리에 있음. 시작 줄 `file_ahead`로 확인.
-- 창 단위 로더 비교([041-R32·AC9](../spec/2026_10_15_22_24_041-imitation-learning.md)): debug `cargo test --workspace`는 경로마다 대표 사례만, 전체 조합은 `cargo test --release -p uranium-data --test window_loader`(약 1분). 실데이터: `URANIUM_AC9_SHARDS=<shard 폴더 목록(OS 경로 구분자)> [URANIUM_AC9_BATCHES=50] cargo test --release -p uranium-data --test window_loader real_shards -- --ignored --nocapture`(옛 통째 읽기 기준 구현과 batch·재개 비트 비교, 기준 구현이 판을 통째로 풀므로 짧은~중간 판 shard로).
+- 창 단위 로더 비교([041-R32·AC9](../spec/2026_10_15_22_24_041-imitation-learning.md)): 옛 `cargo test -p uranium-data --test window_loader`(Rust 로더 대 기준 구현 비트 비교)는 삭제, 이관 안 됨.
 - `URANIUM_BC_ENTITY_CHUNK`([041-R17](../spec/2026_10_15_22_24_041-imitation-learning.md), 기본 0 = 끔, `torch.utils.checkpoint`), `URANIUM_BC_PACK_BATCH`([041-R18](../spec/2026_10_15_22_24_041-imitation-learning.md), 기본 0): Linux ROCm 호스트 `0`·`1`([AMB-041-8](../spec/README.md): 재계산 끄면 약 15% 빠름, 최악 모양 GPU 5.7 GiB; 16이면 1.8 GiB). 재계산 dropout 난수 열만 다름.
 - `URANIUM_BC_MICRO_LANES`(041-R3, [AMB-041-7](../spec/README.md)): 한 번에 forward·backward하는 레인 수(없으면 설정 `micro_lanes`). CUDA 호스트 2, Linux ROCm 호스트 1. dropout 난수 묶음만 다름.
 - `URANIUM_BC_FEED_THREADS`(기본 3): 레인별 feature 추출·레인 그룹 압축 해제 스레드. 늘리면 학습 스레드와 CPU를 다퉈 느려짐.
@@ -454,13 +479,13 @@ URANIUM_BC_FEED_THREADS=2                # 공급 스레드 (이 호스트는 3�
   - `--per-game`([047-R10](../spec/2026_11_29_15_10_047-iron-teacher-data.md) ⑤): 보고에 `per_game`(판 시점마다 한 행, 키 `replay_sha256`·`perspective_slot`, `steps`·`action_top1_count`·`nll_sum.<head>`·`nll_steps.<head>`)과 `per_game_unit`을 더함. 행을 모두 더하면 스텝 평균 지표와 같음. 없으면 출력은 그대로. 판 평균·칸별 표는 이 행과 records·`games.jsonl`로 따로 셈.
 - `python -m uranium bc-profile`: [2](#2-벤치프로파일).
 - T0 대전: `python -m uranium run --plan config/plans/bc-vs-t0.toml`(plan 체크포인트 경로를 새 run으로). 다른 호스트 게임을 쓰면 에이전트 PC `.env` `URANIUM_AGENT_LISTEN`/`URANIUM_AGENT_PUBLIC_ADDR`를 LAN 주소로(기본 127.0.0.1이면 다른 호스트 판이 모델 없이 0초에 끝남). GTrXL은 큰 장면 추론이 무거우므로 `wall_timeout_s` 넉넉히(코어 비교 7,200초).
-- `uranium-train`(모두 `--dataset`/`--shards`):
+- 옛 `uranium-train` 하위 명령(삭제): `manifest`만 `python -m uranium manifest`로 이관, 나머지는 이관 안 됨. 설명(`--dataset`/`--shards`):
   - `bc-epoch`: 1 epoch update 수(게임 시작 NoOp 스텝 포함).
   - `split-stats`: `splits`(소스·맵 그룹·분할별 게임 수), `sources`(소스별 `privileged` 없는 게임·스텝 수·비율, `result_source`별 게임 수 [040-R8](../spec/2026_10_15_22_24_040-replay-dataset.md)).
   - `eval-games --split <train|val|test> --games <n> [--seed 1] [--target-maps]`: `bc-eval --split <s> --games <n> --seed <k>`가 채점하는 게임, 게임마다 JSON 한 줄(키 `map_family`·`matchup`·`perspective_slot`·`replay_sha256`·`split`·`src`, 이름순). `--target-maps` = 그 분할의 대상 맵 게임만 같은 방식으로 섞음. 훑기 캐시만 읽음(스텝 안 읽음).
   - `feed-digest [--stage s1|s2] [--batches 3] [--group 1] [--pack]`: 첫 BC batch 레인 그룹별 SHA-256, batch마다 JSON 한 줄. `python -m uranium feed-digest --shards <dir>`(같은 인자)와 같아야 함(Rust·Python 공급 일치, [AMB-000-4](../spec/README.md)).
   - `label-check [--games N]`([034-AC3](../spec/2026_10_15_22_24_034-action-table.md)): `target_causes`(대상 없음·위치 거절 원인: 이전 목격 여부·경과 프레임, 건물 종류별 막는 조건, 실제로 지어졌는지), `per_game`(게임별 무효 수).
-  - `manifest <dir> [--verify] [--jobs <n>]`([061-R7](../spec/2026_10_15_22_24_061-shared-storage.md)): 만들 때 하위 shard를 끝까지 디코드, 실패하면 나열하고 쓰지 않음([040-R17](../spec/2026_10_15_22_24_040-replay-dataset.md)). `--jobs` = 동시에 디코드하는 파일 수(기본 min(CPU 수, 4), 준 값 그대로, 0 거부, 결과는 n과 무관, `--verify`와 함께 못 씀). 아주 긴 판이 든 폴더(Iron)는 `--jobs 1`([047](../spec/2026_11_29_15_10_047-iron-teacher-data.md) R13 ①).
+  - `python -m uranium manifest <dir> [--verify]`([061-R7](../spec/2026_10_15_22_24_061-shared-storage.md)): shard 파일의 sha256·크기 `manifest.json`을 쓰거나 `--verify`로 대조. 옛 `--jobs`·끝까지 디코드 검사는 새 명령 인자에 없음.
 
 ### 큐 운영 ([060-R8](../spec/2026_10_15_22_24_060-infra.md))
 - Linux ROCm 호스트: 작업자 24시간(우선순위 1). CUDA 호스트: 쉬는 동안만 사용자가 켬(우선순위 10). PC를 써야 하면 **Ctrl+C** → `ckpt-N Pushed` 출력 후 종료까지 대기(약 30초).
@@ -505,6 +530,7 @@ setsid nohup <venv python> -m uranium worker --queue <shared>/queue/bc.toml \
 
 ## 8. 감시·작업자
 ([060-R6](../spec/2026_10_15_22_24_060-infra.md), [061-R13](../spec/2026_10_15_22_24_061-shared-storage.md)~R15)
+- `supervise`·`worker`의 자식 `bc`·`rl`이 삭제돼 지금 돌릴 학습 자식은 없음(명령 자체는 `python -m uranium supervise`·`worker --help`로 있음).
 
 ### supervise
 `python -m uranium supervise [--hang-minutes 30 --max-restarts 5 --window-minutes 60 --delay-seconds 60 --progress-file <file> --fatal-pattern <regex>... --log <file>] -- <bc|rl 인자>`
@@ -533,11 +559,13 @@ setsid nohup <venv python> -m uranium worker --queue <shared>/queue/bc.toml \
 - 코드 교체: 작업자를 먼저 멈추고(Ctrl+C, 서비스는 `systemctl --user stop uranium-worker`) 빌드·설치(`uv pip install -e .`) 뒤 띄움. 도는 중에 바꾸면 옛·새 코드가 섞임.
 
 ## 9. RL
+
+옛 모델 코드 삭제(P3.7)로 `python -m uranium`에 없는 명령 — 기록용, 이관 안 됨.
 ([spec 042](../spec/2026_10_15_22_24_042-rl-training.md))
 
 ### rl 명령
 `python -m uranium rl --run <id> --bc <BC ckpt> [--init <RL ckpt>] --logs <dir> [--config config/rl.toml] [--algo vtrace|ppo] [--backend cuda|rocm|cpu] [--z-table <jsonl>] [--ac1-race terran|protoss|zerg] [--max-agent-steps N] [--max-updates N] [--max-minutes N] [--checkpoint-minutes 30] [--max-batch 32] [--max-wait-ms 5] [--take-over]`
-- 학습기·추론 PyTorch, 리그·배정·세그먼트 큐·체크포인트·잠금 Rust(`uranium-league`), 한 프로세스([AMB-000-4](../spec/README.md)). 종료 코드 75 = 다른 호스트 잠금([061-R5](../spec/2026_10_15_22_24_061-shared-storage.md)).
+- 삭제됨(옛: 학습기·추론 PyTorch, 리그·배정·세그먼트 큐·체크포인트·잠금 Rust `uranium-league`, 한 프로세스)([AMB-000-4](../spec/README.md)). 종료 코드 75 = 다른 호스트 잠금([061-R5](../spec/2026_10_15_22_24_061-shared-storage.md)).
 - 체크포인트 `agents/<agent>/`의 `model.safetensors`·`optim-main.safetensors`·`meta.json`, 잠금 [spec 061](../spec/2026_10_15_22_24_061-shared-storage.md), 게임 호스트 `URANIUM_HOSTS_FILE`. 로그 `train.csv`·`games.csv`(042-R2). Burn RL 체크포인트 안 읽음.
 - `--init`([AMB-042-13](../spec/README.md)): Main만 RL 체크포인트 폴더(`<shared>/checkpoints/<run>/ckpt-<step>`, 그 안 `agents/main`) 또는 그 `agents/main`에서 가중치만(옵티마이저 새로, update 0). `--bc`는 KL 참조, Exploiter 둘은 BC에서 시작·리셋. 모델 설정이 `--bc`와 다르면 시작 오류. run에 LATEST가 있으면(재시작·`supervise` 재실행 포함) `--init` 무시. 출발 출처는 `meta.json` `train.start`(`from`·`path`·`abs_path`, `--init`이면 `update`·`step`), 재개해도 유지.
 - [042-AC1](../spec/2026_10_15_22_24_042-rl-training.md)·[033-AC2](../spec/2026_10_15_22_24_033-reward.md): `--max-agent-steps 10000000`(run 누적, 도달하면 정상 종료, [042-R12](../spec/2026_10_15_22_24_042-rl-training.md)).
@@ -547,7 +575,7 @@ setsid nohup <venv python> -m uranium worker --queue <shared>/queue/bc.toml \
 - 리플레이: `[replays] sample_every`(기본 100) 배수 게임과 승자 불일치 게임만 `runs/<run>/replays/`([042-R11](../spec/2026_10_15_22_24_042-rl-training.md)).
 - 시작·체크포인트마다 디스크 80% 경고([061-R8](../spec/2026_10_15_22_24_061-shared-storage.md)), `runs/*/replays/` 합계 100GB 초과 경고(지우지 않음, [060-R7](../spec/2026_10_15_22_24_060-infra.md)). 보존 `keep_checkpoints`(없으면 5, 0 = 전부).
 - 정지 감지([042-R20](../spec/2026_10_15_22_24_042-rl-training.md), [AMB-042-20](../spec/README.md)): `[actors] dead_learner_minutes`(기본 15, 0 = 끔). `Finished` 판 20판 이상인데 그 시간 동안 update 없음, 또는 끝난 판 10판 연속 학습 세션 결정 0 → 체크포인트 없이 오류 종료(supervise가 LATEST에서 재시작). CUDA·HIP 치명 오류(illegal memory access 등)는 한 줄 남기고 저장 없이 코드 70.
-- z 테이블: `uranium-train z-table`([033-R8](../spec/2026_10_15_22_24_033-reward.md)).
+- z 테이블: 이관 안 됨 `z-table`([033-R8](../spec/2026_10_15_22_24_033-reward.md)).
 - 운영 절차(재개·끊김 복구·결과): [checkpoint1_rl](../report/release/2026_11_08_13_35_checkpoint1_rl.md), [m6_ac1](../report/experiment/2026_11_02_23_37_m6_ac1.md).
 
 ### 설정 블록 (`config/rl*.toml`)
@@ -582,6 +610,8 @@ setsid nohup <venv python> -m uranium worker --queue <shared>/queue/bc.toml \
 - 동등성: `python -m uranium bench rl-parity <a.json> [<b.json>] --base-run reference:1 --cand-run new:2`(항목별 최대 절대·상대 차이).
 
 ## 10. 단서 진단
+
+옛 모델 코드 삭제(P3.7)로 `python -m uranium`에 없는 명령 — 기록용, 이관 안 됨.
 근거 [jepa_survey](../report/survey/2026_11_08_19_26_jepa_survey.md) 7·10절. 읽기 전용: teacher forcing만, 정답은 privileged 열에서 오프라인, 모델 입력은 자기 시야. 데이터 경로는 인자로만(`--dataset` 공용 드라이브 기준, `--shards` 폴더).
 - 덤프: `python -m uranium diag dump --checkpoint <ckpt|run|none> (--dataset <rel> | --shards <dir>)... --out <dir> [--splits val,test] [--games N] [--backend cuda|rocm|cpu] [--lanes-per-group 8] [--row-until 8640] [--act-until 5760] [--act-every 1] [--read-until F] [--core-points none|gate|full] [--cf [--cf-starts T:1280,2080;P:1720,3030;Z:1800,3240]]`
   - 모델은 trunk + 행동 종류 헤드만(`forward_seq`의 `dists["action"]`). 판마다 순환 상태를 이어 한 번.
@@ -605,6 +635,8 @@ setsid nohup <venv python> -m uranium worker --queue <shared>/queue/bc.toml \
 - 재현 기준값(Checkpoint 1, 교사 보관분 433판, Linux ROCm f32): 미완성 풀 HP R² 토큰 0.991·e_pool 0.868·h_t 0.227, s8 양수 0%·128/128, `const` S8 128/128·`s_pool` 256/256.
 
 ## 11. 계획 JEPA S0
+
+옛 모델 코드 삭제(P3.7)로 `python -m uranium`에 없는 명령 — 기록용, 이관 안 됨.
 측정 도구([jepa_planning](../report/plan/2026_11_11_14_56_jepa_planning.md) 6절). 모델·spec·계획 모듈은 바꾸지 않음. 덤프(GPU 1회) → 예측기 학습·표(CPU). 코드: `python/uranium/diag/planning/dump.py`(덤프), `pred.py`(데이터·예측기), `stats.py`(판 bootstrap·AUC·R²·Spearman), `s0.py`(학습·표·판정), `labels.py`(053 결과 정답).
 
 ### plan-dump
@@ -632,7 +664,7 @@ setsid nohup <venv python> -m uranium worker --queue <shared>/queue/bc.toml \
 
 ### 모델 판 출처·결정 행 ([053](../spec/2026_11_18_08_58_053-planning-predictor-data.md)-R5·R6)
 - 원본 `<shared>/datasets/replays/raw/`: `dagger_m2/{r1,r2,r3,t1,t2,t2z}`, `distill/d1/{distill-m2-d1,distill-m2-d1-x1}`, `distill/d2/distill-m2-d2`. 폴더마다 `replays/`, `memory/`(기억 기록 `g<id>.jsonl`), `results.jsonl`.
-- build(재레이블 없음, 출처마다 `<R>` = 원본 폴더, 저장소 루트, `URANIUM_MAPS_DIR` 필요): `uranium-replay build <R>/replays --src branch --out <O>/shards/<출처>/<출처> --records <O>/build/branch_<출처>.jsonl --memory-log <R>/memory --time-limit 14400 --until-frame 14400 --jobs N`
+- build(재레이블 없음, 출처마다 `<R>` = 원본 폴더, 저장소 루트, `URANIUM_MAPS_DIR` 필요): 삭제된 `uranium-replay build <R>/replays --src branch --out <O>/shards/<출처>/<출처> --records <O>/build/branch_<출처>.jsonl --memory-log <R>/memory --time-limit 14400 --until-frame 14400 --jobs N`
   - 기억 기록 관점(`players[0]`, 모델)만 씀. 테란전 상대 관점은 records `filtered`(`not the logged model's view`, [041-R28](../spec/2026_10_15_22_24_041-imitation-learning.md)). BC 데이터 아님([040-R25](../spec/2026_10_15_22_24_040-replay-dataset.md)), `--out`은 BC shard 폴더 밖.
   - 확인: records `memory.status` = `ok`, `memory.decision_steps`(재생 L − 2에 더한 결정 스텝).
   - 시간(Windows CPU 표본 15판, 2026-11-18): 판당 job 1개 약 6초(TvZ 러시)~11초(TvT·TvP 10분). 3,800판 `--jobs 6` 약 2시간(추정).
@@ -701,7 +733,7 @@ setsid nohup <venv python> -m uranium worker --queue <shared>/queue/bc.toml \
      export URANIUM_MAPS_DIR=$URANIUM_SHARED_DIR/datasets/replays/build/maps
      mkdir -p $O/records/model_own $O/logs
      for part in games extra; do
-       target/release/uranium-replay build $J/tp-$part/replays --src botgen --out $O/shards/model_own/$part \
+       <삭제된 uranium-replay build> $J/tp-$part/replays --src botgen --out $O/shards/model_own/$part \
          --records $O/records/model_own/botgen_$part.jsonl --jobs 6 --until-frame 11520 --time-limit 14400 < /dev/null > $O/logs/build_$part.log 2>&1
      done
      ```
@@ -744,35 +776,35 @@ setsid nohup <venv python> -m uranium worker --queue <shared>/queue/bc.toml \
 
 ## 13. Windows
 ([001-R8](../spec/2026_10_15_22_24_001-system-architecture.md), [011-R16](../spec/2026_10_15_22_24_011-bridge-openbw.md), [020-R8](../spec/2026_10_15_22_24_020-env-orchestration.md)) 명령은 PowerShell, 스크립트 `powershell -ExecutionPolicy Bypass -File <script>`. 검증 [m3_windows](../report/milestone/2026_10_16_11_33_m3_windows.md), [m3_remote](../report/milestone/2026_10_16_12_28_m3_remote.md).
-- 준비: Visual Studio 2026(또는 2022) "C++를 사용한 데스크톱 개발", CMake 3.16+, Git, Rust MSVC(`rustup default stable-x86_64-pc-windows-msvc`). CMake 생성기 기본 `Visual Studio 18 2026`, VS 2022는 `URANIUM_CMAKE_GENERATOR="Visual Studio 17 2022"`.
+- 준비: Visual Studio 2026(또는 2022) "C++를 사용한 데스크톱 개발", CMake 3.16+, Git. CMake 생성기 기본 `Visual Studio 18 2026`, VS 2022는 `URANIUM_CMAKE_GENERATOR="Visual Studio 17 2022"`.
 - `.gitattributes` 이전 clone이면 패치 재체크아웃: `Remove-Item third_party\patches\*.patch; git checkout -- third_party/patches`.
 - `.env` Windows 경로는 작은따옴표. 셸 스크립트 로더 `tools\env.ps1`(`. tools\env.ps1; Import-UraniumEnv <repo>`). PowerShell 변수 이름은 대소문자 무구분(`$T` = `$t`).
-- 할당자: Windows `uranium._core`는 mimalloc([032-R19](../spec/2026_10_15_22_24_032-model-architecture.md), 스위치 없음, 결과 동일; Windows 힙 페이지 폴트로 BC 공급이 막히던 문제 해결, [pytorch_opt](../report/bench/2026_10_24_07_03_pytorch_opt.md) 5절).
-- 게임 데이터: `casc` CLI 설치에 libclang 필요(LLVM·관리자 권한이 없으면 PyPI `libclang` 휠의 `libclang.dll`을 sha256 대조 뒤 `LIBCLANG_PATH`로). 추출 `content_sha256`·맵 sha256은 `config/assets.toml`과 대조([011-R13](../spec/2026_10_15_22_24_011-bridge-openbw.md)). 맵은 SC:R `Maps\ladder`에서 `2024Season1\(4)Fighting_Spirit_1.3.scx` → `fighting_spirit_1.3.scx`, `Season 10\(4)Circuit Breaker.scx` → `circuit_breaker_1.0.scx`.
+- 할당자: 옛 Windows `uranium._core`의 mimalloc은 삭제됨(대체 없음, 영향은 측정 안 함).
+- 게임 데이터: 추출기(Rust `casc-extract`·`casc` CLI)는 삭제, 이관 안 됨(이미 추출한 `local/sc_data/openbw` 복사). 추출 `content_sha256`·맵 sha256은 `config/assets.toml`과 대조([011-R13](../spec/2026_10_15_22_24_011-bridge-openbw.md)). 맵은 SC:R `Maps\ladder`에서 `2024Season1\(4)Fighting_Spirit_1.3.scx` → `fighting_spirit_1.3.scx`, `Season 10\(4)Circuit Breaker.scx` → `circuit_breaker_1.0.scx`.
 - 빌드 산출물:
   - OpenBW+BWAPI `third_party\bwapi\build\bin\Release\{BWAPILauncher.exe, BWAPI.dll, OpenBWData.dll}`(`URANIUM_BWAPI_DIR=third_party\bwapi\build`)
   - 브리지 `bridge\openbw\build\Release\uranium_bridge.dll`(export `gameInit`·`newAIModule`만)
   - T1 봇 `<URANIUM_OSS_BOTS_DIR>\<bot>\{module.dll, module.pdb, VERSION, bwapi-data\}`(Linux와 같은 커밋·패치, `tools\oss\common.ps1`이 봇마다 CMake 프로젝트 → MSVC)
-  - Rust `cargo build --release -p uranium-hostd -p uranium-runner -p uranium-agent -p uranium-train`
+  - C++ 라이브러리 `build\cpp\lib\uranium_cpp.dll`(`tools\cpp\build.ps1`). hostd·스케줄러·에이전트는 Python(`python -m uranium hostd serve`·`run`·`agent`)
 - hostd: LAN 매칭은 게임마다 `URANIUM_HOSTD_PORT_BASE`(기본 17000)부터 루프백 TCP 포트 2개(011-R16, LISTEN 중 포트 건너뜀). 런처는 게임마다 Job Object(kill-on-close) → hostd가 죽으면 함께 끝남([020-AC3](../spec/2026_10_15_22_24_020-env-orchestration.md)). 봇 크래시는 WinDbg `cdbX64`에 `-y <module.pdb 폴더>`.
 
 ## 14. 여러 호스트
-([spec 020](../spec/2026_10_15_22_24_020-env-orchestration.md)) 학습 호스트 = 스케줄러(에이전트 서버 내장, `python -m uranium run` 또는 `uranium-env run`) + 로컬 hostd. 원격 Linux 게임 호스트 = hostd만. 원격 브리지는 학습 호스트 에이전트에 접속.
+([spec 020](../spec/2026_10_15_22_24_020-env-orchestration.md)) 학습 호스트 = 스케줄러(에이전트 서버 내장, `python -m uranium run`) + 로컬 hostd. 원격 Linux 게임 호스트 = hostd만. 원격 브리지는 학습 호스트 에이전트에 접속.
 - 원격 게임 호스트:
-  1. `git pull --ff-only` → `tools/openbw/build.sh` → `tools/openbw/build_bridge.sh` → `cargo build --release -p uranium-hostd -p uranium-runner -p uranium-agent` → `tools/oss/build_<bot>.sh`(패치가 바뀐 봇은 먼저 `git -C third_party/<bot> reset --hard && git -C third_party/<bot> clean -fdx`).
+  1. `git pull --ff-only` → `tools/openbw/build.sh` → `tools/openbw/build_bridge.sh` → `tools/cpp/build.sh` → `uv pip install --python <venv python> -e .` → `tools/oss/build_<bot>.sh`(패치가 바뀐 봇은 먼저 `git -C third_party/<bot> reset --hard && git -C third_party/<bot> clean -fdx`).
   2. 게임 데이터를 `local/sc_data/`(`openbw/`, `maps/`)에 복사 → `config/assets.toml`로 검증.
   3. `.env`: `URANIUM_DATA_DIR`·`URANIUM_MAPS_DIR`·`URANIUM_CACHE_DIR`·`URANIUM_BWAPI_DIR`·`URANIUM_BRIDGE_LIB`·`URANIUM_OSS_BOTS_DIR`, `URANIUM_HOSTD_LISTEN=<LAN 주소>:7700`.
-  4. `uranium-env calibrate` 한 번 → `mkdir -p local/work/hostd && setsid nohup target/release/uranium-hostd serve > local/work/hostd/hostd.log 2>&1 < /dev/null &`.
-  - 원격 `pkill -f uranium-hostd`는 SSH 명령 자신도 죽임 → `pkill -x uranium-hostd`.
+  4. `python -m uranium calibrate` 한 번 → `mkdir -p local/work/hostd && setsid nohup <venv python> -m uranium hostd serve > local/work/hostd/hostd.log 2>&1 < /dev/null &`.
+  - 원격 `pkill -f`는 SSH 명령 자신도 죽임 → hostd pid를 기록해 `kill <pid>`(python 프로세스라 이름 일괄 종료 금지).
 - 학습 호스트: `config/hosts.toml`(git 미추적, 형식 `config/hosts.example.toml`)에 로컬·원격 hostd. `.env` `URANIUM_HOSTS_FILE`, `URANIUM_AGENT_LISTEN=0.0.0.0:7600`, `URANIUM_AGENT_PUBLIC_ADDR=<원격에서 닿는 주소>:7600`(로컬 게임도 이 주소).
-  - Windows는 들어오는 TCP 7600 방화벽 허용(관리자): `New-NetFirewallRule -DisplayName 'Uranium agent' -Direction Inbound -Action Allow -Protocol TCP -LocalPort 7600 -Program <python 또는 uranium-env.exe> -Profile Any`.
+  - Windows는 들어오는 TCP 7600 방화벽 허용(관리자): `New-NetFirewallRule -DisplayName 'Uranium agent' -Direction Inbound -Action Allow -Protocol TCP -LocalPort 7600 -Program <python> -Profile Any`.
 - 응답 없는 hostd는 경고 후 제외, 도중 끊긴 hostd 게임은 Aborted([020-R4](../spec/2026_10_15_22_24_020-env-orchestration.md)). 호스트를 바꾸려면 run 정지 → hosts 파일 수정 → 재시작. `eval-worker`는 hosts 파일을 1분마다 다시 읽음.
 
 ## 15. 문제 해결
 - **PC가 꺼져 잠금이 남음**: 같은 PC에서 다시 띄우면 이어 감. 다른 PC 작업자는 heartbeat 10분 정지를 보고 자동 인수.
 - **재개 거부**(설정·데이터 지문 다름): 설정·데이터가 바뀐 것. 억지로 잇지 말고 원인 확인([7](#시작-검사재개)).
 - **"URANIUM_PYTHON is not set"**: `.env`에 venv python 경로.
-- **shard 재생성 후**: `uranium-train manifest <shard 폴더>`로 manifest 재생성. manifest에 없는 shard를 출처 폴더에 두지 않음(공유 제공 PC의 로컬 모드는 폴더 목록을 읽어 지문이 달라짐, [061-R12](../spec/2026_10_15_22_24_061-shared-storage.md)).
+- **shard 재생성 후**: `python -m uranium manifest <shard 폴더>`로 manifest 재생성. manifest에 없는 shard를 출처 폴더에 두지 않음(공유 제공 PC의 로컬 모드는 폴더 목록을 읽어 지문이 달라짐, [061-R12](../spec/2026_10_15_22_24_061-shared-storage.md)).
 - **"map hash(es) ... have no map precompute v2"**: [1](#게임-데이터표) 맵 사전계산 복사.
 - **다른 호스트 판이 0초에 끝남**: 에이전트 `.env` `URANIUM_AGENT_LISTEN`/`URANIUM_AGENT_PUBLIC_ADDR`를 LAN 주소로([7](#평가데이터-확인)).
 - RL 끊김·멈춤: [9](#9-rl) 정지 감지, [8](#supervise).

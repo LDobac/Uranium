@@ -14,7 +14,9 @@
 - 리포트: `docs/report/<목적>/`(advice, bench, experiment, investigation, milestone, plan, release, review, survey)
 
 ## 빠른 시작
-- 설치·`.env`·빌드: [commands.md 1절](docs/guide/commands.md#1-설치설정)
-- BC 학습 큐·작업자: [commands.md 7절 큐 운영](docs/guide/commands.md#큐-운영-060-r8), [8절](docs/guide/commands.md#8-감시작업자)
-- RL: [commands.md 9절](docs/guide/commands.md#9-rl)
+- 설치·`.env`·빌드: [commands.md 1절](docs/guide/commands.md#1-설치설정), 명령 대응표 [0절](docs/guide/commands.md#0-명령-현황-2026-12-06-rust-삭제-뒤)
+- 게임 실행: `python -m uranium hostd serve` → `python -m uranium run --plan config/plans/<plan>.toml`([3절](docs/guide/commands.md#3-게임-실행))
+- 리플레이 → shard: `python -m uranium.shard.build`([6절](docs/guide/commands.md#6-리플레이))
+- 래더 수집: `python -m uranium ladder`([12절](docs/guide/commands.md#12-래더-수집))
+- 옛 BC·RL 학습 명령(7·9절)은 이관 안 됨(기록)
 - 테스트: `<venv python> -m pytest tests/python`
