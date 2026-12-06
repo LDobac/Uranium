@@ -291,8 +291,7 @@ def _lists(root, accounts=(), scanned=()):
 
 
 def _cutover(tmp_path, monkeypatch):
-    from uranium import cpp, env
-    from uranium import shard as sh
+    from uranium import env
 
     data = _rep_bytes([b"human", b"bot"], _human(0) + [_c(1, cmd.TRAIN, [0x07, 0], 1)] + _bot(1), frames=_LONG)
     (tmp_path / "x.rep").write_bytes(data)
@@ -306,9 +305,9 @@ def _cutover(tmp_path, monkeypatch):
         seen.append(None if accounts is None else au.account_key(b"bot") in accounts)
         if (hashlib.sha256(data).hexdigest(), pid) in folder.done():
             return {"status": "done"}
-        cmd = B.cmd_blob([])
-        ev = cpp.shard_pack({f"e.{k}": b"" for k in ("frame", "view", "kind", "command", "unit_type", "unit", "x", "y")}, 9)
-        folder.append(sh.PerspectiveData(hashlib.sha256(data).digest(), pid, 1, 0, [], cmd, ev, {"src": src}))
+        from shard_kit import perspective
+
+        folder.append(perspective(hashlib.sha256(data).digest(), pid, src=src))
         return {"status": "written"}
 
     monkeypatch.setattr(B, "build_perspective", fake)
@@ -391,8 +390,7 @@ def test_lists_read_once_for_check_and_use_k414_040_r28(tmp_path, monkeypatch):
 
 
 def test_build_refuses_resume_with_other_lists_k414_040_r28(tmp_path, monkeypatch):
-    from uranium import cpp, env
-    from uranium import shard as sh
+    from uranium import env
 
     data = _rep_bytes([b"human", b"bot"], _human(0) + [_c(1, cmd.TRAIN, [0x07, 0], 1)] + _bot(1), frames=_LONG)
     (tmp_path / "x.rep").write_bytes(data)
@@ -408,8 +406,9 @@ def test_build_refuses_resume_with_other_lists_k414_040_r28(tmp_path, monkeypatc
         seen.append(au.account_key(b"bot") in accounts)
         if (hashlib.sha256(data).hexdigest(), pid) in folder.done():
             return {"status": "done"}
-        blob = cpp.shard_pack({"c.frame": b"\0\0\0\0"}, 9)
-        folder.append(sh.PerspectiveData(hashlib.sha256(data).digest(), pid, 1, 0, [], blob, blob, {"src": src}))
+        from shard_kit import perspective
+
+        folder.append(perspective(hashlib.sha256(data).digest(), pid, src=src))
         return {"status": "written"}
 
     monkeypatch.setattr(B, "build_perspective", fake)

@@ -2,7 +2,9 @@ import hashlib
 import json
 import os
 import struct
+import zlib
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import ExitStack
 from pathlib import Path
 
 import numpy as np
@@ -12,11 +14,24 @@ from uranium.storage.manifest import FileEntry, sha256_file, write_atomic
 
 from . import (
     BUNDLE_STEPS, CMD, DATA_FILES, EVENT, GRID, GRID_FRAMES, INDEX, META, MID,
-    ShardError, last_stored_frame, parse_obs_stream, read_index,
+    Entry, ShardError, last_stored_frame, parse_obs_stream, read_index,
 )
 
 BUNDLE_FILES = (INDEX, *DATA_FILES)
-CHECK_ERRORS = (OSError, ValueError, RuntimeError, KeyError, TypeError, struct.error)
+CHECK_ERRORS = (OSError, ValueError, RuntimeError, LookupError, TypeError, AttributeError, OverflowError, struct.error)
+META_FIELDS = {
+    "rep_sha256", "src", "map_hash", "map_family", "matchup", "race", "perspective", "enemy", "steps", "apm",
+    "result", "result_source", "stage", "game_info", "end_reason", "time_limit", "bc_apm_low", "bc_short",
+    "bc_excluded", "automation_frames", "enemy_automation_frames", "automation_review", "trunk", "branch_frame", "versions",
+}
+
+
+def _check_entry(e):
+    expected = range(0, e.n_steps, BUNDLE_STEPS)
+    if len(e.bundles) != len(expected) or any(
+        (b.first_step, b.n_steps) != (i, min(BUNDLE_STEPS, e.n_steps - i)) for b, i in zip(e.bundles, expected)
+    ):
+        raise ShardError(f"{e.key}: invalid bundle step ranges")
 
 
 def _check_index(folder):
@@ -26,11 +41,7 @@ def _check_index(folder):
     if len({e.key for e in entries}) != len(entries):
         raise ShardError("duplicate completed perspective")
     for e in entries:
-        expected = range(0, e.n_steps, BUNDLE_STEPS)
-        if len(e.bundles) != len(expected) or any(
-            (b.first_step, b.n_steps) != (i, min(BUNDLE_STEPS, e.n_steps - i)) for b, i in zip(e.bundles, expected)
-        ):
-            raise ShardError(f"{e.key}: invalid bundle step ranges")
+        _check_entry(e)
     return entries
 
 
@@ -49,23 +60,46 @@ def _meta(line):
     return m
 
 
-def _check_meta(path, entries):
+def _check_meta_row(line, entry=None):
     from .feed import game_info_msg
 
-    rows = {e.meta for e in entries}
-    if len(rows) != len(entries):
+    m = _meta(line)
+    if missing := META_FIELDS - m.keys():
+        raise ShardError("missing metadata fields: " + ", ".join(sorted(missing)))
+    if entry is not None:
+        identity = {"rep_sha256": entry.rep_sha256.hex(), "perspective": entry.perspective,
+                    "enemy": entry.enemy, "steps": entry.n_steps}
+        for key, value in identity.items():
+            if type(m[key]) is not type(value) or m[key] != value:
+                raise ShardError(f"metadata {key} differs from index")
+    last = last_stored_frame(m)
+    steps = m["steps"]
+    if type(steps) is not int or steps < 0:
+        raise ShardError("invalid metadata step count")
+    if steps:
+        if last is None or not 1 + GRID_FRAMES * (steps - 1) <= last < 1 + GRID_FRAMES * steps:
+            raise ShardError("metadata last frame differs from step count")
+    elif last is not None:
+        raise ShardError("metadata has a last frame for an empty perspective")
+    game_info_msg(m)
+    players = m["game_info"]["players"]
+    for key, flag in (("perspective", "is_self"), ("enemy", "is_enemy")):
+        if [int(p["id"]) for p in players if p[flag]] != [m[key]]:
+            raise ShardError(f"game_info {key} differs from metadata")
+    return last
+
+
+def _check_meta(path, entries):
+    rows = {e.meta: e for e in entries} if entries is not None else {}
+    if entries is not None and len(rows) != len(entries):
         raise ShardError("duplicate indexed metadata row")
     end = max((off + size for off, size in rows), default=0)
     with path.open("rb") as f:
         off = 0
         for line in f:
-            m = _meta(line)
-            last_stored_frame(m)
-            if "game_info" in m:
-                game_info_msg(m)
-            rows.discard((off, len(line)))
+            _check_meta_row(line, rows.pop((off, len(line)), None))
             off += len(line)
-        if rows or off != end:
+        if entries is not None and (rows or off != end):
             raise ShardError("metadata row ranges or file length differ from index")
 
 
@@ -93,6 +127,9 @@ def _check_frames(views, first, stride, counts):
 
 
 def _check_mid(mid, grid, bundle, counts):
+    if grid is None:
+        cpp.shard_unpack(mid)
+        return False
     try:
         views = cpp.shard_decode_both(grid, mid)
     except cpp.NativeError:
@@ -100,60 +137,137 @@ def _check_mid(mid, grid, bundle, counts):
             cpp.shard_decode_both(grid, None)
         except cpp.NativeError:
             cpp.shard_unpack(mid)
-            raise ShardError("grid dependency cannot be decoded") from None
+            return False
         raise
     _check_frames(views, 1 + GRID_FRAMES * bundle.first_step, 2, counts)
+    return True
 
 
-def _blocks(path, entries):
-    name = path.name
-    if name == CMD or name == EVENT:
-        for e in entries:
-            yield (e.cmd if name == CMD else e.event), (_check_cmd if name == CMD else _check_event), ()
-        return
-    if name == GRID:
-        for e in entries:
-            for b in e.bundles:
-                yield (b.grid_off, b.grid_len), _check_grid, (b,)
-        return
-    with (path.parent / GRID).open("rb") as grid:
-        for e in entries:
-            last = _last_frame(path, e)
-            for i, b in enumerate(e.bundles):
-                count = b.n_steps * (GRID_FRAMES // 2)
-                counts = (count,)
-                if i == len(e.bundles) - 1:
-                    counts = range(count - 2, count + 1)
-                    if last is not None:
-                        first = 1 + GRID_FRAMES * b.first_step
-                        actual = 1 + (last - first) // 2
-                        counts = (actual,) if last % 2 == 1 and actual in counts else ()
-                g = _read(grid, b.grid_off, b.grid_len)
-                yield (b.mid_off, b.mid_len), _check_mid, (g, b, counts)
-
-
-def _last_frame(path, e):
-    try:
-        with (path.parent / META).open("rb") as meta:
-            return last_stored_frame(_meta(_read(meta, *e.meta)))
-    except CHECK_ERRORS:
-        return None
+def _mid_counts(entry, bundle, last):
+    count = bundle.n_steps * (GRID_FRAMES // 2)
+    if bundle is not entry.bundles[-1]:
+        return (count,)
+    counts = range(count - 2, count + 1)
+    if last is None:
+        return counts
+    actual = 1 + (last - 1 - GRID_FRAMES * bundle.first_step) // 2
+    return (actual,) if actual in counts else counts
 
 
 def _check_grid(blob, b):
     _check_frames(cpp.shard_decode_both(blob, None), 1 + GRID_FRAMES * b.first_step, GRID_FRAMES, (b.n_steps,))
 
 
+def _blob_reader(f, offsets):
+    offset, size = offsets
+    if size <= 0 or offset != f.tell():
+        raise ShardError(f"invalid indexed block at {offset}, expected {f.tell()}")
+    return _read(f, offset, size)
+
+
 def _check_data(path, entries):
-    end = 0
-    with path.open("rb") as f:
-        for (offset, size), verify, args in _blocks(path, entries):
-            if offset != end or size <= 0:
-                raise ShardError(f"invalid indexed block at {offset}, expected {end}")
-            verify(_read(f, offset, size), *args)
-            end += size
-        if os.fstat(f.fileno()).st_size != end:
-            raise ShardError(f"file length differs from indexed length {end}")
+    name = path.name
+    paired = True
+    with ExitStack() as stack:
+        f = stack.enter_context(path.open("rb"))
+        grid = meta = None
+        if name == MID:
+            for dependency in (GRID, META):
+                try:
+                    handle = stack.enter_context((path.parent / dependency).open("rb"))
+                except OSError:
+                    continue
+                if dependency == GRID:
+                    grid = handle
+                else:
+                    meta = handle
+        for e in entries:
+            if name == CMD:
+                _check_cmd(_blob_reader(f, e.cmd))
+            elif name == EVENT:
+                _check_event(_blob_reader(f, e.event))
+            elif name == GRID:
+                for b in e.bundles:
+                    _check_grid(_blob_reader(f, (b.grid_off, b.grid_len)), b)
+            else:
+                try:
+                    last = last_stored_frame(_meta(_read(meta, *e.meta))) if meta is not None else None
+                except CHECK_ERRORS:
+                    last = None
+                for b in e.bundles:
+                    mid = _blob_reader(f, (b.mid_off, b.mid_len))
+                    try:
+                        g = _read(grid, b.grid_off, b.grid_len) if grid is not None else None
+                    except (OSError, ShardError):
+                        g = None
+                    paired &= _check_mid(mid, g, b, _mid_counts(e, b, last))
+        if os.fstat(f.fileno()).st_size != f.tell():
+            raise ShardError(f"file length differs from indexed length {f.tell()}")
+    if not paired:
+        raise ShardError("mid deltas cannot be verified because the grid dependency is damaged")
+
+
+def _packed_blocks(f):
+    size = os.fstat(f.fileno()).st_size
+    while f.tell() < size:
+        offset = f.tell()
+        magic, version, columns = struct.unpack("<4sHH", f.read(8))
+        if magic != b"URS1" or version != 1:
+            raise ShardError(f"bad packed column header at {offset}")
+        length = 0
+        for _ in range(columns):
+            (name_length,) = struct.unpack("<B", f.read(1))
+            f.seek(name_length, os.SEEK_CUR)
+            _, compressed = struct.unpack("<QQ", f.read(16))
+            length += compressed
+        end = f.tell() + length
+        if end > size:
+            raise ShardError(f"short packed block at {offset}")
+        yield _read(f, offset, end - offset)
+
+
+def _check_unindexed(path):
+    name = path.name
+    if name == META:
+        _check_meta(path, None)
+    else:
+        check = {CMD: _check_cmd, EVENT: _check_event, GRID: lambda b: cpp.shard_decode_both(b, None), MID: cpp.shard_unpack}[name]
+        with path.open("rb") as f:
+            for blob in _packed_blocks(f):
+                check(blob)
+    raise ShardError("index unavailable, block ranges and perspective correspondence cannot be verified")
+
+
+def verify_perspective(folder, entry):
+    try:
+        encoded = entry.encode()
+        payload = encoded[4:-4]
+        if struct.unpack("<I", encoded[:4])[0] != len(payload) or struct.unpack("<I", encoded[-4:])[0] != zlib.crc32(payload):
+            raise ShardError("invalid encoded index checksum or length")
+        if Entry.decode(payload) != entry:
+            raise ShardError("encoded index differs from perspective")
+        _check_entry(entry)
+        with ExitStack() as stack:
+            files = {name: stack.enter_context((folder / name).open("rb")) for name in DATA_FILES}
+
+            def read(name, offsets):
+                try:
+                    return _read(files[name], *offsets)
+                except CHECK_ERRORS as exc:
+                    raise ShardError(f"{name}: {exc}") from exc
+
+            last = _check_meta_row(read(META, entry.meta), entry)
+            _check_cmd(read(CMD, entry.cmd))
+            _check_event(read(EVENT, entry.event))
+            for b in entry.bundles:
+                grid = read(GRID, (b.grid_off, b.grid_len))
+                mid = read(MID, (b.mid_off, b.mid_len))
+                _check_grid(grid, b)
+                if not _check_mid(mid, grid, b, _mid_counts(entry, b, last)):
+                    raise ShardError("grid observations cannot be decoded")
+        return encoded
+    except CHECK_ERRORS as exc:
+        raise ShardError(f"048-R15: {entry.key}: {exc}") from exc
 
 
 def _stamp(path):
@@ -166,23 +280,38 @@ def _stamp(path):
     return [s.st_size, s.st_mtime_ns, s.st_ctime_ns, s.st_dev, s.st_ino]
 
 
-def _scan_file(path, entries, stamp, cache):
+def _scan_file(path, entry, entries, fingerprint, cache, unindexed):
+    if unindexed:
+        _check_unindexed(path)
     if cache is not None:
         try:
             value = json.loads(cache.read_bytes())
-            if value["stamp"] == stamp:
-                return FileEntry.from_json(value["entry"])
-        except (OSError, ValueError, TypeError, KeyError):
+            if value["fingerprint"] == fingerprint and FileEntry.from_json(value["entry"]) == entry:
+                return
+        except (OSError, ValueError, TypeError, LookupError):
             pass
     if entries is not None:
         if path.name == META:
             _check_meta(path, entries)
         elif path.name != INDEX:
             _check_data(path, entries)
-    entry = sha256_file(path)
     if cache is not None:
-        write_atomic(cache, json.dumps({"stamp": stamp, "entry": entry.to_json()}, separators=(",", ":")).encode())
-    return entry
+        write_atomic(cache, json.dumps({"fingerprint": fingerprint, "entry": entry.to_json()}, separators=(",", ":")).encode())
+
+
+def _collect(pool, pending, errors):
+    results = {}
+    try:
+        for future in as_completed(pending):
+            p = pending[future]
+            try:
+                results[p] = future.result()
+            except CHECK_ERRORS as exc:
+                errors[p] = f"{type(exc).__name__}: {exc}"
+    except KeyboardInterrupt:
+        pool.shutdown(wait=False, cancel_futures=True)
+        raise
+    return results
 
 
 def verified_files(root: Path, rels, jobs: int, work: Path | None = None) -> dict[str, FileEntry]:
@@ -203,41 +332,28 @@ def verified_files(root: Path, rels, jobs: int, work: Path | None = None) -> dic
     for d in sorted(folders):
         try:
             layout[d] = _check_index(root / d)
-        except CHECK_ERRORS as e:
-            errors[d / INDEX] = str(e)
-    result = {}
+        except CHECK_ERRORS as exc:
+            errors[d / INDEX] = f"{type(exc).__name__}: {exc}"
     with ThreadPoolExecutor(max_workers=jobs) as pool:
+        hashes = _collect(pool, {pool.submit(sha256_file, root / p): p for p in sorted(rels) if p not in errors}, errors)
         pending = {}
-        for p in sorted(rels):
-            if stamps[p] is None or isinstance(stamps[p], str):
-                errors.setdefault(p, stamps[p] or "missing file")
-                continue
+        for p, entry in sorted(hashes.items()):
             shard_file = p.parent in folders and p.name in BUNDLE_FILES
-            if shard_file and p.parent not in layout:
-                continue
-            entries = layout[p.parent] if shard_file else None
-            cache, stamp = None, None
+            entries = layout.get(p.parent) if shard_file else None
+            unindexed = shard_file and p.parent not in layout
+            cache, fingerprint = None, None
             if work is not None:
                 cache = work / (hashlib.sha256(os.fsencode(root / p)).hexdigest() + ".json")
                 deps = [p, p.with_name(INDEX)] if shard_file else [p]
                 if shard_file and p.name == MID:
                     deps.extend(p.with_name(n) for n in (GRID, META))
-                stamp = [version, [stamps[d] for d in deps]]
-            pending[pool.submit(_scan_file, root / p, entries, stamp, cache)] = p
-        try:
-            for future in as_completed(pending):
-                p = pending[future]
-                try:
-                    result[p.as_posix()] = future.result()
-                except CHECK_ERRORS as e:
-                    errors[p] = str(e)
-        except KeyboardInterrupt:
-            pool.shutdown(wait=False, cancel_futures=True)
-            raise
+                fingerprint = [version, [hashes[d].to_json() if d in hashes else None for d in deps]]
+            pending[pool.submit(_scan_file, root / p, entry, entries, fingerprint, cache, unindexed)] = p
+        _collect(pool, pending, errors)
     for p, stamp in stamps.items():
         if _stamp(root / p) != stamp:
             errors[p] = "file changed during verification"
     if errors:
         details = "\n".join(f"{root / p}: {err}" for p, err in sorted(errors.items()))
         raise ShardError(f"040-R17: verification failed\n{details}")
-    return result
+    return {p.as_posix(): entry for p, entry in hashes.items()}

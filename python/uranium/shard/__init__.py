@@ -391,8 +391,13 @@ class BundleFolder:
                 for block in blocks:
                     if f.read(len(block)) != block:
                         raise ShardError(f"{name}: perspective reread differs (048-R15)")
+        from .verify import verify_perspective
+
+        if any(e.key == known.key for known in self.entries):
+            raise ShardError(f"{e.key}: duplicate completed perspective (048-R15)")
+        encoded = verify_perspective(self.folder, e)
         with open(self.folder / INDEX, "ab") as f:
-            f.write(e.encode())
+            f.write(encoded)
             _fsync(f)
         self.entries.append(e)
         return e

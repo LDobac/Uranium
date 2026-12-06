@@ -123,14 +123,16 @@ def test_half_round_size_counts_test_only_k382_k400_040_r5(tmp_path):
     assert sp.draw_half_round(metas + probe_games, rules) == drawn
 
 
+@pytest.mark.cpp
 def test_half_round_cli_draws_once_k402_040_r5(tmp_path, monkeypatch):
+    from shard_kit import perspective
     from uranium import shard as sh
 
     folder = tmp_path / "f"
     with sh.BundleFolder(folder) as f:
         for i in range(400):
             sha = bytes.fromhex(_h(f"g{i}"))
-            f.append(sh.PerspectiveData(sha, 0, 1, 0, b"", b"", b"", {"src": "user", "rep_sha256": sha.hex()}))
+            f.append(perspective(sha, src="user"))
     root = _root(tmp_path)
     assert sp.main(["half-round", "--root", str(root), str(folder)]) == 0
     first = (root / sp.HALF_ROUND_UNITS).read_bytes()
@@ -141,7 +143,9 @@ def test_half_round_cli_draws_once_k402_040_r5(tmp_path, monkeypatch):
     assert len(rules.half_round) == sp.half_round_size(len(sp.units_by_share(sp._metas([folder]), rules)[sp.TEST]))
 
 
+@pytest.mark.cpp
 def test_test_trunks_cli_k399_040_r5(tmp_path):
+    from shard_kit import perspective
     from uranium import shard as sh
 
     trunk = _h("tt")
@@ -149,7 +153,7 @@ def test_test_trunks_cli_k399_040_r5(tmp_path):
     games = [_h(f"pg{i}") for i in range(3)]
     with sh.BundleFolder(folder) as f:
         for g in games[:2]:
-            f.append(sh.PerspectiveData(bytes.fromhex(g), 0, 1, 0, b"", b"", b"", {"src": "branch", "rep_sha256": g, "trunk": trunk}))
+            f.append(perspective(bytes.fromhex(g), src="branch", trunk=trunk))
     root = _root(tmp_path, games)
     (root / sp.TEST_ONLY_PROBE_TRUNKS).unlink()
     assert sp.main(["test-trunks", "--root", str(root), str(folder)]) == 1

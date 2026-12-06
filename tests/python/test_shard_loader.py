@@ -6,6 +6,7 @@ from uranium import cpp
 from uranium import shard as sh
 from uranium.shard import loader as ld
 
+from shard_kit import perspective
 from test_shard_format import _encode, _game
 
 pytestmark = pytest.mark.cpp
@@ -19,8 +20,7 @@ def _write(folder, games):
     for seed, steps in games:
         obs = _game(seed, steps)
         sha = bytes([seed]) * 32
-        meta = {"src": "test", "rep_sha256": sha.hex()}
-        f.append(sh.PerspectiveData(sha, 0, 1, steps, _encode(obs), b"", b"", meta))
+        f.append(perspective(sha, steps=steps, bundles=_encode(obs)))
         grid = [(s, o) for s, o in obs if sh.is_grid_frame(sh.parse_obs(s)[0].frame)]
         want[(sha.hex(), 0)] = grid
     return want
@@ -250,7 +250,7 @@ def _write_last(folder, games):
         sha = bytes([seed]) * 32
         last = 1 + 6 * (steps - 1) + 2 * tail
         meta = [{"last_frame": last + 1, "observations": len(obs)}, {"last_frame": last + 1}, {"last_frame": last}][seed % 3]
-        f.append(sh.PerspectiveData(sha, 0, 1, steps, _encode(obs), b"", b"", {"src": "test", "rep_sha256": sha.hex(), **meta}))
+        f.append(perspective(sha, steps=steps, bundles=_encode(obs), **{"observations": None, **meta}))
         want[(sha.hex(), 0)] = {sh.parse_obs(s)[0].frame: (s, o) for s, o in obs}
     f.close()
     return want

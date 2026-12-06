@@ -166,7 +166,7 @@ def test_publish_blocks_on_error_rows_unless_allowed_040_r17(tmp_path, monkeypat
     import hashlib
     import json
 
-    from uranium import cpp, env
+    from uranium import env
     from uranium import shard as sh
     from uranium.shard import build as B
 
@@ -188,9 +188,9 @@ def test_publish_blocks_on_error_rows_unless_allowed_040_r17(tmp_path, monkeypat
         sha = hashlib.sha256(data).digest()
         if (sha.hex(), pid) in folder.done():
             return {"status": "done"}
-        cmd = B.cmd_blob([])
-        ev = cpp.shard_pack({f"e.{k}": b"" for k in ("frame", "view", "kind", "command", "unit_type", "unit", "x", "y")}, 9)
-        folder.append(sh.PerspectiveData(sha, pid, 1, 0, [], cmd, ev, {"src": src}))
+        from shard_kit import perspective
+
+        folder.append(perspective(sha, pid, src=src))
         return {"status": "written"}
 
     monkeypatch.setattr(env, "load", lambda *a: None)

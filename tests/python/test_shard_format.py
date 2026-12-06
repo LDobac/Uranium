@@ -1,12 +1,15 @@
+import json
 import os
 import subprocess
 import sys
 import time
+from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
 import pytest
 
+from shard_kit import perspective
 from uranium import cpp, proto
 from uranium import shard as sh
 
@@ -111,15 +114,11 @@ def test_pack_unpack_and_checksum_048_r8():
         cpp.shard_unpack(b"XXXX" + blob[4:])
 
 
-def _perspective(seed: int, steps: int) -> sh.PerspectiveData:
+def _perspective(seed: int, steps: int):
     obs = _game(seed, steps)
-    from uranium.shard.build import cmd_blob
-
-    meta = {"src": "test", "end_reason": "natural", "bc_apm_low": True, "bc_short": False, "automation_frames": seed % 3,
-            "observations": len(obs)}
-    cmd = cmd_blob([])
-    ev = cpp.shard_pack({f"e.{k}": b"" for k in ("frame", "view", "kind", "command", "unit_type", "unit", "x", "y")}, 9)
-    return sh.PerspectiveData(bytes([seed]) * 32, seed % 8, 1, steps, _encode(obs), cmd, ev, meta), obs
+    slot = seed % 8
+    return perspective(bytes([seed]) * 32, slot, (slot + 1) % 8, steps, _encode(obs), end_reason="natural",
+                       bc_short=False, automation_frames=seed % 3), obs
 
 
 def test_folder_write_read_random_step_048_ac1(tmp_path):
@@ -259,7 +258,7 @@ def test_publish_verified_copy_040_r17(tmp_path):
     assert not (shared / (sh.MID + ".tmp")).exists()
 
 
-def test_manifest_jobs_and_all_bad_files_040_r17(tmp_path, capsys):
+def test_manifest_jobs_and_all_bad_files_040_r17(tmp_path, capfd):
     from uranium.__main__ import main
     from uranium.shard.publish import publish
     from uranium.storage.manifest import MANIFEST_FILE, Manifest
@@ -288,9 +287,115 @@ def test_manifest_jobs_and_all_bad_files_040_r17(tmp_path, capsys):
     assert all(filename in str(error.value) for filename in (sh.CMD, sh.EVENT, sh.MID, sh.META))
     assert not (tmp_path / "published").exists() and part.exists()
     assert main(args + ["--jobs", "3"]) == 1
-    err = capsys.readouterr().err
+    err = capfd.readouterr().err
     assert all(filename in err for filename in (sh.CMD, sh.EVENT, sh.MID, sh.META))
     assert not (root / MANIFEST_FILE).exists()
+
+
+def _flip_byte(path):
+    data = path.read_bytes()
+    path.write_bytes(bytes([data[0] ^ 1]) + data[1:])
+
+
+def test_manifest_checks_content_when_stamps_match_040_r17(tmp_path, monkeypatch):
+    from uranium.shard import verify
+    from uranium.storage.manifest import Manifest
+
+    root, work = tmp_path / "dataset", tmp_path / "verify"
+    with sh.BundleFolder(root) as writer:
+        writer.append(_perspective(1, 3)[0])
+    stamps = {p: verify._stamp(p) for p in root.iterdir()}
+    monkeypatch.setattr(verify, "_stamp", lambda p: stamps.get(p))
+    Manifest.build_dataset(root, 2, work)
+    cmd = root / sh.CMD
+    initial = cmd.stat()
+    _flip_byte(cmd)
+    os.utime(cmd, ns=(initial.st_atime_ns, initial.st_mtime_ns))
+    assert (cmd.stat().st_size, cmd.stat().st_mtime_ns) == (initial.st_size, initial.st_mtime_ns)
+    with pytest.raises(sh.ShardError, match="cmd.zst"):
+        Manifest.build_dataset(root, 3, work)
+
+
+@pytest.mark.parametrize("column", ["cmd", "event", "bundles", "meta", "crc"])
+def test_append_validates_before_index_commit_048_r15(tmp_path, monkeypatch, column):
+    data, _ = _perspective(1, 3)
+    with sh.BundleFolder(tmp_path) as writer:
+        before = _snapshot(tmp_path)
+        if column in ("cmd", "event"):
+            bad = replace(data, **{column: b"bad zstd blob"})
+        elif column == "bundles":
+            _, n, g, m = data.bundles[0]
+            bad = replace(data, bundles=[(1, n, g, m)])
+        elif column == "meta":
+            bad = replace(data, meta={})
+        else:
+            encode = sh.Entry.encode
+            monkeypatch.setattr(sh.Entry, "encode", lambda e: encode(e)[:-1] + bytes([encode(e)[-1] ^ 1]))
+            bad = data
+        with pytest.raises(sh.ShardError, match="048-R15"):
+            writer.append(bad)
+        assert writer.done() == set() and _snapshot(tmp_path) == before
+    with sh.BundleFolder(tmp_path) as resumed:
+        assert resumed.done() == set()
+
+
+@pytest.mark.parametrize("corruption", ["blank", "other_perspective", "bad_start"])
+def test_manifest_metadata_matches_index_040_r17_048_r13(tmp_path, corruption):
+    from uranium.storage.manifest import Manifest
+
+    root, work = tmp_path / "dataset", tmp_path / "verify"
+    data, _ = _perspective(1, 3)
+    with sh.BundleFolder(root) as writer:
+        e = writer.append(data)
+    path = root / sh.META
+    meta = data.meta
+    if corruption == "blank":
+        meta = {}
+    elif corruption == "other_perspective":
+        meta["perspective"] = 0
+    else:
+        meta["game_info"]["players"][0]["start"] = []
+        _flip_byte(root / sh.EVENT)
+    body = json.dumps(meta, sort_keys=True, separators=(",", ":")).encode()
+    path.write_bytes(body.ljust(e.meta[1] - 1) + b"\n")
+    match = {"blank": "missing metadata fields", "other_perspective": "metadata perspective differs",
+             "bad_start": "IndexError"}[corruption]
+    with pytest.raises(sh.ShardError, match=match) as error:
+        Manifest.build_dataset(root, 3, work)
+    if corruption == "bad_start":
+        assert sh.EVENT in str(error.value)
+
+
+def test_manifest_reports_unindexed_columns_independently_040_r17(tmp_path):
+    from uranium.storage.manifest import Manifest
+
+    root, work = tmp_path / "dataset", tmp_path / "verify"
+    with sh.BundleFolder(root) as writer:
+        writer.append(_perspective(1, 3)[0])
+    for name in (sh.INDEX, sh.CMD, sh.MID):
+        _flip_byte(root / name)
+    with pytest.raises(sh.ShardError) as error:
+        Manifest.build_dataset(root, 3, work)
+    by_name = {name: next(line for line in str(error.value).splitlines() if f"{name}:" in line) for name in (sh.INDEX, *sh.DATA_FILES)}
+    assert all("bad packed column header" in by_name[n] for n in (sh.CMD, sh.MID))
+    assert all("index unavailable" in by_name[n] for n in (sh.GRID, sh.EVENT, sh.META))
+
+
+def test_publish_restarts_hash_after_unbuffered_denial_040_r17(tmp_path, monkeypatch):
+    from uranium.shard import publish
+    from uranium.storage.manifest import sha256_file
+
+    p = tmp_path / "file"
+    p.write_bytes(b"abcdef")
+
+    def read_refused(path, each):
+        each(path.read_bytes()[:3])
+        error = OSError("unbuffered read denied")
+        error.winerror = 87
+        raise error
+
+    monkeypatch.setattr(publish.share_io, "read_uncached_with", read_refused)
+    assert publish.sha_from_server(p) == sha256_file(p).sha256
 
 
 def _cut_manifest(root, marker, work):
@@ -323,12 +428,13 @@ def test_manifest_resumes_after_kill_040_r17(tmp_path, monkeypatch):
     assert len(list(work.glob("*.json"))) == 1
     assert not (root / MANIFEST_FILE).exists()
 
-    def check_hash(path):
-        assert path.name != sh.CMD
-        return hash_file(path)
+    check_data = verify._check_data
 
-    hash_file = verify.sha256_file
-    monkeypatch.setattr(verify, "sha256_file", check_hash)
+    def check_uncached(path, entries):
+        assert path.name != sh.CMD
+        return check_data(path, entries)
+
+    monkeypatch.setattr(verify, "_check_data", check_uncached)
     assert Manifest.build_dataset(root, 2, work).compact_bytes() == expected
 
 
@@ -348,7 +454,7 @@ def test_rewrite_meta_keeps_data_and_resumes_048_r13(tmp_path):
     after = _snapshot(tmp_path)
     assert all(after[n] == before[n] for n in (sh.GRID, sh.MID, sh.CMD, sh.EVENT))
     r = sh.Reader(tmp_path)
-    assert [r.meta(e).get("stage") for e in r.entries] == [None, "B", None]
+    assert [r.meta(e).get("stage") for e in r.entries] == ["S1", "B", "S1"]
     assert [r.meta(e)["src"] for e in r.entries] == ["test"] * 3
     assert sh.rewrite_meta(tmp_path, fn) == 0
     with open(tmp_path / sh.META, "ab") as x:
@@ -419,7 +525,7 @@ def test_remeta_only_listed_and_no_lifting_040_r21(tmp_path):
     with sh.BundleFolder(folder) as f:
         for seed, frames, limit, end in ((1, 20000, None, "natural"), (2, 30000, None, "natural"), (3, 20000, 14400, "time_limit")):
             d = _perspective(seed, 10)[0]
-            d.meta = {"rep_sha256": sha(seed), "frames": frames, "time_limit": limit, "end_reason": end, "result": 1, "result_source": "bridge"}
+            d.meta.update(frames=frames, time_limit=limit, end_reason=end, result=1, result_source="bridge")
             f.append(d)
     man = tmp_path / "m.tsv"
     man.write_text("\t".join(["x", "a", sha(1), "0", "14400"]) + "\n", encoding="utf-8")

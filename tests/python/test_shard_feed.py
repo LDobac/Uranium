@@ -5,6 +5,7 @@ import numpy as np
 import pytest
 
 import feat_kit as kit
+from shard_kit import make_meta
 from feat_kit import ENEMY, SELF, Builder
 from uranium import cpp, feat, label, proto
 from uranium import shard as sh
@@ -137,8 +138,7 @@ def _write_game(folder, seed: int, sel=(2, 3), crowd: bool = False, **extra):
     if crowd:
         raws = sorted(raws + [Raw(8, 0x14, MOVE, False, [k + 2], -1, 100 + 64 * k, 320, bytes(3)) for k in range(3)], key=lambda r: r.frame)
     ev = _event_blob([(41, 0, 1, 0, 0xFFFF, 6, -1, -1), (41, 1, 1, 0, 0xFFFF, 6, -1, -1)])
-    meta = _meta(gi, sha)
-    meta["last_frame"] = last
+    meta = make_meta(bytes.fromhex(sha), 0, 1, STEPS, **_meta(gi, sha), observations=len(obs), last_frame=last, bc_apm_low=False, bc_short=False)
     meta.update(extra)
     with sh.BundleFolder(folder) as bf:
         bf.append(sh.PerspectiveData(bytes.fromhex(sha), 0, 1, STEPS, bundles, cmd_blob(raws), ev, meta))
