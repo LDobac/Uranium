@@ -9,8 +9,9 @@ BACKEND_OPENBW, BACKEND_REMASTERED = 0, 1
 MODE_LOCKSTEP, MODE_REALTIME = 0, 1
 MSG_ERRORS = {-1: "short", -2: "magic", -3: "protocol version", -4: "size", -5: "kind", -6: "field", -7: "array"}
 
-OK, TIMEOUT, PEER_GONE, TOO_BIG, IO, ADDR, IN_USE, ARG = 0, -1, -2, -3, -4, -5, -6, -7
-ERRORS = {TIMEOUT: "timeout", PEER_GONE: "peer gone", TOO_BIG: "too big", IO: "I/O error", ADDR: "bad address", IN_USE: "name in use", ARG: "bad argument"}
+OK, TIMEOUT, PEER_GONE, TOO_BIG, IO, ADDR, IN_USE, ARG, VERSION = 0, -1, -2, -3, -4, -5, -6, -7, -8
+ERRORS = {TIMEOUT: "timeout", PEER_GONE: "peer gone", TOO_BIG: "too big", IO: "I/O error", ADDR: "bad address", IN_USE: "name in use", ARG: "bad argument",
+          VERSION: "shared memory layout mismatch"}
 
 
 class TransportError(RuntimeError):

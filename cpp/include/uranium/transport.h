@@ -14,6 +14,7 @@ extern "C" {
 #define UR_TR_ERR_ADDR (-5)
 #define UR_TR_ERR_IN_USE (-6)
 #define UR_TR_ERR_ARG (-7)
+#define UR_TR_ERR_VERSION (-8)
 
 #define UR_TR_MAX_MESSAGE (64u << 20)
 #define UR_TR_ADDR_LEN 128

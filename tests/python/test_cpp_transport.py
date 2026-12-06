@@ -330,6 +330,134 @@ def test_shm_connect_racing_listener_close_never_hangs_010_r1():
         assert out[0] in (("connect", tr.TIMEOUT), ("connect", tr.PEER_GONE), ("send", tr.PEER_GONE))
 
 
+def _accept_race(clients, per_client):
+    listener = tr.Listener(_addr("shm"))
+    got, errors, lock, stop = [], [], threading.Lock(), threading.Event()
+
+    def handle(conn):
+        with conn:
+            try:
+                m = conn.recv(5000)
+                with lock:
+                    got.append(m)
+            except tr.TransportError as e:
+                with lock:
+                    errors.append(("server", e.code))
+
+    def acceptor():
+        while not stop.is_set():
+            try:
+                c = listener.accept(100)
+            except tr.TransportError:
+                continue
+            threading.Thread(target=handle, args=(c,), daemon=True).start()
+
+    def client(k):
+        for i in range(per_client):
+            try:
+                with tr.connect(listener.addr, 5000) as c:
+                    c.send(b"%d-%d" % (k, i), 5000)
+            except tr.TransportError as e:
+                with lock:
+                    errors.append(("client", e.code))
+
+    a = threading.Thread(target=acceptor, daemon=True)
+    a.start()
+    threads = [threading.Thread(target=client, args=(k,)) for k in range(clients)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    end = time.monotonic() + 10
+    while len(got) + len(errors) < clients * per_client and time.monotonic() < end:
+        time.sleep(0.05)
+    stop.set()
+    a.join()
+    listener.close()
+    want = sorted(b"%d-%d" % (k, i) for k in range(clients) for i in range(per_client))
+    return {"errors": errors, "missing": len(set(want) - set(got)), "duplicates": len(got) - len(set(got))}
+
+
+def test_shm_concurrent_connects_all_accepted_010_r1():
+    env = dict(os.environ, PYTHONPATH=os.pathsep.join([os.path.dirname(__file__)] + sys.path))
+    code = "import sys; from test_cpp_transport import _accept_race; print(_accept_race(16, 300))"
+    out = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, timeout=120)
+    assert out.returncode == 0, out.stderr
+    assert out.stdout.strip() == "{'errors': [], 'missing': 0, 'duplicates': 0}"
+
+
+_LISTEN_SIZE = 192 + 64 * 128
+
+
+def _shm_view(name, size, create):
+    import mmap
+
+    if sys.platform == "win32":
+        return mmap.mmap(-1, size, tagname=f"Local\\uranium.{name}")
+    path = f"/dev/shm/uranium.{name}"
+    fd = os.open(path, (os.O_CREAT | os.O_EXCL | os.O_RDWR) if create else os.O_RDWR, 0o600)
+    try:
+        if create:
+            os.ftruncate(fd, size)
+        return mmap.mmap(fd, size)
+    finally:
+        os.close(fd)
+
+
+def _fake_old_listener(name):
+    import struct
+
+    view = _shm_view(name, _LISTEN_SIZE, True)
+    struct.pack_into("<IIQII", view, 0, 0x4E54534C, 1, 1 << 20, os.getpid(), 0)
+    events = []
+    if sys.platform == "win32":
+        import ctypes
+
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.CreateEventW.restype = ctypes.c_void_p
+        k32.CloseHandle.argtypes = [ctypes.c_void_p]
+        events = [k32.CreateEventW(None, False, False, f"Local\\uranium.{name}.e{i}") for i in range(2)]
+        assert all(events)
+
+    def close():
+        for e in events:
+            k32.CloseHandle(e)
+        view.close()
+        if sys.platform != "win32":
+            os.unlink(f"/dev/shm/uranium.{name}")
+
+    return close
+
+
+def test_shm_connect_to_old_layout_listener_fails_fast_010_r1():
+    name = _addr("shm")
+    close = _fake_old_listener(name)
+    try:
+        start = time.monotonic()
+        with pytest.raises(tr.TransportError) as e:
+            tr.connect(name, 5000)
+        assert e.value.code == tr.VERSION and time.monotonic() - start < 1
+    finally:
+        close()
+
+
+def test_shm_old_layout_request_is_released_010_r1():
+    import struct
+
+    with tr.Listener(_addr("shm")) as listener:
+        view = _shm_view(listener.addr, _LISTEN_SIZE, False)
+        try:
+            struct.pack_into("<I", view, 192 + 4, os.getpid())
+            view[192 + 8:192 + 8 + 9] = b"oldclient"
+            struct.pack_into("<I", view, 192, 1)
+            with pytest.raises(tr.TransportError) as e:
+                listener.accept(100)
+            assert e.value.code == tr.TIMEOUT
+            assert struct.unpack_from("<I", view, 192)[0] == 0
+        finally:
+            view.close()
+
+
 def test_tcp_wire_is_zstd_shm_is_plain_062_r11():
     import socket
     import struct

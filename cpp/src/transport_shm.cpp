@@ -29,6 +29,7 @@ constexpr uint32_t kListenMagic = 0x4E54534Cu;
 constexpr uint32_t kLayout = 2;
 constexpr int kSlots = 64;
 constexpr uint32_t kSlotReady = 0x40000000u;
+constexpr uint32_t kLegacySlotReady = 1u;
 constexpr uint32_t kTicketMask = 0x3FFFFFFFu;
 constexpr uint32_t kSlotClaimed = 0x80000000u;
 constexpr int32_t kSliceMs = 50;
@@ -235,6 +236,24 @@ void mark_chan_closed(Mapping& cm, ChanHeader* h, int side) {
     }
 }
 
+bool take_slot(ListenSlot& s, uint32_t st, std::string& chan, uint32_t& pid) {
+    char name[sizeof s.name];
+    std::memcpy(name, s.name, sizeof name);
+    pid = s.pid;
+    if (!s.state.compare_exchange_strong(st, 0, std::memory_order_seq_cst)) return false;
+    chan.assign(name, strnlen(name, sizeof name));
+    return true;
+}
+
+void close_pending(const std::string& chan) {
+    Mapping cm;
+    if (cm.open(chan, kChanEvents) == UR_TR_OK && cm.size >= kChanData) {
+        auto* ch = static_cast<ChanHeader*>(cm.base);
+        if (ch->magic == kChanMagic) mark_chan_closed(cm, ch, 1);
+    }
+    cm.unlink();
+}
+
 bool withdraw_slot(ListenHeader* lh, int slot, uint32_t ticket) {
     uint32_t st = kSlotReady | ticket;
     return lh->slots[slot].state.compare_exchange_strong(st, 0, std::memory_order_seq_cst);
@@ -373,14 +392,9 @@ public:
         h_->closed.store(1, std::memory_order_seq_cst);
         for (ListenSlot& s : h_->slots) {
             uint32_t st = s.state.load(std::memory_order_seq_cst);
-            if (!slot_ready(st) || !s.state.compare_exchange_strong(st, 0, std::memory_order_seq_cst)) continue;
-            Mapping cm;
-            std::string chan(s.name, strnlen(s.name, sizeof s.name));
-            if (cm.open(chan, kChanEvents) == UR_TR_OK && cm.size >= kChanData) {
-                auto* ch = static_cast<ChanHeader*>(cm.base);
-                if (ch->magic == kChanMagic && ch->layout == kLayout) mark_chan_closed(cm, ch, 1);
-            }
-            cm.unlink();
+            std::string chan;
+            uint32_t pid = 0;
+            if ((slot_ready(st) || st == kLegacySlotReady) && take_slot(s, st, chan, pid)) close_pending(chan);
         }
         signal_side(*m_, 1, h_->freed);
         m_->unlink();
@@ -392,15 +406,25 @@ public:
     int32_t accept(int32_t timeout_ms, UrConn** out) override {
         Deadline dl(timeout_ms);
         for (;;) {
-            int found = -1;
+            std::string chan;
+            uint32_t pid = 0;
+            bool taken = false;
             int32_t rc = wait_for(
                 *m_, 0, h_->posted, dl,
                 [&] {
+                    if (taken) return true;
                     for (int i = 0; i < kSlots; ++i) {
                         uint32_t st = h_->slots[i].state.load(std::memory_order_seq_cst);
-                        if (slot_ready(st) && h_->slots[i].state.compare_exchange_strong(st, 0, std::memory_order_seq_cst)) {
-                            found = i;
-                            return true;
+                        if (slot_ready(st)) {
+                            if (take_slot(h_->slots[i], st, chan, pid)) return taken = true;
+                            continue;
+                        }
+                        if (st == kLegacySlotReady) {
+                            if (take_slot(h_->slots[i], st, chan, pid)) {
+                                close_pending(chan);
+                                signal_side(*m_, 1, h_->freed);
+                            }
+                            continue;
                         }
                         if ((st & kSlotClaimed) && !pid_alive(st & ~kSlotClaimed) &&
                             h_->slots[i].state.compare_exchange_strong(st, 0, std::memory_order_seq_cst))
@@ -410,9 +434,6 @@ public:
                 },
                 [] { return false; });
             if (rc != UR_TR_OK) return rc;
-            ListenSlot& s = h_->slots[found];
-            std::string chan(s.name, strnlen(s.name, sizeof s.name));
-            uint32_t pid = s.pid;
             signal_side(*m_, 1, h_->freed);
             auto* cm = new (std::nothrow) Mapping();
             if (cm == nullptr) return UR_TR_ERR_IO;
@@ -493,10 +514,13 @@ int32_t shm_connect(const std::string& name, int32_t timeout_ms, UrConn** out) {
     Mapping lm;
     for (;;) {
         int32_t rc = lm.open(name, kListenEvents);
-        if (rc == UR_TR_OK && lm.size >= sizeof(ListenHeader) && static_cast<ListenHeader*>(lm.base)->magic == kListenMagic &&
-            static_cast<ListenHeader*>(lm.base)->layout == kLayout) {
+        if (rc == UR_TR_OK && lm.size >= sizeof(ListenHeader) && static_cast<ListenHeader*>(lm.base)->magic == kListenMagic) {
             auto* lh = static_cast<ListenHeader*>(lm.base);
-            if (!lh->closed.load() && pid_alive(lh->owner.load())) break;
+            if (!lh->closed.load() && pid_alive(lh->owner.load())) {
+                if (lh->layout == kLayout) break;
+                lm.close();
+                return UR_TR_ERR_VERSION;
+            }
         }
         lm.close();
         int32_t ms = dl.slice(kSliceMs);
@@ -524,6 +548,7 @@ int32_t shm_connect(const std::string& name, int32_t timeout_ms, UrConn** out) {
     rc = wait_for(
         lm, 1, lh->freed, dl,
         [&] {
+            if (slot >= 0) return true;
             for (int i = 0; i < kSlots; ++i) {
                 uint32_t zero = 0;
                 if (lh->slots[i].state.compare_exchange_strong(zero, kSlotClaimed | self_pid(), std::memory_order_seq_cst)) {
