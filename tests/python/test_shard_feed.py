@@ -1,0 +1,186 @@
+import base64
+import hashlib
+
+import numpy as np
+import pytest
+
+import feat_kit as kit
+from feat_kit import ENEMY, SELF, Builder
+from uranium import cpp, feat, label, proto
+from uranium import shard as sh
+from uranium.replay.select import Raw
+from uranium.shard import feed
+from uranium.shard import loader as ld
+from uranium.shard.build import cmd_blob
+
+pytestmark = pytest.mark.cpp
+
+W, H = kit.W, kit.H
+ARENA = 8 << 20
+MOVE = kit.action("Move_Pos")
+STEPS = 14
+
+
+def _z(a: np.ndarray) -> str:
+    return base64.b64encode(cpp.zstd_compress(np.asarray(a, np.uint8).tobytes(), 3)).decode()
+
+
+def _meta(gi_msg: bytes, sha: str) -> dict:
+    _, body, arr = proto.decode(gi_msg)
+    w, h = int(body["width_tiles"]), int(body["height_tiles"])
+    players = [{"id": int(p["id"]), "race": int(p["race"]), "is_self": bool(p["is_self"]), "is_enemy": bool(p["is_enemy"]),
+                "start": [int(p["start_x"]), int(p["start_y"])], "name": bytes(p["name"]).split(b"\0")[0].decode()} for p in arr["players"]]
+    gi = {"map_name": "synthetic", "width": w, "height": h, "walkable_zstd_b64": _z(proto.unpack_bits(arr["walkable"], w * h * 16)),
+          "buildable_zstd_b64": _z(proto.unpack_bits(arr["buildable"], w * h)), "ground_height_zstd_b64": _z(arr["ground_height"]),
+          "start_locations": [[int(t["x"]), int(t["y"])] for t in arr["start_locations"]], "players": players}
+    return {"src": "test", "rep_sha256": sha, "map_hash": hashlib.sha256(b"map").hexdigest(), "map_family": "other", "game_info": gi}
+
+
+def _live(n: int, units, killed: int, events=None) -> bytes:
+    _, body, arr = proto.decode(kit.frame(n, units, events=events))
+    arrays = {k: np.array(v) for k, v in arr.items()}
+    arrays["killed_counts"] = np.full(sh.UNIT_TYPES, killed, "<u2")
+    arrays["dead_counts"] = np.arange(sh.UNIT_TYPES, dtype="<u2")
+    return proto.encode(proto.MSG_RAW_FRAME, np.array(body), arrays)
+
+
+def _shard_obs(msg: bytes) -> sh.Obs:
+    _, body, arr = proto.decode(msg)
+    priv = np.zeros(1, proto.PLAYER_STATE)
+    priv["minerals"] = 77
+    comp = np.array([(kit.ty("Zerg_Zergling"), 3)], proto.TYPE_COUNT)
+    return sh.Obs(int(body["frame"]), np.array([body["self_state"]], proto.PLAYER_STATE), np.array([body["self_score"]], proto.PLAYER_SCORE),
+                  np.array(arr["killed_counts"]), np.array(arr["dead_counts"]), np.array(arr["units"], proto.UNIT),
+                  np.array(arr["effects"], proto.EFFECT), arr["visibility"].tobytes(), arr["explored"].tobytes(), arr["creep"].tobytes(),
+                  priv, comp, np.zeros(0, proto.TYPE_COUNT))
+
+
+def _units(f: int) -> Builder:
+    b = Builder()
+    b.add(SELF, "Terran_Command_Center", (10, 10))
+    for i in range(3):
+        b.add(SELF, "Terran_Marine", (18 + (f // 12) % 5, 18 + i))
+    b.add(SELF, "Terran_SCV", (16, 16))
+    if f < 40:
+        b.add(ENEMY, "Zerg_Zergling", (24, 24))
+    b.add(ENEMY, "Zerg_Hatchery", (80, 80))
+    return b
+
+
+def _tensors(o: feat.Obs) -> bytes:
+    return b"".join(np.ascontiguousarray(v).tobytes() for v in o.tensors().values())
+
+
+def test_messages_equal_live_features_030_r1_048_r4():
+    gi = kit.game_info()
+    meta = _meta(gi, "ab" * 32)
+    with feat.Features() as live, feat.Features() as conv:
+        live.begin(gi, replay_labels=True)
+        conv.begin(feed.game_info_msg(meta), replay_labels=True)
+        for k in range(6):
+            msg = _live(1 + 6 * k, _units(1 + 6 * k), k)
+            o = _shard_obs(msg)
+            again = feed.raw_frame_msg(o, np.zeros(0, proto.EVENT), W, H)
+            a, b = proto.decode(msg)[2], proto.decode(again)[2]
+            for name in ("units", "effects", "visibility", "explored", "creep", "killed_counts", "dead_counts"):
+                assert a[name].tobytes() == b[name].tobytes(), name
+            assert _tensors(live.step(msg)) == _tensors(conv.step(again))
+        _, body, arr = proto.decode(feed.privileged_msg(o))
+        assert int(body["enemy"]["minerals"]) == 77 and arr["completed"].tobytes() == o.completed.tobytes()
+
+
+def test_enemy_view_game_info_swaps_players_048_r4():
+    meta = _meta(kit.game_info(), "cd" * 32)
+    _, b0, a0 = proto.decode(feed.game_info_msg(meta, feed.SELF))
+    _, b1, a1 = proto.decode(feed.game_info_msg(meta, feed.ENEMY))
+    assert int(b0["self_player"]) == SELF and int(b1["self_player"]) == ENEMY
+    assert list(a1["players"]["is_self"]) == list(a0["players"]["is_enemy"])
+    bad = dict(meta, map_hash="00")
+    with pytest.raises(sh.ShardError, match="map_hash"):
+        feed.game_info_msg(bad)
+    with pytest.raises(sh.ShardError, match="game_info"):
+        feed.game_info_msg({"rep_sha256": "x"})
+
+
+def _event_blob(rows) -> bytes:
+    cols = {"e.frame": "<u4", "e.view": "u1", "e.kind": "u1", "e.command": "u1", "e.unit_type": "<u2", "e.unit": "<i4", "e.x": "<i4", "e.y": "<i4"}
+    keys = list(cols)
+    return cpp.shard_pack({k: np.array([r[i] for r in rows], cols[k]).tobytes() for i, k in enumerate(keys)}, 9)
+
+
+def test_event_window_live_order_048_r4():
+    rows = [(1, 0, 1, 0, 0xFFFF, 9, -1, -1), (3, 0, 1, 0, 0xFFFF, 5, -1, -1), (3, 1, 1, 0, 0xFFFF, 4, -1, -1), (5, 0, 0, 0, 0xFFFF, 7, -1, -1),
+            (7, 0, 1, 0, 0xFFFF, 2, -1, -1), (7, 0, 2, 0, 0xFFFF, -1, -1, -1), (8, 0, 1, 0, 0xFFFF, 1, -1, -1)]
+    ev = feed.Events(_event_blob(rows))
+    w = ev.window(0, 1, 7)
+    assert [(int(e["kind"]), int(e["unit"])) for e in w] == [(0, 7), (1, 2), (1, 5)]
+    assert [int(e["unit"]) for e in ev.window(0, -1, 1)] == [9]
+    assert [int(e["unit"]) for e in ev.window(1, 1, 7)] == [4]
+    assert ev.window(1, 7, 13).size == 0
+
+
+def _write_game(folder, seed: int):
+    gi = kit.game_info()
+    sha = hashlib.sha256(bytes([seed])).hexdigest()
+    obs = []
+    for f in range(1, 1 + 6 * (STEPS - 1) + 1, 2):
+        own = _shard_obs(_live(f, _units(f), f // 6))
+        opp = _shard_obs(_live(f, _units(f + seed), 1))
+        obs.append((own.to_bytes(), opp.to_bytes()))
+    enc = cpp.ShardEncoder(9)
+    for s, o in obs:
+        enc.push(s, o)
+    bundles = enc.finish()
+    enc.close()
+    raws = [Raw(7 + 12 * k, 0x14, MOVE, False, [2, 3], -1, 640 + 32 * k, 320, bytes(3)) for k in range(5)]
+    ev = _event_blob([(41, 0, 1, 0, 0xFFFF, 6, -1, -1), (41, 1, 1, 0, 0xFFFF, 6, -1, -1)])
+    meta = _meta(gi, sha)
+    with sh.BundleFolder(folder) as bf:
+        bf.append(sh.PerspectiveData(bytes.fromhex(sha), 0, 1, STEPS, bundles, cmd_blob(raws), ev, meta))
+
+
+def _digest(rows) -> list:
+    out = []
+    for lane, t, r in rows:
+        e = hashlib.sha256(_tensors(r.enemy)).hexdigest() if r.enemy is not None else None
+        out.append((r.item.key, r.step, hashlib.sha256(_tensors(r.obs)).hexdigest(), r.label.tobytes(), e,
+                    None if r.privileged is None else r.privileged.tobytes()))
+    return out
+
+
+def _run(items, state=None, stop=None):
+    fd = feed.BatchFeed(enemy=True, privileged=True)
+    got = []
+    L = ld.ShardLoader.resume(items, state, ARENA, depth=1) if state else ld.ShardLoader.create(items, 5, 2, 4, ARENA, depth=1)
+    with L:
+        n = 0
+        for b in L:
+            got += _digest(fd.rows(b))
+            b.release()
+            n += 1
+            if stop is not None and n == stop:
+                st = L.state()
+                break
+        else:
+            st = None
+    fd.close()
+    return got, st
+
+
+def test_batches_to_features_and_labels_resume_041_r40_048_r10(tmp_path):
+    for s in (1, 2, 3):
+        _write_game(tmp_path / "f", s)
+    items = ld.catalog([tmp_path / "f"])
+    full, _ = _run(items)
+    assert len(full) == 3 * STEPS and {k[0] for k in full} == {it.key for it in items}
+    head, st = _run(items, stop=2)
+    tail, _ = _run(items, state=st)
+    assert head + tail == full
+    with feat.Features() as fe:
+        r = sh.Reader(tmp_path / "f")
+        e = r.entries[0]
+        fe.begin(feed.game_info_msg(r.meta(e)), replay_labels=True)
+        want, _ = label.steps(fe, label.Commands.from_blob(r.cmd(e)), STEPS)
+    rows = sorted((k for k in full if k[0] == e.key), key=lambda k: k[1])
+    assert any(int(x["action"]) == MOVE for x in want)
+    assert len(rows) == STEPS
