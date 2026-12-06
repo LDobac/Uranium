@@ -86,6 +86,15 @@ def test_unknown_and_noop_048_ac4(fx):
     assert (c["noop_steps"], c["unknown_only_steps"]) == (2, 1)
 
 
+def test_branch_first_command_in_training_range_040_r5(fx):
+    from uranium.shard import loader as ld
+    for f_t in range(3448, 3460):
+        start = ld.branch_first_step({"branch_frame": f_t}, 6)
+        st, _ = run(fx, [cmd(f_t - 7, TRAIN), cmd(f_t + 2, TRAIN)], start + 6)
+        forced, branch = emitted(st)
+        assert forced[0] < start <= branch[0] == branch[2], f_t
+
+
 def test_cutoff_and_teacher_drop_048_ac4(fx):
     for cut in (11520, 14400):
         n = cut // 6 + 3

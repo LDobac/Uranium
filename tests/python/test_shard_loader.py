@@ -228,10 +228,15 @@ def test_bc_cutoff_frame_040_r21():
 def test_branch_first_step_040_r5():
     assert ld.branch_first_step({"branch_frame": None}, 6) == 0
     assert ld.branch_first_step({}, 6) == 0
+    for s in (6, 12):
+        for f_t in range(3450, 3450 + 2 * s):
+            k = ld.branch_first_step({"branch_frame": f_t}, s)
+            assert ld.command_step(f_t + 2, s) == k
+            assert all(ld.command_step(f, s) < k for f in range(1, s * k + 1))
+            assert s * k <= f_t + 1
+    assert ld.branch_first_step({"branch_frame": 3454}, 6) == 575
     assert ld.branch_first_step({"branch_frame": 3451}, 6) == 575
-    assert 1 + 6 * 574 < 3451 - 2 <= 1 + 6 * 575
     assert ld.branch_first_step({"branch_frame": 3}, 6) == 0
-    assert ld.branch_first_step({"branch_frame": 3451}, 12) == 288
     for bad in (1, "3451", 3451.0):
         with pytest.raises(sh.ShardError):
             ld.branch_first_step({"branch_frame": bad}, 6)

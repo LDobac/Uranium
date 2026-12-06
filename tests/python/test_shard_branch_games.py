@@ -82,9 +82,11 @@ def test_branch_probe_list_040_r5_r21_r27_048_r13_051_r10(tmp_path, monkeypatch)
 
     rep = BG.settle_lists(root, res["items"], write=False)
     assert rep["b1_trunks"] == {"count": 1, "file": "missing"} and rep["probe_trunks"]["count"] == 2
-    BG.settle_lists(root, res["items"], write=True)
+    rep = BG.settle_lists(root, res["items"], write=True)
     assert read_hash_list(root / BG.B1_TRUNKS) == {sha[trunk]}
-    assert read_hash_list(root / BG.PROBE_TRUNKS) == {sha[r] for r in probe}
+    assert rep["probe_trunks"]["file"] == "missing" and not (root / BG.PROBE_TRUNKS).exists()
+    write_hash_list(root / BG.PROBE_TRUNKS, [sha[r] for r in probe])
+    assert BG.settle_lists(root, res["items"], write=False)["probe_trunks"]["file"] == "same"
     assert BG.settle_lists(root, res["items"], write=True)["b1_trunks"]["file"] == "same"
     write_hash_list(root / BG.B1_TRUNKS, ["0" * 64])
     assert BG.settle_lists(root, res["items"], write=True)["b1_trunks"]["file"].startswith("differs")
@@ -119,3 +121,5 @@ def test_branch_frame_only_on_branch_sources_048_r13():
     for src, f in (("botgen", 3451), ("branch", 1)):
         with pytest.raises(ShardError, match="branch decision frame"):
             build_perspective(b"", src, 0, None, None, None, False, trunk="c" * 64, branch_frame=f)
+    with pytest.raises(ShardError, match="trunk game"):
+        build_perspective(b"x", "branch", 0, None, None, None, False, trunk=hashlib.sha256(b"x").hexdigest(), branch_frame=3451)

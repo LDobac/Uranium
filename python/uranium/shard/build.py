@@ -356,6 +356,8 @@ def build_perspective(rep_bytes: bytes, src: str, player_id: int, folder: Bundle
     if human and accounts is None:
         raise ShardError("human source without the automation account list (040-R28)")
     sha = hashlib.sha256(rep_bytes).digest()
+    if branch_frame is not None and trunk == sha.hex():
+        raise ShardError("branch decision frame on a trunk game: only branch games have one (040-R5, 048-R13)")
     rep = rp.parse(rep_bytes)
     slot = slot_of(rep, player_id)
     if (sha.hex(), slot) in folder.done():

@@ -46,17 +46,20 @@ TEACHER_BC_CUTOFF = {"terran_react": 11520, "terran_tp": 14400}
 DAGGER_BC_CUTOFF = 14400
 
 
-BRANCH_LIVE_TO_REPLAY = 2
+BRANCH_FIRST_COMMAND_LAG = 2
+
+
+def command_step(frame: int, step_frames: int = STEP_FRAMES) -> int:
+    return max(0, frame - 1) // step_frames
 
 
 def branch_first_step(meta: dict, step_frames: int = STEP_FRAMES) -> int:
     f = meta.get("branch_frame")
     if f is None:
         return 0
-    if type(f) is not int or f < BRANCH_LIVE_TO_REPLAY:
+    if type(f) is not int or f < 2:
         raise ShardError(f"{meta.get('rep_sha256')}: branch_frame in meta must be an integer live frame >= 2 or null (040-R5, 048-R13)")
-    start = f - BRANCH_LIVE_TO_REPLAY
-    return max(0, -(-(start - 1) // step_frames))
+    return command_step(f + BRANCH_FIRST_COMMAND_LAG, step_frames)
 
 
 def bc_cutoff_frame(meta: dict) -> int:

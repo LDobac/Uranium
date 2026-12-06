@@ -215,7 +215,7 @@ def settle_lists(root: Path, items: list[dict], write: bool) -> dict:
         if p.exists():
             have = sorted(read_hash_list(p))
             report[name] = {"count": len(want), "file": "same" if have == want else f"differs ({len(have)} lines)"}
-        elif write:
+        elif write and path == B1_TRUNKS:
             write_hash_list(p, want)
             report[name] = {"count": len(want), "file": "written"}
         else:
@@ -232,7 +232,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--jobs", type=int, default=1, help="replay scanning processes")
     p.add_argument("--limit", type=int, help="scan at most this many new or changed replays")
     p.add_argument("--write-trunk-lists", action="store_true",
-                   help=f"write missing {B1_TRUNKS.name} and {PROBE_TRUNKS.name} under --root; existing files are compared only")
+                   help=f"write {B1_TRUNKS.name} under --root if missing; {PROBE_TRUNKS.name} comes from split test-trunks after the build, both are compared when present")
     a = p.parse_args(argv)
     if a.root is None or not Path(a.root).is_dir():
         p.error("existing --root or URANIUM_SHARED_DIR required")
