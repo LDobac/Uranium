@@ -9,7 +9,7 @@ from uranium import step as step_len
 from uranium.step import STEP_FRAMES
 
 from . import GRID_FRAMES, Obs, Reader, ShardError, needs_mid, parse_obs, parse_obs_stream
-from .loader import ROW_VALID, Batch, Item, bc_excluded
+from .loader import ROW_VALID, Batch, Item, bc_cutoff_frame, bc_excluded, branch_first_step
 
 SELF, ENEMY = 0, 1
 INVALID_RATIO = "invalid_label_ratio"
@@ -92,13 +92,8 @@ class Events:
         return ev[:cpp.load().ur_events_sort(cpp._ptr(ev), ev.size)]
 
 
-BC_CUTOFF_FRAMES = {"terran_react": 11_520, "terran_tp": 14_400}
 RACE_MASK_SALT = 0x5241_4345_4D41_534B
 M64 = (1 << 64) - 1
-
-
-def bc_cutoff_frame(meta: dict) -> int:
-    return BC_CUTOFF_FRAMES.get(str(meta.get("teacher") or ""), 0)
 
 
 def game_unit(replay_sha256: str, seed: int, salt: int) -> float:
@@ -131,6 +126,7 @@ class Row:
     obs_step: int
     label_obs: feat.Obs
     label: np.ndarray
+    train: bool
     bc_weight: int
     bc_excluded: tuple
     enemy: feat.Obs | None
@@ -165,6 +161,7 @@ class ViewFeed:
         self.pre = pre_of(meta) if pre_of is not None else None
         self.masked = enemy_race_masked(str(meta["rep_sha256"]), opt.race_seed, opt.race_mask)
         self.cutoff = int(opt.cutoff_of(meta)) if opt.cutoff_of is not None else 0
+        self.first_step = branch_first_step(meta, self.step_frames)
         self.drop = opt.teacher_drop_of(meta, self.n_steps) if opt.teacher_drop_of is not None else None
         self.fe, self.labeler, self.validity, self.counts = self._start()
         if excluded is None:
@@ -222,8 +219,9 @@ class ViewFeed:
         p = self.fe.privileged(privileged_msg(own)).copy() if self.opt.privileged else None
         self.next_step = step + 1
         h = h.copy()
-        w = 0 if self.excluded else int(h["weight"])
-        return Row(self.item, step, frame, cur, src, lab, h, w, self.excluded, e, p)
+        train = step >= self.first_step
+        w = 0 if self.excluded or not train else int(h["weight"])
+        return Row(self.item, step, frame, cur, src, lab, h, train, w, self.excluded, e, p)
 
     def _observations(self, start: int, stop: int):
         e = self.item.entry

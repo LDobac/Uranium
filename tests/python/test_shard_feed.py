@@ -229,22 +229,31 @@ def test_row_obs_step_is_the_label_observation_048_r12(tmp_path):
     assert any(_tensors(r.obs) != _tensors(r.label_obs) for r in deferred)
 
 
-def _weights(folder, **kw):
+def _weights(folder, train=False, **kw):
     items = ld.catalog([folder])
     fd = feed.BatchFeed(opt=feed.Options(**kw))
     out = []
-    with ld.ShardLoader.create(items, 5, 1, 32, ARENA, depth=1) as L:
+    with ld.ShardLoader.create(items, 5, 1, 32, ARENA, depth=1, step_frames=fd.step_frames) as L:
         for b in L:
-            out += [(r.step, r.frame, r.bc_weight, int(r.label["weight"]), r.bc_excluded) for _, _, r in fd.rows(b)]
+            out += [(r.step, r.frame, r.bc_weight, int(r.label["weight"]), r.bc_excluded) if not train else (r.step, r.train, r.bc_weight)
+                    for _, _, r in fd.rows(b)]
             b.release()
     fd.close()
     return out
 
 
 def test_cutoff_and_teacher_drop_reach_rows_040_r21_048_r7_r10(tmp_path):
-    _write_game(tmp_path / "f", 1, teacher="terran_react")
-    assert feed.bc_cutoff_frame({"teacher": "terran_react"}) == 11_520 and feed.bc_cutoff_frame({"teacher": "terran_tp"}) == 14_400
-    assert feed.bc_cutoff_frame({"teacher": None}) == 0 and feed.bc_cutoff_frame({}) == 0
+    _write_game(tmp_path / "f", 1, src="botgen", teacher="terran_react")
+    _write_game(tmp_path / "t", 2, src="botgen", teacher="terran_tp")
+    for folder, want in ((tmp_path / "f", 11_520), (tmp_path / "t", 14_400)):
+        it = ld.catalog([folder])[0]
+        vf = feed.ViewFeed(it, None)
+        assert vf.cutoff == want
+        vf.close()
+    tiny = {"terran_react": 37, "terran_tp": 49}
+    for folder, cut in ((tmp_path / "f", 37), (tmp_path / "t", 49)):
+        rows = _weights(folder, cutoff_of=lambda m: tiny[m["teacher"]])
+        assert [w for _, _, w, _, _ in rows] == [1 if f < cut else 0 for _, f, _, _, _ in rows]
     base = _weights(tmp_path / "f")
     assert all(w == 1 for _, _, w, _, _ in base)
     cut = _weights(tmp_path / "f", cutoff_of=lambda m: 37)
@@ -281,3 +290,17 @@ def test_event_order_is_the_bridge_rule_010_r4():
     n = cpp.load().ur_events_sort(cpp._ptr(ev), ev.size)
     got = [(int(e["kind"]), int(e["unit"]), int(e["x"])) for e in ev[:n]]
     assert got == [(1, 7, 0), (5, -1, 10), (5, -1, 40), (6, 1, 12), (6, 3, 9), (7, 2, 5)]
+
+
+def test_branch_rows_before_the_decision_step_not_trained_040_r5(tmp_path):
+    trunk = hashlib.sha256(b"trunk").hexdigest()
+    _write_game(tmp_path / "f", 1, src="branch", trunk=trunk, branch_frame=20)
+    first = ld.branch_first_step({"branch_frame": 20}, 6)
+    assert first == 3
+    rows = _weights(tmp_path / "f", train=True)
+    assert [(s, tr) for s, tr, _ in rows] == [(s, s >= first) for s, _, _ in rows]
+    assert all(w == 0 for s, _, w in rows if s < first) and any(w == 1 for s, _, w in rows if s >= first)
+    for s in (12, 8):
+        rows = _weights(tmp_path / "f", train=True, step_frames=s)
+        f = ld.branch_first_step({"branch_frame": 20}, s)
+        assert [tr for _, tr, _ in rows] == [k >= f for k, _, _ in rows]
