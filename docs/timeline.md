@@ -960,3 +960,4 @@
 - 04:43 — 자동화 명단 기준 C1(핫키 2% 미만·1기 선택 95% 이상·APM 100 이상)·C2(한 프레임 선택→명령 쌍 2개 이상 프레임 30개 이상) 추가 master 반영, 래더 판에서만(사용자 결정), 명단 버전 표시와 다른 명단으로 build 이어 돌리기 거부; 로컬 훑기 명단 850→903계정, 래더 +140판 ([근거](spec/2026_10_15_22_24_040-replay-dataset.md))
 - 05:12 — P7.1 남은 Rust 삭제 master 반영: crate 13개·Cargo·옛 바이너리 호출 제거, Job Object 공용 모듈, 옛 실행 파일·`_core`는 공용 드라이브 보관(영역 ① 끝 삭제) ([근거](spec/2026_12_05_08_06_062-rust-migration-cpp.md))
 - 09:22 — 모델이 둔 판 build 목록 도구(`python -m uranium.shard.model_games`) master 반영: 옛 dagger·distill 판 7,295관점(테란 모델 관점) 세계 모델 전용(BC 제외 표시), 한 판 ID에 리플레이 하나, 옛 압축 DAgger·eval 묶음은 사용자 결정 대기 ([근거](spec/2026_10_15_22_24_040-replay-dataset.md))
+- 10:20 — 공유 메모리 전송 수정 master 반영: 첫 송신 수락 대기, 수락 전 리스너 종료·재시작 시 즉시 PEER_GONE, 동시 연결 수락 경쟁 유실 제거, layout 2(불일치 즉시 VERSION 오류) — 원격 장비 C++ 라이브러리·브리지 같은 커밋 재빌드 필요 ([010-R1](spec/2026_10_15_22_24_010-game-protocol.md))
