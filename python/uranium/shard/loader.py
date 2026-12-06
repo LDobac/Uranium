@@ -10,7 +10,7 @@ import numpy as np
 from uranium import cpp
 from uranium.step import STEP_FRAMES
 
-from . import GRID, MID, Entry, Reader, ShardError, needs_mid, train_steps
+from . import GRID, MID, Entry, Reader, ShardError, last_stored_frame, needs_mid, train_steps
 
 PREFETCH_KEY = "URANIUM_BC_PREFETCH"
 DEFAULT_PREFETCH = 2
@@ -38,7 +38,7 @@ class Item:
         return self.entry.key
 
     def steps(self, step_frames: int) -> int:
-        return train_steps(self.entry.n_steps, step_frames, self.meta.get("last_frame") if needs_mid(step_frames) else None)
+        return train_steps(self.entry.n_steps, step_frames, last_stored_frame(self.meta) if needs_mid(step_frames) else None)
 
 
 BC_FLAGS = (("bc_apm_low", "apm_low"), ("bc_short", "short"))

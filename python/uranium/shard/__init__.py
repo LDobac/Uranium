@@ -43,6 +43,14 @@ def needs_mid(step_frames: int) -> bool:
     return step.check(step_frames) % GRID_FRAMES != 0
 
 
+def last_stored_frame(meta: dict) -> int | None:
+    n = meta.get("observations")
+    if n is not None:
+        return 2 * int(n) - 1 if int(n) > 0 else None
+    f = meta.get("last_frame")
+    return None if f is None else int(f) - (1 - int(f) % 2)
+
+
 def train_steps(n_steps: int, step_frames: int, last_frame: int | None = None) -> int:
     s = step.check(step_frames)
     if n_steps == 0:

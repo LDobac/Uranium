@@ -219,7 +219,8 @@ def _write_last(folder, games):
         obs = _game(seed, steps, tail)
         sha = bytes([seed]) * 32
         last = 1 + 6 * (steps - 1) + 2 * tail
-        f.append(sh.PerspectiveData(sha, 0, 1, steps, _encode(obs), b"", b"", {"src": "test", "rep_sha256": sha.hex(), "last_frame": last}))
+        meta = [{"last_frame": last + 1, "observations": len(obs)}, {"last_frame": last + 1}, {"last_frame": last}][seed % 3]
+        f.append(sh.PerspectiveData(sha, 0, 1, steps, _encode(obs), b"", b"", {"src": "test", "rep_sha256": sha.hex(), **meta}))
         want[(sha.hex(), 0)] = {sh.parse_obs(s)[0].frame: (s, o) for s, o in obs}
     f.close()
     return want
@@ -280,3 +281,13 @@ def _released(loader):
     for b in loader:
         yield b
         b.release()
+
+
+def test_last_stored_frame_from_build_meta_048_r1():
+    assert sh.last_stored_frame({"last_frame": 35606, "observations": 17803}) == 35605
+    assert sh.last_stored_frame({"last_frame": 35605, "observations": 17803}) == 35605
+    assert sh.last_stored_frame({"last_frame": 35606}) == 35605
+    assert sh.last_stored_frame({"last_frame": 35605}) == 35605
+    assert sh.last_stored_frame({}) is None
+    n = (35605 - 1) // 6 + 1
+    assert sh.train_steps(n, 8, sh.last_stored_frame({"last_frame": 35606, "observations": 17803})) == (35605 - 1) // 8 + 1
