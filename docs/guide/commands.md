@@ -24,6 +24,21 @@
 - 옛 Python 모델 명령(`bc`·`bc-eval`·`bc-profile`·`bench`·`rl`·`serve`·`scr`·`random-checkpoint`·`distill-label`·`diag`, 도구 `branch_plan.py`·`explore_plan.py`·`per_action.py` 등)도 지금은 없음. 7·9·10·11절과 2절은 기록용.
 
 
+### 옛 로컬 경로 → 백업 위치 (영역 ① 정리, 2026-12-05 백업)
+- 백업 루트 `<shared>/archive/migration_area1/`. 파일 단위 SHA-256 목록 `SHA256SUMS`(21,998개) 대조 전부 일치.
+- 리포트는 옛 경로를 그대로 둠. 옛 경로에서 찾을 때 아래 규칙으로 변환.
+
+| 옛 경로 | 백업 위치 |
+|---|---|
+| `local/raw/` | `local_raw/` (통째) |
+| `local/work/<폴더>/` | `local_work/<폴더>/` (파일당 50 MB 이하만, `target/`·`.git` 제외, 큰 중간물은 삭제) |
+| `local/work/refactor/` | `local_work/refactor/` (옛 히스토리 bundle 포함, 통째) |
+| `runs/<이름>/` | `runs/<이름>/` (통째) |
+| `local/work/understand_probe/dump/out/` | 원본 `<shared>/eval/understand-probe-20261203/dumps/` |
+
+- `local/work/<폴더>` 안 경로를 쓰는 측정 프로토콜 조건 해시(`PROTOCOL_PATHS`)는 옛 지점을 비울 때 바뀜.
+
+
 목차: [0 명령 현황](#0-명령-현황-2026-12-06-rust-삭제-뒤) · [1 설치·설정](#1-설치설정) · [2 벤치·프로파일](#2-벤치프로파일) · [3 게임 실행](#3-게임-실행) · [4 교사·DAgger·증류 데이터](#4-교사dagger증류-데이터) · [5 분기 게임·경로 측정](#5-분기-게임경로-측정) · [6 리플레이](#6-리플레이) · [7 BC](#7-bc) · [8 감시·작업자](#8-감시작업자) · [9 RL](#9-rl) · [10 단서 진단](#10-단서-진단) · [11 계획 JEPA S0](#11-계획-jepa-s0) · [12 래더 수집](#12-래더-수집) · [13 Windows](#13-windows) · [14 여러 호스트](#14-여러-호스트) · [15 문제 해결](#15-문제-해결)
 
 ## 1. 설치·설정
