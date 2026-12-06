@@ -42,6 +42,34 @@ class Item:
 
 
 BC_FLAGS = (("bc_apm_low", "apm_low"), ("bc_short", "short"))
+TEACHER_BC_CUTOFF = {"terran_react": 11520, "terran_tp": 14400}
+DAGGER_BC_CUTOFF = 14400
+
+
+BRANCH_LIVE_TO_REPLAY = 2
+
+
+def branch_first_step(meta: dict, step_frames: int = STEP_FRAMES) -> int:
+    f = meta.get("branch_frame")
+    if f is None:
+        return 0
+    if type(f) is not int or f < BRANCH_LIVE_TO_REPLAY:
+        raise ShardError(f"{meta.get('rep_sha256')}: branch_frame in meta must be an integer live frame >= 2 or null (040-R5, 048-R13)")
+    start = f - BRANCH_LIVE_TO_REPLAY
+    return max(0, -(-(start - 1) // step_frames))
+
+
+def bc_cutoff_frame(meta: dict) -> int:
+    src, teacher = str(meta.get("src", "")), str(meta.get("teacher") or "")
+    if meta.get("bc_excluded") is not None or not teacher:
+        return 0
+    if src == "botgen" or src.startswith(("botgen_", "botgen-")):
+        if teacher not in TEACHER_BC_CUTOFF:
+            raise ShardError(f"{meta.get('rep_sha256')}: no BC cutoff for teacher {teacher!r} (040-R21)")
+        return TEACHER_BC_CUTOFF[teacher]
+    if src == "dagger" or src.startswith(("dagger_", "dagger-")):
+        return DAGGER_BC_CUTOFF
+    raise ShardError(f"{meta.get('rep_sha256')}: teacher {teacher!r} on source {src!r} without a BC cutoff rule (040-R21)")
 
 
 def bc_excluded(meta: dict) -> tuple[str, ...]:

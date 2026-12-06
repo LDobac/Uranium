@@ -327,10 +327,11 @@ class Row:
     plan: str = ""
     trunk: str = ""
     bc_excluded: str = ""
+    branch_frame: int | None = None
 
     @staticmethod
     def parse(line: str) -> "Row":
-        c = line.rstrip("\r\n").split("\t") + [""] * 6
+        c = line.rstrip("\r\n").split("\t") + [""] * 7
 
         def opt(x):
             return int(x) if x.strip() else None
@@ -338,13 +339,15 @@ class Row:
         bc = c[9].strip()
         if any(ch.isspace() for ch in bc):
             raise ShardError(f"BC exclusion reason must be one word (048 Interfaces): {bc!r}")
-        return Row(c[0], c[1], c[2], int(c[3]), opt(c[4]), opt(c[5]), c[6].strip(), c[7].strip(), c[8].strip(), bc)
+        return Row(c[0], c[1], c[2], int(c[3]), opt(c[4]), opt(c[5]), c[6].strip(), c[7].strip(), c[8].strip(), bc, opt(c[10]))
 
 
 def build_perspective(rep_bytes: bytes, src: str, player_id: int, folder: BundleFolder, cfg: PlayConfig, work: Path,
                       check: bool, time_limit: int | None = None, recorded_winner_id: int | None = None, after_data=None,
                       teacher: str = "", plan: dict | None = None, trunk: str = "", accounts: frozenset[str] | None = None,
-                      bc_excluded: str = "") -> dict:
+                      bc_excluded: str = "", branch_frame: int | None = None) -> dict:
+    if branch_frame is not None and (not is_source(src, BRANCH_SOURCES) or branch_frame < 2):
+        raise ShardError(f"branch decision frame {branch_frame} needs a branch source and a frame >= 2 (040-R5, 048-R13)")
     if is_source(src, BRANCH_SOURCES) and not trunk:
         raise ShardError("branch game without trunk id column (040-R5, 048-R13)")
     if is_source(src, BRANCH_SOURCES) and not re.fullmatch(r"[0-9a-f]{64}", trunk):
@@ -432,7 +435,7 @@ def build_perspective(rep_bytes: bytes, src: str, player_id: int, folder: Bundle
         "bc_apm_low": (not bot) and apm < 80, "bc_short": (not is_source(src, LENGTH_EXEMPT)) and minutes < 5.0,
         "automation_frames": auto, "enemy_automation_frames": enemy_auto, "single_select_ratio": round(single, 4),
         "automation_review": human and single >= 0.9, "teacher": teacher, "plan": plan or {}, "trunk": trunk or None,
-        "bc_excluded": bc_excluded or None,
+        "bc_excluded": bc_excluded or None, "branch_frame": branch_frame,
         "recorded_winner": recorded, "game_info": gi, "versions": cfg.versions(), "determinism": det,
         "commands": {"total": tracker.cov.commands, "unknown": tracker.cov.unknown, "select_cmds": tracker.cov.select_cmds,
                      "invalid_select_cmds": tracker.cov.invalid_select_cmds,
@@ -714,7 +717,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--manifest", required=True, type=Path,
                    help="TSV: src, path under --root, sha256, perspective player id, then optional: time limit frames (040-R21), "
                         "recorded winner player id (040-R8), teacher kind (040-R21), plan path under --root, trunk game id (branch games, 048-R13), "
-                        "BC exclusion reason (empty = not excluded, 040-R30)")
+                        "BC exclusion reason (empty = not excluded, 040-R30), branch decision live frame f_t (branch games, 040-R5, 051-R10)")
     p.add_argument("--root", type=Path, default=None, help="root of manifest paths (default URANIUM_SHARED_DIR)")
     p.add_argument("--out", required=True, type=Path, help="local bundle folder (not on the shared drive, 040-R17)")
     p.add_argument("--work", required=True, type=Path, help="local work folder")
@@ -786,6 +789,7 @@ def main(argv: list[str] | None = None) -> int:
                         plan = {"path": row.plan, "sha256": hashlib.sha256((root / row.plan).read_bytes()).hexdigest()}
                     out = build_perspective(data, src, pid, folder, cfg, a.work / "p", check_selected(sha_hex, a.check_rate), row.time_limit,
                                             row.recorded_winner_id, teacher=row.teacher, plan=plan, trunk=row.trunk, bc_excluded=row.bc_excluded,
+                                            branch_frame=row.branch_frame,
                                             accounts=accounts)
                 except rp.ReplayError as e:
                     out = {"status": "filtered", "why": f"unplayable replay (040-R30): {e}"}

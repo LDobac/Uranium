@@ -212,6 +212,31 @@ def test_bc_excluded_reasons_040_r30():
             ld.bc_excluded({"bc_excluded": bad})
 
 
+def test_bc_cutoff_frame_040_r21():
+    assert ld.bc_cutoff_frame({"src": "botgen", "teacher": "terran_react", "bc_excluded": None}) == 11520
+    assert ld.bc_cutoff_frame({"src": "botgen", "teacher": "terran_tp", "bc_excluded": None}) == 14400
+    assert ld.bc_cutoff_frame({"src": "dagger_m3", "teacher": "terran_tp", "bc_excluded": None}) == 14400
+    assert ld.bc_cutoff_frame({"src": "botgen", "teacher": "terran_tp", "bc_excluded": "teacher_v1_below_022_ac3"}) == 0
+    assert ld.bc_cutoff_frame({"src": "dagger_m2", "teacher": "terran_react", "bc_excluded": "old_model_world_only"}) == 0
+    for m in ({"src": "community", "teacher": ""}, {"src": "iron", "teacher": ""}, {"src": "branch", "teacher": None}):
+        assert ld.bc_cutoff_frame(m) == 0
+    for bad in ({"src": "botgen", "teacher": "terran_new"}, {"src": "iron", "teacher": "terran_tp"}):
+        with pytest.raises(sh.ShardError):
+            ld.bc_cutoff_frame(bad)
+
+
+def test_branch_first_step_040_r5():
+    assert ld.branch_first_step({"branch_frame": None}, 6) == 0
+    assert ld.branch_first_step({}, 6) == 0
+    assert ld.branch_first_step({"branch_frame": 3451}, 6) == 575
+    assert 1 + 6 * 574 < 3451 - 2 <= 1 + 6 * 575
+    assert ld.branch_first_step({"branch_frame": 3}, 6) == 0
+    assert ld.branch_first_step({"branch_frame": 3451}, 12) == 288
+    for bad in (1, "3451", 3451.0):
+        with pytest.raises(sh.ShardError):
+            ld.branch_first_step({"branch_frame": bad}, 6)
+
+
 def _write_last(folder, games):
     f = sh.BundleFolder(folder)
     want = {}
