@@ -136,13 +136,13 @@ def judge(kind: str, line: dict | None, scan: dict | None, max_frames: int | Non
     return p0, ""
 
 
-def find_runs(root: Path, sources=SOURCES) -> tuple[list[Path], list[str]]:
+def find_runs(root: Path, sources=SOURCES, *, on_error=None) -> tuple[list[Path], list[str]]:
     runs, loose = [], []
     for src in sources:
         base = root / RAW / src
         if not base.is_dir():
             continue
-        for dirpath, dirnames, filenames in os.walk(base):
+        for dirpath, dirnames, filenames in os.walk(base, onerror=on_error):
             dirnames.sort()
             d = Path(dirpath)
             if "games.jsonl" in filenames:
@@ -153,9 +153,9 @@ def find_runs(root: Path, sources=SOURCES) -> tuple[list[Path], list[str]]:
     return sorted(runs, key=lambda p: p.relative_to(root).as_posix()), sorted(loose)
 
 
-def run_files(root: Path, run: Path) -> list[tuple[str, int, int]]:
+def run_files(root: Path, run: Path, *, on_error=None) -> list[tuple[str, int, int]]:
     out = []
-    for dirpath, dirnames, filenames in os.walk(run):
+    for dirpath, dirnames, filenames in os.walk(run, onerror=on_error):
         for f in filenames:
             if f.lower().endswith(".rep"):
                 p = Path(dirpath) / f
@@ -164,19 +164,20 @@ def run_files(root: Path, run: Path) -> list[tuple[str, int, int]]:
     return sorted(out)
 
 
-def scan_files(root: Path, files: list[tuple[str, int, int]], work: Path, jobs: int, limit: int | None) -> dict[str, dict]:
+def scan_files(root: Path, files: list[tuple[str, int, int]], work: Path, jobs: int, limit: int | None,
+               *, scan_file=_scan_file) -> dict[str, dict]:
     log = work / SCAN
     done = read_scan(log)
     todo = [(str(root), *f) for f in files if not current(done.get(f[0]), f)][:limit]
     with open(log, "a", encoding="utf-8", newline="\n") as fh:
         pool = None
         if jobs <= 1 or len(todo) <= 1:
-            results = map(_scan_file, todo)
+            results = map(scan_file, todo)
         else:
             import multiprocessing
 
             pool = multiprocessing.get_context("spawn").Pool(jobs)
-            results = pool.imap_unordered(_scan_file, todo, chunksize=8)
+            results = pool.imap_unordered(scan_file, todo, chunksize=8)
         try:
             for r in results:
                 fh.write(json.dumps(r) + "\n")

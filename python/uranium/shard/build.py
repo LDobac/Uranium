@@ -504,8 +504,10 @@ def _parse(data: bytes) -> rp.Replay | None:
 
 def game_key(data: bytes) -> GameKey | None:
     rep = _parse(data)
-    if rep is None:
-        return None
+    return game_key_from_replay(rep) if rep is not None else None
+
+
+def game_key_from_replay(rep: rp.Replay) -> GameKey:
     h = bytes(rep.raw_header)
     ident = hashlib.sha256(b"|".join(h[a:b] for a, b in IDENT_RANGES)).hexdigest()
     c = game_commands(rep)
