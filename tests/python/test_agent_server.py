@@ -321,29 +321,23 @@ class _Bots:
         return {"policy": "bots"}
 
 
-def _frame_then_gone(addr: str):
-    with tr.connect(addr, 5000) as c:
-        c.send(tr.hello(31, 0))
-        c.send(_info(0))
-        c.send(_frame(0, 0))
-
-
 @pytest.mark.parametrize("kind", ["tcp", "shm"])
 def test_frame_then_gone_in_one_batch_skips_act_062_r2(kind):
     pol = _Bots()
     with sv.Server() as s:
-        addr = s.listen(_addr(kind))
-        t = threading.Thread(target=_frame_then_gone, args=(addr,))
-        t.start()
-        t.join()
-        end = time.monotonic() + 10
-        while time.monotonic() < end:
+        with tr.connect(s.listen(_addr(kind)), 5000) as c:
+            c.send(tr.hello(31, 0), 5000)
+            c.send(_info(0), 5000)
+            c.send(_frame(0, 0), 5000)
+        deadline = time.monotonic() + 10
+        while True:
             st = s.stats()
             if st["frames"] == 1 and st["accepted"] == 1 and st["live_sessions"] == 0:
                 break
+            assert time.monotonic() < deadline, st
             time.sleep(0.01)
         serve = sv.Serve(s, pol, min_frames=8, wait_ms=3000)
-        results = serve.run(games=1)
+        results = serve.step(timeout_ms=1000)
     assert len(results) == 1 and results[0].ended is False and results[0].frames == 0
     assert results[0].record()["reason"] == "Disconnected" and results[0].record()["policy"] == "bots"
     assert pol.bots == {}

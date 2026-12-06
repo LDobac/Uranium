@@ -264,7 +264,10 @@ public:
         Deadline dl(timeout_ms);
         int32_t rc = wait_for(
             *m_, side_ * 2 + 1, r.tail, dl,
-            [&] { return cap - (head - r.tail.pos.load(std::memory_order_seq_cst)) >= need; },
+            [&] {
+                return h_->pid[1 - side_].load(std::memory_order_seq_cst) != 0 &&
+                       cap - (head - r.tail.pos.load(std::memory_order_seq_cst)) >= need;
+            },
             [&] { return peer_gone(); });
         if (rc != UR_TR_OK) return rc;
         uint8_t* data_base = ring_data(side_);
@@ -386,6 +389,7 @@ public:
                 continue;
             }
             ch->pid[1].store(self_pid(), std::memory_order_seq_cst);
+            signal_side(*cm, 1, ch->ring[0].tail);
             cm->unlink();
             *out = new ShmConn(cm, 1);
             return UR_TR_OK;

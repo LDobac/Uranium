@@ -198,6 +198,20 @@ def test_connect_without_listener_times_out_062_r11():
     assert e.value.code == tr.TIMEOUT
 
 
+def test_shm_send_waits_for_accept_010_r1_062_r11():
+    with tr.Listener(_addr("shm")) as listener, tr.connect(listener.addr, 1000) as client:
+        with pytest.raises(tr.TransportError) as e:
+            client.send(b"before accept", 50)
+        assert e.value.code == tr.TIMEOUT
+        with listener.accept(1000) as server:
+            client.send(b"after accept", 1000)
+            client.close()
+            assert server.recv(1000) == b"after accept"
+            with pytest.raises(tr.TransportError) as e:
+                server.recv(1000)
+            assert e.value.code == tr.PEER_GONE
+
+
 def test_tcp_wire_is_zstd_shm_is_plain_062_r11():
     import socket
     import struct
