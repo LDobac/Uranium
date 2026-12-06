@@ -7,6 +7,7 @@ import os
 import re
 import sys
 import tomllib
+from collections import defaultdict
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
@@ -15,7 +16,7 @@ from uranium.replay.header import RACE_TERRAN
 
 from . import ShardError
 from .automation import current
-from .build import GameKey, Row, game_key_from_replay, map_excluded, other_copies
+from .build import GameKey, Row, content_keys_tag, game_key_from_replay, map_excluded, other_copies
 from .teacher import (
     DECISIONS, PARSE_ERRORS, RAW, SCAN, SUMMARY, TeacherListError, find_runs, last_lines,
     manifest_line, run_files, scan_files, summarize, write_atomic,
@@ -31,7 +32,8 @@ HISTORICAL_TEACHERS = {
 ARCHIVE = Path("archive/cp1-bc-followup.manifest.json")
 ARCHIVE_RUNS = ("dagger-r1-20261107", "dagger-r2-20261108")
 BC_EXCLUDED = "old_model_world_only"
-SCAN_VERSION = 1
+SCAN_VERSION = 2
+GAME_ID_CONFLICT = "game ID maps to distinct or unverifiable replays (040-R20, R27)"
 
 
 @dataclass(frozen=True)
@@ -54,23 +56,24 @@ def _scan_file(job: tuple[str, str, int, int]) -> dict:
         rep = replay.parse(data)
     except PARSE_ERRORS:
         return {**item, "why": "unreadable replay (040-R30)"}
+    key = game_key_from_replay(rep)
+    item["key"] = [key.ident, key.cmd_len, key.cmd_sha]
     active = [p for p, _ in rep.active_players()]
     if len(active) != 2:
         return {**item, "why": "not 1v1 with two active players (040-R30)"}
     if max(rep.header.map_width, rep.header.map_height) > 128:
         return {**item, "why": "map axis > 128 tiles (040-R30, 030-R6)"}
-    key = game_key_from_replay(rep)
-    return {**item, "key": [key.ident, key.cmd_len, key.cmd_sha], "map_name": rep.header.map_name,
+    return {**item, "map_name": rep.header.map_name,
             "map_sha": hashlib.sha256(rep.map).hexdigest(),
             "players": [{"id": p.id, "race": p.race, "name": p.name.hex()} for p in active]}
 
 
 def _scan_meta(root: Path, work: Path) -> None:
     path = work / "scan_meta.json"
-    want = {"root": str(root.resolve()), "version": SCAN_VERSION}
+    want = {"root": str(root.resolve()), "version": SCAN_VERSION, "content_keys_tag": content_keys_tag()}
     if path.is_file():
         if json.loads(path.read_text(encoding="utf-8")) != want:
-            raise TeacherListError("scan root or format changed: use a new --work folder")
+            raise TeacherListError("scan root, format, or game identity definition/parser changed: use a new --work folder (040-R20)")
     elif (work / SCAN).exists():
         raise TeacherListError("scan metadata missing: use a new --work folder")
     else:
@@ -135,6 +138,24 @@ def _game_id(rel: str) -> int | None:
     return int(match[1]) if match else None
 
 
+def _game_id_conflicts(file_ids: dict[str, int | None], scans: dict) -> dict[int, list[str]]:
+    by_id: dict[int, list[str]] = defaultdict(list)
+    for rel, gid in file_ids.items():
+        if gid is not None:
+            by_id[gid].append(rel)
+    conflicts = {}
+    for gid, paths in by_id.items():
+        if len(paths) < 2:
+            continue
+        entries = [scans[rel] for rel in paths]
+        if len({e["sha256"] for e in entries}) == 1:
+            continue
+        key = entries[0].get("key")
+        if key is None or any(e.get("key") != key for e in entries[1:]):
+            conflicts[gid] = sorted(paths)
+    return conflicts
+
+
 def _decide_run(root: Path, run: Run, files: list[tuple[str, int, int]], scans: dict) -> list[dict]:
     plan = tomllib.loads(run.plan.read_text(encoding="utf-8"))
     model_slot = _model_slot(plan, run.plan)
@@ -148,15 +169,16 @@ def _decide_run(root: Path, run: Run, files: list[tuple[str, int, int]], scans: 
     base = {"src": run.src, "run": run.folder.relative_to(root).as_posix(), "keep": False}
     crash_reason = "recorded opponent crash; replay incomplete (040-R30)"
     prefix = f"p{model_slot}-".encode()
-    seen = set()
+    file_ids = {rel: _game_id(rel) for rel, _, _ in files}
+    conflicts = _game_id_conflicts(file_ids, scans)
     items = []
-    for rel, _, _ in files:
-        gid = _game_id(rel)
+    for rel, gid in file_ids.items():
         line = lines.get(gid)
         item = {**base, "game_id": gid, "rel": rel}
-        seen.add(gid)
         scan = scans[rel]
-        if gid in crashes:
+        if gid in conflicts:
+            item.update(why=GAME_ID_CONFLICT, conflicting_replays=conflicts[gid])
+        elif gid in crashes:
             item["why"] = crash_reason
         elif "why" in scan:
             item["why"] = scan["why"]
@@ -176,8 +198,8 @@ def _decide_run(root: Path, run: Run, files: list[tuple[str, int, int]], scans: 
                             teacher=teacher, historical_bc_cutoff=cutoff, historical_label_policy=policy,
                             plan=run.plan.relative_to(root).as_posix(), bc_excluded=BC_EXCLUDED)
         items.append(item)
-    for gid in sorted((set(lines) | crashes) - seen):
-        why = crash_reason if gid in crashes else "no replay file (040-R27)"
+    for gid in sorted((set(lines) | crashes) - set(file_ids.values())):
+        why = "recorded opponent crash; no replay file (040-R30)" if gid in crashes else "no replay file (040-R27)"
         items.append({**base, "game_id": gid, "rel": None, "why": why})
     return items
 
@@ -197,6 +219,7 @@ def _deduplicate(items: list[dict], scans: dict) -> None:
 
 
 def build_list(root: Path, out: Path, work: Path, *, extra=(), jobs=1, limit=None) -> dict | None:
+    out.unlink(missing_ok=True)
     work.mkdir(parents=True, exist_ok=True)
     _scan_meta(root, work)
     runs, loose = _runs(root, extra)
@@ -205,6 +228,8 @@ def build_list(root: Path, out: Path, work: Path, *, extra=(), jobs=1, limit=Non
     cpp.load()
     scans = scan_files(root, files, work, jobs, limit, scan_file=_scan_file)
     if not all(current(scans.get(f[0]), f) for f in files):
+        for name in (DECISIONS, SUMMARY):
+            (work / name).unlink(missing_ok=True)
         return None
     included = {f[0] for f in files}
     items = [{"src": (root / rel).relative_to(root / RAW).parts[0], "rel": rel, "run": None, "game_id": _game_id(rel),
@@ -217,6 +242,9 @@ def build_list(root: Path, out: Path, work: Path, *, extra=(), jobs=1, limit=Non
     summary = summarize(items)
     write_atomic(work / DECISIONS, "".join(json.dumps(x, ensure_ascii=False, sort_keys=True) + "\n" for x in items))
     write_atomic(work / SUMMARY, json.dumps(summary, indent=1, sort_keys=True, ensure_ascii=False) + "\n")
+    conflict = next((x for x in items if "conflicting_replays" in x), None)
+    if conflict is not None:
+        raise TeacherListError(f"{conflict['run']} game {conflict['game_id']}: {GAME_ID_CONFLICT}; see {work / DECISIONS}")
     write_atomic(out, "".join(manifest_line(x) for x in items if x["keep"]))
     return summary
 

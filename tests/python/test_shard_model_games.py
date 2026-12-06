@@ -5,6 +5,7 @@ import struct
 import pytest
 
 from uranium.replay import cmd, container, header
+from uranium.shard import build
 from uranium.shard.build import Row
 from uranium.shard.model_games import ARCHIVE, BC_EXCLUDED, build_list, pending_counts
 from uranium.shard.teacher import TeacherListError
@@ -90,7 +91,13 @@ def test_model_games_040_r20_r21_r27_r30_048_r13(tmp_path):
     items = [json.loads(line) for line in (work / "decisions.jsonl").read_text(encoding="utf-8").splitlines()]
     assert {(x["src"], x["historical_bc_cutoff"], x["historical_label_policy"]) for x in items if x["keep"]} == {
         ("dagger_m2", 11520, ""), ("dagger_m2b", 14400, ""), ("distill", None, "m2-s2e2")}
-    assert "recorded opponent crash" in next(x["why"] for x in items if x["rel"] is None)
+    excluded = {(x["src"], x["game_id"]): x["why"] for x in items if not x["keep"]}
+    assert excluded["dagger_m2", 2].startswith("same replay sha256")
+    assert excluded["dagger_m2", 3] == "no unique active Terran model view (040-R27, R30)"
+    assert excluded["dagger_m2", 4] == "map axis > 128 tiles (040-R30, 030-R6)"
+    assert excluded["dagger_m2", 5] == "recorded opponent crash; no replay file (040-R30)"
+    assert excluded["distill", 1].startswith("duplicate game content")
+    assert excluded["distill", 3] == "unreadable replay (040-R30)"
 
     build_list(root, out, work, extra=[("self", *pending)])
     eval_row = Row.parse(out.read_text(encoding="utf-8").splitlines()[-1])
@@ -105,3 +112,61 @@ def test_model_games_requires_source_rules_040_r27(tmp_path):
     with pytest.raises(TeacherListError, match="no recorded teacher rule"):
         build_list(root, out, tmp_path / "work")
     assert not out.exists()
+
+
+@pytest.mark.parametrize("kind", ["same_file", "same_game", "different_game", "unreadable"])
+def test_model_games_one_replay_per_log_id_040_r20_r27(tmp_path, kind):
+    root = tmp_path / "share"
+    first = _replay(1)
+    folder, _, _ = _run(root, "datasets/replays/raw/dagger_m2/r1", "dagger-r1", {1: first})
+    out, work = tmp_path / "model.tsv", tmp_path / "work"
+    build_list(root, out, work)
+    second = {"same_file": first, "same_game": _replay(1, leave=True), "different_game": _replay(2), "unreadable": b"bad"}[kind]
+    (root / folder / "g1-s2-p0.rep").write_bytes(second)
+    if kind in ("different_game", "unreadable"):
+        with pytest.raises(TeacherListError, match="game 1: game ID maps to distinct or unverifiable replays"):
+            build_list(root, out, work)
+        assert not out.exists()
+        decisions = [json.loads(line) for line in (work / "decisions.jsonl").read_text(encoding="utf-8").splitlines()]
+        assert len(decisions) == 2
+        assert {x["rel"] for x in decisions} == {f"{folder}/g1.rep", f"{folder}/g1-s2-p0.rep"}
+        assert all(x["game_id"] == 1 and not x["keep"] and x["conflicting_replays"] == sorted(y["rel"] for y in decisions)
+                   for x in decisions)
+    else:
+        summary = build_list(root, out, work)
+        assert summary["dagger_m2"]["kept"] == summary["dagger_m2"]["left_out"] == 1
+        row = Row.parse(out.read_text(encoding="utf-8"))
+        assert row.sha256 == min(hashlib.sha256(data).hexdigest() for data in (first, second))
+
+
+@pytest.mark.parametrize("change", ["definition", "parser"])
+def test_model_games_reject_changed_game_identity_cache_040_r20(tmp_path, monkeypatch, change):
+    root = tmp_path / "share"
+    _run(root, "datasets/replays/raw/dagger_m2/r1", "dagger-r1", {1: _replay(1)})
+    out, work = tmp_path / "model.tsv", tmp_path / "work"
+    build_list(root, out, work)
+    scan = work / "scan.jsonl"
+    before = scan.read_bytes()
+    if change == "definition":
+        monkeypatch.setattr(build, "CONTENT_KEYS_TAG", "uranium-content-keys\tother")
+    else:
+        monkeypatch.setattr(build, "tree_tag", lambda _: "changed-parser")
+    with pytest.raises(TeacherListError, match="identity definition/parser changed"):
+        build_list(root, out, work)
+    assert scan.read_bytes() == before
+    assert not out.exists()
+
+
+def test_model_games_partial_rerun_invalidates_previous_tsv_040_r17(tmp_path):
+    root = tmp_path / "share"
+    folder, _, games = _run(root, "datasets/replays/raw/dagger_m2/r1", "dagger-r1", {1: _replay(1)})
+    out, work = tmp_path / "model.tsv", tmp_path / "work"
+    build_list(root, out, work)
+    assert out.is_file()
+    (root / folder / "g2.rep").write_bytes(_replay(2))
+    with (root / games).open("a", encoding="utf-8") as f:
+        f.write(json.dumps({"game_id": 2, "outcome": "Finished"}) + "\n")
+    assert build_list(root, out, work, limit=0) is None
+    assert not out.exists()
+    assert not (work / "decisions.jsonl").exists() and not (work / "summary.json").exists()
+    assert build_list(root, out, work)["dagger_m2"]["kept"] == 2
