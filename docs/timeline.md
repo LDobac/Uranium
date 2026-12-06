@@ -964,3 +964,4 @@
 - 11:30 — spec 옛 Rust 명령 문구 정리 반영(사용자 승인): 020·047·051·060 개정, 044·053·054·055·046 옛 기록 표시 ([근거](spec/README.md))
 - 11:40 — 학습 step 길이 S 상수화 master 반영(사용자 지시, 결정 기록과 불일치 바로잡음): 저장은 2프레임 원본이라 S를 다른 짝수로 바꿔도 다시 build 불필요, 지금 S = 6(로더 출력 수정 전과 바이트 같음), C++ ABI 2(각 장비 라이브러리 다시 빌드) ([근거](spec/2026_12_05_08_06_048-six-frame-shard.md))
 - 12:11 — 분기·probe 판 build 목록 도구(`python -m uranium.shard.branch_games`) master 반영: 분기 7,871 · 줄기 149 · probe 450, 분기 판 결정 시점 열(학습은 첫 분기 명령 step부터), 교사 BC 절단 표(040-R21), 시험 전용 줄기 목록 B1 40 · probe 450 ([근거](spec/2026_12_05_08_06_048-six-frame-shard.md))
+- 13:06 — P9.1 표본 build 끝(235행: written 225·자동화 제외 10·형식 오류 0, 관측 1,988 B/step, 재생 한 번 12.94 ms/step, 디코드 1,758 step/s) + shard → C++ feature·정답 연결(`uranium.shard.feed`, 행 복사·obs_step·BC 가중·교사 절단·분기 판 학습 시작) master 반영 ([근거](spec/2026_12_05_08_06_048-six-frame-shard.md))

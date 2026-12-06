@@ -304,3 +304,15 @@ def test_branch_rows_before_the_decision_step_not_trained_040_r5(tmp_path):
         rows = _weights(tmp_path / "f", train=True, step_frames=s)
         f = ld.branch_first_step({"branch_frame": 20}, s)
         assert [tr for _, tr, _ in rows] == [k >= f for k, _, _ in rows]
+
+
+def test_enemy_race_mask_matches_old_rust_values_030_r11():
+    a = "2b29ca298aa9f0493b0a3d73be7c9956e594c01e2526c9248d3ec88dc8782681"
+    fixed = [("0" * 64, 1, 0.37850404358068623), (a, 1, 0.6099879912927021), (a, 7, 0.7548367545105485),
+             ("79be9e03bd0d8c6bc5c0b39783303b3667133055b4fc7b747235d39b43d2984d", 1, 0.4715614642894811),
+             ("f" * 64, 12345678901234, 0.16522983633576194)]
+    for h, seed, want in fixed:
+        assert feed.game_unit(h, seed, feed.RACE_MASK_SALT) == want
+    shas = [format(i * 0x9E3779B97F4A7C15, "064x") for i in range(2000)]
+    masked = [h for h in shas if feed.enemy_race_masked(h, 1, 0.05)]
+    assert len(masked) == 107 and masked[0] == "00000000000000000000000000000000000000000000000e36fbefaa6fb125e3"
