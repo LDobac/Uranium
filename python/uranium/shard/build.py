@@ -166,7 +166,7 @@ def read_units(path: Path) -> dict[int, tuple[np.ndarray, int, int]]:
     return out
 
 
-def read_gameinfo(path: Path) -> dict:
+def read_gameinfo(path: Path) -> tuple[dict, dict[int, bytes]]:
     b = path.read_bytes()
     w, h, n = struct.unpack_from("<HHI", b, 0)
     at = 8
@@ -189,11 +189,12 @@ def read_gameinfo(path: Path) -> dict:
     def z(v):
         return base64.b64encode(cpp.zstd_compress(v, 19)).decode()
 
+    names = {int(p["id"]): bytes(p["name"]) for p in players}
     return {"map_name": name, "width": w, "height": h, "walkable_zstd_b64": z(walk), "buildable_zstd_b64": z(build),
             "ground_height_zstd_b64": z(height), "start_locations": starts,
             "players": [{"id": int(p["id"]), "race": int(p["race"]), "is_self": bool(p["is_self"]), "is_enemy": bool(p["is_enemy"]),
                          "start": [int(p["start_x"]), int(p["start_y"])], "name": p["name"].decode("utf-8", errors="replace")}
-                        for p in players]}
+                        for p in players]}, names
 
 
 def own_cmds(rep: rp.Replay, player_id: int) -> list:
@@ -396,8 +397,7 @@ def build_perspective(rep_bytes: bytes, src: str, player_id: int, folder: Bundle
         frames_needed.add(leave[1] - 1)
     run = work / "run"
     r = play(rep_file, slot, enemy_slot, rep.header.frames, run, cfg, unit_frames=frames_needed)
-    gi = read_gameinfo(run / "gameinfo.bin")
-    names = {p["id"]: p["name"].encode() for p in gi["players"]}
+    gi, names = read_gameinfo(run / "gameinfo.bin")
     if names.get(slot, b"")[:24] != me.name[:24] or names.get(enemy_slot, b"")[:24] != enemy.name[:24]:
         raise ShardError(f"player slots do not match the header: {names} vs {me.name!r}/{enemy.name!r}")
     units_at = read_units(run / "units.bin")
