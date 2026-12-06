@@ -74,7 +74,7 @@ p1 = { kind = "t0", race = "zerg", build = "zerg_rush" }
 - 출력: `<shared>/eval/explore-<날짜>/`(061), 평가 작업 폴더(리플레이, 세션 결과, `acts/`, `memory/`).
 
 ## Acceptance Criteria
-- 054-AC1 (CPU 단위 테스트, Rust) 시점: 같은 seed 같은 τ, 창·간격 경계, 열린 운영 행동 < 2이면 다음 결정으로, 한 결정 한 시점, 9:00 전 없음 → 사유. 후보: a0 제외 상위 4, 동전·c 결정론, propensity `forced` ε / \|cands\|·`control` 1 − ε.
+- 054-AC1 (옛 CPU 단위 테스트, Rust 삭제) 시점: 같은 seed 같은 τ, 창·간격 경계, 열린 운영 행동 < 2이면 다음 결정으로, 한 결정 한 시점, 9:00 전 없음 → 사유. 후보: a0 제외 상위 4, 동전·c 결정론, propensity `forced` ε / \|cands\|·`control` 1 − ε.
 - 054-AC2 (CPU pytest) 되살리기: 저장 → act → 되살리기 → act의 둘째 출력이 저장 직후 act와 비트 단위로 같다(051-AC2와 같은 배치 조건). 다른 슬롯 불변.
 - 054-AC3 (CPU pytest) `type_logp`: 헤드의 마스크 적용 log-prob와 비트 단위로 같고, 요청 없는 결정의 응답·`act` 출력은 바뀌지 않는다.
 - 054-AC4 (작은 end-to-end, Linux CPU 호스트, CPU 추론) 20판: 판마다 시점 3개 기록(걸림 또는 사유), `forced` 결정의 보낸 행동 = c, `control` = a0, 기억 기록·행동 기록·세션 결과 완전, 053-R5 build·덤프가 끝까지 돈다.
