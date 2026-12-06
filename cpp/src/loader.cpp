@@ -27,11 +27,14 @@ struct BundleRef {
     uint32_t n = 0;
     uint64_t off = 0;
     uint64_t len = 0;
+    uint64_t mid_off = 0;
+    uint64_t mid_len = 0;
 };
 
 struct Item {
     uint64_t id = 0;
     uint32_t file = 0;
+    uint32_t mid_file = UR_LOADER_NO_FILE;
     uint32_t n_steps = 0;
     std::vector<BundleRef> bundles;
 };
@@ -68,7 +71,8 @@ uint64_t arena_offset(uint32_t lanes, uint32_t steps) {
 
 class Loader {
 public:
-    Loader(uint32_t lanes, uint32_t steps, std::vector<uint8_t*> bufs, uint64_t bytes) : lanes_(lanes), steps_(steps), bytes_(bytes) {
+    Loader(uint32_t lanes, uint32_t steps, uint32_t step_frames, std::vector<uint8_t*> bufs, uint64_t bytes)
+        : lanes_(lanes), steps_(steps), step_frames_(step_frames), need_mid_(step_frames % ur::shard::kGridFrames != 0), bytes_(bytes) {
         lane_.resize(lanes);
         for (uint8_t* p : bufs) {
             Buffer b;
@@ -93,21 +97,29 @@ public:
         return static_cast<int32_t>(files_.size() - 1);
     }
 
-    int32_t add_item(uint32_t lane, uint64_t id, uint32_t file, uint32_t n_steps, uint32_t nb, const uint64_t* refs) {
+    int32_t add_item(uint32_t lane, uint64_t id, uint32_t file, uint32_t mid_file, uint32_t n_grid, uint32_t n_steps, uint32_t nb,
+                     const uint64_t* refs) {
         if (started_) return fail(UR_LOADER_ERR_STATE, "loader already started");
         if (lane >= lanes_ || file >= files_.size() || (nb && !refs)) return fail(UR_LOADER_ERR_ARG, "bad item arguments");
+        if (need_mid_ ? mid_file >= files_.size() : (mid_file != UR_LOADER_NO_FILE && mid_file >= files_.size()))
+            return fail(UR_LOADER_ERR_ARG, "step length not a multiple of the grid needs the mid file");
+        uint64_t lo = n_grid ? (uint64_t(ur::shard::kGridFrames) * (n_grid - 1)) / step_frames_ + 1 : 0;
+        uint64_t hi = n_grid ? (uint64_t(ur::shard::kGridFrames) * (n_grid - 1) + (need_mid_ ? ur::shard::kGridFrames - 2 : 0)) / step_frames_ + 1 : 0;
+        if (n_steps < lo || n_steps > hi) return fail(UR_LOADER_ERR_ARG, "item steps do not fit its grid steps");
         Item it;
         it.id = id;
         it.file = file;
+        it.mid_file = mid_file;
         it.n_steps = n_steps;
         uint32_t next = 0;
         for (uint32_t i = 0; i < nb; ++i) {
-            BundleRef b{static_cast<uint32_t>(refs[4 * i]), static_cast<uint32_t>(refs[4 * i + 1]), refs[4 * i + 2], refs[4 * i + 3]};
+            const uint64_t* q = refs + 6 * i;
+            BundleRef b{static_cast<uint32_t>(q[0]), static_cast<uint32_t>(q[1]), q[2], q[3], q[4], q[5]};
             if (b.first != next || b.n == 0) return fail(UR_LOADER_ERR_ARG, "bundles must cover steps in order");
             next = b.first + b.n;
             it.bundles.push_back(b);
         }
-        if (next != n_steps) return fail(UR_LOADER_ERR_ARG, "bundle steps differ from item steps");
+        if (next != n_grid) return fail(UR_LOADER_ERR_ARG, "bundle steps differ from item steps");
         lane_[lane].items.push_back(std::move(it));
         return 0;
     }
@@ -247,11 +259,15 @@ private:
     void load_bundle(Lane& ln, const Item& it, uint32_t b) {
         const BundleRef& r = it.bundles[b];
         std::vector<uint8_t> grid = read(it.file, r.off, r.len);
+        std::vector<uint8_t> mid;
+        if (need_mid_) mid = read(it.mid_file, r.mid_off, r.mid_len);
         std::vector<ur::shard::Obs> v[2];
         std::string err;
-        if (!ur::shard::decode_bundle(grid.data(), grid.size(), nullptr, 0, v, &err)) throw Fail{UR_LOADER_ERR_FORMAT, "item " + std::to_string(it.id) + ": " + err};
+        if (!ur::shard::decode_bundle(grid.data(), grid.size(), need_mid_ ? mid.data() : nullptr, mid.size(), v, &err))
+            throw Fail{UR_LOADER_ERR_FORMAT, "item " + std::to_string(it.id) + ": " + err};
         for (int k = 0; k < 2; ++k) {
-            if (v[k].size() != r.n) throw Fail{UR_LOADER_ERR_FORMAT, "item " + std::to_string(it.id) + ": bundle step count differs from index"};
+            if (need_mid_ ? (v[k].size() < r.n || v[k].size() > 3 * size_t(r.n)) : v[k].size() != r.n)
+                throw Fail{UR_LOADER_ERR_FORMAT, "item " + std::to_string(it.id) + ": bundle step count differs from index"};
             ln.canon[k].clear();
             ln.at[k].clear();
             for (const ur::shard::Obs& o : v[k]) {
@@ -279,13 +295,24 @@ private:
                 normalize(ln.items, ln.cursor, ln.step);
                 if (ln.cursor >= ln.items.size()) break;
                 const Item& it = ln.items[ln.cursor];
+                uint64_t f = 1 + uint64_t(step_frames_) * ln.step;
+                uint64_t g = (f - 1) / ur::shard::kGridFrames;
                 uint32_t b = ln.cached_cursor == ln.cursor ? ln.cached_bundle : 0;
-                if (ln.cached_cursor != ln.cursor || ln.step < it.bundles[b].first || ln.step >= it.bundles[b].first + it.bundles[b].n) {
+                if (ln.cached_cursor != ln.cursor || g < it.bundles[b].first || g >= uint64_t(it.bundles[b].first) + it.bundles[b].n) {
                     b = 0;
-                    while (ln.step >= it.bundles[b].first + it.bundles[b].n) ++b;
+                    while (b < it.bundles.size() && g >= uint64_t(it.bundles[b].first) + it.bundles[b].n) ++b;
+                    if (b == it.bundles.size()) throw Fail{UR_LOADER_ERR_FORMAT, "item " + std::to_string(it.id) + ": step past its bundles"};
                     load_bundle(ln, it, b);
                 }
-                uint32_t k = ln.step - it.bundles[b].first;
+                uint64_t base = 1 + uint64_t(ur::shard::kGridFrames) * it.bundles[b].first;
+                uint64_t k = need_mid_ ? (f - base) / 2 : g - it.bundles[b].first;
+                if (k + 1 >= ln.at[0].size() || k + 1 >= ln.at[1].size())
+                    throw Fail{UR_LOADER_ERR_FORMAT, "item " + std::to_string(it.id) + ": frame " + std::to_string(f) + " not stored"};
+                for (int v = 0; v < 2; ++v) {
+                    uint32_t fv;
+                    std::memcpy(&fv, ln.canon[v].data() + ln.at[v][k], 4);
+                    if (fv != f) throw Fail{UR_LOADER_ERR_FORMAT, "item " + std::to_string(it.id) + ": frame " + std::to_string(f) + " not stored"};
+                }
                 UrLoaderRow& r = rows[uint64_t(l) * steps_ + t];
                 r.item = it.id;
                 r.step = ln.step;
@@ -315,6 +342,8 @@ private:
 
     uint32_t lanes_;
     uint32_t steps_;
+    uint32_t step_frames_;
+    bool need_mid_;
     uint64_t bytes_;
     uint64_t batch_ = 0;
     std::vector<Lane> lane_;
@@ -358,9 +387,11 @@ UR_API int32_t ur_loader_last_error(char* out, uint64_t cap) {
 
 UR_API uint64_t ur_loader_arena_offset(uint32_t lanes, uint32_t steps) { return arena_offset(lanes, steps); }
 
-UR_API void* ur_loader_new(uint32_t lanes, uint32_t steps, uint32_t n_buffers, void* const* buffers, uint64_t buffer_bytes) {
+UR_API void* ur_loader_new(uint32_t lanes, uint32_t steps, uint32_t step_frames, uint32_t n_buffers, void* const* buffers,
+                           uint64_t buffer_bytes) {
     try {
-        if (lanes == 0 || steps == 0 || n_buffers < 2 || !buffers || buffer_bytes <= arena_offset(lanes, steps)) {
+        if (lanes == 0 || steps == 0 || step_frames == 0 || step_frames % 2 != 0 || n_buffers < 2 || !buffers ||
+            buffer_bytes <= arena_offset(lanes, steps)) {
             fail(UR_LOADER_ERR_ARG, "bad loader arguments");
             return nullptr;
         }
@@ -372,7 +403,7 @@ UR_API void* ur_loader_new(uint32_t lanes, uint32_t steps, uint32_t n_buffers, v
             }
             bufs.push_back(static_cast<uint8_t*>(buffers[i]));
         }
-        return new Loader(lanes, steps, std::move(bufs), buffer_bytes);
+        return new Loader(lanes, steps, step_frames, std::move(bufs), buffer_bytes);
     } catch (...) {
         fail(UR_LOADER_ERR_INTERNAL, "allocation failed");
         return nullptr;
@@ -383,9 +414,11 @@ UR_API int32_t ur_loader_add_file(void* h, const char* path) {
     return guard([&] { return h && path ? as(h)->add_file(path) : fail(UR_LOADER_ERR_ARG, "bad arguments"); });
 }
 
-UR_API int32_t ur_loader_add_item(void* h, uint32_t lane, uint64_t item, uint32_t file, uint32_t n_steps, uint32_t n_bundles,
-                                  const uint64_t* bundles) {
-    return guard([&] { return h ? as(h)->add_item(lane, item, file, n_steps, n_bundles, bundles) : fail(UR_LOADER_ERR_ARG, "no loader"); });
+UR_API int32_t ur_loader_add_item(void* h, uint32_t lane, uint64_t item, uint32_t grid_file, uint32_t mid_file, uint32_t n_grid_steps,
+                                  uint32_t n_steps, uint32_t n_bundles, const uint64_t* bundles) {
+    return guard([&] {
+        return h ? as(h)->add_item(lane, item, grid_file, mid_file, n_grid_steps, n_steps, n_bundles, bundles) : fail(UR_LOADER_ERR_ARG, "no loader");
+    });
 }
 
 UR_API int32_t ur_loader_seek(void* h, const uint64_t* pos, uint32_t n) {

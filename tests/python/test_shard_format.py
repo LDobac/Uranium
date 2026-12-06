@@ -77,7 +77,7 @@ def test_round_trip_bundle_bounds_048_ac1(steps, tail):
 
 
 def test_frames_odd_and_grid_048_ac2():
-    assert [sh.step_of_frame(f) for f in (0, 1, 6, 7, 12, 13)] == [0, 0, 0, 1, 1, 2]
+    assert [sh.grid_step_of_frame(f) for f in (0, 1, 6, 7, 12, 13)] == [0, 0, 0, 1, 1, 2]
     assert [f for f in range(1, 40, 2) if sh.is_grid_frame(f)] == [1, 7, 13, 19, 25, 31, 37]
     obs = _game(1, 3)
     enc = cpp.ShardEncoder(9)

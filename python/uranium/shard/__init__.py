@@ -8,9 +8,10 @@ from pathlib import Path
 import numpy as np
 
 from uranium import proto
+from uranium import step
 from uranium.replay.select import UNKNOWN_ACTION  # noqa: F401
 
-STEP_FRAMES = 6
+GRID_FRAMES = 6
 BUNDLE_STEPS = 256
 LEVEL = 9
 UNIT_TYPES = 234
@@ -30,12 +31,30 @@ class ShardError(RuntimeError):
     pass
 
 
-def step_of_frame(frame: int) -> int:
-    return max(0, (frame - 1) // STEP_FRAMES)
+def grid_step_of_frame(frame: int) -> int:
+    return max(0, (frame - 1) // GRID_FRAMES)
 
 
 def is_grid_frame(frame: int) -> bool:
-    return frame % STEP_FRAMES == 1
+    return frame % GRID_FRAMES == 1
+
+
+def needs_mid(step_frames: int) -> bool:
+    return step.check(step_frames) % GRID_FRAMES != 0
+
+
+def train_steps(n_steps: int, step_frames: int, last_frame: int | None = None) -> int:
+    s = step.check(step_frames)
+    if n_steps == 0:
+        return 0
+    if s % GRID_FRAMES == 0:
+        return (n_steps - 1) // (s // GRID_FRAMES) + 1
+    if last_frame is None:
+        raise ShardError(f"step length {s} frames is not a multiple of {GRID_FRAMES}: needs the last stored frame (048-R1)")
+    lo = 1 + GRID_FRAMES * (n_steps - 1)
+    if last_frame % 2 != 1 or not lo <= last_frame <= lo + GRID_FRAMES - 2:
+        raise ShardError(f"last stored frame {last_frame} does not fit {n_steps} grid steps")
+    return step.count(last_frame, s)
 
 
 OBS_HEAD = np.dtype([("frame", "<u4"), ("n_units", "<u4"), ("n_effects", "<u4"), ("n_completed", "<u4"), ("n_producing", "<u4"),

@@ -8,7 +8,6 @@ extern "C" {
 #endif
 
 #define UR_LABEL_VERSION 1u
-#define UR_LABEL_STEP_FRAMES 6u
 #define UR_LABEL_MAX_DEFER 4u
 #define UR_LABEL_MAX_GROUP 12u
 #define UR_LABEL_UNKNOWN_ACTION 65535u
@@ -117,10 +116,10 @@ typedef struct UrLabelValidity {
     uint32_t reserved;
 } UrLabelValidity;
 
-UR_API int32_t ur_label_steps(const UrFeat* f, const UrLabelCmds* cmds, uint32_t n_steps, uint32_t cutoff_frame, const uint8_t* teacher_drop,
+UR_API int32_t ur_label_steps(const UrFeat* f, const UrLabelCmds* cmds, uint32_t n_steps, uint32_t step_frames, uint32_t cutoff_frame, const uint8_t* teacher_drop,
                               UrLabelStep* out, UrLabelCounts* counts);
 UR_API int32_t ur_label_resolve(const UrFeat* f, const UrFeatObs* obs, const void* raw_frame, uint64_t len, const UrLabelStep* step,
-                                UrLabelHost* out);
+                                uint32_t step_frames, UrLabelHost* out);
 UR_API int32_t ur_label_tally(UrLabelValidity* v, const UrLabelStep* step, const UrLabelHost* host);
 UR_API const char* ur_label_reason_name(uint32_t reason);
 

@@ -210,3 +210,73 @@ def test_bc_excluded_reasons_040_r30():
     for bad in ("", 1, True):
         with pytest.raises(sh.ShardError):
             ld.bc_excluded({"bc_excluded": bad})
+
+
+def _write_last(folder, games):
+    f = sh.BundleFolder(folder)
+    want = {}
+    for seed, steps, tail in games:
+        obs = _game(seed, steps, tail)
+        sha = bytes([seed]) * 32
+        last = 1 + 6 * (steps - 1) + 2 * tail
+        f.append(sh.PerspectiveData(sha, 0, 1, steps, _encode(obs), b"", b"", {"src": "test", "rep_sha256": sha.hex(), "last_frame": last}))
+        want[(sha.hex(), 0)] = {sh.parse_obs(s)[0].frame: (s, o) for s, o in obs}
+    f.close()
+    return want
+
+
+def _by_item(loader):
+    got = {}
+    for b in loader:
+        for l in range(loader.lanes):
+            for t in range(loader.steps):
+                r = b.rows[l, t]
+                if int(r["flags"]) & ld.ROW_VALID:
+                    got.setdefault(loader.items[int(r["item"])].key, []).append((int(r["step"]), int(r["frame"]), b.obs(l, t, 0), b.obs(l, t, 1)))
+        b.release()
+    return got
+
+
+def test_any_even_step_length_reads_same_shard_048_ac10(tmp_path):
+    games = [(21, 300, 2), (22, 40, 1), (23, 7, 0), (24, 257, 2), (25, 1, 1), (26, 90, 0)]
+    want = _write_last(tmp_path / "a", games)
+    items = ld.catalog([tmp_path / "a"])
+    assert cpp.load().ur_step_frames() == sh.step.STEP_FRAMES
+    for s in (6, 8, 10, 12, 24):
+        with ld.ShardLoader.create(items, 5, 3, 37, 32 << 20, depth=2, step_frames=s) as L:
+            got = _by_item(L)
+            assert L.state()["step_frames"] == s
+        assert set(got) == set(want)
+        for key, rows in got.items():
+            frames = sorted(want[key])
+            n = (frames[-1] - 1) // s + 1
+            assert [(st, f) for st, f, _, _ in rows] == [(j, 1 + s * j) for j in range(n)], (s, key)
+            assert all((a, b) == want[key][f] for _, f, a, b in rows)
+    for f in (tmp_path / "a").glob("mid.zst"):
+        f.unlink()
+    with ld.ShardLoader.create(ld.catalog([tmp_path / "a"]), 5, 2, 50, 32 << 20, depth=1, step_frames=12) as L:
+        assert sum(len(v) for v in _by_item(L).values()) == sum((6 * (n - 1)) // 12 + 1 for _, n, _ in games)
+    with pytest.raises(sh.ShardError):
+        ld.ShardLoader.create(ld.catalog([tmp_path / "a"]), 5, 2, 50, 32 << 20, depth=1, step_frames=8)
+    with pytest.raises(ValueError):
+        ld.ShardLoader.create(ld.catalog([tmp_path / "a"]), 5, 2, 50, 32 << 20, depth=1, step_frames=7)
+
+
+def test_step_length_kept_on_resume_048_ac10(tmp_path):
+    _write_last(tmp_path / "r", [(31, 120, 2), (32, 60, 1)])
+    items = ld.catalog([tmp_path / "r"])
+    with ld.ShardLoader.create(items, 2, 2, 16, ARENA, depth=1, step_frames=8) as L:
+        full = [b.buffer[:b.used].tobytes() for b in _released(L)]
+    with ld.ShardLoader.create(items, 2, 2, 16, ARENA, depth=1, step_frames=8) as L:
+        L.next().release()
+        state = json.loads(json.dumps(L.state()))
+    with ld.ShardLoader.resume(items, state, ARENA, depth=1) as R:
+        assert R.step_frames == 8 and [b.buffer[:b.used].tobytes() for b in _released(R)] == full[1:]
+    with pytest.raises(sh.ShardError):
+        ld.ShardLoader.resume(items, state, ARENA, depth=1, step_frames=6)
+
+
+def _released(loader):
+    for b in loader:
+        yield b
+        b.release()

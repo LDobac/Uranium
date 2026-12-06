@@ -19,6 +19,7 @@ extern "C" {
 #define UR_LOADER_ROW_START 2u
 
 #define UR_LOADER_ALIGN 64u
+#define UR_LOADER_NO_FILE 0xFFFFFFFFu
 
 typedef struct UrLoaderHead {
     uint64_t batch;
@@ -42,10 +43,11 @@ typedef struct UrLoaderRow {
 UR_API int32_t ur_loader_last_error(char* out, uint64_t cap);
 UR_API uint64_t ur_loader_arena_offset(uint32_t lanes, uint32_t steps);
 
-UR_API void* ur_loader_new(uint32_t lanes, uint32_t steps, uint32_t n_buffers, void* const* buffers, uint64_t buffer_bytes);
+UR_API void* ur_loader_new(uint32_t lanes, uint32_t steps, uint32_t step_frames, uint32_t n_buffers, void* const* buffers,
+                           uint64_t buffer_bytes);
 UR_API int32_t ur_loader_add_file(void* h, const char* path);
-UR_API int32_t ur_loader_add_item(void* h, uint32_t lane, uint64_t item, uint32_t file, uint32_t n_steps, uint32_t n_bundles,
-                                  const uint64_t* bundles);
+UR_API int32_t ur_loader_add_item(void* h, uint32_t lane, uint64_t item, uint32_t grid_file, uint32_t mid_file, uint32_t n_grid_steps,
+                                  uint32_t n_steps, uint32_t n_bundles, const uint64_t* bundles);
 UR_API int32_t ur_loader_seek(void* h, const uint64_t* pos, uint32_t n);
 UR_API int32_t ur_loader_start(void* h);
 UR_API int32_t ur_loader_next(void* h, uint32_t* buffer);

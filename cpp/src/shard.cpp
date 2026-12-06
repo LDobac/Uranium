@@ -534,8 +534,8 @@ std::string PerspectiveEncoder::push(const Obs& self, const Obs& opp) {
             return "bad observation sizes";
     last_frame_ = f;
     static const std::string pre[2] = {"s.", "o."};
-    if ((f - 1) % kStepFrames == 0) {
-        uint32_t step = (f - 1) / kStepFrames;
+    if ((f - 1) % kGridFrames == 0) {
+        uint32_t step = (f - 1) / kGridFrames;
         if (in_bundle_ && step % kBundleSteps == 0) flush();
         bool first = !in_bundle_;
         if (first) {

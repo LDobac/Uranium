@@ -8,16 +8,18 @@ from pathlib import Path
 import numpy as np
 
 from uranium import cpp
+from uranium.step import STEP_FRAMES
 
-from . import GRID, Entry, Reader, ShardError
+from . import GRID, MID, Entry, Reader, ShardError, needs_mid, train_steps
 
 PREFETCH_KEY = "URANIUM_BC_PREFETCH"
 DEFAULT_PREFETCH = 2
-STATE_VERSION = 1
+STATE_VERSION = 2
 END = 1
 ROW_VALID = 1
 ROW_START = 2
 ALIGN = 64
+NO_FILE = 0xFFFFFFFF
 
 HEAD = np.dtype([("batch", "<u8"), ("arena_used", "<u8"), ("lanes", "<u4"), ("steps", "<u4"), ("valid_rows", "<u4"),
                  ("reserved", "<u4")])
@@ -34,6 +36,9 @@ class Item:
     @property
     def key(self) -> tuple[str, int]:
         return self.entry.key
+
+    def steps(self, step_frames: int) -> int:
+        return train_steps(self.entry.n_steps, step_frames, self.meta.get("last_frame") if needs_mid(step_frames) else None)
 
 
 BC_FLAGS = (("bc_apm_low", "apm_low"), ("bc_short", "short"))
@@ -94,9 +99,9 @@ def _bind(lib: ctypes.CDLL) -> ctypes.CDLL:
     sigs = {
         "ur_loader_last_error": (i32, [ctypes.c_char_p, u64]),
         "ur_loader_arena_offset": (u64, [u32, u32]),
-        "ur_loader_new": (vp, [u32, u32, u32, vp, u64]),
+        "ur_loader_new": (vp, [u32, u32, u32, u32, vp, u64]),
         "ur_loader_add_file": (i32, [vp, ctypes.c_char_p]),
-        "ur_loader_add_item": (i32, [vp, u32, u64, u32, u32, u32, vp]),
+        "ur_loader_add_item": (i32, [vp, u32, u64, u32, u32, u32, u32, u32, vp]),
         "ur_loader_seek": (i32, [vp, vp, u32]),
         "ur_loader_start": (i32, [vp]),
         "ur_loader_next": (i32, [vp, ctypes.POINTER(u32)]),
@@ -202,29 +207,41 @@ class Batch:
 
 class ShardLoader:
     def __init__(self, items: list[Item], lanes: int, steps: int, arena_bytes: int, *, seed: int, pos: list[int] | None = None,
-                 depth: int | None = None, pinned: bool = False):
+                 depth: int | None = None, pinned: bool = False, step_frames: int = STEP_FRAMES):
         self._lib = _lib()
         self._h = None
         self.items = items
         self.seed = int(seed)
         self.lanes = lanes
         self.steps = steps
+        self.step_frames = int(step_frames)
+        mid = needs_mid(self.step_frames)
+        counts = [it.steps(self.step_frames) for it in items]
         self.arena_start = arena_offset(lanes, steps)
         self.depth = prefetch_depth() if depth is None else depth
         if self.depth < 1:
             raise ValueError("prefetch depth must be >= 1")
         self._bufs = _Buffers(self.depth + 1, self.arena_start + arena_bytes, pinned)
-        h = self._lib.ur_loader_new(lanes, steps, self.depth + 1, ctypes.cast(self._bufs.ptrs, ctypes.c_void_p), self._bufs.size)
+        h = self._lib.ur_loader_new(lanes, steps, self.step_frames, self.depth + 1, ctypes.cast(self._bufs.ptrs, ctypes.c_void_p),
+                                    self._bufs.size)
         if not h:
             _check(-1, "loader new")
         self._h = h
         files: dict[Path, int] = {}
-        for i, (it, lane) in enumerate(zip(items, lanes_of([it.entry.n_steps for it in items], lanes))):
-            grid = it.folder / GRID
-            if grid not in files:
-                files[grid] = _check(self._lib.ur_loader_add_file(h, str(grid).encode("utf-8")), "loader file")
-            refs = np.array([[b.first_step, b.n_steps, b.grid_off, b.grid_len] for b in it.entry.bundles], "<u8").reshape(-1)
-            _check(self._lib.ur_loader_add_item(h, lane, i, files[grid], it.entry.n_steps, len(it.entry.bundles),
+
+        def file_id(path: Path) -> int:
+            if path not in files:
+                if not path.is_file():
+                    raise ShardError(f"{path}: missing (step length {self.step_frames} frames reads it, 048-R8)")
+                files[path] = _check(self._lib.ur_loader_add_file(h, str(path).encode("utf-8")), "loader file")
+            return files[path]
+
+        for i, (it, lane, n) in enumerate(zip(items, lanes_of(counts, lanes), counts)):
+            grid = file_id(it.folder / GRID)
+            mid_file = file_id(it.folder / MID) if mid else NO_FILE
+            refs = np.array([[b.first_step, b.n_steps, b.grid_off, b.grid_len, b.mid_off, b.mid_len] for b in it.entry.bundles],
+                            "<u8").reshape(-1)
+            _check(self._lib.ur_loader_add_item(h, lane, i, grid, mid_file, it.entry.n_steps, n, len(it.entry.bundles),
                                                 ctypes.c_void_p(refs.ctypes.data) if refs.size else None), "loader item")
         if pos is not None:
             p = np.array(pos, "<u8")
@@ -248,6 +265,9 @@ class ShardLoader:
             order.append(it)
         if fingerprint(order) != state["fingerprint"]:
             raise ShardError("loader state: data fingerprint differs")
+        s = int(state["step_frames"])
+        if kw.setdefault("step_frames", s) != s:
+            raise ShardError(f"loader state: step length {s} frames, asked {kw['step_frames']}")
         return cls(order, int(state["lanes"]), int(state["steps"]), arena_bytes, seed=int(state["seed"]), pos=list(state["pos"]), **kw)
 
     def position(self) -> list[int]:
@@ -257,7 +277,7 @@ class ShardLoader:
         return [int(x) for x in p]
 
     def state(self) -> dict:
-        return {"version": STATE_VERSION, "seed": self.seed, "lanes": self.lanes, "steps": self.steps,
+        return {"version": STATE_VERSION, "seed": self.seed, "lanes": self.lanes, "steps": self.steps, "step_frames": self.step_frames,
                 "fingerprint": fingerprint(self.items), "order": [[it.key[0], it.key[1]] for it in self.items], "pos": self.position()}
 
     def next(self) -> Batch | None:

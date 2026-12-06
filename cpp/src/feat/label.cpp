@@ -65,7 +65,9 @@ struct Group {
     std::vector<int32_t> sorted;
 };
 
-uint32_t step_of(uint32_t frame) { return frame == 0 ? 0 : (frame - 1) / UR_LABEL_STEP_FRAMES; }
+uint32_t step_of(uint32_t frame, uint32_t step_frames) { return frame == 0 ? 0 : (frame - 1) / step_frames; }
+
+bool step_frames_ok(uint32_t s) { return s > 0 && s % 2 == 0; }
 
 bool contains(const std::vector<int32_t>& v, int32_t x) { return std::find(v.begin(), v.end(), x) != v.end(); }
 
@@ -109,9 +111,9 @@ Family group_family(const Tables& t, const Group& g) {
 
 }
 
-UR_API int32_t ur_label_steps(const UrFeat* f, const UrLabelCmds* c, uint32_t n_steps, uint32_t cutoff_frame, const uint8_t* teacher_drop,
-                              UrLabelStep* out, UrLabelCounts* counts) {
-    if (!f || !c || !counts || (n_steps > 0 && !out)) return UR_LABEL_ERR_ARG;
+UR_API int32_t ur_label_steps(const UrFeat* f, const UrLabelCmds* c, uint32_t n_steps, uint32_t step_frames, uint32_t cutoff_frame,
+                              const uint8_t* teacher_drop, UrLabelStep* out, UrLabelCounts* counts) {
+    if (!f || !c || !counts || (n_steps > 0 && !out) || !step_frames_ok(step_frames)) return UR_LABEL_ERR_ARG;
     if (!f->tables) return UR_LABEL_ERR_STATE;
     if (c->n > 0 && (!c->frame || !c->tile_coords || !c->action || !c->n_sel || !c->target || !c->x || !c->y || !c->queued || !c->unknown))
         return UR_LABEL_ERR_ARG;
@@ -129,7 +131,7 @@ UR_API int32_t ur_label_steps(const UrFeat* f, const UrLabelCmds* c, uint32_t n_
             if (off + ns > c->n_sel_total) return UR_LABEL_ERR_FORMAT;
             if (ns > UR_LABEL_MAX_GROUP) return UR_LABEL_ERR_FORMAT;
             if (i > 0 && c->frame[i] < c->frame[i - 1]) return UR_LABEL_ERR_FORMAT;
-            uint32_t st = step_of(c->frame[i]);
+            uint32_t st = step_of(c->frame[i], step_frames);
             if (c->unknown[i] || c->action[i] == UR_LABEL_UNKNOWN_ACTION) {
                 n.unknown += 1;
                 if (st < n_steps) unknown_at[st] = 1;
@@ -180,7 +182,7 @@ UR_API int32_t ur_label_steps(const UrFeat* f, const UrLabelCmds* c, uint32_t n_
         std::deque<std::pair<uint32_t, uint32_t>> pending;
         size_t gi = 0;
         for (uint32_t st = 0; st < n_steps; ++st) {
-            while (gi < groups.size() && step_of(groups[gi].frame) == st) {
+            while (gi < groups.size() && step_of(groups[gi].frame, step_frames) == st) {
                 const Group& g = groups[gi];
                 Family fam = group_family(t, g);
                 if (fam != kNoFamily && !g.raw_queued && !g.sel.empty()) {
@@ -229,7 +231,7 @@ UR_API int32_t ur_label_steps(const UrFeat* f, const UrLabelCmds* c, uint32_t n_
             } else {
                 n.noop_steps += 1;
             }
-            if (cutoff_frame > 0 && 1ull + 6ull * st >= cutoff_frame) {
+            if (cutoff_frame > 0 && 1ull + uint64_t(step_frames) * st >= cutoff_frame) {
                 s.drop |= UR_LABEL_DROP_CUTOFF;
                 n.cutoff_steps += 1;
             }
@@ -254,10 +256,10 @@ UR_API int32_t ur_label_steps(const UrFeat* f, const UrLabelCmds* c, uint32_t n_
 }
 
 UR_API int32_t ur_label_resolve(const UrFeat* f, const UrFeatObs* o, const void* raw_frame, uint64_t len, const UrLabelStep* s,
-                                UrLabelHost* out) {
-    if (!f || !o || !s || !out) return UR_LABEL_ERR_ARG;
+                                uint32_t step_frames, UrLabelHost* out) {
+    if (!f || !o || !s || !out || !step_frames_ok(step_frames)) return UR_LABEL_ERR_ARG;
     if (!f->begun || !f->tables) return UR_LABEL_ERR_STATE;
-    if (o->frame != 1ull + UR_LABEL_STEP_FRAMES * static_cast<uint64_t>(s->obs_step)) return UR_LABEL_ERR_ARG;
+    if (o->frame != 1ull + uint64_t(step_frames) * s->obs_step) return UR_LABEL_ERR_ARG;
     if (o->n > o->n_cap || (o->n > 0 && (!o->entity_id || !o->unit_cap || !o->is_building)) || !o->type_mask || !o->loc_class_mask)
         return UR_LABEL_ERR_ARG;
     if (s->n_sel > UR_LABEL_MAX_GROUP) return UR_LABEL_ERR_ARG;

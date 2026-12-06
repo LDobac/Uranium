@@ -6,12 +6,14 @@ from pathlib import Path
 
 import numpy as np
 
+from uranium import step
+
 LIB_DIR_KEY = "URANIUM_CPP_LIB_DIR"
 REQUIRED_KEY = "URANIUM_CPP_REQUIRED"
 ZSTD_ERR_ALLOC = -(1 << 32)
 ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_LIB_DIR = ROOT / "build" / "cpp" / "lib"
-ABI_VERSION = 1
+ABI_VERSION = 2
 ZSTD_VERSION = 10507
 COMPILERS = {0: "unknown", 1: "msvc", 2: "gcc", 3: "clang"}
 
@@ -58,6 +60,7 @@ def _bind(lib: ctypes.CDLL) -> ctypes.CDLL:
     u32, i32, u64, i64, vp = ctypes.c_uint32, ctypes.c_int32, ctypes.c_uint64, ctypes.c_int64, ctypes.c_void_p
     sigs = {
         "ur_abi_version": (u32, []),
+        "ur_step_frames": (u32, []),
         "ur_build_info": (None, [vp]),
         "ur_layout_count": (u32, []),
         "ur_layout_get": (i32, [u32, vp]),
@@ -112,6 +115,9 @@ def load() -> ctypes.CDLL:
     v = lib.ur_abi_version()
     if v != ABI_VERSION:
         raise NativeError(f"{p}: ABI version {v}, expected {ABI_VERSION}")
+    s = lib.ur_step_frames()
+    if s != step.STEP_FRAMES:
+        raise NativeError(f"{p}: step length {s} frames, Python {step.STEP_FRAMES} (048-R1)")
     return lib
 
 

@@ -12,7 +12,7 @@
 namespace ur::shard {
 
 constexpr uint32_t kBundleSteps = 256;
-constexpr uint32_t kStepFrames = 6;
+constexpr uint32_t kGridFrames = 6;
 constexpr uint16_t kFormatVersion = 1;
 constexpr uint32_t kMagic = 0x31535255u;
 constexpr int kLevel = 9;

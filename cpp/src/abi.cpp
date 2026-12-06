@@ -2,6 +2,7 @@
 #include "layout.hpp"
 #include "uranium/proto.h"
 #include "uranium/agent.h"
+#include "uranium/step.h"
 
 namespace {
 
@@ -241,6 +242,8 @@ constexpr uint32_t compiler_version() {
 extern "C" {
 
 UR_API uint32_t ur_abi_version(void) { return UR_ABI_VERSION; }
+
+UR_API uint32_t ur_step_frames(void) { return UR_STEP_FRAMES; }
 
 UR_API void ur_build_info(UrBuildInfo* out) {
     if (out == nullptr) return;

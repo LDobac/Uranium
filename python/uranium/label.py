@@ -6,9 +6,11 @@ import numpy as np
 
 from uranium import cpp, feat, tables
 from uranium import shard as sh
+from uranium import step as step_len
+from uranium.step import STEP_FRAMES
 
 VERSION = 1
-STEP_FRAMES, MAX_DEFER, MAX_GROUP = 6, 4, 12
+MAX_DEFER, MAX_GROUP = 4, 12
 UNKNOWN_ACTION = 65535
 NONE = 0xFFFFFFFF
 KIND_NOOP, KIND_CMD, KIND_UNKNOWN_ONLY = 0, 1, 2
@@ -64,8 +66,8 @@ def lib() -> ctypes.CDLL:
     lb = cpp.load()
     u32, i32, u64, vp = ctypes.c_uint32, ctypes.c_int32, ctypes.c_uint64, ctypes.c_void_p
     sigs = {
-        "ur_label_steps": (i32, [vp, vp, u32, u32, vp, vp, vp]),
-        "ur_label_resolve": (i32, [vp, vp, vp, u64, vp, vp]),
+        "ur_label_steps": (i32, [vp, vp, u32, u32, u32, vp, vp, vp]),
+        "ur_label_resolve": (i32, [vp, vp, vp, u64, vp, u32, vp]),
         "ur_label_tally": (i32, [vp, vp, vp]),
         "ur_label_reason_name": (ctypes.c_char_p, [u32]),
         "ur_label_layout_count": (u32, []),
@@ -181,7 +183,9 @@ def _u32(v, what: str) -> int:
     return v
 
 
-def steps(fe: "feat.Features", cmds: Commands, n_steps: int, cutoff_frame: int = 0, teacher_drop=None) -> tuple[np.ndarray, dict]:
+def steps(fe: "feat.Features", cmds: Commands, n_steps: int, cutoff_frame: int = 0, teacher_drop=None,
+          step_frames: int = STEP_FRAMES) -> tuple[np.ndarray, dict]:
+    step_frames = step_len.check(step_frames)
     n_steps, cutoff_frame = _u32(n_steps, "n_steps"), _u32(cutoff_frame, "cutoff_frame")
     out = np.zeros(max(n_steps, 1), STEP)
     counts = np.zeros(1, COUNTS)
@@ -191,7 +195,7 @@ def steps(fe: "feat.Features", cmds: Commands, n_steps: int, cutoff_frame: int =
         td = np.ascontiguousarray(np.asarray(teacher_drop, np.uint8))
         if td.size != n_steps:
             raise LabelError("teacher_drop length must equal n_steps")
-    _check(lib().ur_label_steps(fe.handle, _ptr(rec), n_steps, cutoff_frame, _ptr(td) if td is not None and td.size else None, _ptr(out),
+    _check(lib().ur_label_steps(fe.handle, _ptr(rec), n_steps, step_frames, cutoff_frame, _ptr(td) if td is not None and td.size else None, _ptr(out),
                                 _ptr(counts)), "ur_label_steps")
     c = counts[0]
     d = {k: int(c[k]) for k in COUNTS.names if k != "delay_hist"}
@@ -199,16 +203,18 @@ def steps(fe: "feat.Features", cmds: Commands, n_steps: int, cutoff_frame: int =
     return out[:n_steps], d
 
 
-def resolve(fe: "feat.Features", obs: "feat.Obs", step: np.ndarray, raw_frame: bytes | None = None) -> np.ndarray:
+def resolve(fe: "feat.Features", obs: "feat.Obs", step: np.ndarray, raw_frame: bytes | None = None,
+            step_frames: int = STEP_FRAMES) -> np.ndarray:
+    step_frames = step_len.check(step_frames)
     s = np.ascontiguousarray(np.asarray(step, STEP).reshape(1))
-    if obs.frame != 1 + STEP_FRAMES * int(s[0]["obs_step"]):
+    if obs.frame != step_len.frame_of(int(s[0]["obs_step"]), step_frames):
         raise LabelError(f"observation frame {obs.frame} is not step {int(s[0]['obs_step'])}")
     out = np.zeros(1, HOST)
     if raw_frame is not None:
         msg = np.frombuffer(raw_frame, np.uint8)
-        _check(lib().ur_label_resolve(fe.handle, _ptr(obs.rec), _ptr(msg), msg.size, _ptr(s), _ptr(out)), "ur_label_resolve")
+        _check(lib().ur_label_resolve(fe.handle, _ptr(obs.rec), _ptr(msg), msg.size, _ptr(s), step_frames, _ptr(out)), "ur_label_resolve")
     else:
-        _check(lib().ur_label_resolve(fe.handle, _ptr(obs.rec), None, 0, _ptr(s), _ptr(out)), "ur_label_resolve")
+        _check(lib().ur_label_resolve(fe.handle, _ptr(obs.rec), None, 0, _ptr(s), step_frames, _ptr(out)), "ur_label_resolve")
     return out[0]
 
 
@@ -251,8 +257,9 @@ class Validity:
 
 
 class Labeler:
-    def __init__(self, fe: "feat.Features", labels: np.ndarray, validity: "Validity | None" = None):
+    def __init__(self, fe: "feat.Features", labels: np.ndarray, validity: "Validity | None" = None, step_frames: int = STEP_FRAMES):
         self.fe = fe
+        self.step_frames = step_len.check(step_frames)
         self.labels = np.ascontiguousarray(np.asarray(labels, STEP).reshape(-1))
         self.validity = validity
         self.step = 0
@@ -262,7 +269,7 @@ class Labeler:
         if not self.step - 1 - MAX_DEFER <= step < self.step:
             raise LabelError(f"observation of step {step} is not kept")
         o = self._ring[step % (MAX_DEFER + 1)][0]
-        if o.frame != 1 + STEP_FRAMES * step:
+        if o.frame != step_len.frame_of(step, self.step_frames):
             raise LabelError(f"observation of step {step} is not kept")
         return o
 
@@ -272,13 +279,13 @@ class Labeler:
             raise LabelError("more frames than label steps")
         slot = st % (MAX_DEFER + 1)
         o = self.fe.step(raw_frame, self._ring[slot][0])
-        if o.frame != 1 + STEP_FRAMES * st:
+        if o.frame != step_len.frame_of(st, self.step_frames):
             raise LabelError(f"frame {o.frame} is not step {st}")
         self._ring[slot] = (o, bytes(raw_frame))
         self.step = st + 1
         s = self.labels[st]
         src = int(s["obs_step"])
-        h = resolve(self.fe, self.obs_of(src), s, self._ring[src % (MAX_DEFER + 1)][1])
+        h = resolve(self.fe, self.obs_of(src), s, self._ring[src % (MAX_DEFER + 1)][1], self.step_frames)
         record(self.fe, h)
         if self.validity is not None:
             self.validity.add(s, h)
@@ -304,10 +311,12 @@ def decode_views(reader, entry, mid: bool = False) -> tuple[list, list]:
     return views
 
 
-def view_raw(fe: "feat.Features", reader, entry, cutoff_frame: int = 0, teacher_drop=None, mid: bool = False) -> ViewRaw:
+def view_raw(fe: "feat.Features", reader, entry, cutoff_frame: int = 0, teacher_drop=None, mid: bool = False,
+             step_frames: int = STEP_FRAMES) -> ViewRaw:
     cmds = Commands.from_blob(reader.cmd(entry))
     events = cpp.shard_unpack(reader.event(entry))
-    labels, counts = steps(fe, cmds, int(entry.n_steps), cutoff_frame, teacher_drop)
     own, enemy = decode_views(reader, entry, mid)
+    n = sh.train_steps(int(entry.n_steps), step_frames, own[-1].frame if mid and own else None)
+    labels, counts = steps(fe, cmds, n, cutoff_frame, teacher_drop, step_frames)
     priv = [{"frame": o.frame, "state": o.priv, "completed": o.completed, "producing": o.producing} for o in own]
     return ViewRaw(cmds, events, labels, counts, own, enemy, priv)

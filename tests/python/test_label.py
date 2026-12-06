@@ -409,9 +409,9 @@ def random_rows(rng, n, frames):
     return rows
 
 
-def compare_ref(fx, rows, n_steps):
-    st, c = run(fx, rows, n_steps)
-    ref = label_ref.label(rows, n_steps)
+def compare_ref(fx, rows, n_steps, step_frames=label.STEP_FRAMES):
+    st, c = run(fx, rows, n_steps, step_frames=step_frames)
+    ref = label_ref.label(rows, n_steps, step_frames)
     for k in ("groups", "unknown", "known", "emitted", "overwrite", "cap", "end", "overwrite_raw", "cap_raw", "end_raw"):
         assert c[k] == ref[k], k
     for s, r in zip(st, ref["steps"]):
@@ -425,6 +425,41 @@ def test_rules_match_reference_random_048_r10(fx):
     for _ in range(200):
         rows = random_rows(rng, int(rng.integers(0, 80)), 300)
         compare_ref(fx, rows, int(rng.integers(1, 60)))
+
+
+def test_step_length_parameter_048_ac10(fx, tmp_path):
+    for s in (8, 12):
+        for f in (0, 1, s, s + 1, 2 * s, 2 * s + 1, 3 * s - 1):
+            st, _ = run(fx, [cmd(f, TRAIN)], 6, step_frames=s)
+            k = 0 if f == 0 else (f - 1) // s
+            assert emitted(st) == [(k, TRAIN, k, 0)], (s, f)
+        cut = 11520
+        n = cut // s + 3
+        st, c = run(fx, [cmd(cut - 30, TRAIN)], n, cutoff_frame=cut, step_frames=s)
+        first = next(k for k in range(n) if 1 + s * k >= cut)
+        assert c["cutoff_steps"] == n - first and all(st[k]["drop"] & label.DROP_CUTOFF for k in range(first, n))
+        rng = np.random.default_rng(s)
+        for _ in range(50):
+            compare_ref(fx, random_rows(rng, int(rng.integers(0, 80)), 300), int(rng.integers(1, 60)), s)
+    for bad in (0, 7):
+        with pytest.raises(ValueError):
+            run(fx, [cmd(7, TRAIN)], 4, step_frames=bad)
+    from test_shard_format import _perspective
+    from uranium import shard as sh
+    from uranium.replay.select import Raw
+    from uranium.shard.build import cmd_blob
+    d, obs = _perspective(3, 9)
+    d.cmd = cmd_blob([Raw(7, 0x14, MOVE, False, [3, 4], -1, 640, 320, bytes(3))])
+    with sh.BundleFolder(tmp_path) as bf:
+        bf.append(d)
+    r = sh.Reader(tmp_path)
+    last = sh.parse_obs(obs[-1][0])[0].frame
+    for s in (8, 12):
+        v = label.view_raw(fx, r, r.entries[0], mid=True, step_frames=s)
+        assert len(v.labels) == (last - 1) // s + 1
+    assert len(label.view_raw(fx, r, r.entries[0], step_frames=12).labels) == (9 - 1) // 2 + 1
+    with pytest.raises(sh.ShardError):
+        label.view_raw(fx, r, r.entries[0], step_frames=8)
 
 
 def cross_outputs(fx) -> dict:

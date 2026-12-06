@@ -1,6 +1,7 @@
 import math
 
 from uranium import tables
+from uranium.step import STEP_FRAMES
 
 UNIT_ORDER = {"UnitMove", "UnitAttack", "UnitPatrol", "UnitHold", "UnitStop", "UnitRightClick", "UnitGather", "UnitReturnCargo", "UnitRepair"}
 CLICK = {"Smart_Pos": 1, "SetRally_Pos": 1, "Smart_Unit": 2, "SetRally_Unit": 2}
@@ -66,20 +67,20 @@ def group(t: dict, known: list) -> list:
     return groups
 
 
-def step_of(f: int) -> int:
-    return 0 if f == 0 else (f - 1) // 6
+def step_of(f: int, s: int = STEP_FRAMES) -> int:
+    return 0 if f == 0 else (f - 1) // s
 
 
-def label(rows: list, n_steps: int) -> dict:
+def label(rows: list, n_steps: int, s: int = STEP_FRAMES) -> dict:
     t = table()
     unknown = [r for r in rows if r["action"] == 65535]
     known = normalize(t, [r for r in rows if r["action"] != 65535])
     groups = group(t, known)
     arrive = {}
     for i, g in enumerate(groups):
-        arrive.setdefault(step_of(g["frame"]), []).append(i)
-    unk_steps = {step_of(r["frame"]) for r in unknown}
-    known_steps = {step_of(k["frame"]) for k in known}
+        arrive.setdefault(step_of(g["frame"], s), []).append(i)
+    unk_steps = {step_of(r["frame"], s) for r in unknown}
+    known_steps = {step_of(k["frame"], s) for k in known}
     fate, out, q = {}, [], []
     for s in range(n_steps):
         for i in arrive.get(s, []):
@@ -122,5 +123,5 @@ def label(rows: list, n_steps: int) -> dict:
             "cap": cnt("cap"), "end": cnt("end"), "overwrite_raw": raw("ow"), "cap_raw": raw("cap"), "end_raw": raw("end")}
 
 
-def n_steps_of(frames: int) -> int:
-    return math.ceil(frames / 6)
+def n_steps_of(frames: int, s: int = STEP_FRAMES) -> int:
+    return math.ceil(frames / s)
