@@ -27,6 +27,19 @@ def test_leave_loses_and_end_reasons_040_r8():
     assert (res["result"], res["end_reason"]) == (0, "unknown") and why == ["ended at 990 before recorded frame 1000"]
 
 
+def test_recorded_winner_end_reason_and_time_limit_043_r8_040_r8_040_r21():
+    r = {"winner": -1, "game_end_frame": 9000}
+    res, why = judge(_rep(9000), r, 7, 5, 0, 1, {}, None, Coverage(), 9001, 1)
+    assert (res["result"], res["result_source"], res["end_reason"], why) == (-1, "recorded", "natural", [])
+    res, why = judge(_rep(9000), r, 7, 5, 0, 1, {}, None, Coverage(), 9000, 1)
+    assert (res["result"], res["result_source"], res["end_reason"], why) == (0, "none", "time_limit", [])
+    res, why = judge(_rep(9000), {**r, "winner": 0}, 7, 5, 0, 1, {}, None, Coverage(), None, 1)
+    assert (res["result_source"], res["end_reason"]) == ("bridge", "natural")
+    assert why == ["recorded winner 1 != replayed winner 0 (bridge)"]
+    _, why = judge(_rep(9000), r, 7, 5, 0, 1, {}, (5, 8900), Coverage(), None, 1)
+    assert why == ["recorded winner 1 != replayed winner 0 (leave)"]
+
+
 def _c(frame, op, data):
     from uranium.replay.cmd import Cmd
 

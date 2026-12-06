@@ -308,7 +308,7 @@ def judge(rep: rp.Replay, r: dict, me_id: int, enemy_id: int, slot: int, enemy_s
         end = "time_limit"
     elif leaver is not None:
         end = "surrender"
-    elif winner is not None:
+    elif decided is not None:
         end = "natural"
     else:
         end = "unknown"
