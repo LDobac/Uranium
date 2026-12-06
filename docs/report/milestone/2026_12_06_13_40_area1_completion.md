@@ -12,7 +12,7 @@
 | 충족 | E1~E13 전부(13/13) |
 | 조건 줄여 충족 | E5(1660ti 제외, K420), E6(분기 판 051 영역 ②로) |
 | 영역 ②로 넘김 | 5절 19건 |
-| 사용자 확인 | 6절(삭제 후보 4.4, 완료 선언) |
+| 사용자 확인 | 6절(완료 선언). 삭제 후보 4.4는 삭제됨 |
 
 ## 1. 완료 조건 대조 (계획 5절)
 
@@ -123,22 +123,22 @@
 | `l/z1cmp_fix.json`·`src_fix.tar` | 정답 Z1 대조 | PROGRESS l |
 | 줄기 `PROGRESS.md`·`review/`(문서) | 줄기 기록 | — |
 
-### 4.4 삭제 후보 (사용자 승인 전, 삭제 안 함)
+### 4.4 삭제 후보 — 삭제됨 (12-06, K420 승인)
 
-| 위치 | 크기 | 이유 |
+| 위치 | 크기 | 상태 |
 |---|---|---|
-| 이 PC `area1/dd/pt`·`pt_all` | 316 MB | pytest 임시 |
-| 이 PC `area1/ms/pytest`·`review/pytest_all`·`review/pt2` | 333 MB | pytest 임시 |
-| 이 PC `area1/runner_fix/pytest-*` | 325 MB | pytest 임시(폴더 전체) |
-| 이 PC `area1/l/pt_all`·`pt2` | 250 MB | pytest 임시 |
-| 이 PC `area1/dp8/pt3` | 223 MB | pytest 임시 |
-| 이 PC `area1/ev/pytest_tmp`, `area1/d/pytest_tmp` | 각 207 MB | pytest 임시 |
-| 이 PC `area1/e/pytest_full`, `area1/h/pytest_push_all` | 각 78 MB | pytest 임시 |
-| 이 PC `area1/x2_tmp` | 110 MB | pytest 임시 |
-| 이 PC `area1/p8/windows_work` | 346 MB | P8(c31f1935) 재생 중간물, 해시는 `windows_out`에 남음, c6694b7c 재빌드로 대체 |
-| 이 PC `area1/c/obw` | 203 MB | P5.4 격리 BWAPI 빌드 트리, 패치 master 반영·재빌드로 대체 |
-| 이 PC `area1/wt_dp8` | 45 MB | 병합된 worktree(K420 범위) |
-| bc250_1·2 `iron_mass/hostd/*/work` | 403·303 MB | 판별 hostd 임시, 문서에 위치 없음(`hostd.log`만 남기면 됨) |
+| 이 PC `area1/dd/pt`·`pt_all` | 316 MB | 삭제됨 (pytest 임시) |
+| 이 PC `area1/ms/pytest`·`review/pytest_all`·`review/pt2` | 333 MB | 삭제됨 (pytest 임시) |
+| 이 PC `area1/runner_fix/pytest-*` | 325 MB | 삭제됨 (pytest 임시(폴더 전체)) |
+| 이 PC `area1/l/pt_all`·`pt2` | 250 MB | 삭제됨 (pytest 임시) |
+| 이 PC `area1/dp8/pt3` | 223 MB | 삭제됨 (pytest 임시) |
+| 이 PC `area1/ev/pytest_tmp`, `area1/d/pytest_tmp` | 각 207 MB | 삭제됨 (pytest 임시) |
+| 이 PC `area1/e/pytest_full`, `area1/h/pytest_push_all` | 각 78 MB | 삭제됨 (pytest 임시) |
+| 이 PC `area1/x2_tmp` | 110 MB | 삭제됨 (pytest 임시) |
+| 이 PC `area1/p8/windows_work` | 346 MB | 삭제됨 (P8(c31f1935) 재생 중간물, 해시는 `windows_out`에 남음, c6694b7c 재빌드로 대체) |
+| 이 PC `area1/c/obw` | 203 MB | 삭제됨 (P5.4 격리 BWAPI 빌드 트리, 패치 master 반영·재빌드로 대체) |
+| 이 PC `area1/wt_dp8` | 45 MB | 삭제됨 (병합된 worktree(K420 범위)) |
+| bc250_1·2 `iron_mass/hostd/*/work` | 403·303 MB | 삭제됨 (판별 hostd 임시, 문서에 위치 없음(`hostd.log`만 남기면 됨)) |
 | **합** | **약 3.4 GB** | |
 
 ## 5. 영역 ②로 넘기는 일
@@ -171,8 +171,7 @@
 
 | # | 항목 |
 |---|---|
-| 1 | 4.4 삭제 후보(약 3.4 GB) 삭제 |
-| 2 | 영역 ① 완료 선언 → 영역 ② 시작 |
+| 1 | 영역 ① 완료 선언 → 영역 ② 시작 |
 
 ## 7. 한계
 
