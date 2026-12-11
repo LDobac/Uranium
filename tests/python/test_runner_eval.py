@@ -183,15 +183,26 @@ def test_020_r15_stop_and_resume_equals_uninterrupted(tmp_path):
     stop = StopState()
     w = worker(tmp_path, cut, "h1", stop=stop)
     assert w.wait_lease() == "lease"
-    def press_after_first_record():
-        f = cut / "games" / "h1.jsonl"
+    def press_while_a_later_game_runs():
+        job = J.EvalJob.load(cut)
+        first: set = set()
         deadline = time.monotonic() + 30
-        while time.monotonic() < deadline and not (f.exists() and f.read_text(encoding="utf-8").strip()):
+        while time.monotonic() < deadline:
+            try:
+                done = {r.id for r in J.read_records(job)}
+                flying = {g for f in J.read_inflight(job) for g in f.games}
+            except (OSError, ValueError):
+                time.sleep(0.01)
+                continue
+            if not done:
+                first |= flying
+            elif first <= done and flying - done - first:
+                break
             time.sleep(0.01)
         stop.press()
         stop.press()
 
-    threading.Thread(target=press_after_first_record, daemon=True).start()
+    threading.Thread(target=press_while_a_later_game_runs, daemon=True).start()
     assert w.dispatch() == "stopped"
     w.close()
     st = J.ledger_state(J.read_records(J.EvalJob.load(cut)), 3)

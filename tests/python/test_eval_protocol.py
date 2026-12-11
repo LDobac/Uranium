@@ -141,6 +141,7 @@ def test_t0_tp_template_050_r10():
 
 def test_git_state_outside_a_checkout_refused_050_ac5(tmp_path, monkeypatch):
     monkeypatch.setattr(protocol, "ROOT", tmp_path)
+    monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(tmp_path.parent))
     with pytest.raises(protocol.Refused, match="not a git checkout"):
         protocol.git_state()
 
