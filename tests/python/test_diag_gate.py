@@ -493,3 +493,15 @@ def test_bunker_p_matches_policy_forward_k477(tiny):
     finally:
         p.close()
     assert gaps and max(gaps) < 1e-5 and max(seen) > 0
+
+
+def test_army_types_k478():
+    from uranium import tables as ut
+
+    names = {ut.units()[t]["name"] for t in gu.army_types()}
+    assert {"Zerg_Zergling", "Zerg_Lurker", "Protoss_Carrier", "Protoss_Reaver", "Terran_Medic", "Terran_Science_Vessel", "Zerg_Defiler"} <= names
+    out = {"Zerg_Larva", "Zerg_Egg", "Zerg_Cocoon", "Zerg_Lurker_Egg", "Zerg_Overlord", "Protoss_Observer", "Terran_Dropship", "Protoss_Shuttle",
+           "Protoss_Interceptor", "Protoss_Scarab", "Terran_Vulture_Spider_Mine", "Zerg_Drone", "Zerg_Hatchery", "Terran_Bunker"}
+    assert not names & out
+    c = gu.columns()
+    assert len(c["army"]) == len(c["seen"]) == len(gu.army_types())

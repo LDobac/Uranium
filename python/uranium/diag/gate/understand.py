@@ -19,6 +19,7 @@ MIN_GAMES = 10
 BASE_LO, BASE_HI = 0.02, 0.98
 WIN_BINS = ((0, 2), (2, 4), (4, 6), (6, 8), (8, 10), (10, None))
 NOT_ARMY = {"Worker", "Building"}
+COMBAT_FLAGS = {"Spellcaster", "ProducesUnits"}
 GAS = ("Terran_Refinery", "Zerg_Extractor", "Protoss_Assimilator")
 TOWN = ("Zerg_Hatchery", "Zerg_Lair", "Zerg_Hive", "Protoss_Nexus", "Terran_Command_Center")
 UNKNOWN = 255
@@ -35,16 +36,25 @@ CHANGED = {"arrive_1m": "옛 정의 '반경 안에 있음'(상태) → 도착 �
 PERSIST = {"dscv_1m", "dscv_2m", "dscv_3m", "darmy_1m", "darmy_2m", "darmy_3m", "dearmy_1m", "dearmy_3m"}
 
 
-def _not_army(ty: int) -> bool:
-    return bool(NOT_ARMY & set(ut.units()[ty]["flags"]))
+def is_army(ty: int) -> bool:
+    u = ut.units()[ty]
+    f = set(u["flags"])
+    if NOT_ARMY & f or u["supply_required"] <= 0:
+        return False
+    return u["ground_weapon"] >= 0 or u["air_weapon"] >= 0 or bool(COMBAT_FLAGS & f)
+
+
+@functools.cache
+def army_types() -> list[int]:
+    return [t for t in ut.observed() if is_army(t)]
 
 
 @functools.cache
 def columns() -> dict:
     obs = ut.observed()
     ids = [ut.unit_id(n) for n in TOWN]
-    army = [t for t in obs if not _not_army(t)]
-    own_army = [t for t in ut.terran() if not _not_army(t)]
+    army = army_types()
+    own_army = [t for t in ut.terran() if is_army(t)]
 
     def both(ts):
         return np.array([ut.priv_col(t, b) for t in ts for b in (False, True)], np.int64)
