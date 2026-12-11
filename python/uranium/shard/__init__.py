@@ -2,7 +2,7 @@ import json
 import os
 import struct
 import zlib
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 import numpy as np
@@ -21,9 +21,13 @@ MID = "mid.zst"
 CMD = "cmd.zst"
 EVENT = "event.zst"
 META = "meta.jsonl"
-DATA_FILES = (GRID, MID, CMD, EVENT, META)
+TEACHER = "teacher.zst"
+TEACHER_REPEAT = "t.repeat_frame"
+DATA_FILES_V1 = (GRID, MID, CMD, EVENT, META)
+DATA_FILES = (*DATA_FILES_V1, TEACHER)
 INDEX_MAGIC = b"URIX"
-INDEX_VERSION = 1
+INDEX_VERSION = 2
+INDEX_VERSIONS = (1, 2)
 FORMAT_TAG = "048-v1"
 
 
@@ -63,6 +67,15 @@ def train_steps(n_steps: int, step_frames: int, last_frame: int | None = None) -
     if last_frame % 2 != 1 or not lo <= last_frame <= lo + GRID_FRAMES - 2:
         raise ShardError(f"last stored frame {last_frame} does not fit {n_steps} grid steps")
     return step.count(last_frame, s)
+
+
+def teacher_drop_steps(repeat_frames, n_steps: int, step_frames: int) -> np.ndarray:
+    s = step.check(step_frames)
+    out = np.zeros(n_steps, np.uint8)
+    f = np.asarray(repeat_frames, np.int64)
+    k = (f[f >= 1] - 1) // s
+    out[k[k < n_steps]] = 1
+    return out
 
 
 OBS_HEAD = np.dtype([("frame", "<u4"), ("n_units", "<u4"), ("n_effects", "<u4"), ("n_completed", "<u4"), ("n_producing", "<u4"),
@@ -151,6 +164,8 @@ class Entry:
     cmd: tuple[int, int]
     event: tuple[int, int]
     meta: tuple[int, int]
+    teacher: tuple[int, int] = (0, 0)
+    version: int = INDEX_VERSION
 
     @property
     def key(self) -> tuple[str, int]:
@@ -158,6 +173,8 @@ class Entry:
 
     def ends(self) -> dict[str, int]:
         e = {GRID: 0, MID: 0, CMD: sum(self.cmd), EVENT: sum(self.event), META: sum(self.meta)}
+        if self.version >= 2:
+            e[TEACHER] = sum(self.teacher)
         for b in self.bundles:
             e[GRID] = max(e[GRID], b.grid_off + b.grid_len)
             e[MID] = max(e[MID], b.mid_off + b.mid_len)
@@ -168,10 +185,14 @@ class Entry:
         for b in self.bundles:
             p += struct.pack("<IIQQQQ", b.first_step, b.n_steps, b.grid_off, b.grid_len, b.mid_off, b.mid_len)
         p += struct.pack("<QQQQQQ", *self.cmd, *self.event, *self.meta)
+        if self.version >= 2:
+            p += struct.pack("<QQ", *self.teacher)
+        elif self.teacher != (0, 0):
+            raise ShardError(f"{self.key}: index version {self.version} has no teacher column (048 file table)")
         return struct.pack("<I", len(p)) + p + struct.pack("<I", zlib.crc32(p))
 
     @staticmethod
-    def decode(p: bytes) -> "Entry":
+    def decode(p: bytes, version: int = INDEX_VERSION) -> "Entry":
         sha, persp, enemy, _, n_steps, nb = struct.unpack_from("<32sBBHII", p)
         at = struct.calcsize("<32sBBHII")
         bundles = []
@@ -179,9 +200,38 @@ class Entry:
             bundles.append(BundleRef(*struct.unpack_from("<IIQQQQ", p, at)))
             at += struct.calcsize("<IIQQQQ")
         c0, c1, e0, e1, m0, m1 = struct.unpack_from("<QQQQQQ", p, at)
-        if at + 48 != len(p):
+        at += 48
+        teacher = (0, 0)
+        if version >= 2:
+            teacher = struct.unpack_from("<QQ", p, at)
+            at += 16
+        if at != len(p):
             raise ShardError("index record size")
-        return Entry(sha, persp, enemy, n_steps, bundles, (c0, c1), (e0, e1), (m0, m1))
+        return Entry(sha, persp, enemy, n_steps, bundles, (c0, c1), (e0, e1), (m0, m1), teacher, version)
+
+
+def data_files(version: int) -> tuple[str, ...]:
+    return DATA_FILES if version >= 2 else DATA_FILES_V1
+
+
+def index_header(version: int) -> bytes:
+    return INDEX_MAGIC + struct.pack("<HH", version, 0)
+
+
+def read_version(folder: Path) -> int | None:
+    p = Path(folder) / INDEX
+    if not p.is_file():
+        return None
+    with open(p, "rb") as f:
+        b = f.read(len(INDEX_MAGIC) + 4)
+    if len(b) < len(INDEX_MAGIC) + 4:
+        return None
+    if b[:4] != INDEX_MAGIC:
+        raise ShardError(f"{p}: bad magic")
+    (ver,) = struct.unpack_from("<H", b, 4)
+    if ver not in INDEX_VERSIONS:
+        raise ShardError(f"{p}: index version {ver}")
+    return ver
 
 
 def read_index(folder: Path) -> tuple[list[Entry], int]:
@@ -195,7 +245,7 @@ def read_index(folder: Path) -> tuple[list[Entry], int]:
     if b[:4] != INDEX_MAGIC:
         raise ShardError(f"{p}: bad magic")
     (ver,) = struct.unpack_from("<H", b, 4)
-    if ver != INDEX_VERSION:
+    if ver not in INDEX_VERSIONS:
         raise ShardError(f"{p}: index version {ver}")
     out, at = [], head
     while at + 4 <= len(b):
@@ -209,7 +259,7 @@ def read_index(folder: Path) -> tuple[list[Entry], int]:
             if end < len(b):
                 raise ShardError(f"{p}: index record at {at} fails its checksum before the end of the file")
             break
-        out.append(Entry.decode(payload))
+        out.append(Entry.decode(payload, ver))
         at = end
     return out, at
 
@@ -271,6 +321,7 @@ class PerspectiveData:
     cmd: bytes
     event: bytes
     meta: dict = field(default_factory=dict)
+    teacher: bytes = b""
 
 
 class BundleFolder:
@@ -286,18 +337,20 @@ class BundleFolder:
 
     def _recover(self) -> None:
         self.entries, valid = read_index(self.folder)
-        ends = {k: 0 for k in DATA_FILES}
+        self.version = read_version(self.folder) or INDEX_VERSION
+        self.files = data_files(self.version)
+        ends = {k: 0 for k in self.files}
         for e in self.entries:
             for k, v in e.ends().items():
                 ends[k] = max(ends[k], v)
-        sizes = {k: p.stat().st_size if (p := self.folder / k).exists() else 0 for k in DATA_FILES}
-        short = [f"{k}: {sizes[k]} < {ends[k]}" for k in DATA_FILES if sizes[k] < ends[k]]
+        sizes = {k: p.stat().st_size if (p := self.folder / k).exists() else 0 for k in self.files}
+        short = [f"{k}: {sizes[k]} < {ends[k]}" for k in self.files if sizes[k] < ends[k]]
         if short:
             raise ShardError(f"{self.folder}: files shorter than completed index (048-R15): " + ", ".join(short))
         idx = self.folder / INDEX
         if not idx.is_file() or idx.stat().st_size < len(INDEX_MAGIC) + 4:
             with open(idx, "wb") as f:
-                f.write(INDEX_MAGIC + struct.pack("<HH", INDEX_VERSION, 0))
+                f.write(index_header(self.version))
                 _fsync(f)
         elif idx.stat().st_size != valid:
             with open(idx, "r+b") as f:
@@ -347,7 +400,9 @@ class BundleFolder:
 
     def _append(self, d: PerspectiveData, after_data=None) -> Entry:
         starts = self.ends.copy()
-        files = {k: open(self.folder / k, "r+b") for k in DATA_FILES}
+        if d.teacher and self.version < 2:
+            raise ShardError(f"{self.folder}: index version {self.version} has no teacher column (048 file table)")
+        files = {k: open(self.folder / k, "r+b") for k in self.files}
         try:
             for f in files.values():
                 f.seek(0, os.SEEK_END)
@@ -369,6 +424,7 @@ class BundleFolder:
             event = put(EVENT, d.event)
             meta_bytes = (json.dumps(d.meta, sort_keys=True, separators=(",", ":")) + "\n").encode()
             meta = put(META, meta_bytes)
+            teacher = put(TEACHER, d.teacher) if self.version >= 2 else (0, 0)
             for f in files.values():
                 _fsync(f)
         finally:
@@ -376,14 +432,17 @@ class BundleFolder:
                 f.close()
         if after_data:
             after_data()
-        e = Entry(d.rep_sha256, d.perspective, d.enemy, d.n_steps, refs, cmd, event, meta)
-        for name, blocks in (
+        e = Entry(d.rep_sha256, d.perspective, d.enemy, d.n_steps, refs, cmd, event, meta, teacher, self.version)
+        written = [
             (GRID, (g for _, _, g, _ in d.bundles)),
             (MID, (m for _, _, _, m in d.bundles)),
             (CMD, (d.cmd,)),
             (EVENT, (d.event,)),
             (META, (meta_bytes,)),
-        ):
+        ]
+        if self.version >= 2:
+            written.append((TEACHER, (d.teacher,)))
+        for name, blocks in written:
             with open(self.folder / name, "rb") as f:
                 if os.fstat(f.fileno()).st_size != self.ends[name]:
                     raise ShardError(f"{name}: perspective file length differs (048-R15)")
@@ -424,14 +483,14 @@ def _rewrite_meta(folder: Path, f: BundleFolder, fn) -> int:
             line = (json.dumps(meta, sort_keys=True, separators=(",", ":")) + "\n").encode()
             off = m.tell()
             m.write(line)
-            new.append(Entry(e.rep_sha256, e.perspective, e.enemy, e.n_steps, e.bundles, e.cmd, e.event, (off, len(line))))
+            new.append(replace(e, meta=(off, len(line))))
             changed += 1
         _fsync(m)
     if not changed:
         return 0
     tmp = folder / (INDEX + ".new")
     with open(tmp, "wb") as x:
-        x.write(INDEX_MAGIC + struct.pack("<HH", INDEX_VERSION, 0))
+        x.write(index_header(f.version))
         for e in new:
             x.write(e.encode())
         _fsync(x)
@@ -467,6 +526,17 @@ class Reader:
 
     def event(self, e: Entry) -> bytes:
         return self._read(EVENT, *e.event)
+
+    def teacher(self, e: Entry) -> bytes | None:
+        return self._read(TEACHER, *e.teacher) if e.teacher[1] else None
+
+    def teacher_drop(self, e: Entry, n_steps: int, step_frames: int) -> np.ndarray | None:
+        from uranium import cpp
+
+        blob = self.teacher(e)
+        if blob is None:
+            return None
+        return teacher_drop_steps(np.frombuffer(cpp.shard_unpack(blob)[TEACHER_REPEAT], "<u4"), n_steps, step_frames)
 
     def meta(self, e: Entry) -> dict:
         return json.loads(self._read(META, *e.meta))

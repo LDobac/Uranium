@@ -12,6 +12,7 @@
 namespace urb {
 
 constexpr uint32_t kSurrenderLeaveFrames = 24;
+constexpr uint32_t kLiveObsLag = 1;
 
 struct StaticInfo {
     std::string map_name;

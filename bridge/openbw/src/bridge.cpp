@@ -259,7 +259,7 @@ class UraniumModule : public AIModule {
       for (Unit u : g_enemy->getUnits())
         if (u->getType().isBuilding()) enemy_buildings_.push_back(u);
     }
-    if ((uint32_t)frame < session_.next_frame()) return;
+    if ((uint32_t)frame < session_.next_frame() + urb::kLiveObsLag) return;
     step(frame);
   }
 
@@ -283,16 +283,17 @@ class UraniumModule : public AIModule {
       winner = g_enemy ? g_enemy->getID() : UR_NONE;
     }
     int frame = Broodwar->getFrameCount();
+    uint32_t sent = (uint32_t)frame >= urb::kLiveObsLag ? (uint32_t)frame - urb::kLiveObsLag : 0;
     if (check_0018_)
       urb::log("0018 check: units " + std::to_string(chk_units_) + " mismatch " + std::to_string(chk_unit_bad_) + ", tiles " +
                std::to_string(chk_tiles_) + " mismatch " + std::to_string(chk_tile_bad_));
     if (fail_) {
-      session_.end(winner, reason, (uint32_t)frame, nullptr);
+      session_.end(winner, reason, sent, nullptr);
       return;
     }
-    observe(frame);
-    session_.end(winner, reason, (uint32_t)frame, &obs_);
-    obs_.events.clear();
+    observe(sent);
+    session_.end(winner, reason, sent, &obs_);
+    clear_events();
   }
 
   void onUnitCreate(Unit u) override { event(UR_EV_CREATE, u); }
@@ -312,10 +313,19 @@ class UraniumModule : public AIModule {
     if (shadow_) return shadow_->on_unit_event(kind, u);
     if (replay_) return replay_->on_unit_event(kind, u);
     if (!g_view.event_visible(kind, u)) return;
-    obs_.events.push_back(ev(kind, uid(u), UR_NONE, UR_NONE));
+    int32_t id = uid(u);
+    if (id == 0) pending_.emplace_back(obs_.events.size(), u);
+    obs_.events.push_back(ev(kind, id, UR_NONE, UR_NONE));
   }
 
-  void observe(int frame) {
+  void clear_events() {
+    obs_.events.clear();
+    pending_.clear();
+  }
+
+  void observe(uint32_t frame) {
+    for (auto& p : pending_) obs_.events[p.first].unit = uid(p.second);
+    pending_.clear();
     obs_.units.clear();
     g_units.clear();
     g_view.observed.clear();
@@ -339,19 +349,19 @@ class UraniumModule : public AIModule {
     int w = Broodwar->mapWidth(), h = Broodwar->mapHeight();
     urb::fill_grids(g_view, obs_.visible, obs_.explored, obs_.creep);
     urb::fill_effects(g_view, obs_.effects);
-    obs_.frame = (uint32_t)frame;
+    obs_.frame = frame;
     if (check_0018_ && g_vis.ok()) check_0018(w, h);
     urb::fill_player_state(g_me, obs_.self_state);
     urb::fill_score(g_me, obs_.self_score, obs_.killed_counts, obs_.dead_counts);
   }
 
   void step(int frame) {
-    observe(frame);
+    observe((uint32_t)frame - urb::kLiveObsLag);
     bool priv = privileged_ && g_enemy;
     if (priv) fill_privileged();
     urb::Act act;
     bool ok = session_.step(obs_, priv ? &priv_ : nullptr, act);
-    obs_.events.clear();
+    clear_events();
     if (!ok) {
       fail_ = true;
       return;
@@ -397,6 +407,7 @@ class UraniumModule : public AIModule {
   int surrender_at_ = -1;
   bool self_left_ = false;
   std::vector<Unit> enemy_buildings_;
+  std::vector<std::pair<size_t, Unit>> pending_;
   uint32_t max_frames_ = 86400;
   size_t tiles_ = 0;
   std::unique_ptr<urb::ReplayBuild> replay_;

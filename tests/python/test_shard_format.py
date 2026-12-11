@@ -545,3 +545,81 @@ if __name__ == "__main__":
         _cut_append(Path(folder), Path(marker), stage)
     elif action == "manifest":
         _cut_manifest(Path(folder), Path(marker), Path(stage))
+
+
+def _teacher(d, repeats=(19, 43)):
+    cols = cpp.shard_unpack(d.cmd)
+    cols["t.repeat_frame"] = np.asarray(repeats, "<u4").tobytes()
+    return cpp.shard_pack(cols, 9)
+
+
+def test_teacher_column_v2_write_read_verify_publish_048_r7(tmp_path):
+    from uranium.shard import publish
+    from uranium.shard.verify import verified_files
+
+    local, shared = tmp_path / "local", tmp_path / "shared"
+    a, b = _perspective(1, 20)[0], _perspective(2, 30)[0]
+    a = replace(a, teacher=_teacher(a))
+    with sh.BundleFolder(local) as f:
+        f.append(a)
+        f.append(b)
+    assert (local / sh.INDEX).read_bytes()[:8] == sh.index_header(2)
+    r = sh.Reader(local)
+    assert [e.version for e in r.entries] == [2, 2]
+    assert r.teacher(r.entries[0]) == a.teacher and r.teacher(r.entries[1]) is None
+    assert r.entries[1].teacher == (len(a.teacher), 0)
+    assert set(verified_files(local, [sh.INDEX], 1)) == {sh.INDEX, *sh.DATA_FILES}
+    want = _snapshot(local)
+    publish.publish(local, shared)
+    assert _snapshot(shared) == want and sh.Reader(shared).teacher(sh.Reader(shared).entries[0]) == a.teacher
+
+
+def test_teacher_column_corrupt_is_reported_048_r15(tmp_path):
+    from uranium.shard.verify import verified_files
+
+    a = _perspective(1, 20)[0]
+    with sh.BundleFolder(tmp_path) as f:
+        f.append(replace(a, teacher=_teacher(a)))
+    _flip_byte(tmp_path / sh.TEACHER)
+    with pytest.raises(sh.ShardError, match=sh.TEACHER):
+        verified_files(tmp_path, [sh.INDEX], 1)
+    bad = cpp.shard_pack(cpp.shard_unpack(a.cmd), 9)
+    with sh.BundleFolder(tmp_path / "b") as f, pytest.raises(sh.ShardError, match="teacher block columns"):
+        f.append(replace(a, teacher=bad))
+
+
+def test_v1_folder_reads_appends_and_verifies_without_teacher_048_r8(tmp_path):
+    from uranium.shard import publish
+    from uranium.shard.verify import verified_files
+
+    local = tmp_path / "local"
+    local.mkdir()
+    (local / sh.INDEX).write_bytes(sh.index_header(1))
+    a, b = _perspective(1, 20)[0], _perspective(2, 30)[0]
+    with sh.BundleFolder(local) as f:
+        f.append(a)
+        with pytest.raises(sh.ShardError, match="no teacher column"):
+            f.append(replace(b, teacher=_teacher(b)))
+        f.append(b)
+    assert not (local / sh.TEACHER).exists()
+    r = sh.Reader(local)
+    assert [e.version for e in r.entries] == [1, 1] and r.teacher(r.entries[0]) is None
+    assert sh.rewrite_meta(local, lambda m: {**m, "stage": "B"}) == 2
+    assert (local / sh.INDEX).read_bytes()[:8] == sh.index_header(1)
+    assert set(verified_files(local, [sh.INDEX], 1)) == {sh.INDEX, *sh.DATA_FILES_V1}
+    hashes = publish.publish(local, tmp_path / "shared")
+    assert set(hashes) == {sh.INDEX, *sh.DATA_FILES_V1}
+
+
+def test_teacher_drop_whole_step_048_r7(tmp_path):
+    assert sh.teacher_drop_steps([], 4, 6).tolist() == [0, 0, 0, 0]
+    assert sh.teacher_drop_steps([4, 6, 7, 12, 13, 40], 4, 6).tolist() == [1, 1, 1, 0]
+    assert sh.teacher_drop_steps([7, 9, 30], 3, 8).tolist() == [1, 1, 0]
+    a = _perspective(1, 20)[0]
+    with sh.BundleFolder(tmp_path) as f:
+        f.append(replace(a, teacher=_teacher(a, (19, 43))))
+        f.append(_perspective(2, 20)[0])
+    r = sh.Reader(tmp_path)
+    drop = r.teacher_drop(r.entries[0], 20, 6)
+    assert np.flatnonzero(drop).tolist() == [3, 7]
+    assert r.teacher_drop(r.entries[1], 20, 6) is None

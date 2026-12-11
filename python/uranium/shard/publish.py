@@ -7,8 +7,8 @@ from pathlib import Path
 from uranium.storage import share_io
 from uranium.storage.manifest import sha256_file
 
-from . import DATA_FILES, INDEX, ShardError
-from .verify import BUNDLE_FILES, verified_files
+from . import INDEX, ShardError
+from .verify import bundle_files, verified_files
 
 CHUNK = 1 << 20
 RETRIES = 3
@@ -47,10 +47,11 @@ PUBLISH_RECORD = "publish.json"
 
 def publish(local: Path, shared: Path, remove_local: bool = True, record: dict | None = None,
             work: Path | None = None) -> dict[str, str]:
-    verified = verified_files(local, BUNDLE_FILES, 1, work)
+    files = bundle_files(local)
+    verified = verified_files(local, files, 1, work)
     shared.mkdir(parents=True, exist_ok=True)
     out = {}
-    for name in DATA_FILES:
+    for name in files[1:]:
         out[name] = publish_file(local / name, shared / name, verified[name].sha256)
     if record is not None:
         (local / PUBLISH_RECORD).write_text(json.dumps(record, ensure_ascii=False, sort_keys=True, indent=1) + "\n", encoding="utf-8")

@@ -99,7 +99,7 @@ def test_tracker_labels_and_repeat_window_048_r7():
 
 
 def test_measured_alignment_constants_022_r9_011_r24():
-    assert (R.SHIFT, R.RECORD_DELAY, R.REPEAT_WINDOW) == (-1, 2, 32)
+    assert (R.SHIFT, R.RECORD_DELAY, R.REPEAT_WINDOW) == (0, 3, 32)
 
 
 def test_teacher_by_enemy_race_022_r2_041_r22():

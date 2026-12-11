@@ -13,11 +13,21 @@ from uranium import cpp, label
 from uranium.storage.manifest import FileEntry, sha256_file, write_atomic
 
 from . import (
-    BUNDLE_STEPS, CMD, DATA_FILES, EVENT, GRID, GRID_FRAMES, INDEX, META, MID,
-    Entry, ShardError, last_stored_frame, parse_obs_stream, read_index,
+    BUNDLE_STEPS, CMD, DATA_FILES, DATA_FILES_V1, EVENT, GRID, GRID_FRAMES, INDEX, META, MID, TEACHER, TEACHER_REPEAT,
+    Entry, ShardError, data_files, last_stored_frame, parse_obs_stream, read_index, read_version,
 )
 
 BUNDLE_FILES = (INDEX, *DATA_FILES)
+
+
+def bundle_files(folder: Path) -> tuple[str, ...]:
+    try:
+        version = read_version(folder)
+    except (OSError, ShardError):
+        version = None
+    if version is not None:
+        return (INDEX, *data_files(version))
+    return (INDEX, *DATA_FILES_V1, *((TEACHER,) if (Path(folder) / TEACHER).exists() else ()))
 CHECK_ERRORS = (OSError, ValueError, RuntimeError, LookupError, TypeError, AttributeError, OverflowError, struct.error)
 META_FIELDS = {
     "rep_sha256", "src", "map_hash", "map_family", "matchup", "race", "perspective", "enemy", "steps", "apm",
@@ -104,11 +114,23 @@ def _check_meta(path, entries):
 
 
 def _check_cmd(blob):
-    cols = cpp.shard_unpack(blob)
+    _check_cmd_cols(cpp.shard_unpack(blob))
+
+
+def _check_cmd_cols(cols):
     cmds = label.Commands.from_columns(cols)
     raw_len = np.frombuffer(cols["c.raw_len"], "<u2")
     if raw_len.size != cmds.n or raw_len.sum(dtype=np.int64) != len(cols["c.raw"]):
         raise ShardError("raw command lengths differ from command rows")
+
+
+def _check_teacher(blob):
+    cols = cpp.shard_unpack(blob)
+    if set(cols) - {k for k in cols if k.startswith("c.")} != {TEACHER_REPEAT}:
+        raise ShardError("teacher block columns differ from c.* + t.repeat_frame")
+    _check_cmd_cols({k: v for k, v in cols.items() if k.startswith("c.")})
+    if len(cols[TEACHER_REPEAT]) % 4:
+        raise ShardError("teacher repeat frame column length")
 
 
 def _check_event(blob):
@@ -184,6 +206,12 @@ def _check_data(path, entries):
         for e in entries:
             if name == CMD:
                 _check_cmd(_blob_reader(f, e.cmd))
+            elif name == TEACHER:
+                if e.teacher[1] == 0:
+                    if e.teacher[0] != f.tell():
+                        raise ShardError(f"invalid empty teacher block at {e.teacher[0]}, expected {f.tell()}")
+                else:
+                    _check_teacher(_blob_reader(f, e.teacher))
             elif name == EVENT:
                 _check_event(_blob_reader(f, e.event))
             elif name == GRID:
@@ -231,7 +259,7 @@ def _check_unindexed(path):
     if name == META:
         _check_meta(path, None)
     else:
-        check = {CMD: _check_cmd, EVENT: _check_event, GRID: lambda b: cpp.shard_decode_both(b, None), MID: cpp.shard_unpack}[name]
+        check = {CMD: _check_cmd, TEACHER: _check_teacher, EVENT: _check_event, GRID: lambda b: cpp.shard_decode_both(b, None), MID: cpp.shard_unpack}[name]
         with path.open("rb") as f:
             for blob in _packed_blocks(f):
                 check(blob)
@@ -244,11 +272,11 @@ def verify_perspective(folder, entry):
         payload = encoded[4:-4]
         if struct.unpack("<I", encoded[:4])[0] != len(payload) or struct.unpack("<I", encoded[-4:])[0] != zlib.crc32(payload):
             raise ShardError("invalid encoded index checksum or length")
-        if Entry.decode(payload) != entry:
+        if Entry.decode(payload, entry.version) != entry:
             raise ShardError("encoded index differs from perspective")
         _check_entry(entry)
         with ExitStack() as stack:
-            files = {name: stack.enter_context((folder / name).open("rb")) for name in DATA_FILES}
+            files = {name: stack.enter_context((folder / name).open("rb")) for name in data_files(entry.version)}
 
             def read(name, offsets):
                 try:
@@ -259,6 +287,8 @@ def verify_perspective(folder, entry):
             last = _check_meta_row(read(META, entry.meta), entry)
             _check_cmd(read(CMD, entry.cmd))
             _check_event(read(EVENT, entry.event))
+            if entry.version >= 2 and entry.teacher[1]:
+                _check_teacher(read(TEACHER, entry.teacher))
             for b in entry.bundles:
                 grid = read(GRID, (b.grid_off, b.grid_len))
                 mid = read(MID, (b.mid_off, b.mid_len))
@@ -317,8 +347,10 @@ def _collect(pool, pending, errors):
 def verified_files(root: Path, rels, jobs: int, work: Path | None = None) -> dict[str, FileEntry]:
     root = root.resolve()
     rels = set(map(Path, rels))
-    folders = {p.parent for p in rels if p.name in (INDEX, GRID, MID, CMD, EVENT)}
-    rels.update(d / name for d in folders for name in BUNDLE_FILES)
+    folders = {p.parent for p in rels if p.name in (INDEX, GRID, MID, CMD, EVENT, TEACHER)}
+    files = {d: bundle_files(root / d) for d in folders}
+    rels = {p for p in rels if not (p.parent in folders and p.name in BUNDLE_FILES and p.name not in files[p.parent])}
+    rels.update(d / name for d in folders for name in files[d])
     stamps = {p: _stamp(root / p) for p in rels}
     if work is not None:
         work = work.resolve()
@@ -338,7 +370,7 @@ def verified_files(root: Path, rels, jobs: int, work: Path | None = None) -> dic
         hashes = _collect(pool, {pool.submit(sha256_file, root / p): p for p in sorted(rels) if p not in errors}, errors)
         pending = {}
         for p, entry in sorted(hashes.items()):
-            shard_file = p.parent in folders and p.name in BUNDLE_FILES
+            shard_file = p.parent in folders and p.name in files[p.parent]
             entries = layout.get(p.parent) if shard_file else None
             unindexed = shard_file and p.parent not in layout
             cache, fingerprint = None, None

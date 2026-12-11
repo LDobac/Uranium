@@ -23,12 +23,12 @@ from uranium.replay import cmd as rcmd
 from uranium.replay import header as rheader
 from uranium.replay.select import Tracker, own_of
 
-from . import ShardError
+from . import TEACHER_REPEAT, ShardError
 from .build import PlayConfig, cmd_blob, file_tag, slot_of, tree_tag
 
 FORMAT = "relabel-v1"
-SHIFT = -1
-RECORD_DELAY = 2
+SHIFT = 0
+RECORD_DELAY = 3
 REPEAT_WINDOW = 32
 TEACHERS = {rheader.RACE_ZERG: "terran_react", rheader.RACE_TERRAN: "terran_tp", rheader.RACE_PROTOSS: "terran_tp"}
 TEACHER_RACES = {"terran_react": {rheader.RACE_ZERG}, "terran_tp": {rheader.RACE_TERRAN, rheader.RACE_PROTOSS}}
@@ -283,13 +283,13 @@ def teacher_commands(decisions: list[Decision], me: int, player: int, record_del
 
 def teacher_blob(tracker: Tracker, repeats: list[int]) -> bytes:
     cols = cpp.shard_unpack(cmd_blob(tracker.raws))
-    cols["t.repeat_frame"] = np.asarray(repeats, "<u4").tobytes()
+    cols[TEACHER_REPEAT] = np.asarray(repeats, "<u4").tobytes()
     return cpp.shard_pack(cols, 9)
 
 
 def read_teacher(blob: bytes) -> tuple[dict[str, bytes], np.ndarray]:
     cols = cpp.shard_unpack(blob)
-    return {k: v for k, v in cols.items() if k.startswith("c.")}, np.frombuffer(cols["t.repeat_frame"], "<u4")
+    return {k: v for k, v in cols.items() if k.startswith("c.")}, np.frombuffer(cols[TEACHER_REPEAT], "<u4")
 
 
 def shadow_play(rep_file: Path, slot: int, enemy_slot: int, frames: int, work: Path, cfg: PlayConfig, policy, map_hash: str,
