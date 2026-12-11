@@ -122,6 +122,15 @@ def test_seen_pairs_real_table_k475():
     pc, sc, cap = gh.seen_pairs(bins, ut.sc_enemy_cols().stop)
     assert len(pc) == len(ut.observed()) and (cap >= 1).all()
     assert (pc == 115 + 2 * np.arange(len(pc))).all()
+    one = SimpleNamespace(**{**vars(bins), "self_mode": list(bins.self_mode)})
+    one.self_mode[ut.sc_seen_col(ut.observed()[0])] = wl.BIN_REPS
+    with pytest.warns(UserWarning, match="1 unit types"):
+        assert len(gh.seen_pairs(one, ut.sc_enemy_cols().stop)[0]) == len(pc) - 1
+    none = SimpleNamespace(**{**vars(bins), "self_mode": [wl.BIN_REPS] * len(bins.self_mode)})
+    with pytest.raises(RuntimeError, match="no unit type"):
+        gh.seen_pairs(none, ut.sc_enemy_cols().stop)
+    with pytest.warns(UserWarning, match="provisional"):
+        gh.seen_pairs(SimpleNamespace(**vars(none), source="provisional"), ut.sc_enemy_cols().stop)
 
 
 def test_model_settings_from_state_k475():
@@ -152,6 +161,23 @@ def test_table_a_counts_050_r12():
     assert (t["draw"], t["invalid"]) == (1, 1)
     md = gt.md_table_a(t)
     assert "3/5(60.0)" in md and "무효 1" in md
+    zzz = gt.BOT_LABEL["ZZZKBot"]
+    t2 = gt.table_a(games, {"cp4": {"전체": (54, 297), "ZZZKBot": (10, 50)}})
+    zr = next(r for r in t2["rows"] if r["row"] == zzz)
+    assert zr["cp4"]["p"] == pytest.approx(ec.fisher_p(3, 5, 10, 50)) and zzz in gt.md_table_a(t2, "표 A (탐색 켬)")
+
+
+def test_table_b_branch_rows_050_r11():
+    e = {"sign_point": {"value": 0.6, "lo": 0.5, "hi": 0.7}, "spearman": {"value": 0.2, "lo": 0.0, "hi": 0.4}, "sign_alt_rate": 0.5,
+         "sign_alt": {"ban": {"agree": True}, "force": {"agree": None}}}
+    ref = {"k8": {"value~held_8m": {**e, "sign_point": {"value": 0.4, "lo": 0.3, "hi": 0.5}, "sign_alt_rate": 1.0}}}
+    rows = gt.table_b({"cur": {}, "ref": {}, "diff": {}}, {"k8": {"value~held_8m": e}}, ref)
+    by = {r["metric"].split("held_8m ")[1]: r for r in rows}
+    assert set(by) == {"㉮ sign_point", "Spearman", "㉯ sign_alt_rate", "㉯ ban", "㉯ force"}
+    assert by["㉮ sign_point"]["diff"]["diff"] == pytest.approx(0.2) and by["㉯ sign_alt_rate"]["diff"]["diff"] == pytest.approx(-0.5)
+    assert by["㉯ ban"]["cur"]["value"] == 1.0 and by["㉯ force"]["diff"] == {}
+    md = gt.md_table_b(rows)
+    assert "㉯ sign_alt_rate | 0.5000 |  | 1.0000 | -0.5000 |" in md
 
 
 @pytest.fixture(scope="module")
@@ -187,6 +213,9 @@ def tiny(tmp_path_factory):
         tr.close()
     loaded = gl.load(base / "ckpt", "cpu", wm, BELIEF)
     starts = [{"rep": it.key[0], "persp": it.key[1], "step": s, "group": "interval" if s % 2 else "trigger"} for it in items for s in (3, 20, 40)]
+    first = sorted(items, key=lambda it: it.key)[0].key
+    starts[0]["sets"] = {"all": starts[0]["group"], "human": "interval"}
+    starts += [{"rep": first[0], "persp": first[1], "step": s, "group": "trigger", "sets": {"human": "trigger"}} for s in (10, 30)]
     return {"base": base, "items": items, "loaded": loaded, "starts": starts, "sources": SOURCES}
 
 
@@ -201,8 +230,7 @@ def _read(out):
     from uranium.diag.gate import measure as gm
 
     meta = json.loads((out / gm.STATE).read_text(encoding="utf-8"))
-    with np.load(out / gm.ACC) as z:
-        acc = {k: z[k] for k in z.files}
+    acc = gm.read_acc(out, meta)
     return meta, acc, {n: gm.load_parts(out, n, meta["parts"]) for n in gm.PARTS}
 
 
@@ -275,6 +303,63 @@ def test_gate_pass_resume_same(tiny, ref_run, stop):
             np.testing.assert_array_equal(pa[n][k], pb[n][k])
 
 
+class _Kill(BaseException):
+    pass
+
+
+@pytest.mark.parametrize("where", ["window", "save"])
+def test_gate_pass_kill_resume_same(tiny, ref_run, monkeypatch, where):
+    from uranium.diag.gate import measure as gm
+
+    out = tiny["base"] / f"kill_{where}"
+    hits = {"n": 0}
+    if where == "window":
+        orig = gm.GatePass._specials
+
+        def boom(self, win, c):
+            orig(self, win, c)
+            hits["n"] += 1
+            if hits["n"] == 5:
+                raise _Kill()
+
+        monkeypatch.setattr(gm.GatePass, "_specials", boom)
+    else:
+        orig = gm._atomic
+
+        def boom(path, write):
+            if path.name == gm.STATE:
+                hits["n"] += 1
+                if hits["n"] == 2:
+                    raise _Kill()
+            orig(path, write)
+
+        monkeypatch.setattr(gm, "_atomic", boom)
+    p = _pass(tiny, out)
+    try:
+        with pytest.raises(_Kill):
+            p.run()
+    finally:
+        p.close()
+    monkeypatch.undo()
+    if where == "save":
+        assert len(list(out.glob(f"{gm.ACC}_*.npz"))) == 2
+    p = _pass(tiny, out)
+    try:
+        assert p.resume()
+        assert p.run()
+    finally:
+        p.close()
+    _, a, pa = _read(ref_run)
+    _, b, pb = _read(out)
+    for k in a:
+        np.testing.assert_array_equal(a[k], b[k])
+    for n in pa:
+        assert set(pa[n]) == set(pb[n])
+        for k in pa[n]:
+            np.testing.assert_array_equal(pa[n][k], pb[n][k])
+    assert len(list(out.glob(f"{gm.ACC}_*.npz"))) == 1 and len(list(out.glob(f"{gm.LANES}_*.pt"))) == 1
+
+
 def _collect(tiny, out, **kw):
     from uranium.diag.gate import trainstats as ts
 
@@ -326,7 +411,7 @@ def test_trainstats_resume_same_k471(tiny, train_stats):
     assert set(w) == {1, 8, 16, 32} and np.isfinite(w[8]).all()
 
 
-def test_gate_starts_k470(tiny):
+def test_gate_starts_k470(tiny, monkeypatch):
     from uranium.diag.gate import starts as gst
 
     ids, _ = gst.trigger_table()
@@ -348,6 +433,14 @@ def test_gate_starts_k470(tiny):
         if x["group"] == "trigger":
             assert x["step"] % 7 == 0
     assert all(x["step"] >= 0 for x in s) and firsts
+    half = {it.key for it in sorted(tiny["items"], key=lambda it: it.key)[:3]}
+    monkeypatch.setitem(gst.SET_RULES, "human", lambda it: it.key in half)
+    s2 = gst.gate_starts(tiny["items"], sets=("all", "human"), **kw)
+    for name in ("all", "human"):
+        g = [x["sets"][name] for x in s2 if name in x["sets"]]
+        assert g.count("trigger") == 10 and g.count("interval") == 8
+    assert all((x["rep"], x["persp"]) in half for x in s2 if "human" in x["sets"])
+    assert [{k: v for k, v in x.items() if k != "sets"} for x in s2 if "all" in x["sets"]] == [{k: v for k, v in x.items() if k != "sets"} for x in s]
 
 
 def test_gate_report_half_round_k321_k333(tiny, ref_run, train_stats):
@@ -359,7 +452,12 @@ def test_gate_report_half_round_k321_k333(tiny, ref_run, train_stats):
     base = marginal.baseline(run, train_stats, 60.0, seed=1)
     rep = gr.strip(gr.report(run, baseline=base, n_boot=20, ridge=ts.read_ridge(train_stats)))
     assert np.isfinite(rep["①-7"]["value"]) and np.isfinite(rep["①-8"]["value"]) and np.isfinite(rep["①-10"]["value"])
-    assert set(rep["①-9"]) == {"model.m32", "model.m4", "baseline.m32", "baseline.m4"}
+    assert set(rep["①-9"]) == {"model.m32", "model.m4", "baseline.m32", "baseline.m4", "start_set"}
+    n_all = sum("sets" not in x or "all" in x["sets"] for x in tiny["starts"])
+    assert rep["①-9"]["model.m32"]["starts"] == n_all
+    rh = gr.strip(gr.report(run, baseline=base, n_boot=20, start_set="human"))
+    assert rh["①-9"]["model.m32"]["starts"] == 3 and rh["①-9"]["start_set"] == "human"
+    assert sum(v["starts"] for k, v in rep["①-1·①-2·①-3"].items()) == n_all
     assert 0 < rep["①-9"]["model.m32"]["hidden_cells"] <= rep["①-9"]["model.m32"]["starts"] * 387
     ol = rep["①-1·①-2·①-3"]["interval"]
     assert "①-1.self.j8.ridge" in ol and np.isfinite(ol["①-1.self.j8.ridge"]["value"])
@@ -505,3 +603,41 @@ def test_army_types_k478():
     assert not names & out
     c = gu.columns()
     assert len(c["army"]) == len(c["seen"]) == len(gu.army_types())
+
+
+def test_policy_bc_nll_agree_half_round_dagger(tiny):
+    from uranium.diag.gate import measure as gm
+    from uranium.diag.gate import report as gr
+    from uranium.shard import trainfeed as tf
+
+    gaps = []
+
+    class Check(gm.GatePass):
+        def _policy(self, win, c):
+            before = self.acc["bc_sum"].copy()
+            super()._policy(win, c)
+            s0, s1 = c["s0"], c["s1"]
+            w = c["rows"]["bc_weight"][:, s0:s1].astype(np.float64) * c["valid"][:, s0:s1]
+            first = torch.from_numpy((c["rows"]["flags"][:, s0:s1] & tf.ROW_START) != 0)
+            out = self.model.net.forward_seq(c["obs"], win.labels_of(s0, s1), c["base"], s1 - s0, first)
+            ref = (-out.heads["joint"]).double().numpy() * w.reshape(-1)
+            got = self.acc["bc_sum"] - before
+            exp = np.zeros_like(got)
+            np.add.at(exp, c["units"][:, s0:s1].reshape(-1), np.where(np.isfinite(ref), ref, 0.0))
+            gaps.append(float(np.abs(got - exp).max()))
+
+    cfg = gm.GateCfg(lanes=2, steps=32, segment=16, save_every=2, label_threads=2, game_workers=2, policy=True)
+    p = Check(tiny["loaded"], tiny["items"], "cpu", tiny["base"] / "policy", cfg, starts=tiny["starts"], feed_opt={"sources": tiny["sources"]})
+    try:
+        assert p.run()
+    finally:
+        p.close()
+    assert gaps and max(gaps) < 1e-6
+    run = gr.Run(tiny["base"] / "policy")
+    assert run.acc["bc_cnt"].sum() > 0 and run.acc["bc_bad"].sum() == 0
+    u = gr.unit_stats(run, gs.boot_weights(len(run.units), 20, 0), gr.unit_mask(run))
+    assert u["BC"]["value"] > 0 and 0 <= u["agree"]["value"] <= 1
+    hr = gr.half_round(run, run, n_boot=20, stage=2)
+    assert hr["decides"] == ["BC"] and hr["stop_candidate"] and hr["BC"]["diff"] == 0.0
+    d = gr.dagger_round(run, run, n_boot=20)
+    assert d["vs_prev"]["paired"] and d["vs_prev"]["diff"] == 0.0 and d["②-6.agree"]["value"] == pytest.approx(u["agree"]["value"])

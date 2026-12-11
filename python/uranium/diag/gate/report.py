@@ -19,8 +19,7 @@ class Run:
         self.meta = json.loads((self.out / gm.STATE).read_text(encoding="utf-8"))
         if not self.meta.get("done"):
             raise RuntimeError(f"{self.out}: run not finished (resume it first)")
-        with np.load(self.out / gm.ACC) as z:
-            self.acc = {k: z[k] for k in z.files}
+        self.acc = gm.read_acc(self.out, self.meta)
         self.units = self.meta["units"]
         self._parts: dict = {}
 
@@ -84,6 +83,13 @@ def unit_stats(run: Run, w: np.ndarray, mask: np.ndarray) -> dict:
         out[mid] = _summ(_ratio(tot(a[s], one), tot(a[c], one)), reps)
         out[mid]["reps"] = reps
         out[mid]["steps"] = float(tot(a[c], one))
+    if "bc_cnt" in a and float(tot(a["bc_cnt"], one)) > 0:
+        for mid, s in (("BC", "bc_sum"), ("agree", "agree_sum")):
+            reps = _ratio(tot(a[s], W), tot(a["bc_cnt"], W))
+            out[mid] = _summ(_ratio(tot(a[s], one), tot(a["bc_cnt"], one)), reps)
+            out[mid]["reps"] = reps
+            out[mid]["steps"] = float(tot(a["bc_cnt"], one))
+            out[mid]["non_finite_steps"] = float(tot(a["bc_bad"], one))
     return out
 
 
@@ -128,14 +134,36 @@ def _sorted(score, desc: bool, *arrays):
     return (score[order],) + tuple(a[order] for a in arrays)
 
 
-def rare_events(run: Run, w: np.ndarray, mask: np.ndarray, distances) -> dict:
+def iron_units(run: Run) -> np.ndarray:
+    return np.array([bool(u.get("iron")) for u in run.units])
+
+
+def iron_explicit(run: Run, w: np.ndarray, mask: np.ndarray) -> dict | None:
+    sel = mask & iron_units(run)
+    if not sel.any():
+        return None
+    a = run.acc
+    W = w * sel[None]
+    one = sel.astype(np.float64)
+    es, ec = a["exp_all_sum"], a["exp_all_cnt"]
+    reps = explicit_loss(np.tensordot(W, es, axes=([1], [0])), np.tensordot(W, ec, axes=([1], [0])))
+    out = _summ(explicit_loss(np.tensordot(one, es, axes=([0], [0])), np.tensordot(one, ec, axes=([0], [0]))), reps)
+    out["units"] = int(sel.sum())
+    return out
+
+
+def rare_events(run: Run, w: np.ndarray, mask: np.ndarray, distances, iron: bool = False) -> dict:
     r = run.part("rows")
     out = {}
     if not r:
         return out
     keep_u = mask[r["unit"]]
+    if iron:
+        keep_u = keep_u & iron_units(run)[r["unit"]]
+        if not keep_u.any():
+            return out
     for di, k in enumerate(distances):
-        sel = keep_u & r["ev_mask"][:, di]
+        sel = keep_u & r["ev_mask_all" if iron else "ev_mask"][:, di]
         unit = r["unit"][sel]
         for ei, ev in enumerate(EVENTS):
             y = r["ev_label"][sel, di, ei]
@@ -259,12 +287,12 @@ def monitor_s1(run: Run) -> dict:
     return out
 
 
-def belief_quality(run: Run, w: np.ndarray, mask: np.ndarray, value_mask=None, baseline=None) -> dict:
+def belief_quality(run: Run, w: np.ndarray, mask: np.ndarray, value_mask=None, baseline=None, start_set: str = "all") -> dict:
     st = run.part("starts")
     out = {}
     if not st:
         return out
-    sel = mask[st["unit"]]
+    sel = mask[st["unit"]] & (st["set_group"][:, gm.SETS.index(start_set)] >= 0)
     if not sel.any():
         return out
     z = st["z"][sel].astype(np.float64)
@@ -314,19 +342,24 @@ def belief_quality(run: Run, w: np.ndarray, mask: np.ndarray, value_mask=None, b
     return out
 
 
-def report(run: Run, keep=None, value_mask=None, baseline=None, n_boot: int = gs.BOOT, seed: int = gs.BOOT_SEED, ridge: dict | None = None) -> dict:
-    from uranium.wmlabel import DISTANCES
-
+def report(run: Run, keep=None, value_mask=None, baseline=None, n_boot: int = gs.BOOT, seed: int = gs.BOOT_SEED, ridge: dict | None = None,
+           start_set: str = "all") -> dict:
+    distances = [int(k) for k in run.meta["distances"]]
     w = gs.boot_weights(len(run.units), n_boot, seed)
     mask = unit_mask(run, keep)
     out = {"run": str(run.out), "checkpoint_sha256": run.meta["checkpoint_sha256"], "data": run.meta["data"], "units": int(mask.sum()),
            "boot": n_boot, "boot_seed": seed}
     out.update(unit_stats(run, w, mask))
-    out["①-6"] = rare_events(run, w, mask, DISTANCES)
+    out["①-6"] = rare_events(run, w, mask, distances)
+    iron = iron_explicit(run, w, mask)
+    if iron is not None:
+        out["①-7.iron"] = iron
+        out["①-6.iron"] = rare_events(run, w, mask, distances, iron=True)
     out["①-1·①-2·①-3"] = open_loop(run, w, mask, ridge)
-    out["①-9"] = belief_quality(run, w, mask, value_mask, baseline)
+    out["①-9"] = belief_quality(run, w, mask, value_mask, baseline, start_set)
+    out["①-9"]["start_set"] = start_set
     out["①-S1"] = monitor_s1(run)
-    out["①-S3"] = outcome_by_start(run, w, mask, DISTANCES)
+    out["①-S3"] = outcome_by_start(run, w, mask, distances)
     return out
 
 
@@ -346,22 +379,54 @@ def compare(a: Run, b: Run, keep=None, n_boot: int = gs.BOOT, seed: int = gs.BOO
     w = gs.boot_weights(len(a.units), n_boot, seed)
     mask = unit_mask(a, keep)
     ua, ub = unit_stats(a, w, mask), unit_stats(b, w, mask)
-    return {mid: gs.paired(ua[mid]["value"], ua[mid]["reps"], ub[mid]["value"], ub[mid]["reps"]) for mid in ("①-7", "①-8", "①-10")}
+    return {mid: gs.paired(ua[mid]["value"], ua[mid]["reps"], ub[mid]["value"], ub[mid]["reps"]) for mid in ("①-7", "①-8", "①-10", "BC", "agree")
+            if mid in ua and mid in ub}
 
 
 def compare_full(a: Run, b: Run, keep=None, value_mask=None, baseline=None, n_boot: int = gs.BOOT, seed: int = gs.BOOT_SEED,
-                 ridge: dict | None = None) -> dict:
+                 ridge: dict | None = None, baseline_ref=None, start_set: str = "all") -> dict:
     if a.keys() != b.keys():
         raise ValueError("paired comparison needs the same units in the same order (same data set)")
-    ra = report(a, keep, value_mask, baseline, n_boot, seed, ridge)
-    rb = report(b, keep, value_mask, baseline, n_boot, seed, ridge)
+    if (baseline is None) != (baseline_ref is None):
+        raise ValueError("give the ①-9 baseline for both runs (each from its own start rows) or for neither")
+    ra = report(a, keep, value_mask, baseline, n_boot, seed, ridge, start_set)
+    rb = report(b, keep, value_mask, baseline_ref, n_boot, seed, ridge, start_set)
     return {"cur": strip(ra), "ref": strip(rb), "diff": paired_tree(ra, rb)}
 
 
-def half_round(prev: Run, cur: Run, n_boot: int = gs.BOOT, seed: int = gs.BOOT_SEED) -> dict:
+def half_round(prev: Run, cur: Run, n_boot: int = gs.BOOT, seed: int = gs.BOOT_SEED, stage: int = 1) -> dict:
     d = compare(cur, prev, None, n_boot, seed)
-    stop = all(d[m]["within_noise"] for m in ("①-7", "①-8"))
-    return {"①-7": d["①-7"], "①-8": d["①-8"], "stop_candidate": bool(stop)}
+    if stage == 1:
+        keys = ("①-7", "①-8")
+    else:
+        if "BC" not in d:
+            raise ValueError("stage ② half round needs both runs made with --policy (BC validation NLL)")
+        keys = ("BC",)
+    stop = all(d[m]["within_noise"] for m in keys)
+    out = {m: d[m] for m in ("BC", "①-7", "①-8") if m in d}
+    out.update({"stage": stage, "decides": list(keys), "stop_candidate": bool(stop)})
+    return out
+
+
+def dagger_round(cur: Run, prev: Run | None = None, n_boot: int = gs.BOOT, seed: int = gs.BOOT_SEED) -> dict:
+    w = gs.boot_weights(len(cur.units), n_boot, seed)
+    uc = unit_stats(cur, w, unit_mask(cur))
+    if "agree" not in uc:
+        raise ValueError(f"{cur.out}: no policy rows (run with --policy)")
+    out = {"②-6.agree": strip(uc["agree"]), "BC": strip(uc["BC"])}
+    if prev is None:
+        return out
+    if prev.keys() == cur.keys():
+        out["vs_prev"] = compare(cur, prev, None, n_boot, seed)["agree"]
+        out["vs_prev"]["paired"] = True
+        return out
+    wp = gs.boot_weights(len(prev.units), n_boot, seed + 1)
+    up = unit_stats(prev, wp, unit_mask(prev))
+    if "agree" not in up:
+        raise ValueError(f"{prev.out}: no policy rows (run with --policy)")
+    out["vs_prev"] = gs.paired(uc["agree"]["value"], uc["agree"]["reps"], up["agree"]["value"], up["agree"]["reps"])
+    out["vs_prev"]["paired"] = False
+    return out
 
 
 def self_game_ratio(self_run: Run, corpus: Run, n_boot: int = gs.BOOT, seed: int = gs.BOOT_SEED) -> dict:
@@ -369,4 +434,17 @@ def self_game_ratio(self_run: Run, corpus: Run, n_boot: int = gs.BOOT, seed: int
     wb = gs.boot_weights(len(corpus.units), n_boot, seed + 1)
     a = unit_stats(self_run, wa, unit_mask(self_run))["①-7"]
     b = unit_stats(corpus, wb, unit_mask(corpus))["①-7"]
-    return {"②-3": _summ(a["value"] / b["value"], np.asarray(a["reps"]) / np.asarray(b["reps"])), "self": strip(a), "corpus": strip(b)}
+    out = {"②-3": _summ(_ratio(np.float64(a["value"]), np.float64(b["value"])), _ratio(np.asarray(a["reps"]), np.asarray(b["reps"]))), "self": strip(a),
+           "corpus": strip(b)}
+    oa, ob = open_loop(self_run, wa, unit_mask(self_run)), open_loop(corpus, wb, unit_mask(corpus))
+    r1 = {}
+    for g in oa:
+        if g not in ob:
+            continue
+        for k, va in oa[g].items():
+            if k.startswith("①-1.") and k in ob[g]:
+                vb = ob[g][k]
+                r1[f"{g}.{k}"] = {**strip(_summ(_ratio(np.float64(va["value"]), np.float64(vb["value"])), _ratio(np.asarray(va["reps"]), np.asarray(vb["reps"])))), "self": va["value"],
+                                  "corpus": vb["value"]}
+    out["②-3.①-1"] = r1
+    return out

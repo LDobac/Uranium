@@ -1,7 +1,10 @@
+import warnings
+
 import numpy as np
 
 from uranium import tables as ut
 from uranium import wmlabel
+from uranium.shard.wmtargets import PROVISIONAL
 
 
 def seen_pairs(bins, self_scalar: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -14,6 +17,14 @@ def seen_pairs(bins, self_scalar: int) -> tuple[np.ndarray, np.ndarray, np.ndarr
         raise RuntimeError("bin table smaller than the privileged / self-state layout")
     pm, sm = np.asarray(bins.priv_mode)[pc], np.asarray(bins.self_mode)[sc]
     keep = (pm == wmlabel.BIN_INT) & (sm == wmlabel.BIN_INT)
+    if not keep.any():
+        msg = "no unit type has integer bins in both the privileged and the self-state table: every ①-9 count cell is a target"
+        if getattr(bins, "source", None) != PROVISIONAL:
+            raise RuntimeError(msg)
+        warnings.warn(f"{msg} (provisional bin table, smoke runs and tests only)", stacklevel=2)
+    elif not keep.all():
+        names = [ut.units()[t]["name"] for t, k in zip(obs, keep) if not k]
+        warnings.warn(f"{len(names)} unit types lack integer bins on one side and always count as ①-9 targets: {', '.join(names[:8])}", stacklevel=2)
     cap = np.minimum(np.asarray(bins.priv_n, np.int64)[pc], np.asarray(bins.self_n, np.int64)[sc]) - 1
     return pc[keep], sc[keep], cap[keep]
 

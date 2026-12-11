@@ -194,3 +194,18 @@ def test_piece_cond_init_matches_linear_default_036():
     torch.testing.assert_close(pc.bias.std(), lin.bias.std(), rtol=0.25, atol=0.0)
     for i in range(5):
         assert not torch.equal(pc.weight[0], pc.weight[i]) or i == 0
+
+
+@pytest.mark.gpu
+def test_sample_cpu_generator_on_gpu_model_matches_cpu_036_r5():
+    if not torch.cuda.is_available():
+        pytest.skip("no GPU")
+    model = small(seed=5).eval()
+    gr = torch.randn(16, GR)
+    with torch.no_grad():
+        a = model.sample(gr, 4, 1.0, torch.Generator().manual_seed(7))
+        dev = torch.device("cuda")
+        b = model.to(dev).sample(gr.to(dev), 4, 1.0, torch.Generator().manual_seed(7))
+        c = model.sample(gr.to(dev), 4, 1.0)
+    assert b.device.type == "cuda" and c.device.type == "cuda" and c.shape == a.shape
+    assert (a == b.cpu()).float().mean() >= 0.99

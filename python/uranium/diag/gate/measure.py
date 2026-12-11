@@ -2,7 +2,7 @@ import hashlib
 import json
 import os
 import time
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 
 import numpy as np
@@ -15,16 +15,17 @@ from uranium.shard import loader as ld
 from uranium.shard import trainfeed as tf
 from uranium.shard import wmtargets as wt
 
-VERSION = 3
+VERSION = 4
 STATE = "gate.json"
-LANES = "lanes.pt"
-ACC = "acc.npz"
+LANES = "lanes"
+ACC = "acc"
 PARTS = ("rows", "starts", "branch", "probe", "timeline")
 TERMS = ("priv", "self", "event", "outcome")
 J = 32
 S1_STEPS = (1, 8, 16, 32)
 CONDS = ("sample", "truth")
 GROUPS = ("trigger", "interval")
+SETS = ("all", "human", "public_bot")
 SAMPLES = 33
 M_BIG, M_SMALL, ROLL = 32, 4, 4
 HEAD_K = (8, 32)
@@ -44,6 +45,7 @@ class GateCfg:
     probe_rows: int = 0
     probe_seed: int = gu.PROBE_SEED
     probe_max_frame: int = gu.PROBE_MAX_FRAME
+    policy: bool = False
 
 
 @dataclass
@@ -118,6 +120,22 @@ def _save_npz(path: Path, arrays: dict) -> None:
     _atomic(path, w)
 
 
+def snap_path(out: Path, kind: str, snap: int) -> Path:
+    return Path(out) / f"{kind}_{int(snap):05d}.{'npz' if kind == ACC else 'pt'}"
+
+
+def read_acc(out: Path, meta: dict) -> dict:
+    with np.load(snap_path(out, ACC, meta["snap"])) as z:
+        return {k: z[k].copy() for k in z.files}
+
+
+def starts_hash(starts: dict) -> str:
+    h = hashlib.sha256()
+    for (u, s), g in sorted(starts.items()):
+        h.update(f"{u}:{s}:{g};".encode())
+    return h.hexdigest()
+
+
 def load_parts(out: Path, name: str, parts: int) -> dict:
     got: dict = {}
     for i in range(parts):
@@ -174,6 +192,7 @@ class GatePass:
         self.unit_class: dict = {}
         self.windows = 0
         self.parts = 0
+        self.snap = 0
         self.done = False
         self.acc = self._zero_acc()
         self.bufs = Buffers()
@@ -187,7 +206,9 @@ class GatePass:
             u = self.unit_of_key.get((s["rep"], int(s["persp"])))
             if u is None:
                 continue
-            out[(u, int(s["step"]))] = GROUPS.index(s["group"])
+            sets = s.get("sets") or {"all": s["group"]}
+            sg = tuple(GROUPS.index(sets[n]) if n in sets else -1 for n in SETS)
+            out[(u, int(s["step"]))] = (sg[0], sg)
         return out
 
     def _branch_keys(self) -> dict:
@@ -216,9 +237,11 @@ class GatePass:
     def _zero_acc(self) -> dict:
         u, nk = len(self.items), len(self.model.wm.cfg.distances)
         dx = self.model.wm.widths[0]
-        return {"exp_sum": np.zeros((u, nk, len(TERMS))), "exp_cnt": np.zeros((u, nk, len(TERMS))), "bel_sum": np.zeros(u), "bel_cnt": np.zeros(u),
+        return {"exp_sum": np.zeros((u, nk, len(TERMS))), "exp_cnt": np.zeros((u, nk, len(TERMS))), "exp_all_sum": np.zeros((u, nk, len(TERMS))),
+                "exp_all_cnt": np.zeros((u, nk, len(TERMS))), "bel_sum": np.zeros(u), "bel_cnt": np.zeros(u),
                 "rec_sum": np.zeros(u), "rec_cnt": np.zeros(u), "s1_sum": np.zeros((3, len(S1_STEPS), dx)), "s1_sq": np.zeros((3, len(S1_STEPS), dx)),
-                "s1_n": np.zeros((3, len(S1_STEPS))), "s1_ent": np.zeros((3, len(S1_STEPS)))}
+                "s1_n": np.zeros((3, len(S1_STEPS))), "s1_ent": np.zeros((3, len(S1_STEPS))), "bc_sum": np.zeros(u), "bc_cnt": np.zeros(u),
+                "agree_sum": np.zeros(u), "bc_bad": np.zeros(u)}
 
     def _zero_state(self):
         z = self.model.net.zero_state(self.cfg.lanes, self.device)
@@ -332,6 +355,7 @@ class GatePass:
         g, h, n = self.state
         st = State(g, h, h.new_empty(0), h.new_empty(0), n)
         masks = target_masks(win.tgt, T, wm.cfg)
+        masks_all = target_masks(replace(win.tgt, iron=torch.zeros_like(win.tgt.iron)), T, wm.cfg)
         valid_np = ((rows["flags"] & tf.ROW_VALID) != 0) & ((rows["flags"] & tf.ROW_TRAIN) != 0)
         units = self._units(rows)
         first_np = (rows["flags"] & tf.ROW_START) != 0
@@ -351,12 +375,14 @@ class GatePass:
                 x = enc.x.view(L, seg, -1)
                 base = net.core.refresh(st)
                 gr, uu, st, _ = net.core.seq_bank(x, st, win.first[:, s0:s1])
-                ctx = {"s0": s0, "s1": s1, "enc": enc, "obs": obs, "gr": gr, "u": uu, "base": base, "x": x, "masks": masks, "units": units, "valid": valid_np,
+                ctx = {"s0": s0, "s1": s1, "enc": enc, "obs": obs, "gr": gr, "u": uu, "base": base, "x": x, "masks": masks, "masks_all": masks_all, "units": units, "valid": valid_np,
                        "game": game_np, "pers": pers, "rows": rows, "raw": raw}
                 self._rows(win, ctx)
                 self._specials(win, ctx)
                 self._probe(ctx)
                 self._bunker(ctx, tl, tl_want)
+                if self.cfg.policy:
+                    self._policy(win, ctx)
         self.state = (st.g.float(), st.h.float(), st.n)
         if tl_want.any():
             self.bufs.add("timeline", {k: tl[k][tl_want] for k in gu.TIMELINE.names})
@@ -394,6 +420,27 @@ class GatePass:
         self.bufs.add("probe", {"unit": np.array([int(c["units"][r[0], r[1]]) for r in pr], np.int32),
                                 "step": np.array([int(c["rows"]["step"][r[0], r[1]]) for r in pr], np.uint32),
                                 "x": c["gr"][lanes, ts].float().cpu().numpy().astype(np.float16)})
+
+    def _policy(self, win, c) -> None:
+        s0, s1 = c["s0"], c["s1"]
+        w = c["rows"]["bc_weight"][:, s0:s1].astype(np.float64) * c["valid"][:, s0:s1]
+        if not (w > 0).any():
+            return
+        net = self.model.net
+        R = w.size
+        sp = net.skip(c["gr"].reshape(R, -1), c["u"].reshape(R, -1))
+        labels = win.labels_of(s0, s1)
+        out = net.heads(sp, c["enc"], c["obs"], labels, 1.0, None)
+        nll = (-out["joint"]).double().cpu().numpy()
+        agree = (out["dists"]["action"].argmax(-1) == labels.action.long()).cpu().numpy()
+        wf = w.reshape(R)
+        ok = np.isfinite(nll)
+        units = c["units"][:, s0:s1].reshape(R)
+        a = self.acc
+        np.add.at(a["bc_sum"], units, np.where(ok, wf * np.where(ok, nll, 0.0), 0.0))
+        np.add.at(a["bc_cnt"], units, np.where(ok, wf, 0.0))
+        np.add.at(a["agree_sum"], units, np.where(ok, wf * agree, 0.0))
+        np.add.at(a["bc_bad"], units, np.where(ok, 0.0, wf))
 
     def _bunker(self, c, tl, want) -> None:
         import torch
@@ -443,6 +490,9 @@ class GatePass:
         masks = c["masks"]
         exp_v = torch.zeros(R, len(wm.cfg.distances), len(TERMS), dtype=torch.float64, device=gr_f.device)
         exp_m = torch.zeros_like(exp_v)
+        exp_va = torch.zeros_like(exp_v)
+        exp_ma = torch.zeros_like(exp_v)
+        ev_mask_all = torch.zeros(R, len(wm.cfg.distances), dtype=torch.bool, device=gr_f.device)
         ev_score = torch.zeros(R, 2, len(wm.cfg.distances), 4, dtype=torch.float32, device=gr_f.device)
         ev_mask = torch.zeros(R, len(wm.cfg.distances), dtype=torch.bool, device=gr_f.device)
         vals = torch.zeros(R, len(wm.cfg.distances), dtype=torch.float32, device=gr_f.device)
@@ -455,6 +505,7 @@ class GatePass:
             o = wm.heads(gr_f, a, b_f, k)
             ou = wm.heads(gr_f, a_unk, b_f, k)
             mk = {p: v[:, s0:s1].reshape(R) for p, v in masks[f"d{k}"].items()}
+            mka = {p: v[:, s0:s1].reshape(R) for p, v in c["masks_all"][f"d{k}"].items()}
             pi = tg.priv_idx[:, s0 + k:s1 + k].reshape(R, -1)
             pf = tg.priv_frac[:, s0 + k:s1 + k].reshape(R, -1)
             si = tg.self_idx[:, s0 + k:s1 + k].reshape(R, -1)
@@ -464,9 +515,13 @@ class GatePass:
             terms = (wm.priv_layout.ce(o.priv_logits, pi, pf).mean(-1), wm.self_layout.ce(o.self_logits, si, sf).mean(-1), bce(o.event, ev).mean(-1),
                      F.cross_entropy(o.outcome.float(), oc, reduction="none"))
             tm = (mk["state"], mk["state"], mk["interval"], mk["outcome"])
-            for ti, (v, mm) in enumerate(zip(terms, tm)):
+            tma = (mka["state"], mka["state"], mka["interval"], mka["outcome"])
+            for ti, (v, mm, ma) in enumerate(zip(terms, tm, tma)):
                 exp_v[:, di, ti] = torch.where(mm, v.double(), 0.0)
                 exp_m[:, di, ti] = mm.double()
+                exp_va[:, di, ti] = torch.where(ma, v.double(), 0.0)
+                exp_ma[:, di, ti] = ma.double()
+            ev_mask_all[:, di] = mka["interval"]
             ev_score[:, 0, di] = torch.sigmoid(o.event.float())
             ev_score[:, 1, di] = torch.sigmoid(ou.event.float())
             ev_mask[:, di] = mk["interval"]
@@ -478,6 +533,8 @@ class GatePass:
         a = self.acc
         np.add.at(a["exp_sum"], units, exp_v.cpu().numpy())
         np.add.at(a["exp_cnt"], units, exp_m.cpu().numpy())
+        np.add.at(a["exp_all_sum"], units, exp_va.cpu().numpy())
+        np.add.at(a["exp_all_cnt"], units, exp_ma.cpu().numpy())
         np.add.at(a["bel_sum"], units, torch.where(bm, bnll.double(), 0.0).cpu().numpy())
         np.add.at(a["bel_cnt"], units, bm.double().cpu().numpy())
         np.add.at(a["rec_sum"], units, torch.where(rec_m, rec.double(), 0.0).cpu().numpy())
@@ -490,7 +547,7 @@ class GatePass:
             pers = c["pers"][:, s0:s1].reshape(R, -1)
             self.bufs.add("rows", {"unit": units[keep].astype(np.int32), "step": c["rows"]["step"][:, s0:s1].reshape(R)[keep].astype(np.uint32),
                                    "ev_score": ev_score.cpu().numpy()[keep].astype(np.float16), "ev_label": ev_lab[keep].astype(bool),
-                                   "ev_mask": ev_mask.cpu().numpy()[keep], "ev_pers": pers[keep].astype(bool),
+                                   "ev_mask": ev_mask.cpu().numpy()[keep], "ev_mask_all": ev_mask_all.cpu().numpy()[keep], "ev_pers": pers[keep].astype(bool),
                                    "outcome": np.where(ook, outc, -1)[keep].astype(np.int8), "value": vals.cpu().numpy()[keep].astype(np.float16)})
 
     def _special_rows(self, c, keys: dict):
@@ -682,7 +739,7 @@ class GatePass:
         u_np = np.array([int(c["units"][s[0], s[1]]) for s in starts], np.int32)
         rec.update({"unit": u_np, "step": np.array([int(c["rows"]["step"][s[0], s[1]]) for s in starts], np.uint32),
                     "frame": np.array([int(c["rows"]["frame"][s[0], s[1]]) for s in starts], np.uint32),
-                    "group": np.array([s[2] for s in starts], np.int8), "ok": ok, "ok_k": ok_k,
+                    "group": np.array([s[2][0] for s in starts], np.int8), "set_group": np.array([s[2][1] for s in starts], np.int8).reshape(-1, len(SETS)), "ok": ok, "ok_k": ok_k,
                     "iron": (win.tgt.iron.bool()[lanes, ts]).cpu().numpy(), "z": z.cpu().numpy().astype(np.uint16),
                     "y_idx": y_t[0].cpu().numpy().astype(np.uint16), "y_frac": y_t[1].float().cpu().numpy(),
                     "self_idx": tg.self_idx[lanes, ts].cpu().numpy().astype(np.uint16), "self_frac": tg.self_frac[lanes, ts].float().cpu().numpy(),
@@ -734,7 +791,7 @@ class GatePass:
         for it in self.items:
             m = it.meta
             out.append({"rep": it.key[0], "persp": int(it.key[1]), "player_id": m.get("perspective_player_id"), "src": str(m.get("src", "")), "trunk": m.get("trunk"), "race": m.get("race"),
-                        "enemy_race": m.get("enemy_race"), "enemy_name": enemy_name(m), "result": wmlabel.outcome(m)[0], "map": m.get("map_family"), "branch_frame": m.get("branch_frame"),
+                        "enemy_race": m.get("enemy_race"), "enemy_name": enemy_name(m), "result": wmlabel.outcome(m)[0], "iron": not (tf.loss_mask(m) & tf.LOSS_ACTION_EFFECT), "map": m.get("map_family"), "branch_frame": m.get("branch_frame"),
                         "start_class": self.unit_class.get(it.key)})
         return out
 
@@ -751,19 +808,28 @@ class GatePass:
                 wrote = True
         if wrote:
             self.parts += 1
-        _save_npz(self.out / ACC, self.acc)
+        self.snap += 1
+        _save_npz(snap_path(self.out, ACC, self.snap), self.acc)
         g, h, n = self.state
         blob = {"g": g.cpu(), "h": h.cpu(), "n": n.cpu(), "carry_ev": torch.from_numpy(self.carry[0].copy()), "carry_unit": torch.from_numpy(self.carry[1].copy())}
-        _atomic(self.out / LANES, lambda p: torch.save(blob, p))
+        _atomic(snap_path(self.out, LANES, self.snap), lambda p: torch.save(blob, p))
         fs = self.feed.state() if self.feed is not None else None
         if fs is not None and self.pos_before is not None:
             fs["pos"] = list(self.pos_before)
         meta = {"version": VERSION, "checkpoint": str(self.loaded.path), "checkpoint_sha256": self.loaded.sha256, "data": self.data_tag,
-                "items": items_fingerprint(self.items), "n_units": self.n_units, "windows": self.windows, "parts": self.parts, "done": self.done,
-                "ended": self.ended and self.held is None, "feed": fs, "cfg": asdict(self.cfg), "starts": len(self.starts), "probe": len(self.probe), "step_frames": self._step_frames(),
+                "items": items_fingerprint(self.items), "n_units": self.n_units, "windows": self.windows, "parts": self.parts, "snap": self.snap, "done": self.done,
+                "ended": self.ended and self.held is None, "feed": fs, "cfg": asdict(self.cfg), "starts": len(self.starts), "starts_sha256": starts_hash(self.starts), "probe": len(self.probe), "step_frames": self._step_frames(),
                 "device": str(self.device), "precision": "f32", "distances": [int(k) for k in self.model.wm.cfg.distances], "units": self.units_info(), "unit_class": [[k[0], int(k[1]), v] for k, v in self.unit_class.items()],
                 "wall_s": time.time() - self.started_at}
         _atomic(self.out / STATE, lambda p: p.write_text(json.dumps(meta), encoding="utf-8"))
+        self._drop_snaps()
+
+    def _drop_snaps(self) -> None:
+        for kind in (ACC, LANES):
+            keep = snap_path(self.out, kind, self.snap)
+            for f in self.out.glob(f"{kind}_*.*"):
+                if f != keep:
+                    f.unlink()
 
     def resume(self) -> bool:
         import torch
@@ -776,16 +842,16 @@ class GatePass:
             raise RuntimeError(f"{p}: version {meta['version']}")
         if meta["checkpoint_sha256"] != self.loaded.sha256 or meta["items"] != items_fingerprint(self.items) or meta["cfg"] != asdict(self.cfg):
             raise RuntimeError(f"{p}: checkpoint, data or settings differ from the saved run, resume refused")
-        if meta["starts"] != len(self.starts):
+        if meta["starts"] != len(self.starts) or meta["starts_sha256"] != starts_hash(self.starts):
             raise RuntimeError(f"{p}: start list differs from the saved run, resume refused")
-        self.windows, self.parts, self.done = int(meta["windows"]), int(meta["parts"]), bool(meta["done"])
+        self.windows, self.parts, self.snap, self.done = int(meta["windows"]), int(meta["parts"]), int(meta["snap"]), bool(meta["done"])
         for name in PARTS:
             for f in sorted((self.out / name).glob(f"{name}_*.npz")) if (self.out / name).exists() else ():
                 if int(f.stem.split("_")[-1]) >= self.parts:
                     f.unlink()
-        with np.load(self.out / ACC) as z:
-            self.acc = {k: z[k].copy() for k in z.files}
-        blob = torch.load(self.out / LANES, map_location="cpu", weights_only=False)
+        self._drop_snaps()
+        self.acc = read_acc(self.out, meta)
+        blob = torch.load(snap_path(self.out, LANES, self.snap), map_location="cpu", weights_only=False)
         self.state = (blob["g"].to(self.device), blob["h"].to(self.device), blob["n"].to(self.device))
         self.carry = (blob["carry_ev"].numpy().copy(), blob["carry_unit"].numpy().copy())
         self.unit_class = {(r[0], int(r[1])): r[2] for r in meta["unit_class"]}

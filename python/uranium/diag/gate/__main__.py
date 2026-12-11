@@ -1,4 +1,4 @@
-"""Gate metric tools (050-R11, 036 §6, gate metrics plan): run a checkpoint pass, then report, compare, half-round, branch, understanding, bunker and tables."""
+"""Gate metric tools (050-R11, 036 §6, gate metrics plan): run a checkpoint pass, then report, compare, half-round, dagger, branch, understanding, bunker and tables."""
 
 import argparse
 import json
@@ -12,6 +12,7 @@ from uranium.diag.gate import stats as gs
 
 DATA = ("half_round", "test", "val", "train")
 KEEP = ("all", "human", "bot", "public_bot")
+START_SET = {"human": "human", "public_bot": "public_bot"}
 
 
 def _items(a):
@@ -48,7 +49,7 @@ def cmd_run(a) -> int:
     if not a.no_maps:
         from uranium import train
         pre_of = train.map_pre_of()
-    cfg = gm.GateCfg(lanes=a.lanes, steps=a.steps, segment=a.segment, save_every=a.save_every, seed=a.seed, probe_rows=a.probe_rows)
+    cfg = gm.GateCfg(lanes=a.lanes, steps=a.steps, segment=a.segment, save_every=a.save_every, seed=a.seed, probe_rows=a.probe_rows, policy=a.policy)
     starts = gst.read(a.starts) if a.starts else []
     feed_opt = None
     if a.extra_sources:
@@ -104,7 +105,7 @@ def cmd_report(a) -> int:
     from uranium.diag.gate import report as gr
 
     run = gr.Run(a.run)
-    _dump(gr.report(run, _keep(a.keep), None, _baseline(a, run), a.boot, a.seed, _ridge(a)), a.out)
+    _dump(gr.report(run, _keep(a.keep), None, _baseline(a, run), a.boot, a.seed, _ridge(a), START_SET.get(a.keep, "all")), a.out)
     return 0
 
 
@@ -128,14 +129,21 @@ def cmd_compare(a) -> int:
     from uranium.diag.gate import report as gr
 
     cur, ref = gr.Run(a.cur), gr.Run(a.ref)
-    _dump(gr.compare_full(cur, ref, _keep(a.keep), None, _baseline(a, cur), a.boot, a.seed, _ridge(a)), a.out)
+    _dump(gr.compare_full(cur, ref, _keep(a.keep), None, _baseline(a, cur), a.boot, a.seed, _ridge(a), _baseline(a, ref), START_SET.get(a.keep, "all")), a.out)
     return 0
 
 
 def cmd_half_round(a) -> int:
     from uranium.diag.gate import report as gr
 
-    _dump(gr.half_round(gr.Run(a.prev), gr.Run(a.cur), a.boot, a.seed), a.out)
+    _dump(gr.half_round(gr.Run(a.prev), gr.Run(a.cur), a.boot, a.seed, a.stage), a.out)
+    return 0
+
+
+def cmd_dagger(a) -> int:
+    from uranium.diag.gate import report as gr
+
+    _dump(gr.dagger_round(gr.Run(a.run), gr.Run(a.prev) if a.prev else None, a.boot, a.seed), a.out)
     return 0
 
 
@@ -158,9 +166,16 @@ def _ref(spec: str):
     from uranium.diag.gate import tables as gt
 
     name, _, v = spec.partition("=")
-    if re.fullmatch(r"\d+/\d+", v):
-        w, n = v.split("/")
-        return name, (int(w), int(n))
+    parts = v.split(",")
+    if re.fullmatch(r"\d+/\d+", parts[0]):
+        out = {}
+        for i, x in enumerate(parts):
+            label, _, wn = x.rpartition(":") if i else ("전체", "", x)
+            if not re.fullmatch(r"\d+/\d+", wn) or not label:
+                raise ValueError(f"--ref {spec!r}: expected name=W/N[,row:W/N...]")
+            w, n = wn.split("/")
+            out[label] = (int(w), int(n))
+        return name, out
     return name, gt.read_games(Path(v))
 
 
@@ -170,11 +185,13 @@ def cmd_tables(a) -> int:
     out = []
     if a.games:
         refs = dict(_ref(s) for s in a.ref or [])
-        out.append(gt.md_table_a(gt.table_a(gt.read_games(a.games), refs)))
+        title = "표 A. 공개 봇 300판" + (f" ({gt.SEARCH[a.search]})" if a.search else "")
+        out.append(gt.md_table_a(gt.table_a(gt.read_games(a.games), refs), title))
     if a.compare:
         cmp = json.loads(Path(a.compare).read_text(encoding="utf-8"))
         br = json.loads(Path(a.branch).read_text(encoding="utf-8")) if a.branch else None
-        out.append(gt.md_table_b(gt.table_b(cmp, br)))
+        bref = json.loads(Path(a.branch_ref).read_text(encoding="utf-8")) if a.branch_ref else None
+        out.append(gt.md_table_b(gt.table_b(cmp, br, bref)))
     if a.table_c:
         out.append(gt.md_table_c(json.loads(Path(a.table_c).read_text(encoding="utf-8"))))
     if a.table_d:
@@ -195,9 +212,10 @@ def cmd_starts(a) -> int:
     if not a.no_maps:
         from uranium import train
         pre_of = train.map_pre_of()
-    s = gst.gate_starts(items, trigger=a.trigger, interval=a.interval, every=a.every, seed=a.seed, pre_of=pre_of)
+    s = gst.gate_starts(items, trigger=a.trigger, interval=a.interval, every=a.every, seed=a.seed, pre_of=pre_of, sets=tuple(a.sets))
     gst.write(a.out, s)
-    print(json.dumps({"starts": len(s), "trigger": sum(x["group"] == "trigger" for x in s), "units": len(items)}))
+    per = {n: {g: sum(x["sets"].get(n) == g for x in s) for g in ("trigger", "interval")} for n in a.sets}
+    print(json.dumps({"starts": len(s), "sets": per, "units": len(items)}))
     return 0
 
 
@@ -263,6 +281,7 @@ def main(argv=None) -> int:
     p.add_argument("--max-windows", type=int)
     p.add_argument("--no-maps", action="store_true")
     p.add_argument("--extra-sources", nargs="*", help="source names added to the feed source table (test data)")
+    p.add_argument("--policy", action="store_true", help="also run the policy heads with the data labels: BC NLL and action agreement (stage ② half round, ②-6)")
     p.add_argument("--probe-rows", type=int, default=0, help="[g, r] rows kept per game for the ①-11 understanding probe (100 = old probe), 0 = off")
     _data_args(p)
     p.set_defaults(fn=cmd_run)
@@ -283,11 +302,17 @@ def main(argv=None) -> int:
         p.add_argument("--keep", choices=KEEP, default="all")
         _boot_args(p)
         p.set_defaults(fn=fn)
-    p = sub.add_parser("half-round")
+    p = sub.add_parser("half-round", help="stop candidate: stage 1 = ①-7 and ①-8, stage 2 = BC validation NLL (runs with --policy)")
     p.add_argument("--prev", type=Path, required=True)
     p.add_argument("--cur", type=Path, required=True)
+    p.add_argument("--stage", type=int, choices=(1, 2), default=1)
     _boot_args(p)
     p.set_defaults(fn=cmd_half_round)
+    p = sub.add_parser("dagger", help="②-6 DAgger round: action agreement with the data labels (teacher labels on DAgger validation games), vs the previous round")
+    p.add_argument("--run", type=Path, required=True)
+    p.add_argument("--prev", type=Path)
+    _boot_args(p)
+    p.set_defaults(fn=cmd_dagger)
     p = sub.add_parser("self-ratio")
     p.add_argument("--self-run", type=Path, required=True)
     p.add_argument("--corpus", type=Path, required=True)
@@ -302,14 +327,17 @@ def main(argv=None) -> int:
     p.set_defaults(fn=cmd_branch)
     p = sub.add_parser("tables")
     p.add_argument("--games", type=Path, help="normalized game records JSONL (table A)")
-    p.add_argument("--ref", nargs="*", help="name=FILE.jsonl or name=W/N")
+    p.add_argument("--ref", nargs="*", help="name=FILE.jsonl, or name=W/N[,row:W/N...] (row = table A row such as ZZZKBot)")
+    p.add_argument("--search", choices=("on", "off"), help="stage ④ on: table A title for search on / search off")
     p.add_argument("--compare", type=Path, help="compare JSON (table B)")
     p.add_argument("--branch", type=Path, help="branch JSON (table B ①-4·①-5)")
+    p.add_argument("--branch-ref", type=Path, help="branch JSON of the stage ① end checkpoint (table B stage ① end and difference columns)")
     p.add_argument("--table-c", type=Path)
     p.add_argument("--table-d", type=Path)
     p.add_argument("--out", type=Path)
     p.set_defaults(fn=cmd_tables)
-    p = sub.add_parser("starts", help="gate start points: search-trigger steps and fixed-interval steps (K470)")
+    p = sub.add_parser("starts", help="gate start points per set (all for ①-1, human and public_bot for ①-9): search-trigger steps and fixed-interval steps")
+    p.add_argument("--sets", nargs="+", default=["all", "human", "public_bot"], choices=["all", "human", "public_bot"])
     p.add_argument("--trigger", type=int, default=5000)
     p.add_argument("--interval", type=int, default=5000)
     p.add_argument("--every", type=int, default=40)

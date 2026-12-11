@@ -1,6 +1,8 @@
 import json
 from pathlib import Path
 
+import numpy as np
+
 from uranium.measure import eval_common as ec
 
 WON, LOST, DRAW, TIME_LIMIT, INVALID = "won", "lost", "draw", "time_limit", "invalid"
@@ -9,6 +11,8 @@ RACES = (("terran", "테란"), ("protoss", "프로토스"), ("zerg", "저그"))
 MAPS = (("fighting_spirit", "투혼"), ("circuit_breaker", "서킷브레이커"))
 STARTS = (("adjacent", "시작 위치 인접"), ("diagonal", "시작 위치 대각"))
 BOTS = ("UAlbertaBot", "Steamhammer", "ZZZKBot", "Stardust", "Iron", "McRave")
+BOT_LABEL = {"ZZZKBot": "ZZZKBot(단계 ④부터 학습에 안 쓴 봇, 따로 보고)"}
+SEARCH = {"on": "탐색 켬", "off": "탐색 끔"}
 
 
 def read_games(path: Path) -> list[dict]:
@@ -39,7 +43,7 @@ def _rows(games: list[dict]) -> list[tuple[str, list[dict]]]:
     for sk, sn in STARTS:
         rows.append((sn, [g for g in games if g.get("start") == sk]))
     for b in BOTS:
-        rows.append((b, [g for g in games if g.get("bot") == b]))
+        rows.append((BOT_LABEL.get(b, b), [g for g in games if g.get("bot") == b]))
     return rows
 
 
@@ -55,6 +59,8 @@ def table_a(games: list[dict], refs: dict[str, object]) -> dict:
     for name, ref in refs.items():
         if isinstance(ref, list):
             ref_rows[name] = {label: tally(g) for label, g in _rows(ref)}
+        elif isinstance(ref, dict):
+            ref_rows[name] = {BOT_LABEL.get(k, k): {WON: int(w), "n": int(n)} for k, (w, n) in ref.items()}
         elif ref is not None:
             ref_rows[name] = {"전체": {WON: int(ref[0]), "n": int(ref[1])}}
         else:
@@ -77,7 +83,7 @@ def _pct(x):
 
 
 def _f(x, nd=3):
-    return "" if x is None else f"{x:.{nd}f}"
+    return "" if x is None or (isinstance(x, float) and np.isnan(x)) else f"{x:.{nd}f}"
 
 
 def md_table_a(t: dict, title: str = "표 A. 공개 봇 300판") -> str:
@@ -95,16 +101,55 @@ def md_table_a(t: dict, title: str = "표 A. 공개 봇 300판") -> str:
     return "\n".join(lines) + "\n"
 
 
+def _span(d) -> str:
+    lo, hi = _f(d.get("lo"), 4), _f(d.get("hi"), 4)
+    return f"{lo}~{hi}" if lo and hi else ""
+
+
 def _iv(d):
     if not isinstance(d, dict) or "value" not in d:
         return "", ""
-    return _f(d["value"], 4), f"{_f(d['lo'], 4)}~{_f(d['hi'], 4)}"
+    return _f(d["value"], 4), _span(d)
 
 
 def _div(d):
     if not isinstance(d, dict) or "diff" not in d:
         return "", ""
-    return _f(d["diff"], 4), f"{_f(d['lo'], 4)}~{_f(d['hi'], 4)}"
+    return _f(d["diff"], 4), _span(d)
+
+
+def _num(x) -> dict:
+    if isinstance(x, dict):
+        return x
+    return {"value": float("nan") if x is None else float(x)}
+
+
+def _get(d, path):
+    for k in path:
+        d = d.get(k, {}) if isinstance(d, dict) else {}
+    return d
+
+
+def _branch_rows(branch: dict, ref: dict | None) -> list[dict]:
+    rows = []
+    for kk, v in branch.items():
+        if not kk.startswith("k"):
+            continue
+        for pair, e in v.items():
+            if not isinstance(e, dict) or "sign_point" not in e:
+                continue
+            cells = [("㉮ sign_point", ("sign_point",)), ("Spearman", ("spearman",)), ("㉯ sign_alt_rate", ("sign_alt_rate",))]
+            cells += [(f"㉯ {a}", ("sign_alt", a, "agree")) for a in e.get("sign_alt", {})]
+            for name, path in cells:
+                got = _get(e, path)
+                cur = _num(None if got == {} else got)
+                rg = _get(ref.get(kk, {}).get(pair, {}), path) if ref else {}
+                r = {} if rg == {} else _num(rg)
+                d = {}
+                if r and np.isfinite(cur.get("value", np.nan)) and np.isfinite(r.get("value", np.nan)):
+                    d = {"diff": float(cur["value"]) - float(r["value"])}
+                rows.append({"metric": f"①-4·①-5 {kk} {pair} {name}", "cur": cur, "ref": r, "diff": d})
+    return rows
 
 
 def _leaves(d, prefix=()):
@@ -116,7 +161,7 @@ def _leaves(d, prefix=()):
             yield from _leaves(v, prefix + (k,))
 
 
-def table_b(cmp: dict, branch: dict | None = None) -> list[dict]:
+def table_b(cmp: dict, branch: dict | None = None, branch_ref: dict | None = None) -> list[dict]:
     rows = []
     for mid in ("①-7", "①-8", "①-10", "①-1·①-2·①-3", "①-6", "①-9"):
         cur, ref, diff = cmp["cur"].get(mid, {}), cmp["ref"].get(mid, {}), cmp["diff"].get(mid, {})
@@ -127,14 +172,7 @@ def table_b(cmp: dict, branch: dict | None = None) -> list[dict]:
                 d = d.get(k, {}) if isinstance(d, dict) else {}
             rows.append({"metric": " ".join((mid,) + path), "cur": leaf, "ref": r, "diff": d})
     if branch:
-        for kk, v in branch.items():
-            if not kk.startswith("k"):
-                continue
-            for pair, e in v.items():
-                if not isinstance(e, dict) or "sign_point" not in e:
-                    continue
-                for s in ("sign_point", "spearman"):
-                    rows.append({"metric": f"①-4·①-5 {kk} {pair} {s}", "cur": e[s], "ref": {}, "diff": {}})
+        rows += _branch_rows(branch, branch_ref)
     return rows
 
 
