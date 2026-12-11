@@ -255,7 +255,7 @@ def test_control_load_swaps_weights_032_r16_020_r11(tmp_path):
     ctl = Control(router, "127.0.0.1:0")
     try:
         with Client(ctl.addr) as c:
-            assert c.model()["version"] == p.version
+            assert c.model()["version"] == p.version and c.model()["batches"] == 0
             v = c.load(str(b))
             assert c.call({"op": "load"})["ok"] is False
             assert c.call({"op": "load", "checkpoint": str(tmp_path / "missing")})["ok"] is False

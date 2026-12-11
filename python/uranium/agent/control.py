@@ -56,7 +56,7 @@ def handle(router: Router, line: bytes) -> dict:
                 if not isinstance(ckpt, str) or not ckpt:
                     return {"ok": False, "error": "load needs a checkpoint path"}
                 return {"ok": True, "version": model.request_load(ckpt)}
-            return {"ok": True, "checkpoint": model.checkpoint, "version": model.version, "swaps": model.swaps}
+            return {"ok": True, "checkpoint": model.checkpoint, "version": model.version, "swaps": model.swaps, "batches": model.batches}
         return {"ok": False, "error": f"unknown op {op!r}"}
     except (ValueError, KeyError, TypeError, OSError, RuntimeError) as e:
         return {"ok": False, "error": f"{type(e).__name__}: {e}"}
