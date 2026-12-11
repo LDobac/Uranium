@@ -23,7 +23,7 @@ def _units(rows):
     a = np.zeros(len(rows), proto.UNIT)
     for i, (uid, owner, name, x, y) in enumerate(rows):
         a[i]["id"], a[i]["owner"], a[i]["type"], a[i]["x"], a[i]["y"] = uid, owner, tables.unit_id(name), x, y
-        a[i]["loaded_in"] = -1
+        a[i]["loaded_in"], a[i]["flags"] = -1, R.FLAG_COMPLETED
     return a
 
 
@@ -53,9 +53,9 @@ def test_unit_commands_become_replay_select_and_order_041_r22():
               {"kind": proto.CMD_UNIT, "order": proto.ORD_ATTACK, "target_unit": 20, "units": [11]}])
     out = R.act_to_replay(a, UNITS, ME)
     sel = [s for s, _ in out]
-    assert sel[0] == (rcmd.SELECT, bytes([2]) + struct.pack("<HH", 10, 11))
-    assert sel[1] == (rcmd.SELECT, bytes([1]) + struct.pack("<H", 12))
-    assert out[0][1] == (rcmd.TARGETED_ORDER, struct.pack("<HHHH", 640, 320, 0, R.NO_TYPE) + bytes([_order("Move"), 0]))
+    assert sel[0] == (rcmd.SELECT, bytes([1]) + struct.pack("<H", 12))
+    assert sel[1] == (rcmd.SELECT, bytes([2]) + struct.pack("<HH", 10, 11))
+    assert out[1][1] == (rcmd.TARGETED_ORDER, struct.pack("<HHHH", 640, 320, 0, R.NO_TYPE) + bytes([_order("Move"), 0]))
     assert out[2][1] == (rcmd.TARGETED_ORDER, struct.pack("<HHHH", 400, 300, 20, R.NO_TYPE) + bytes([_order("Attack1"), 0]))
     assert len(out) == 3
 
@@ -67,11 +67,41 @@ def test_unit_command_split_by_12_in_pool_order_011_r20():
     a = _act([{"kind": proto.CMD_UNIT, "order": proto.ORD_MOVE, "x": 640, "y": 320, "units": pool}])
     out = R.act_to_replay(a, units, ME)
     sels = [list(struct.unpack(f"<{s[1][0]}H", s[1][1:])) for s, _ in out]
-    assert sels == [[125, 124] + list(range(100, 110)), list(range(110, 122)), [122, 123], [12]]
-    assert len({c for _, c in out[:3]}) == 1
+    assert sels == [[12], [125, 124] + list(range(100, 110)), list(range(110, 122)), [122, 123]]
+    assert len({c for _, c in out[1:]}) == 1
     tr, _, _ = R.teacher_commands([R.Decision(1, a, units)], ME, 3, record_delay=3)
-    assert [len(r.selected) for r in tr.raws] == [12, 12, 2, 1]
+    assert [len(r.selected) for r in tr.raws] == [1, 12, 12, 2]
     assert sorted(i for r in tr.raws for i in r.selected) == sorted(set(pool))
+
+
+def _sels(out):
+    return [list(struct.unpack(f"<{s[1][0]}H", s[1][1:])) for s, _ in out]
+
+
+def test_unit_command_groups_by_unit_command_and_grouped_check_011_r20():
+    rows = [(30, ME, "Terran_Marine", 10, 10), (31, ME, "Terran_Dropship", 20, 10), (32, ME, "Terran_Marine", 30, 10),
+            (33, ME, "Terran_Medic", 40, 10), (34, ME, "Terran_Siege_Tank_Siege_Mode", 50, 10), (35, ME, "Terran_Marine", 60, 10),
+            (36, ME, "Terran_Marine", 70, 10), (37, ME, "Terran_Vulture", 80, 10), (38, ME, "Terran_SCV", 90, 10),
+            (40, ENEMY, "Zerg_Mutalisk", 400, 300), (41, ENEMY, "Zerg_Zergling", 500, 300)]
+    units = _units(rows)
+    units[5]["flags"] = 0
+    units[6]["flags"] |= proto.FLAG_LOADED
+    units[8]["order"] = tables.order_id("ConstructingBuilding")
+    move, amove, follow = _order("Move"), _order("AttackMove"), _order("Follow")
+    a = _act([{"kind": proto.CMD_UNIT, "order": proto.ORD_ATTACK, "x": 640, "y": 320, "units": [30, 31, 32, 33, 34, 35, 36]}])
+    out = R.act_to_replay(a, units, ME)
+    assert _sels(out) == [[30, 32, 33, 34], [31]]
+    assert [c[1][-2] for _, c in out] == [amove, move]
+    a = _act([{"kind": proto.CMD_UNIT, "order": proto.ORD_MOVE, "x": 640, "y": 320, "units": [30, 34]}])
+    assert _sels(R.act_to_replay(a, units, ME)) == [[30]]
+    a = _act([{"kind": proto.CMD_UNIT, "order": proto.ORD_ATTACK, "target_unit": 41, "units": [30, 38, 34]}])
+    assert _sels(R.act_to_replay(a, units, ME)) == [[30, 34]]
+    a = _act([{"kind": proto.CMD_UNIT, "order": proto.ORD_RIGHT_CLICK, "target_unit": 40, "units": [30, 33, 37]}])
+    out = R.act_to_replay(a, units, ME)
+    assert _sels(out) == [[30], [33], [37]]
+    assert out[0][1][0] == rcmd.RIGHT_CLICK
+    assert out[1][1] == (rcmd.TARGETED_ORDER, struct.pack("<HHHH", 400, 300, 0, R.NO_TYPE) + bytes([amove, 0]))
+    assert out[2][1] == (rcmd.TARGETED_ORDER, struct.pack("<HHHH", 400, 300, 40, R.NO_TYPE) + bytes([follow, 0]))
 
 
 def test_build_train_research_rally_cancel_041_r22():

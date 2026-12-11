@@ -36,6 +36,7 @@ NO_TYPE = 228
 LAST_SLOT = 254
 UNMODELED_OP = 0xFF
 NONE = -1
+NEUTRAL = 11
 SOURCE_TAGS = ("python/uranium/shard/relabel.py", "python/uranium/replay", "python/uranium/proto.py", "python/uranium/t0.py",
                "python/uranium/maps.py", "tables", "bridge/openbw/src", "cpp/src", "cpp/include")
 DONE = "done.jsonl"
@@ -54,10 +55,74 @@ def _ids() -> dict:
     o = {n: tables.order_id(n) for n in ("Move", "Follow", "AttackMove", "Attack1", "TowerAttack", "Patrol", "PlaceBuilding", "PlaceAddon",
                                          "BuildingLand", "RallyPointUnit", "RallyPointTile", "Repair", "Harvest1", "MoveUnload",
                                          "PickupBunker", "PickupTransport")}
-    unit = {n: tables.unit_id(n) for n in ("Terran_Bunker", "Terran_Dropship", "Protoss_Shuttle", "Zerg_Overlord")}
+    unit = {n: tables.unit_id(n) for n in ("Terran_Bunker", "Terran_Dropship", "Protoss_Shuttle", "Zerg_Overlord", "Terran_Medic",
+                                           "Terran_Siege_Tank_Siege_Mode", "Zerg_Cocoon", "Zerg_Lurker_Egg", "Zerg_Lurker", "Protoss_Carrier",
+                                           "Protoss_Reaver", "Hero_Gantrithor", "Hero_Warbringer")}
     stim = next(t["id"] for t in tables.rows("tech_types") if t["name"] == "Stim_Packs")
+    special = {unit[n] for n in ("Protoss_Carrier", "Protoss_Reaver", "Hero_Gantrithor", "Hero_Warbringer")}
     return {"buildings": buildings, "addons": addons, "order": o, "unit": unit, "stim": stim, "tile": {i: (r["tile_width"], r["tile_height"])
-                                                                                                     for i, r in u.items()}}
+                                                                                                     for i, r in u.items()},
+            "movers": {i for i, r in u.items() if "AutoAttackAndMove" in r["flags"]},
+            "flyers": {i for i, r in u.items() if "Flyer" in r["flags"]},
+            "critters": {i for i, r in u.items() if r["name"].startswith("Critter_")},
+            "ground": {i for i, r in u.items() if r["ground_weapon"] >= 0} | special,
+            "air": {i for i, r in u.items() if r["air_weapon"] >= 0} | {unit["Protoss_Carrier"], unit["Hero_Gantrithor"]},
+            "constructing": tables.order_id("ConstructingBuilding")}
+
+
+FLAG_COMPLETED = 1 << 0
+FLAG_SIEGED = 1 << 2
+FLAG_LIFTED = 1 << 6
+
+
+def can_attack_unit(u, t) -> bool:
+    ids = _ids()
+    air = int(t["type"]) in ids["flyers"] or bool(int(t["flags"]) & FLAG_LIFTED)
+    return int(u["type"]) in (ids["air"] if air else ids["ground"])
+
+
+def can_attack_move(u) -> bool:
+    ids = _ids()
+    ut = int(u["type"])
+    return ut in ids["movers"] and (ut == ids["unit"]["Terran_Medic"] or ut in ids["ground"] or ut in ids["air"])
+
+
+def bridge_order(c, u, units: dict, me: int):
+    k, t = int(c["order"]), int(c["target_unit"])
+    ids = _ids()
+    if k == proto.ORD_ATTACK and t == NONE and not can_attack_move(u) and int(u["type"]) in ids["movers"]:
+        c = c.copy()
+        c["order"] = proto.ORD_MOVE
+    elif k == proto.ORD_RIGHT_CLICK and t != NONE and t in units:
+        v = units[t]
+        if int(v["owner"]) not in (me, NEUTRAL) and not can_attack_unit(u, v):
+            if int(u["type"]) == ids["unit"]["Terran_Medic"] and can_attack_move(u):
+                c = c.copy()
+                c["order"], c["target_unit"], c["x"], c["y"] = proto.ORD_ATTACK, NONE, int(v["x"]), int(v["y"])
+            elif int(u["type"]) in ids["movers"]:
+                c = c.copy()
+                c["order"] = proto.ORD_MOVE
+    return c
+
+
+def grouped(u, c) -> bool:
+    ids = _ids()
+    ut, f = int(u["type"]), int(u["flags"])
+    if f & proto.FLAG_LOADED or not f & FLAG_COMPLETED or ut in ids["critters"]:
+        return False
+    k, has_t = int(c["order"]), int(c["target_unit"]) != NONE
+    mover = ut in ids["movers"]
+    siege = ut == ids["unit"]["Terran_Siege_Tank_Siege_Mode"]
+    if k in (proto.ORD_MOVE, proto.ORD_PATROL) or (k == proto.ORD_RIGHT_CLICK and not has_t):
+        return mover
+    if k == proto.ORD_ATTACK and not has_t:
+        return mover or ut in (ids["unit"]["Terran_Siege_Tank_Siege_Mode"], ids["unit"]["Zerg_Cocoon"], ids["unit"]["Zerg_Lurker_Egg"])
+    if k == proto.ORD_ATTACK:
+        burrowed = bool(f & proto.FLAG_BURROWED)
+        return ((mover or siege) and burrowed == (ut == ids["unit"]["Zerg_Lurker"]) and int(u["order"]) != ids["constructing"])
+    if k == proto.ORD_RIGHT_CLICK:
+        return mover or siege
+    return True
 
 
 def targeted(order: int, x: int, y: int, tag: int, queued: bool) -> tuple[int, bytes]:
@@ -167,15 +232,22 @@ def act_to_replay(act_msg: bytes, units: np.ndarray, me: int) -> list[tuple[tupl
         kind = int(c["kind"])
         if kind == proto.CMD_UNIT:
             off, n = int(c["units_offset"]), int(c["n_units"])
-            mine = [own(int(i)) for i in dict.fromkeys(int(i) for i in pool[off:off + n])]
-            mine = [u for u in mine if u is not None]
-            mobile = [u for u in mine if int(u["type"]) not in ids["buildings"]]
-            groups = [mobile[i:i + MAX_SELECT] for i in range(0, len(mobile), MAX_SELECT)]
-            groups += [[u] for u in mine if int(u["type"]) in ids["buildings"]]
-            for g in groups:
-                cmd = unit_order(c, bool(c["queued"]), g[0], by_id)
-                if cmd is not None:
-                    out.append((select_op([int(u["id"]) for u in g]), cmd))
+            groups: dict = {}
+            for i in dict.fromkeys(int(i) for i in pool[off:off + n]):
+                u = own(i)
+                if u is None:
+                    continue
+                cu = bridge_order(c, u, by_id, me)
+                cmd = unit_order(cu, bool(c["queued"]), u, by_id)
+                if cmd is None:
+                    continue
+                if int(u["type"]) in ids["buildings"]:
+                    out.append((select_op([i]), cmd))
+                elif grouped(u, cu):
+                    groups.setdefault(cmd, []).append(i)
+            for cmd, g in groups.items():
+                for at in range(0, len(g), MAX_SELECT):
+                    out.append((select_op(g[at:at + MAX_SELECT]), cmd))
         elif kind == proto.CMD_BUILD:
             ty = int(c["type"])
             single(int(c["unit"]), build_op(o["PlaceAddon"] if ty in ids["addons"] else o["PlaceBuilding"], int(c["x"]), int(c["y"]), ty))

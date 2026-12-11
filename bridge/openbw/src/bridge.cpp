@@ -163,7 +163,6 @@ bool exec_units(const UrCmdRec& c_in, const int32_t* pool, int32_t index, std::v
     for (size_t at = 0; at < g.second.size(); at += urb::kSelectMax) {
       Unitset chunk;
       for (size_t k = at; k < std::min(at + urb::kSelectMax, g.second.size()); ++k) chunk.insert(g.second[k]);
-      g.first.unit = g.second[at];
       Broodwar->issueCommand(chunk, g.first);
     }
   return Broodwar->setLastError(accepted ? Errors::None : first == Errors::None ? Errors::Unit_Does_Not_Exist : first);
