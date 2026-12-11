@@ -458,7 +458,7 @@ struct UrWmGame {
         }
         if (engage) b |= (1u << UR_WM_EV_ENGAGE) | (1u << (kOppShift + UR_WM_EV_ENGAGE));
         int arrive_self = arrivals(o, opp_id, region[0]);
-        int arrive_opp = arrivals(o, self_id, region[1]);
+        int arrive_opp = arrivals(s, self_id, region[1]);
         std::unordered_map<uint32_t, uint8_t> st_self = states(s, self_id), st_opp = states(o, opp_id);
         if (prev.any) {
             if (prev.arrive_self == 0 && arrive_self > 0) b |= 1u << UR_WM_EV_ARRIVE;
@@ -609,6 +609,7 @@ void build(const UrWm& wm, const UrWmGameSpec& sp, UrWmGame& g) {
     const Tables& t = *wm.tables;
     if (sp.step_frames == 0 || sp.step_frames % 2 != 0) throw Fail{UR_WM_ERR_ARG, "step length must be a positive even frame count (048-R1)"};
     if (sp.n_steps == 0) throw Fail{UR_WM_ERR_ARG, "game has no steps"};
+    if (sp.flags & ~UR_WM_SELF_STATE) throw Fail{UR_WM_ERR_ARG, "unknown game flags"};
     if (!sp.game_info || !sp.cmds) throw Fail{UR_WM_ERR_ARG, "game_info and commands are required"};
     if (sp.result != UR_WM_RESULT_WIN && sp.result != UR_WM_RESULT_LOSS && sp.result != UR_WM_RESULT_DRAW && sp.result != UR_WM_RESULT_NONE)
         throw Fail{UR_WM_ERR_ARG, "bad result code"};

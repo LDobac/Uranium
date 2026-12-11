@@ -1,3 +1,4 @@
+import ctypes
 import hashlib
 import json
 import sys
@@ -475,12 +476,23 @@ def test_arrival_radius_boundary_035_ac2(ctx):
     assert bits_at(make(ctx, frames(61, at(385)), 11)) == {}
 
 
-def test_opponent_arrival_needs_opponent_sight_036(ctx):
+def test_opponent_arrival_uses_own_sight_036(ctx):
     def at(f):
         mine = unit(20, SELF, "Terran_Marine", 50 * 32 + 64 + 100, 50 * 32 + 48)
-        return obs(f, [mine]), obs(f, [mine] if f >= 41 else [])
+        return obs(f, [mine] if f >= 41 else []), obs(f, [mine])
 
     assert bits_at(make(ctx, frames(61, at), 11)) == {41: 1 << (4 + EV_ARRIVE)}
+
+
+def test_unknown_game_flags_rejected(ctx):
+    gi = np.frombuffer(game_info(), np.uint8)
+    rec = label.Commands.from_rows([]).rec()
+    spec = np.zeros(1, wl.GAME_SPEC)
+    spec[0]["game_info"], spec[0]["game_info_len"], spec[0]["cmds"] = gi.ctypes.data, gi.size, rec.ctypes.data
+    spec[0]["step_frames"], spec[0]["n_steps"], spec[0]["flags"], spec[0]["result"] = wl.STEP_FRAMES, 3, 2, wl.RESULT_WIN
+    h = ctypes.c_void_p()
+    with pytest.raises(wl.WmError, match="unknown game flags"):
+        wl._check(wl.lib().ur_wm_game_new(ctx.handle, wl._ptr(spec), ctypes.byref(h)), "ur_wm_game_new")
 
 
 def test_events_past_last_step_035_r9(ctx):
@@ -506,7 +518,6 @@ def test_int_bins_nan_and_huge(ctx):
     v = np.array([[np.nan, np.nan], [np.inf, np.inf], [-np.inf, -np.inf], [1e30, 3e38], [4.99, 1.5]], np.float32)
     b, w = tb.bin(v)
     assert b.tolist() == [[0, 0], [4, 2], [0, 0], [4, 2], [4, 1]] and w[:, 0].tolist() == [0] * 5 and w[4, 1] == np.float32(0.5)
-
 
 
 def test_self_bins_cover_all_columns(ctx):
