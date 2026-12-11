@@ -23,6 +23,7 @@ extern "C" {
 #define UR_FEED_ENEMY 1u
 #define UR_FEED_PRIVILEGED 2u
 #define UR_FEED_PREPASS 4u
+#define UR_FEED_COMPACT 8u
 
 #define UR_FEED_ROW_VALID 1u
 #define UR_FEED_ROW_START 2u
@@ -37,6 +38,7 @@ extern "C" {
 
 #define UR_FEED_ALIGN 64u
 #define UR_FEED_NO_FILE 0xFFFFFFFFu
+#define UR_FEED_NO_STATIC 0xFFFFFFFFu
 
 #define UR_FEED_F_HEAD 0u
 #define UR_FEED_F_ROWS 1u
@@ -44,15 +46,28 @@ extern "C" {
 #define UR_FEED_F_SELF 3u
 #define UR_FEED_F_ENEMY 16u
 #define UR_FEED_F_PRIVILEGED 29u
+#define UR_FEED_F_MAP_BITS 30u
+#define UR_FEED_F_MAP_COUNT 31u
+#define UR_FEED_F_MAP_AGE 32u
+#define UR_FEED_F_LOC_BITS 33u
+#define UR_FEED_F_STATIC 34u
 #define UR_FEED_OBS_FIELDS 13u
-#define UR_FEED_FIELDS 30u
+#define UR_FEED_FIELDS 35u
+#define UR_FEED_OBS_SPATIAL 5u
+#define UR_FEED_OBS_LOC 10u
+
+#define UR_FEED_STATIC_CHANNELS 10u
+#define UR_FEED_BIT_CHANNELS 11u
+#define UR_FEED_COUNT_CHANNELS 4u
+#define UR_FEED_COUNT_MAX 255u
+#define UR_FEED_PLANE_BYTES 2048u
 
 typedef struct UrFeedHead {
     uint64_t chunk;
     uint32_t lanes;
     uint32_t steps;
     uint32_t valid_rows;
-    uint32_t reserved;
+    uint32_t n_static;
 } UrFeedHead;
 
 typedef struct UrFeedRow {
@@ -71,6 +86,7 @@ typedef struct UrFeedRow {
     uint8_t last_action_unknown;
     uint8_t enemy_last_action_unknown;
     uint8_t reserved;
+    uint32_t static_slot;
 } UrFeedRow;
 
 typedef struct UrFeedConfig {
@@ -82,6 +98,8 @@ typedef struct UrFeedConfig {
     uint32_t ahead;
     uint32_t flags;
     uint32_t n_cap;
+    uint32_t read_tries;
+    uint32_t retry_ms;
     uint64_t buffer_bytes;
     uint64_t offset[UR_FEED_FIELDS];
     uint64_t row_bytes[UR_FEED_FIELDS];
@@ -125,6 +143,15 @@ typedef struct UrFeedGame {
     uint64_t unknown_key;
 } UrFeedGame;
 
+typedef struct UrFeedMapSpec {
+    uint8_t static_channels[UR_FEED_STATIC_CHANNELS];
+    uint8_t bit_channels[UR_FEED_BIT_CHANNELS];
+    uint8_t count_channels[UR_FEED_COUNT_CHANNELS];
+    uint8_t age_channel;
+    uint8_t reserved[6];
+    float count_table[UR_FEED_COUNT_MAX + 1];
+} UrFeedMapSpec;
+
 typedef struct UrFeedStats {
     uint64_t chunks;
     uint64_t rows;
@@ -135,6 +162,7 @@ typedef struct UrFeedStats {
     uint64_t lane_game_wait_ns;
     uint64_t lane_buffer_wait_ns;
     uint64_t consumer_wait_ns;
+    uint64_t read_retries;
 } UrFeedStats;
 
 UR_API int32_t ur_feed_last_error(char* out, uint64_t cap);
@@ -151,6 +179,7 @@ UR_API int32_t ur_feed_position(void* h, uint64_t* out, uint32_t n);
 UR_API int32_t ur_feed_validity(void* h, uint64_t item, UrLabelValidity* out);
 UR_API int32_t ur_feed_stats(void* h, UrFeedStats* out);
 UR_API void ur_feed_free(void* h);
+UR_API int32_t ur_feed_map_spec(UrFeedMapSpec* out);
 UR_API uint32_t ur_feed_layout_count(void);
 UR_API int32_t ur_feed_layout_get(uint32_t index, UrLayoutEntry* out);
 

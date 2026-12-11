@@ -10,6 +10,7 @@ from uranium.storage.yields import clear_yield, read_yield, yield_by_other
 
 EXIT_LOCK_BUSY = 75
 EXIT_YIELDED = 76
+STOP_NAME = "STOP"
 
 
 class Trainer(Protocol):
@@ -20,6 +21,10 @@ class Trainer(Protocol):
     def train(self) -> bool: ...
 
     def save(self, d: Path) -> None: ...
+
+
+def stop_path(cfg: StorageConfig, run_id: str) -> Path:
+    return cfg.cache / "checkpoints" / run_id / STOP_NAME
 
 
 class TrainSession:
@@ -34,12 +39,12 @@ class TrainSession:
         self.take = take
         self.tag = tag
         self.clock = clock
-        self.stop_file = Path(stop_file) if stop_file is not None else None
+        self.stop_file = Path(stop_file) if stop_file is not None else stop_path(cfg, run_id)
         self.run: Run | None = None
         self.sealed_at: int | None = None
 
     def stop_file_seen(self) -> bool:
-        return self.stop_file is not None and self.stop_file.exists()
+        return self.stop_file.exists()
 
     def log(self, msg: str) -> None:
         elog(f"[{self.tag}] {msg}")

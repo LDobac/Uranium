@@ -179,3 +179,13 @@ def test_killed_training_resumes_on_another_pc_with_take_over_061_ac1(tmp_path):
     assert (st["step"], st["digest"]) == (40, uninterrupted(40))
     assert status.is_done(c, "r")
     assert final_state(c)["step"] == 40 and (c.shared / "checkpoints" / "r" / ckpt_name(40)).is_dir()
+
+
+def test_stop_file_defaults_to_local_run_folder_k453(tmp_path):
+    c = cfg(tmp_path, "pc-a")
+    s = session(c)
+    assert s.stop_file == c.cache / "checkpoints" / "r" / "STOP"
+    s.stop_file.parent.mkdir(parents=True)
+    s.stop_file.write_text("")
+    t = FakeTrainer()
+    assert s.train(t) == 0 and t.step == 0 and peek_lock(c, "r") is None

@@ -13,6 +13,8 @@
 #include <thread>
 #include <vector>
 
+#include "feat/core.hpp"
+#include "feat/detmath.hpp"
 #include "layout.hpp"
 #include "uranium/feed.h"
 #include "uranium/proto_codec.hpp"
@@ -35,6 +37,71 @@ struct Fail {
 constexpr uint32_t kRing = UR_LABEL_MAX_DEFER + 1;
 constexpr int SELF = 0;
 constexpr int ENEMY = 1;
+
+namespace ch = ur::feat::ch;
+constexpr uint32_t kCells = UR_FEAT_CELLS;
+constexpr uint32_t kPlane = UR_FEED_PLANE_BYTES;
+constexpr uint8_t kStaticCh[UR_FEED_STATIC_CHANNELS] = {ch::HEIGHT_LOW, ch::HEIGHT_HIGH, ch::HEIGHT_VERY_HIGH, ch::WALKABLE, ch::BUILDABLE,
+                                                        ch::START_LOC,  ch::BASE_LOC,    ch::CHOKE,            ch::WALL_CANDIDATE, ch::VALID_MAP};
+constexpr uint8_t kBitCh[UR_FEED_BIT_CHANNELS] = {ch::VISIBLE_NOW,  ch::EXPLORED,    ch::CREEP,     ch::OWN_BUILDING, ch::ENEMY_BUILDING, ch::HAZARD_STORM,
+                                                  ch::HAZARD_SWARM, ch::HAZARD_WEB, ch::HAZARD_NUKE, ch::HAZARD_OTHER, ch::SCANNER};
+constexpr uint8_t kCountCh[UR_FEED_COUNT_CHANNELS] = {ch::OWN_GROUND, ch::OWN_AIR, ch::ENEMY_GROUND, ch::ENEMY_AIR};
+constexpr uint8_t kAgeCh = ch::LAST_SEEN_AGE;
+static_assert(UR_FEAT_SPATIAL == ur::feat::SPATIAL && UR_FEAT_CELLS == ur::feat::CELLS && kCells == kPlane * 8);
+static_assert(UR_FEED_STATIC_CHANNELS + UR_FEED_BIT_CHANNELS + UR_FEED_COUNT_CHANNELS + 1 == UR_FEAT_SPATIAL);
+static_assert(UR_FEED_STATIC_CHANNELS == ur::feat::STATIC_CHANNELS);
+
+struct CountTable {
+    float v[UR_FEED_COUNT_MAX + 1];
+    CountTable() {
+        v[0] = 0.0f;
+        for (uint32_t n = 1; n <= UR_FEED_COUNT_MAX; ++n) v[n] = ur::feat::detmath::ln1pf(static_cast<double>(static_cast<float>(n)));
+    }
+};
+
+const CountTable& count_table() {
+    static const CountTable t;
+    return t;
+}
+
+void pack_bits(const float* plane, uint32_t n, uint8_t* out, const char* what) {
+    for (uint32_t i = 0; i < n; i += 8) {
+        uint8_t b = 0;
+        for (uint32_t k = 0; k < 8; ++k) {
+            const float x = plane[i + k];
+            if (x == 1.0f) b |= uint8_t(1u << k);
+            else if (!(x == 0.0f && !std::signbit(x))) throw Fail{UR_FEED_ERR_FEAT, std::string(what) + " holds a value other than 0 or 1"};
+        }
+        out[i / 8] = b;
+    }
+}
+
+void pack_bits(const uint8_t* plane, uint32_t n, uint8_t* out, const char* what) {
+    for (uint32_t i = 0; i < n; i += 8) {
+        uint8_t b = 0;
+        for (uint32_t k = 0; k < 8; ++k) {
+            const uint8_t x = plane[i + k];
+            if (x == 1) b |= uint8_t(1u << k);
+            else if (x != 0) throw Fail{UR_FEED_ERR_FEAT, std::string(what) + " holds a value other than 0 or 1"};
+        }
+        out[i / 8] = b;
+    }
+}
+
+void pack_counts(const float* plane, uint8_t* out) {
+    const CountTable& t = count_table();
+    for (uint32_t i = 0; i < kCells; ++i) {
+        const float x = plane[i];
+        if (x == 0.0f && !std::signbit(x)) {
+            out[i] = 0;
+            continue;
+        }
+        const float* at = std::lower_bound(t.v + 1, t.v + UR_FEED_COUNT_MAX + 1, x);
+        if (at == t.v + UR_FEED_COUNT_MAX + 1 || std::memcmp(at, &x, sizeof(float)) != 0)
+            throw Fail{UR_FEED_ERR_FEAT, "unit count channel value is not ln(1 + n) for n <= " + std::to_string(UR_FEED_COUNT_MAX)};
+        out[i] = static_cast<uint8_t>(at - t.v);
+    }
+}
 
 using Clock = std::chrono::steady_clock;
 
@@ -161,25 +228,53 @@ void obs_row_bytes(const UrFeatDims& d, uint32_t n_cap, uint64_t* out) {
 
 class Files {
 public:
-    explicit Files(const std::vector<std::filesystem::path>& paths) : paths_(paths) {}
+    Files(const std::vector<std::filesystem::path>& paths, uint32_t tries, uint32_t retry_ms, std::atomic<uint64_t>& retries, const std::atomic<bool>& stop)
+        : paths_(paths), tries_(std::max<uint32_t>(tries, 1)), retry_ms_(retry_ms), retries_(retries), stop_(stop) {}
 
     void read(uint32_t f, uint64_t off, uint64_t len, std::vector<uint8_t>& v) {
         if (f >= paths_.size()) throw Fail{UR_FEED_ERR_ARG, "file index out of range"};
         if (s_.size() < paths_.size()) s_.resize(paths_.size());
-        auto& s = s_[f];
-        if (!s) {
-            s = std::make_unique<std::ifstream>(paths_[f], std::ios::binary);
-            if (!*s) throw Fail{UR_FEED_ERR_IO, "cannot open " + paths_[f].string()};
-        }
         v.resize(len);
-        s->clear();
-        s->seekg(static_cast<std::streamoff>(off));
-        s->read(reinterpret_cast<char*>(v.data()), static_cast<std::streamsize>(len));
-        if (!*s || static_cast<uint64_t>(s->gcount()) != len) throw Fail{UR_FEED_ERR_IO, "short read " + paths_[f].string()};
+        std::string why;
+        uint64_t wait = retry_ms_;
+        for (uint32_t k = 0; k < tries_; ++k) {
+            if (k) {
+                retries_ += 1;
+                for (uint64_t t = 0; t < wait && !stop_; t += 50) std::this_thread::sleep_for(std::chrono::milliseconds(std::min<uint64_t>(50, wait - t)));
+                if (stop_) break;
+                wait = std::min<uint64_t>(wait * 2, 30000);
+            }
+            if (once(f, off, len, v, why)) return;
+            s_[f].reset();
+        }
+        throw Fail{UR_FEED_ERR_IO, why + " (" + std::to_string(tries_) + " tries)"};
     }
 
 private:
+    bool once(uint32_t f, uint64_t off, uint64_t len, std::vector<uint8_t>& v, std::string& why) {
+        auto& s = s_[f];
+        if (!s) {
+            s = std::make_unique<std::ifstream>(paths_[f], std::ios::binary);
+            if (!*s) {
+                why = "cannot open " + paths_[f].string();
+                return false;
+            }
+        }
+        s->clear();
+        s->seekg(static_cast<std::streamoff>(off));
+        s->read(reinterpret_cast<char*>(v.data()), static_cast<std::streamsize>(len));
+        if (!*s || static_cast<uint64_t>(s->gcount()) != len) {
+            why = "short read " + paths_[f].string();
+            return false;
+        }
+        return true;
+    }
+
     const std::vector<std::filesystem::path>& paths_;
+    uint32_t tries_;
+    uint32_t retry_ms_;
+    std::atomic<uint64_t>& retries_;
+    const std::atomic<bool>& stop_;
     std::vector<std::unique_ptr<std::ifstream>> s_;
 };
 
@@ -479,6 +574,7 @@ struct Buffer {
     int32_t status = 0;
     std::string err;
     std::vector<uint64_t> pos;
+    std::vector<uint32_t> n_static;
 };
 
 struct LaneState {
@@ -506,14 +602,25 @@ public:
         need(UR_FEED_F_HEAD, sizeof(UrFeedHead), 1);
         need(UR_FEED_F_ROWS, sizeof(UrFeedRow), rows);
         need(UR_FEED_F_LABEL, sizeof(UrLabelHost), rows);
-        for (uint32_t i = 0; i < UR_FEED_OBS_FIELDS; ++i) need(UR_FEED_F_SELF + i, want[i], rows);
+        if (compact() && (c_.flags & UR_FEED_ENEMY))
+            throw Fail{UR_FEED_ERR_ARG, "compact rows carry no enemy-view features: the world model and belief targets read the enemy view from the shard (K455)"};
+        for (uint32_t i = 0; i < UR_FEED_OBS_FIELDS; ++i)
+            if (present(UR_FEED_F_SELF + i)) need(UR_FEED_F_SELF + i, want[i], rows);
         if (c_.flags & UR_FEED_ENEMY)
             for (uint32_t i = 0; i < UR_FEED_OBS_FIELDS; ++i) need(UR_FEED_F_ENEMY + i, want[i], rows);
         if (c_.flags & UR_FEED_PRIVILEGED) need(UR_FEED_F_PRIVILEGED, uint64_t(dims_.privileged) * 4, rows);
+        if (compact()) {
+            need(UR_FEED_F_MAP_BITS, uint64_t(UR_FEED_BIT_CHANNELS) * kPlane, rows);
+            need(UR_FEED_F_MAP_COUNT, uint64_t(UR_FEED_COUNT_CHANNELS) * kCells, rows);
+            need(UR_FEED_F_MAP_AGE, uint64_t(kCells) * 4, rows);
+            need(UR_FEED_F_LOC_BITS, uint64_t(UR_FEAT_LOC_CLASSES) * kPlane, rows);
+            need(UR_FEED_F_STATIC, uint64_t(UR_FEED_STATIC_CHANNELS) * kPlane, rows);
+        }
         lanes_.resize(c_.lanes);
         for (uint8_t* p : bufs) {
             Buffer b;
             b.p = p;
+            b.n_static.assign(c_.lanes, 0);
             buf_.push_back(std::move(b));
         }
     }
@@ -719,6 +826,7 @@ public:
             b.done = 0;
             b.valid = 0;
             b.status = 0;
+            b.n_static.assign(c_.lanes, 0);
         }
         cv_.notify_all();
         return 0;
@@ -749,6 +857,7 @@ public:
         s->lane_game_wait_ns = lane_game_wait_ns_.load();
         s->lane_buffer_wait_ns = lane_buffer_wait_ns_.load();
         s->consumer_wait_ns = consumer_wait_ns_;
+        s->read_retries = read_retries_.load();
     }
 
 private:
@@ -781,7 +890,7 @@ private:
             if (ur_feat_new(tables_.c_str(), &w->fe[v]) != UR_FEAT_OK) throw Fail{UR_FEED_ERR_ARG, "cannot load feature tables"};
         for (auto& s : w->scratch) s.alloc(dims_, c_.n_cap);
         if (enemy) w->enemy.alloc(dims_, c_.n_cap);
-        w->files = std::make_unique<Files>(files_);
+        w->files = std::make_unique<Files>(files_, c_.read_tries, c_.retry_ms, read_retries_, stop_);
         return w;
     }
 
@@ -903,11 +1012,16 @@ private:
     void clear_row(uint8_t* p, uint64_t r) const {
         for (uint32_t f = UR_FEED_F_ROWS; f < UR_FEED_FIELDS; ++f)
             if (present(f)) std::memset(p + c_.offset[f] + r * c_.row_bytes[f], 0, c_.row_bytes[f]);
+        reinterpret_cast<UrFeedRow*>(p + c_.offset[UR_FEED_F_ROWS])[r].static_slot = UR_FEED_NO_STATIC;
     }
 
+    bool compact() const { return (c_.flags & UR_FEED_COMPACT) != 0; }
+
     bool present(uint32_t f) const {
+        if (f >= UR_FEED_F_MAP_BITS) return compact() && f != UR_FEED_F_STATIC;
         if (f == UR_FEED_F_PRIVILEGED) return (c_.flags & UR_FEED_PRIVILEGED) != 0;
         if (f >= UR_FEED_F_ENEMY) return (c_.flags & UR_FEED_ENEMY) != 0;
+        if (compact() && (f == UR_FEED_F_SELF + UR_FEED_OBS_SPATIAL || f == UR_FEED_F_SELF + UR_FEED_OBS_LOC)) return false;
         return true;
     }
 
@@ -917,15 +1031,62 @@ private:
         std::unique_ptr<Pass> pass;
         bool excluded = false;
         bool invalid = false;
+        std::vector<float> static_f32;
+        std::vector<uint8_t> static_bits;
     };
 
-    uint32_t fill(Worker& w, uint32_t l, uint8_t* p, Current& cur, bool& stopped) {
+    void pack_map(const UrFeatObs& so, uint8_t* p, uint64_t r, Current& cur) const {
+        const float* sp = so.spatial;
+        const size_t st_n = size_t(UR_FEED_STATIC_CHANNELS) * kCells;
+        if (cur.static_f32.empty()) {
+            cur.static_f32.resize(st_n);
+            cur.static_bits.resize(size_t(UR_FEED_STATIC_CHANNELS) * kPlane);
+            for (uint32_t k = 0; k < UR_FEED_STATIC_CHANNELS; ++k) {
+                std::memcpy(cur.static_f32.data() + size_t(k) * kCells, sp + size_t(kStaticCh[k]) * kCells, size_t(kCells) * 4);
+                pack_bits(sp + size_t(kStaticCh[k]) * kCells, kCells, cur.static_bits.data() + size_t(k) * kPlane, "static map channel");
+            }
+        } else {
+            for (uint32_t k = 0; k < UR_FEED_STATIC_CHANNELS; ++k)
+                if (std::memcmp(cur.static_f32.data() + size_t(k) * kCells, sp + size_t(kStaticCh[k]) * kCells, size_t(kCells) * 4) != 0)
+                    throw Fail{UR_FEED_ERR_FEAT, "static map channel " + std::to_string(kStaticCh[k]) + " changed within a game"};
+        }
+        uint8_t* bits = p + c_.offset[UR_FEED_F_MAP_BITS] + r * c_.row_bytes[UR_FEED_F_MAP_BITS];
+        for (uint32_t k = 0; k < UR_FEED_BIT_CHANNELS; ++k) pack_bits(sp + size_t(kBitCh[k]) * kCells, kCells, bits + size_t(k) * kPlane, "map bit channel");
+        uint8_t* cnt = p + c_.offset[UR_FEED_F_MAP_COUNT] + r * c_.row_bytes[UR_FEED_F_MAP_COUNT];
+        for (uint32_t k = 0; k < UR_FEED_COUNT_CHANNELS; ++k) pack_counts(sp + size_t(kCountCh[k]) * kCells, cnt + size_t(k) * kCells);
+        std::memcpy(p + c_.offset[UR_FEED_F_MAP_AGE] + r * c_.row_bytes[UR_FEED_F_MAP_AGE], sp + size_t(kAgeCh) * kCells, size_t(kCells) * 4);
+        uint8_t* loc = p + c_.offset[UR_FEED_F_LOC_BITS] + r * c_.row_bytes[UR_FEED_F_LOC_BITS];
+        for (uint32_t k = 0; k < UR_FEAT_LOC_CLASSES; ++k)
+            pack_bits(so.loc_class_mask + size_t(k) * kCells, kCells, loc + size_t(k) * kPlane, "location class mask");
+    }
+
+    void compact_static(Buffer& b) const {
+        uint8_t* base = b.p + c_.offset[UR_FEED_F_STATIC];
+        const uint64_t sb = c_.row_bytes[UR_FEED_F_STATIC];
+        auto* rows = reinterpret_cast<UrFeedRow*>(b.p + c_.offset[UR_FEED_F_ROWS]);
+        uint32_t at = 0;
+        for (uint32_t l = 0; l < c_.lanes; ++l) {
+            const uint32_t from = l * c_.steps, n = b.n_static[l];
+            if (n && at != from) std::memmove(base + uint64_t(at) * sb, base + uint64_t(from) * sb, uint64_t(n) * sb);
+            for (uint32_t t = 0; t < c_.steps; ++t) {
+                UrFeedRow& row = rows[uint64_t(l) * c_.steps + t];
+                if (row.static_slot != UR_FEED_NO_STATIC) row.static_slot = row.static_slot - from + at;
+            }
+            at += n;
+        }
+        reinterpret_cast<UrFeedHead*>(b.p + c_.offset[UR_FEED_F_HEAD])->n_static = at;
+    }
+
+
+    uint32_t fill(Worker& w, uint32_t l, uint8_t* p, Current& cur, bool& stopped, uint32_t& n_static) {
         LaneState& ln = lanes_[l];
         const bool enemy = (c_.flags & UR_FEED_ENEMY) != 0;
         const bool priv = (c_.flags & UR_FEED_PRIVILEGED) != 0;
         auto* rows = reinterpret_cast<UrFeedRow*>(p + c_.offset[UR_FEED_F_ROWS]);
         auto* hosts = reinterpret_cast<UrLabelHost*>(p + c_.offset[UR_FEED_F_LABEL]);
         uint32_t valid = 0;
+        uint64_t static_item = UINT64_MAX;
+        n_static = 0;
         for (uint32_t t = 0; t < c_.steps; ++t) {
             const uint64_t r = uint64_t(l) * c_.steps + t;
             uint64_t before = ln.cursor;
@@ -962,13 +1123,18 @@ private:
                 for (uint32_t s = 0; s < ln.step; ++s) cur.pass->step(s, nullptr, nullptr, nullptr, 0, nullptr, nullptr);
                 catch_up_steps_ += ln.step;
             }
+            const uint32_t s = ln.step;
             UrFeatObs so = row_obs(p, UR_FEED_F_SELF, r);
+            if (compact()) {
+                ObsBuf& sc = w.scratch[s % kRing];
+                so.spatial = sc.spatial.data();
+                so.loc_class_mask = sc.loc.data();
+            }
             UrFeatObs eo{};
             if (enemy) eo = row_obs(p, UR_FEED_F_ENEMY, r);
             float* pv = priv ? reinterpret_cast<float*>(p + c_.offset[UR_FEED_F_PRIVILEGED] + r * c_.row_bytes[UR_FEED_F_PRIVILEGED]) : nullptr;
             uint32_t src = 0;
             bool unk = false;
-            const uint32_t s = ln.step;
             cur.pass->step(s, &so, enemy ? &eo : nullptr, pv, dims_.privileged, &hosts[r], &src, &unk);
             UrFeedRow& row = rows[r];
             row = UrFeedRow{};
@@ -989,6 +1155,17 @@ private:
             row.bc_weight = cur.excluded || !train ? 0 : hosts[r].weight;
             row.last_action_unknown = so.last_action_unknown;
             row.enemy_last_action_unknown = enemy ? eo.last_action_unknown : 0;
+            row.static_slot = UR_FEED_NO_STATIC;
+            if (compact()) {
+                pack_map(so, p, r, cur);
+                if (static_item != id) {
+                    const uint64_t sb = c_.row_bytes[UR_FEED_F_STATIC];
+                    std::memcpy(p + c_.offset[UR_FEED_F_STATIC] + (uint64_t(l) * c_.steps + n_static) * sb, cur.static_bits.data(), sb);
+                    static_item = id;
+                    ++n_static;
+                }
+                row.static_slot = l * c_.steps + n_static - 1;
+            }
             ++ln.step;
             ++valid;
         }
@@ -1017,10 +1194,10 @@ private:
                 if (stop_ || failed_ || (end_ != UINT64_MAX && k > end_)) return;
                 b = &bb;
             }
-            uint32_t valid = 0;
+            uint32_t valid = 0, n_static = 0;
             bool stopped = false;
             try {
-                valid = fill(*w, l, b->p, cur, stopped);
+                valid = fill(*w, l, b->p, cur, stopped, n_static);
             } catch (const Fail& f) {
                 set_failure(f.code, f.what);
                 return;
@@ -1037,6 +1214,7 @@ private:
                 b->pos[2 + 2 * l] = lanes_[l].step;
                 normalize_pos(b->pos, l);
                 b->valid += valid;
+                b->n_static[l] = n_static;
                 if (++b->done == c_.lanes) {
                     b->pos[0] = k + 1;
                     auto* head = reinterpret_cast<UrFeedHead*>(b->p + c_.offset[UR_FEED_F_HEAD]);
@@ -1045,6 +1223,7 @@ private:
                     head->lanes = c_.lanes;
                     head->steps = c_.steps;
                     head->valid_rows = b->valid;
+                    if (compact()) compact_static(*b);
                     b->status = b->valid ? 0 : UR_FEED_END;
                     if (!b->valid && end_ == UINT64_MAX) end_ = k;
                     b->state = BufState::Ready;
@@ -1091,23 +1270,24 @@ private:
     uint64_t end_ = UINT64_MAX;
     uint32_t take_ = 0;
     bool started_ = false;
-    bool stop_ = false;
+    std::atomic<bool> stop_{false};
     bool failed_ = false;
     int32_t fail_code_ = 0;
     std::string fail_what_;
     uint64_t chunks_ = 0;
     uint64_t consumer_wait_ns_ = 0;
     std::atomic<uint64_t> rows_{0}, items_started_{0}, prepass_items_{0}, prepass_steps_{0}, catch_up_steps_{0}, lane_game_wait_ns_{0},
-        lane_buffer_wait_ns_{0};
+        lane_buffer_wait_ns_{0}, read_retries_{0};
 };
 
 const UrLayoutEntry kFeedLayouts[] = {
-    UR_LAYOUT(UrFeedHead, chunk), UR_LAYOUT(UrFeedHead, lanes), UR_LAYOUT(UrFeedHead, steps), UR_LAYOUT(UrFeedHead, valid_rows), UR_LAYOUT(UrFeedHead, reserved),
-    UR_LAYOUT(UrFeedRow, item), UR_LAYOUT(UrFeedRow, step), UR_LAYOUT(UrFeedRow, frame), UR_LAYOUT(UrFeedRow, obs_step), UR_LAYOUT(UrFeedRow, flags), UR_LAYOUT(UrFeedRow, loss_mask), UR_LAYOUT(UrFeedRow, n_self), UR_LAYOUT(UrFeedRow, n_enemy), UR_LAYOUT(UrFeedRow, source), UR_LAYOUT(UrFeedRow, map_w), UR_LAYOUT(UrFeedRow, map_h), UR_LAYOUT(UrFeedRow, bc_weight), UR_LAYOUT(UrFeedRow, last_action_unknown), UR_LAYOUT(UrFeedRow, enemy_last_action_unknown), UR_LAYOUT(UrFeedRow, reserved),
-    UR_LAYOUT(UrFeedConfig, lanes), UR_LAYOUT(UrFeedConfig, steps), UR_LAYOUT(UrFeedConfig, step_frames), UR_LAYOUT(UrFeedConfig, n_buffers), UR_LAYOUT(UrFeedConfig, prepass_threads), UR_LAYOUT(UrFeedConfig, ahead), UR_LAYOUT(UrFeedConfig, flags), UR_LAYOUT(UrFeedConfig, n_cap), UR_LAYOUT(UrFeedConfig, buffer_bytes), UR_LAYOUT(UrFeedConfig, offset), UR_LAYOUT(UrFeedConfig, row_bytes),
+    UR_LAYOUT(UrFeedHead, chunk), UR_LAYOUT(UrFeedHead, lanes), UR_LAYOUT(UrFeedHead, steps), UR_LAYOUT(UrFeedHead, valid_rows), UR_LAYOUT(UrFeedHead, n_static),
+    UR_LAYOUT(UrFeedRow, item), UR_LAYOUT(UrFeedRow, step), UR_LAYOUT(UrFeedRow, frame), UR_LAYOUT(UrFeedRow, obs_step), UR_LAYOUT(UrFeedRow, flags), UR_LAYOUT(UrFeedRow, loss_mask), UR_LAYOUT(UrFeedRow, n_self), UR_LAYOUT(UrFeedRow, n_enemy), UR_LAYOUT(UrFeedRow, source), UR_LAYOUT(UrFeedRow, map_w), UR_LAYOUT(UrFeedRow, map_h), UR_LAYOUT(UrFeedRow, bc_weight), UR_LAYOUT(UrFeedRow, last_action_unknown), UR_LAYOUT(UrFeedRow, enemy_last_action_unknown), UR_LAYOUT(UrFeedRow, reserved), UR_LAYOUT(UrFeedRow, static_slot),
+    UR_LAYOUT(UrFeedConfig, lanes), UR_LAYOUT(UrFeedConfig, steps), UR_LAYOUT(UrFeedConfig, step_frames), UR_LAYOUT(UrFeedConfig, n_buffers), UR_LAYOUT(UrFeedConfig, prepass_threads), UR_LAYOUT(UrFeedConfig, ahead), UR_LAYOUT(UrFeedConfig, flags), UR_LAYOUT(UrFeedConfig, n_cap), UR_LAYOUT(UrFeedConfig, read_tries), UR_LAYOUT(UrFeedConfig, retry_ms), UR_LAYOUT(UrFeedConfig, buffer_bytes), UR_LAYOUT(UrFeedConfig, offset), UR_LAYOUT(UrFeedConfig, row_bytes),
     UR_LAYOUT(UrFeedItem, id), UR_LAYOUT(UrFeedItem, cmd_off), UR_LAYOUT(UrFeedItem, cmd_len), UR_LAYOUT(UrFeedItem, event_off), UR_LAYOUT(UrFeedItem, event_len), UR_LAYOUT(UrFeedItem, bundle_at), UR_LAYOUT(UrFeedItem, lane), UR_LAYOUT(UrFeedItem, grid_file), UR_LAYOUT(UrFeedItem, mid_file), UR_LAYOUT(UrFeedItem, cmd_file), UR_LAYOUT(UrFeedItem, event_file), UR_LAYOUT(UrFeedItem, n_grid), UR_LAYOUT(UrFeedItem, n_steps), UR_LAYOUT(UrFeedItem, n_bundles),
     UR_LAYOUT(UrFeedGame, game_info), UR_LAYOUT(UrFeedGame, game_info_len), UR_LAYOUT(UrFeedGame, enemy_game_info), UR_LAYOUT(UrFeedGame, enemy_game_info_len), UR_LAYOUT(UrFeedGame, pre), UR_LAYOUT(UrFeedGame, teacher_drop), UR_LAYOUT(UrFeedGame, teacher_drop_len), UR_LAYOUT(UrFeedGame, map_family), UR_LAYOUT(UrFeedGame, cutoff_frame), UR_LAYOUT(UrFeedGame, first_step), UR_LAYOUT(UrFeedGame, loss_mask), UR_LAYOUT(UrFeedGame, source), UR_LAYOUT(UrFeedGame, race_masked), UR_LAYOUT(UrFeedGame, bc_excluded), UR_LAYOUT(UrFeedGame, invalid), UR_LAYOUT(UrFeedGame, unknown_all), UR_LAYOUT(UrFeedGame, unknown_threshold), UR_LAYOUT(UrFeedGame, unknown_key),
-    UR_LAYOUT(UrFeedStats, chunks), UR_LAYOUT(UrFeedStats, rows), UR_LAYOUT(UrFeedStats, items), UR_LAYOUT(UrFeedStats, prepass_items), UR_LAYOUT(UrFeedStats, prepass_steps), UR_LAYOUT(UrFeedStats, catch_up_steps), UR_LAYOUT(UrFeedStats, lane_game_wait_ns), UR_LAYOUT(UrFeedStats, lane_buffer_wait_ns), UR_LAYOUT(UrFeedStats, consumer_wait_ns),
+    UR_LAYOUT(UrFeedStats, chunks), UR_LAYOUT(UrFeedStats, rows), UR_LAYOUT(UrFeedStats, items), UR_LAYOUT(UrFeedStats, prepass_items), UR_LAYOUT(UrFeedStats, prepass_steps), UR_LAYOUT(UrFeedStats, catch_up_steps), UR_LAYOUT(UrFeedStats, lane_game_wait_ns), UR_LAYOUT(UrFeedStats, lane_buffer_wait_ns), UR_LAYOUT(UrFeedStats, consumer_wait_ns), UR_LAYOUT(UrFeedStats, read_retries),
+    UR_LAYOUT(UrFeedMapSpec, static_channels), UR_LAYOUT(UrFeedMapSpec, bit_channels), UR_LAYOUT(UrFeedMapSpec, count_channels), UR_LAYOUT(UrFeedMapSpec, age_channel), UR_LAYOUT(UrFeedMapSpec, reserved), UR_LAYOUT(UrFeedMapSpec, count_table),
 };
 
 template <class F>
@@ -1219,6 +1399,17 @@ UR_API int32_t ur_feed_stats(void* h, UrFeedStats* out) {
 }
 
 UR_API void ur_feed_free(void* h) { delete as(h); }
+
+UR_API int32_t ur_feed_map_spec(UrFeedMapSpec* out) {
+    if (!out) return fail(UR_FEED_ERR_ARG, "bad arguments");
+    *out = UrFeedMapSpec{};
+    std::copy(std::begin(kStaticCh), std::end(kStaticCh), out->static_channels);
+    std::copy(std::begin(kBitCh), std::end(kBitCh), out->bit_channels);
+    std::copy(std::begin(kCountCh), std::end(kCountCh), out->count_channels);
+    out->age_channel = kAgeCh;
+    std::copy(std::begin(count_table().v), std::end(count_table().v), out->count_table);
+    return 0;
+}
 
 UR_API uint32_t ur_feed_layout_count(void) { return static_cast<uint32_t>(sizeof(kFeedLayouts) / sizeof(kFeedLayouts[0])); }
 

@@ -1,6 +1,9 @@
 import ctypes
 import hashlib
+import tomllib
 from dataclasses import dataclass, field
+from functools import cache
+from pathlib import Path
 
 import numpy as np
 
@@ -11,30 +14,47 @@ from . import CMD, EVENT, GRID, MID, ShardError, needs_mid
 from .feed import ENEMY, SELF, enemy_race_masked, game_info_msg
 from .loader import ALIGN, Item, _Buffers, bc_cutoff_frame, bc_excluded, branch_first_step, lanes_of
 
-STATE_VERSION = 1
+STATE_VERSION = 2
 END, WAIT = 1, 2
-ENEMY_FLAG, PRIVILEGED_FLAG, PREPASS_FLAG = 1, 2, 4
+ENEMY_FLAG, PRIVILEGED_FLAG, PREPASS_FLAG, COMPACT_FLAG = 1, 2, 4, 8
 ROW_VALID, ROW_START, ROW_TRAIN, ROW_BC_EXCLUDED, ROW_INVALID_RATIO, ROW_ACTION_UNKNOWN = 1, 2, 4, 8, 16, 32
 INVALID_UNKNOWN, INVALID_NO, INVALID_YES = 0, 1, 2
-NO_FILE = 0xFFFFFFFF
-FIELDS = 30
+NO_FILE = NO_STATIC = 0xFFFFFFFF
+FIELDS = 35
 F_HEAD, F_ROWS, F_LABEL, F_SELF, F_ENEMY, F_PRIVILEGED = 0, 1, 2, 3, 16, 29
+F_MAP_BITS, F_MAP_COUNT, F_MAP_AGE, F_LOC_BITS, F_STATIC = 30, 31, 32, 33, 34
+STATIC_CHANNELS, BIT_CHANNELS, COUNT_CHANNELS, COUNT_MAX, PLANE_BYTES = 10, 11, 4, 255, 2048
+COMPACT_DROPS = ("spatial", "loc_class_mask")
 WAIT_MS = 5
+READ_TRIES, RETRY_MS = 8, 500
 
 LOSS_WORLD, LOSS_BC, LOSS_ACTION_EFFECT, LOSS_OUTCOME = 1, 2, 4, 8
 OUTCOME_END_REASONS = ("natural", "surrender")
 NO_ACTION_EFFECT_SOURCES = ("iron",)
-SOURCE_TABLE = ("botgen", "branch", "community", "dagger", "dagger_m2", "dagger_m2b", "distill", "distill_m2b", "iron", "personal",
-                "scr_ladder", "self", "stardata")
+SOURCES_FILE = cpp.ROOT / "config" / "sources.toml"
+
+
+def load_sources(path: Path = SOURCES_FILE) -> tuple[str, ...]:
+    with open(path, "rb") as f:
+        codes = tomllib.load(f)["sources"]
+    by = sorted((int(c), str(n)) for n, c in codes.items())
+    if [c for c, _ in by] != list(range(len(by))):
+        raise ValueError(f"{path}: source codes must be 0, 1, 2, ... without gaps or repeats")
+    return tuple(n for _, n in by)
+
+
+SOURCE_TABLE = load_sources()
 UNKNOWN_SOURCES = ("iron",)
 UNKNOWN_RATIO = 0.10
+MEASURE_UNKNOWN_RATIO = 0.0
 UNKNOWN_UNITS = ("step",)
 
-HEAD = np.dtype([("chunk", "<u8"), ("lanes", "<u4"), ("steps", "<u4"), ("valid_rows", "<u4"), ("reserved", "<u4")], align=True)
+HEAD = np.dtype([("chunk", "<u8"), ("lanes", "<u4"), ("steps", "<u4"), ("valid_rows", "<u4"), ("n_static", "<u4")], align=True)
 ROW = np.dtype([("item", "<u8"), ("step", "<u4"), ("frame", "<u4"), ("obs_step", "<u4"), ("flags", "<u4"), ("loss_mask", "<u4"),
                 ("n_self", "<u4"), ("n_enemy", "<u4"), ("source", "<u4"), ("map_w", "<u2"), ("map_h", "<u2"), ("bc_weight", "u1"),
-                ("last_action_unknown", "u1"), ("enemy_last_action_unknown", "u1"), ("reserved", "u1")], align=True)
-CONFIG = np.dtype([(n, "<u4") for n in ("lanes", "steps", "step_frames", "n_buffers", "prepass_threads", "ahead", "flags", "n_cap")] +
+                ("last_action_unknown", "u1"), ("enemy_last_action_unknown", "u1"), ("reserved", "u1"), ("static_slot", "<u4")], align=True)
+CONFIG = np.dtype([(n, "<u4") for n in ("lanes", "steps", "step_frames", "n_buffers", "prepass_threads", "ahead", "flags", "n_cap", "read_tries",
+                                        "retry_ms")] +
                   [("buffer_bytes", "<u8"), ("offset", "<u8", (FIELDS,)), ("row_bytes", "<u8", (FIELDS,))], align=True)
 ITEM = np.dtype([(n, "<u8") for n in ("id", "cmd_off", "cmd_len", "event_off", "event_len", "bundle_at")] +
                 [(n, "<u4") for n in ("lane", "grid_file", "mid_file", "cmd_file", "event_file", "n_grid", "n_steps", "n_bundles")], align=True)
@@ -44,8 +64,11 @@ GAME = np.dtype([("game_info", "<u8"), ("game_info_len", "<u8"), ("enemy_game_in
                  ("unknown_threshold", "<u4"), ("unknown_key", "<u8")],
                 align=True)
 STATS = np.dtype([(n, "<u8") for n in ("chunks", "rows", "items", "prepass_items", "prepass_steps", "catch_up_steps", "lane_game_wait_ns",
-                                       "lane_buffer_wait_ns", "consumer_wait_ns")], align=True)
-DTYPES = {"UrFeedHead": HEAD, "UrFeedRow": ROW, "UrFeedConfig": CONFIG, "UrFeedItem": ITEM, "UrFeedGame": GAME, "UrFeedStats": STATS}
+                                       "lane_buffer_wait_ns", "consumer_wait_ns", "read_retries")], align=True)
+MAP_SPEC = np.dtype([("static_channels", "u1", (STATIC_CHANNELS,)), ("bit_channels", "u1", (BIT_CHANNELS,)), ("count_channels", "u1", (COUNT_CHANNELS,)),
+                     ("age_channel", "u1"), ("reserved", "u1", (6,)), ("count_table", "<f4", (COUNT_MAX + 1,))], align=True)
+DTYPES = {"UrFeedHead": HEAD, "UrFeedRow": ROW, "UrFeedConfig": CONFIG, "UrFeedItem": ITEM, "UrFeedGame": GAME, "UrFeedStats": STATS,
+          "UrFeedMapSpec": MAP_SPEC}
 
 OBS_FIELDS = feat.OBS_ARRAYS
 
@@ -84,16 +107,25 @@ class Layout:
         return self.fields[name]
 
 
-def layout(dims: dict, lanes: int, steps: int, n_cap: int = feat.N_MAX, enemy: bool = False, privileged: bool = False) -> Layout:
+def layout(dims: dict, lanes: int, steps: int, n_cap: int = feat.N_MAX, enemy: bool = False, privileged: bool = False,
+           compact: bool = False) -> Layout:
+    if compact and enemy:
+        raise ValueError("compact rows carry no enemy-view features (K455: targets read the enemy view from the shard)")
     rows = lanes * steps
+    M, u8 = feat.MAP, np.dtype("u1")
     spec = [("head", F_HEAD, HEAD, (), 1), ("rows", F_ROWS, ROW, (), rows), ("label", F_LABEL, label.HOST, (), rows)]
     for i, (name, dt, shape) in enumerate(obs_fields(dims, n_cap)):
-        spec.append((f"self.{name}", F_SELF + i, dt, shape, rows))
+        if not (compact and name in COMPACT_DROPS):
+            spec.append((f"self.{name}", F_SELF + i, dt, shape, rows))
     if enemy:
         for i, (name, dt, shape) in enumerate(obs_fields(dims, n_cap)):
             spec.append((f"enemy.{name}", F_ENEMY + i, dt, shape, rows))
     if privileged:
         spec.append(("privileged", F_PRIVILEGED, np.dtype("<f4"), (dims["privileged"],), rows))
+    if compact:
+        spec += [("self.map_bits", F_MAP_BITS, u8, (BIT_CHANNELS, PLANE_BYTES), rows), ("self.map_count", F_MAP_COUNT, u8, (COUNT_CHANNELS, M, M), rows),
+                 ("self.map_age", F_MAP_AGE, np.dtype("<f4"), (M, M), rows), ("self.loc_bits", F_LOC_BITS, u8, (feat.LOC_CLASSES, PLANE_BYTES), rows),
+                 ("static", F_STATIC, u8, (STATIC_CHANNELS, PLANE_BYTES), rows)]
     out, off = {}, 0
     for name, idx, dt, shape, n in spec:
         rb = dt.itemsize * int(np.prod(shape, dtype=np.int64))
@@ -158,6 +190,7 @@ def _bind(lib: ctypes.CDLL) -> ctypes.CDLL:
         "ur_feed_validity": (i32, [vp, u64, vp]),
         "ur_feed_stats": (i32, [vp, vp]),
         "ur_feed_free": (None, [vp]),
+        "ur_feed_map_spec": (i32, [vp]),
         "ur_feed_layout_count": (u32, []),
         "ur_feed_layout_get": (i32, [u32, vp]),
     }
@@ -231,9 +264,12 @@ class Options:
     validity_unchecked: bool = False
     sources: tuple = SOURCE_TABLE
     unknown_sources: tuple = UNKNOWN_SOURCES
-    unknown_ratio: float = UNKNOWN_RATIO
+    unknown_ratio: float | None = None
     unknown_unit: str = "step"
     unknown_seed: int = 0
+    compact: bool = True
+    read_tries: int = READ_TRIES
+    retry_ms: int = RETRY_MS
 
 
 def _pre_rec(pre: feat.Precompute | None, keep: list) -> int:
@@ -257,9 +293,11 @@ class Chunk:
         self.head = self._view("head", 1)[0]
         self.rows = self._view("rows").reshape(lay.lanes, lay.steps)
         self.label = self._view("label").reshape(lay.lanes, lay.steps)
-        self.self_obs = {n: self._view(f"self.{n}") for n in OBS_FIELDS}
+        self.self_obs = {n: self._view(f"self.{n}") for n in OBS_FIELDS if f"self.{n}" in lay.fields}
         self.enemy_obs = {n: self._view(f"enemy.{n}") for n in OBS_FIELDS} if feed.opt.enemy else None
         self.privileged = self._view("privileged") if feed.opt.privileged else None
+        self.compact = {n: self._view(f"self.{n}") for n in ("map_bits", "map_count", "map_age", "loc_bits")} if feed.opt.compact else None
+        self.static = self._view("static", int(self.head["n_static"])) if feed.opt.compact else None
         self._event = None
         self.released = False
 
@@ -288,15 +326,23 @@ class Chunk:
         lay = self._feed.layout
         src = self._feed._bufs.tensors[self.index] if self._feed._bufs.tensors else torch.from_numpy(self.buffer)
         n = lay.lanes * lay.steps
+        n_static = int(self.head["n_static"])
+        extra = ("static_slot",) if self._feed.opt.compact else ()
         want = [f for name, f in lay.fields.items() if f.dtype.names is None and (names is None or name in names)]
-        if names is not None and len(want) != len(set(names)):
-            raise KeyError(f"unknown or structured fields: {sorted(set(names) - {f.name for f in want})}")
-        whole = src[:lay.bytes].to(device, non_blocking=True) if names is None else None
+        if names is not None and len(want) + sum(k in names for k in extra) != len(set(names)):
+            raise KeyError(f"unknown or structured fields: {sorted(set(names) - {f.name for f in want} - set(extra))}")
+        end = lay.of("static").offset + lay.of("static").row_bytes * n_static if self._feed.opt.compact else lay.bytes
+        whole = src[:end].to(device, non_blocking=True) if names is None else None
         out = {}
         for f in want:
-            a, b = f.offset, f.offset + f.row_bytes * n
+            rows_n = n_static if f.name == "static" else n
+            a, b = f.offset, f.offset + f.row_bytes * rows_n
             t = whole[a:b] if whole is not None else src[a:b].to(device, non_blocking=True)
-            out[f.name] = t.view(_torch_dtype(f.dtype)).view((lay.lanes, lay.steps) + f.shape)
+            lead = (rows_n,) if f.name == "static" else (lay.lanes, lay.steps)
+            out[f.name] = t.view(_torch_dtype(f.dtype)).view(lead + f.shape)
+        if extra and (names is None or "static_slot" in names):
+            slot = torch.from_numpy(self.rows["static_slot"].astype(np.int64))
+            out["static_slot"] = slot.to(device, non_blocking=True)
         if any(t.device.type == "cuda" for t in out.values()):
             self._event = torch.cuda.Event()
             self._event.record()
@@ -330,7 +376,9 @@ class TrainFeed:
         self.pre_of = pre_of
         self.sources = tuple(self.opt.sources)
         self._source = {s: i for i, s in enumerate(self.sources)}
-        self._unknown = unknown_threshold(self.opt.unknown_ratio)
+        self.unknown_ratio = float(self.opt.unknown_ratio if self.opt.unknown_ratio is not None else
+                                   UNKNOWN_RATIO if self.shuffled else MEASURE_UNKNOWN_RATIO)
+        self._unknown = unknown_threshold(self.unknown_ratio)
         if self.opt.unknown_unit not in UNKNOWN_UNITS:
             raise ValueError(f"unknown action unit {self.opt.unknown_unit!r}: only {UNKNOWN_UNITS}")
         missing = sorted({str(it.meta.get("src", "")) for it in items} - set(self.sources))
@@ -342,14 +390,16 @@ class TrainFeed:
                 raise ShardError(f"prepass off but {len(unchecked)} games have no known validity (first {unchecked[0]}): rows would differ (040-R30)")
         with feat.Features() as fe:
             self.dims = dict(fe.dims)
-        self.layout = layout(self.dims, self.lanes, self.steps, self.opt.n_cap, self.opt.enemy, self.opt.privileged)
+        self.layout = layout(self.dims, self.lanes, self.steps, self.opt.n_cap, self.opt.enemy, self.opt.privileged, self.opt.compact)
         nb = int(self.opt.buffers)
         self._bufs = _Buffers(nb, self.layout.bytes, self.opt.pinned)
         cfg = np.zeros(1, CONFIG)
         threads = self.opt.prepass_threads if self.opt.prepass_threads is not None else self.lanes
         flags = (ENEMY_FLAG if self.opt.enemy else 0) | (PRIVILEGED_FLAG if self.opt.privileged else 0) | (PREPASS_FLAG if self.opt.prepass else 0)
+        flags |= COMPACT_FLAG if self.opt.compact else 0
         c = cfg[0]
         c["lanes"], c["steps"], c["step_frames"], c["n_buffers"] = self.lanes, self.steps, self.step_frames, nb
+        c["read_tries"], c["retry_ms"] = max(1, int(self.opt.read_tries)), max(0, int(self.opt.retry_ms))
         c["prepass_threads"], c["ahead"], c["flags"], c["n_cap"], c["buffer_bytes"] = threads, self.opt.ahead, flags, self.opt.n_cap, self.layout.bytes
         for f in self.layout.fields.values():
             c["offset"][f.index], c["row_bytes"][f.index] = f.offset, f.row_bytes
@@ -415,8 +465,12 @@ class TrainFeed:
             raise ShardError("feed state: data fingerprint differs")
         if tuple(state["sources"]) != tuple(opt.sources):
             raise ShardError("feed state: source codes differ")
-        return cls(ordered, int(state["lanes"]), int(state["steps"]), seed=seed, epoch=epoch, shuffled=bool(state["shuffled"]),
-                   pos=list(state["pos"]), **kw)
+        f = cls(ordered, int(state["lanes"]), int(state["steps"]), seed=seed, epoch=epoch, shuffled=bool(state["shuffled"]),
+                pos=list(state["pos"]), **kw)
+        if f.unknown_ratio != float(state["unknown_ratio"]):
+            f.close()
+            raise ShardError(f"feed state: unknown action ratio {state['unknown_ratio']}, asked {f.unknown_ratio}")
+        return f
 
     def position(self) -> list[int]:
         n = 1 + 2 * self.lanes
@@ -427,7 +481,7 @@ class TrainFeed:
     def state(self) -> dict:
         return {"version": STATE_VERSION, "seed": self.seed, "epoch": self.epoch, "shuffled": self.shuffled, "lanes": self.lanes,
                 "steps": self.steps, "step_frames": self.step_frames, "fingerprint": fingerprint(self.items, self.step_frames),
-                "sources": list(self.sources), "pos": self.position()}
+                "sources": list(self.sources), "unknown_ratio": self.unknown_ratio, "pos": self.position()}
 
     def _game(self, i: int) -> tuple[np.ndarray, list]:
         it = self.items[i]
@@ -517,3 +571,58 @@ class TrainFeed:
 
     def __del__(self):
         self.close()
+
+
+@cache
+def map_spec() -> dict:
+    m = np.zeros(1, MAP_SPEC)
+    _check(_lib().ur_feed_map_spec(_p(m)), "ur_feed_map_spec")
+    return {k: m[0][k].copy() for k in MAP_SPEC.names if k != "reserved"} | {"age_channel": int(m[0]["age_channel"])}
+
+
+def unpack_bits(b):
+    import torch
+
+    shift = torch.arange(8, dtype=torch.uint8, device=b.device)
+    return ((b.unsqueeze(-1) >> shift) & 1).reshape(*b.shape[:-1], feat.MAP, feat.MAP)
+
+
+def expand_spatial(map_bits, map_count, map_age, static, static_slot):
+    import torch
+
+    sp = map_spec()
+    dev = map_bits.device
+    lead = tuple(map_bits.shape[:-2])
+    out = torch.zeros(lead + (feat.SPATIAL, feat.MAP, feat.MAP), dtype=torch.float32, device=dev)
+    ch = lambda k: torch.as_tensor(sp[k].astype(np.int64), device=dev)
+    valid = static_slot != NO_STATIC
+    if static.shape[0]:
+        planes = unpack_bits(static)
+        idx = torch.where(valid, static_slot, torch.zeros_like(static_slot))
+        st = planes[idx].to(torch.float32)
+        out[..., ch("static_channels"), :, :] = torch.where(valid[..., None, None, None], st, torch.zeros((), device=dev))
+    out[..., ch("bit_channels"), :, :] = unpack_bits(map_bits).to(torch.float32)
+    table = torch.as_tensor(sp["count_table"], device=dev)
+    out[..., ch("count_channels"), :, :] = table[map_count.to(torch.int64)]
+    out[..., sp["age_channel"], :, :] = map_age
+    return out
+
+
+def expand_loc(loc_bits):
+    return unpack_bits(loc_bits)
+
+
+def expand(t: dict, lanes: slice = slice(None), steps: slice = slice(None)) -> dict:
+    g = lambda k: t[k][lanes, steps]
+    return {"spatial": expand_spatial(g("self.map_bits"), g("self.map_count"), g("self.map_age"), t["static"], g("static_slot")),
+            "loc_class_mask": expand_loc(g("self.loc_bits"))}
+
+
+def input_bytes(dims: dict, lanes: int, steps: int, n_static: int, n_cap: int = feat.N_MAX, compact: bool = True, privileged: bool = True,
+                enemy: bool = False) -> dict:
+    lay = layout(dims, lanes, steps, n_cap, enemy, privileged, compact)
+    n = lanes * steps
+    out = {f.name: f.row_bytes * (n_static if f.name == "static" else 1 if f.name == "head" else n) for f in lay.fields.values()}
+    if compact:
+        out["static_slot"] = 8 * n
+    return out

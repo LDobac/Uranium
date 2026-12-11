@@ -43,7 +43,9 @@ def _rows(tf: TrainFeed, stop: int | None = None) -> tuple[list, dict | None]:
                 row = c.rows[lane, t]
                 r = lane * tf.steps + t
                 if not int(row["flags"]) & trainfeed.ROW_VALID:
-                    assert row.tobytes() == bytes(trainfeed.ROW.itemsize)
+                    empty = np.zeros((), trainfeed.ROW)
+                    empty["static_slot"] = trainfeed.NO_STATIC
+                    assert row.tobytes() == empty.tobytes()
                     continue
                 it = tf.items[int(row["item"])]
                 out.append(((it.key, int(row["step"])), (_chunk_obs(c.self_obs, r), c.label[lane, t].tobytes(), _chunk_obs(c.enemy_obs, r),
@@ -65,7 +67,9 @@ SOURCES = trainfeed.SOURCE_TABLE + ("test",)
 def _opt(s=6, **kw):
     kw.setdefault("sources", SOURCES)
     kw.setdefault("unknown_ratio", 0.0)
-    return Options(step_frames=s, enemy=True, privileged=True, **kw)
+    kw.setdefault("compact", False)
+    kw.setdefault("enemy", not kw["compact"])
+    return Options(step_frames=s, privileged=True, **kw)
 
 
 @pytest.mark.parametrize("s", [6, 12, 8])
@@ -339,3 +343,164 @@ def test_to_selected_fields_and_unsigned_ids(tmp_path):
         with pytest.raises(KeyError):
             c.to("cpu", names=("rows",))
         c.release()
+
+
+def _compact_pairs(items, lanes, steps, s=6, **kw):
+    torch = pytest.importorskip("torch")
+    with TrainFeed.create(items, lanes, steps, seed=3, opt=_opt(s, **kw)) as tf, \
+            TrainFeed.create(items, lanes, steps, seed=3, opt=_opt(s, compact=True, **kw)) as tc:
+        for a, b in zip(tf, tc):
+            ta, tb = a.to("cpu"), b.to("cpu")
+            yield a, b, ta, tb, trainfeed.expand(tb), torch
+            a.release()
+            b.release()
+        assert tf.next() is None and tc.next() is None
+
+
+def test_compact_rows_expand_to_cpp_f32_bit_equal_k455(tmp_path):
+    for g in (1, 2, 3, 5, 6):
+        _write_game(tmp_path / "f", g, crowd=True)
+    _write_game(tmp_path / "f", 4, sel=(999,))
+    items = ld.catalog([tmp_path / "f"])
+    slots = 0
+    for a, b, ta, tb, ex, torch in _compact_pairs(items, 3, 8, enemy=False):
+        assert ex["spatial"].dtype == torch.float32 and ex["spatial"].numpy().tobytes() == ta["self.spatial"].numpy().tobytes()
+        assert ex["loc_class_mask"].numpy().tobytes() == ta["self.loc_class_mask"].numpy().tobytes()
+        for k, v in tb.items():
+            if k in ta:
+                assert v.numpy().tobytes() == ta[k].numpy().tobytes(), k
+        assert a.label.tobytes() == b.label.tobytes()
+        ra, rb = a.rows.copy(), b.rows.copy()
+        valid = rb["flags"] & trainfeed.ROW_VALID != 0
+        assert np.all(rb["static_slot"][~valid] == trainfeed.NO_STATIC) and np.all(rb["static_slot"][valid] < b.head["n_static"])
+        ra["static_slot"] = rb["static_slot"] = 0
+        assert ra.tobytes() == rb.tobytes()
+        assert b.head["n_static"] == len({(lane, int(r["item"])) for lane in range(3) for r in b.rows[lane] if r["flags"] & trainfeed.ROW_VALID})
+        slots += int(b.head["n_static"])
+        assert int(tb["self.map_count"].max()) >= 1
+    assert slots > 3
+
+
+def test_compact_rejects_enemy_view_and_resumes_k455_k277(tmp_path):
+    for g in (1, 2, 3):
+        _write_game(tmp_path / "f", g, crowd=True)
+    items = ld.catalog([tmp_path / "f"])
+    with pytest.raises(ValueError, match="enemy"):
+        TrainFeed.create(items, 2, 4, seed=9, opt=_opt(compact=True, enemy=True))
+
+    def rows(tf, stop=None):
+        out, n, st = [], 0, None
+        for c in tf:
+            out.append(bytes(c.buffer[:tf.layout.of("static").offset + tf.layout.of("static").row_bytes * int(c.head["n_static"])]))
+            c.release()
+            n += 1
+            if stop == n:
+                st = tf.state()
+                break
+        return out, st
+
+    with TrainFeed.create(items, 2, 4, seed=9, opt=_opt(compact=True)) as tf:
+        full, _ = rows(tf)
+    for stop in (1, 3):
+        with TrainFeed.create(items, 2, 4, seed=9, opt=_opt(compact=True)) as tf:
+            head, st = rows(tf, stop)
+        with TrainFeed.resume(items, st, opt=_opt(compact=True)) as tf:
+            tail, _ = rows(tf)
+        assert [h[64:] for h in head + tail] == [f[64:] for f in full]
+
+
+def test_compact_expand_on_gpu_equals_cpu_k455(tmp_path):
+    torch = pytest.importorskip("torch")
+    if not torch.cuda.is_available():
+        pytest.skip("no CUDA device")
+    for g in (1, 2):
+        _write_game(tmp_path / "f", g, crowd=True)
+    items = ld.catalog([tmp_path / "f"])
+    with TrainFeed.fixed(items, 2, 8, opt=_opt(compact=True, pinned=True)) as tf:
+        for c in tf:
+            cpu = trainfeed.expand(c.to("cpu"))
+            gpu = trainfeed.expand(c.to("cuda"))
+            torch.cuda.synchronize()
+            for k in cpu:
+                assert gpu[k].cpu().numpy().tobytes() == cpu[k].numpy().tobytes(), k
+            c.release()
+
+
+test_compact_expand_on_gpu_equals_cpu_k455 = pytest.mark.gpu(test_compact_expand_on_gpu_equals_cpu_k455)
+
+
+def test_input_bytes_table_k455():
+    with feat.Features() as fe:
+        dims = dict(fe.dims)
+    full = sum(trainfeed.input_bytes(dims, 4, 16, 0, compact=False).values())
+    small = trainfeed.input_bytes(dims, 4, 16, 8)
+    assert "self.spatial" not in small and small["static"] == 8 * trainfeed.STATIC_CHANNELS * trainfeed.PLANE_BYTES
+    assert sum(small.values()) * 3 < full
+
+
+def _used(tf):
+    out = []
+    st = tf.layout.of("static")
+    for c in tf:
+        out.append(bytes(c.buffer[:st.offset + st.row_bytes * int(c.head["n_static"])]))
+        c.release()
+    return out
+
+
+def test_read_retry_reopens_missing_file_k450(tmp_path, monkeypatch):
+    import threading
+    import time
+    from pathlib import Path
+
+    for g in (1, 2):
+        _write_game(tmp_path / "f", g)
+    for g in (3, 4):
+        _write_game(tmp_path / "g", g)
+    items = ld.catalog([tmp_path / "f", tmp_path / "g"])
+    with TrainFeed.fixed(items, 1, 8, opt=_opt(compact=True)) as tf:
+        want = _used(tf)
+    grid = tmp_path / "g" / sh.GRID
+    away = grid.with_name("away")
+    real = Path.is_file
+    monkeypatch.setattr(Path, "is_file", lambda p: True if p == grid else real(p))
+    grid.rename(away)
+    threading.Timer(1.0, lambda: away.rename(grid)).start()
+    with TrainFeed.fixed(items, 1, 8, opt=_opt(compact=True, retry_ms=100, read_tries=30)) as tf:
+        got = _used(tf)
+        assert tf.stats()["read_retries"] >= 1
+    assert got == want
+    time.sleep(0.1)
+    grid.rename(away)
+    try:
+        with TrainFeed.fixed(items, 1, 8, opt=_opt(compact=True, retry_ms=10, read_tries=3)) as tf:
+            with pytest.raises(Exception, match="3 tries"):
+                for c in tf:
+                    c.release()
+    finally:
+        away.rename(grid)
+
+
+def test_unknown_ratio_train_only_by_default_k454(tmp_path):
+    for g in (1, 2):
+        _write_game(tmp_path / "f", g)
+    items = ld.catalog([tmp_path / "f"])
+    o = _opt(compact=True, unknown_ratio=None)
+    with TrainFeed.create(items, 1, 8, seed=1, opt=o) as tf:
+        assert tf.unknown_ratio == trainfeed.UNKNOWN_RATIO == 0.10
+        tf.next().release()
+        st = tf.state()
+    with TrainFeed.fixed(items, 1, 8, opt=o) as tf:
+        assert tf.unknown_ratio == trainfeed.MEASURE_UNKNOWN_RATIO == 0.0
+    with TrainFeed.resume(items, st, opt=o) as tf:
+        assert tf.unknown_ratio == 0.10
+    with pytest.raises(sh.ShardError, match="unknown action ratio"):
+        TrainFeed.resume(items, st, opt=_opt(compact=True, unknown_ratio=0.2))
+
+
+def test_source_table_file_k453(tmp_path):
+    assert trainfeed.load_sources() == trainfeed.SOURCE_TABLE and len(trainfeed.SOURCE_TABLE) == 13
+    assert trainfeed.SOURCE_TABLE.index("iron") == 8 and trainfeed.SOURCE_TABLE[0] == "botgen"
+    bad = tmp_path / "s.toml"
+    bad.write_text("[sources]\na = 0\nb = 2\n")
+    with pytest.raises(ValueError, match="gaps"):
+        trainfeed.load_sources(bad)

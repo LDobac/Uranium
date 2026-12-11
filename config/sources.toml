@@ -1,0 +1,14 @@
+[sources]
+botgen = 0
+branch = 1
+community = 2
+dagger = 3
+dagger_m2 = 4
+dagger_m2b = 5
+distill = 6
+distill_m2b = 7
+iron = 8
+personal = 9
+scr_ladder = 10
+self = 11
+stardata = 12
