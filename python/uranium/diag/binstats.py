@@ -1,4 +1,4 @@
-"""Value bin statistics over the train share and the world model / belief bin table (035 §2.1-2.2, 036, hyperparameter K215: count bins to p99.9, log 64 bins).
+"""Value bin statistics over the train share and the world model / belief bin table (035 §2.1-2.2, 035-R2, 035-R3, 036: count bins to p99.9, log 64 bins).
 
 collect: per-part partial counts (resumable, one file per shard part, per source inside), part list in parts.json.
 merge:   exact sum of partial counts, fails on a missing part unless --partial.

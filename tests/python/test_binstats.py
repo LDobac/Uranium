@@ -21,7 +21,7 @@ def test_kinds_layout_035_r2():
     assert s[227:583] == ["count"] * 356 and s[583:] == ["map"] * 1664
 
 
-def test_partial_sums_equal_one_pass_k215():
+def test_partial_sums_equal_one_pass_035_r3():
     a, b, c = rows(0, 50, 7), rows(1, 30, 7), rows(2, 20, 7)
     one = bs.Stats()
     for x in (a, b, c):
@@ -52,7 +52,7 @@ def test_save_load_roundtrip(tmp_path):
         assert np.array_equal(x[0], y[0]) and np.array_equal(x[1], y[1]) and x[2:] == y[2:]
 
 
-def test_percentile_and_reps_k215():
+def test_percentile_and_reps_035_r3():
     vals, cnt = np.array([0, 1, 2, 9]), np.array([9000, 985, 10, 5])
     assert bs.percentile(vals, cnt) == 2
     assert bs.percentile(vals, cnt, 0.9997) == 9
