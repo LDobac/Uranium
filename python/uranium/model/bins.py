@@ -2,6 +2,8 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from uranium.env import env_choice
+
 KIND_RESOURCE, KIND_SUPPLY, KIND_UPGRADE, KIND_TECH, KIND_COUNT, KIND_EVENT = range(6)
 PRIV_KINDS = ((KIND_RESOURCE, 2), (KIND_SUPPLY, 3), (KIND_UPGRADE, 63), (KIND_TECH, 47), (KIND_COUNT, 268))
 PRIV_VALUES = 383
@@ -11,6 +13,9 @@ LOG_BINS = 64
 UPGRADE_BINS = 4
 BINARY_BINS = 2
 MAP_BINS = 16
+BIN_CE = "URANIUM_BIN_CE"
+BIN_CE_MODES = ("groups", "fused")
+FUSED_BUCKETS = 8
 
 
 def priv_kinds() -> list[int]:
@@ -33,6 +38,32 @@ def belief_bins(count_bins: list[int]) -> list[int]:
 
 def belief_kinds() -> list[int]:
     return priv_kinds() + [KIND_EVENT] * EVENTS
+
+
+def bin_ce_mode() -> str:
+    return env_choice(BIN_CE, BIN_CE_MODES, "groups")
+
+
+def pad_buckets(bins: list[int], most: int) -> list[int]:
+    sizes = sorted(set(bins))
+    n, k = len(sizes), min(most, len(set(bins)))
+    cnt = [0]
+    for b in sizes:
+        cnt.append(cnt[-1] + bins.count(b))
+    cost = [[float("inf")] * (n + 1) for _ in range(k + 1)]
+    cut = [[0] * (n + 1) for _ in range(k + 1)]
+    cost[0][0] = 0
+    for g in range(1, k + 1):
+        for j in range(g, n + 1):
+            for i in range(g - 1, j):
+                v = cost[g - 1][i] + (cnt[j] - cnt[i]) * sizes[j - 1]
+                if v < cost[g][j]:
+                    cost[g][j], cut[g][j] = v, i
+    tops, j = [], n
+    for g in range(k, 0, -1):
+        tops.append(sizes[j - 1])
+        j = cut[g][j]
+    return tops[::-1]
 
 
 class BinLayout(nn.Module):
@@ -62,6 +93,19 @@ class BinLayout(nn.Module):
         self.register_buffer("inv", torch.tensor(inv, dtype=torch.long), persistent=False)
         col_value = [v for v, b in enumerate(self.bins) for _ in range(b)]
         self.register_buffer("col_value", torch.tensor(col_value, dtype=torch.long), persistent=False)
+        tops = pad_buckets(self.bins, FUSED_BUCKETS)
+        home = [min(t for t in tops if t >= b) for b in self.bins]
+        self.fused_shapes, fcols, fmask, fpos = [], [], [], [0] * self.values
+        for top in tops:
+            vals = [v for v, t in enumerate(home) if t == top]
+            for v in vals:
+                fpos[v] = len(fcols)
+                fcols += [off[v] + j if j < self.bins[v] else 0 for j in range(top)]
+                fmask += [0.0 if j < self.bins[v] else float("-inf") for j in range(top)]
+            self.fused_shapes.append((len(vals), top))
+        self.register_buffer("fcols", torch.tensor(fcols, dtype=torch.long), persistent=False)
+        self.register_buffer("fmask", torch.tensor(fmask, dtype=torch.float32), persistent=False)
+        self.register_buffer("fpos", torch.tensor(fpos, dtype=torch.long), persistent=False)
 
     def parts(self):
         for i, b in enumerate(self.groups):
@@ -74,6 +118,22 @@ class BinLayout(nn.Module):
         return [(vals, F.log_softmax(logits[..., cols].float(), -1)) for _, vals, cols in self.parts()]
 
     def ce(self, logits, idx, frac):
+        if bin_ce_mode() == "fused":
+            return self.ce_fused(logits, idx, frac)
+        return self.ce_groups(logits, idx, frac)
+
+    def ce_fused(self, logits, idx, frac):
+        g = logits.float().index_select(-1, self.fcols) + self.fmask
+        sizes = [n * b for n, b in self.fused_shapes]
+        lp = torch.cat([F.log_softmax(p.unflatten(-1, s), -1).flatten(-2) for p, s in zip(g.split(sizes, -1), self.fused_shapes)], -1)
+        top = self.count - 1
+        i = idx.long().clamp(min=0).clamp(max=top)
+        f = frac.float()
+        lo = lp.gather(-1, self.fpos + i)
+        hi = lp.gather(-1, self.fpos + (i + 1).clamp(max=top))
+        return -((1.0 - f) * lo + f * hi)
+
+    def ce_groups(self, logits, idx, frac):
         out = []
         for b, vals, cols in self.parts():
             lp = F.log_softmax(logits[..., cols].float(), -1)

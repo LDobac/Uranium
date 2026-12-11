@@ -113,6 +113,7 @@ cp -n <shared>/datasets/replays/build/maps/*.toml <URANIUM_MAPS_DIR>/     # Wind
 | `URANIUM_BIAS_GRAD` | 거리 bias gather·표 gradient | `embedding` | `table_t` |
 | `URANIUM_CONV_WGRAD` | stem·stride-2·64채널 이하 ResBlock conv 가중치 gradient | `vendor` | `bmm` |
 | `URANIUM_LINEAR_WGRAD` | Linear 가중치 gradient(f32만) | `vendor` | `splitk` |
+| `URANIUM_BIN_CE` | 세계 모델·belief 구간 CE: `groups` = 칸 수 종류별 묶음(기준), `fused` = 칸 수를 몇 개 묶음(최대 8)으로 채워 한 번에 | `groups` | `groups` |
 | `URANIUM_ENTITY_ATTN` | 엔티티 attention 직접 작성 커널([060-R1](../spec/2026_10_15_22_24_060-infra.md)) | `fused` | `fused` |
 | `URANIUM_INFER_GRAPH` | 추론 `act`를 CUDA/HIP graph로 | `on` | `on` |
 | `URANIUM_INFER_GRAPH_MAX_BATCH` | graph 최대 배치(넘으면 eager) | 제한 없음 | 제한 없음(새 모델 예산 TBD(M10), [060-R3](../spec/2026_10_15_22_24_060-infra.md)) |

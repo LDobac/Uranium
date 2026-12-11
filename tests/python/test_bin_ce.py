@@ -1,0 +1,92 @@
+import itertools
+
+import pytest
+import torch
+
+from uranium.diag import binstats as bs
+from uranium.model.bins import BIN_CE, FUSED_BUCKETS, BinLayout, pad_buckets
+
+
+def table_layouts():
+    t = bs.load_table()
+    return {"self": t["self"]["n_bins"], "priv": t["priv"]["n_bins"], "belief": t["priv"]["n_bins"] + [2] * 4}
+
+
+def pair(lay, lead, dtype, seed):
+    g = torch.Generator().manual_seed(seed)
+    logits = (torch.randn(*lead, lay.width, generator=g) * 4).to(dtype)
+    hi = torch.tensor(lay.bins)
+    idx = (torch.rand(*lead, lay.values, generator=g) * (hi + 3)).long() - 1
+    frac = torch.rand(*lead, lay.values, generator=g)
+    frac[..., ::5] = 0.0
+    return logits, idx, frac
+
+
+def run(fn, logits, idx, frac):
+    x = logits.detach().clone().requires_grad_(True)
+    out = fn(x, idx, frac)
+    w = torch.linspace(0.5, 1.5, out.numel()).view_as(out)
+    (out * w).sum().backward()
+    return out.detach(), x.grad
+
+
+@pytest.mark.parametrize("name", ["self", "priv", "belief"])
+def test_fused_ce_matches_groups_on_table_032_r19(name):
+    lay = BinLayout(table_layouts()[name])
+    logits, idx, frac = pair(lay, (6,), torch.float32, 1)
+    ref, gref = run(lay.ce_groups, logits, idx, frac)
+    out, gout = run(lay.ce_fused, logits, idx, frac)
+    assert torch.isfinite(out).all() and torch.isfinite(gout).all()
+    torch.testing.assert_close(out, ref, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(gout, gref, rtol=1e-5, atol=1e-7)
+
+
+@pytest.mark.parametrize("dtype,lead", [(torch.float32, (3, 5)), (torch.bfloat16, (7,))])
+def test_fused_ce_matches_groups_shapes_dtypes_032_r19(dtype, lead):
+    lay = BinLayout([2, 64, 3, 16, 16, 5, 2, 389, 7, 4, 16, 2, 33])
+    logits, idx, frac = pair(lay, lead, dtype, 2)
+    ref, gref = run(lay.ce_groups, logits, idx, frac)
+    out, gout = run(lay.ce_fused, logits, idx, frac)
+    assert gout.dtype == dtype
+    torch.testing.assert_close(out, ref, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(gout.float(), gref.float(), rtol=1e-5, atol=1e-7)
+
+
+def test_bin_ce_switch_032_r19(monkeypatch):
+    lay = BinLayout([3, 2, 3, 16])
+    logits, idx, frac = pair(lay, (4,), torch.float32, 3)
+    monkeypatch.setenv(BIN_CE, "fused")
+    torch.testing.assert_close(lay.ce(logits, idx, frac), lay.ce_fused(logits, idx, frac), rtol=0, atol=0)
+    monkeypatch.setenv(BIN_CE, "groups")
+    torch.testing.assert_close(lay.ce(logits, idx, frac), lay.ce_groups(logits, idx, frac), rtol=0, atol=0)
+    monkeypatch.delenv(BIN_CE)
+    torch.testing.assert_close(lay.ce(logits, idx, frac), lay.ce_groups(logits, idx, frac), rtol=0, atol=0)
+    monkeypatch.setenv(BIN_CE, "bogus")
+    with pytest.raises(ValueError):
+        lay.ce(logits, idx, frac)
+
+
+def brute(bins, most):
+    sizes = sorted(set(bins))
+    best = None
+    for k in range(1, min(most, len(sizes)) + 1):
+        for tops in itertools.combinations(sizes[:-1], k - 1):
+            t = list(tops) + [sizes[-1]]
+            cost = sum(min(x for x in t if x >= b) for b in bins)
+            best = cost if best is None else min(best, cost)
+    return best
+
+
+@pytest.mark.parametrize("bins,most", [([2, 3, 4, 16, 16, 16, 64, 389], 3), ([2, 2, 5, 9, 9, 9, 10, 40, 41], 4), ([7, 7], 8), ([2, 3, 5, 8, 13, 21], 8)])
+def test_pad_buckets_optimal(bins, most):
+    tops = pad_buckets(bins, most)
+    assert tops == sorted(set(tops)) and tops[-1] == max(bins) and len(tops) <= most
+    assert sum(min(t for t in tops if t >= b) for b in bins) == brute(bins, most)
+
+
+def test_fused_layout_covers_every_column_once():
+    lay = BinLayout(table_layouts()["self"])
+    assert len(lay.fused_shapes) <= FUSED_BUCKETS
+    real = lay.fcols[torch.isfinite(lay.fmask)]
+    assert sorted(real.tolist()) == list(range(lay.width))
+    assert int(sum(n for n, _ in lay.fused_shapes)) == lay.values
