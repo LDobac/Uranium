@@ -54,7 +54,7 @@ UNKNOWN_UNITS = ("step",)
 HEAD = np.dtype([("chunk", "<u8"), ("lanes", "<u4"), ("steps", "<u4"), ("valid_rows", "<u4"), ("n_static", "<u4")], align=True)
 ROW = np.dtype([("item", "<u8"), ("step", "<u4"), ("frame", "<u4"), ("obs_step", "<u4"), ("flags", "<u4"), ("loss_mask", "<u4"),
                 ("n_self", "<u4"), ("n_enemy", "<u4"), ("source", "<u4"), ("map_w", "<u2"), ("map_h", "<u2"), ("bc_weight", "u1"),
-                ("last_action_unknown", "u1"), ("enemy_last_action_unknown", "u1"), ("reserved", "u1"), ("static_slot", "<u4")], align=True)
+                ("last_action_unknown", "u1"), ("enemy_last_action_unknown", "u1"), ("sym", "u1"), ("static_slot", "<u4")], align=True)
 CONFIG = np.dtype([(n, "<u4") for n in ("lanes", "steps", "step_frames", "n_buffers", "prepass_threads", "ahead", "flags", "n_cap", "read_tries",
                                         "retry_ms")] +
                   [("buffer_bytes", "<u8"), ("offset", "<u8", (FIELDS,)), ("row_bytes", "<u8", (FIELDS,))], align=True)
@@ -63,6 +63,7 @@ ITEM = np.dtype([(n, "<u8") for n in ("id", "cmd_off", "cmd_len", "event_off", "
 GAME = np.dtype([("game_info", "<u8"), ("game_info_len", "<u8"), ("enemy_game_info", "<u8"), ("enemy_game_info_len", "<u8"), ("pre", "<u8"),
                  ("teacher_drop", "<u8"), ("teacher_drop_len", "<u8"), ("map_family", "<i4"), ("cutoff_frame", "<u4"), ("first_step", "<u4"),
                  ("loss_mask", "<u4"), ("source", "<u4"), ("race_masked", "u1"), ("bc_excluded", "u1"), ("invalid", "u1"), ("unknown_all", "u1"),
+                 ("sym", "u1"), ("reserved", "u1", (3,)),
                  ("unknown_threshold", "<u4"), ("unknown_key", "<u8")],
                 align=True)
 STATS = np.dtype([(n, "<u8") for n in ("chunks", "rows", "items", "prepass_items", "prepass_steps", "catch_up_steps", "lane_game_wait_ns",
@@ -151,6 +152,11 @@ def unknown_threshold(ratio: float) -> int:
     if not 0.0 <= ratio <= 1.0:
         raise ValueError(f"unknown action ratio {ratio} outside [0, 1]")
     return min(int(round(ratio * (1 << 32))), (1 << 32) - 1)
+
+
+def augment_sym(meta: dict, seed: int, epoch: int) -> int:
+    d = hashlib.sha256(f"augment:{int(seed)}:{int(epoch)}:{meta['rep_sha256']}:{int(meta.get('perspective', 0))}".encode()).digest()
+    return feat.TRAINING_SYMMETRIES[int.from_bytes(d[:8], "little") % len(feat.TRAINING_SYMMETRIES)]
 
 
 def unknown_key(meta: dict, seed: int) -> int:
@@ -269,6 +275,8 @@ class Options:
     unknown_ratio: float | None = None
     unknown_unit: str = "step"
     unknown_seed: int = 0
+    augment: bool = False
+    augment_seed: int = 0
     compact: bool = True
     read_tries: int = READ_TRIES
     retry_ms: int = RETRY_MS
@@ -322,7 +330,7 @@ class Chunk:
         r = self.rows[lane, t]
         return self._feed.items[int(r["item"])] if int(r["flags"]) & ROW_VALID else None
 
-    def to(self, device, names: tuple[str, ...] | None = None) -> dict:
+    def to(self, device, names: tuple[str, ...] | None = None, out=None) -> dict:
         import torch
 
         lay = self._feed.layout
@@ -334,7 +342,13 @@ class Chunk:
         if names is not None and len(want) + sum(k in names for k in extra) != len(set(names)):
             raise KeyError(f"unknown or structured fields: {sorted(set(names) - {f.name for f in want} - set(extra))}")
         end = lay.of("static").offset + lay.of("static").row_bytes * n_static if self._feed.opt.compact else lay.bytes
-        whole = src[:end].to(device, non_blocking=True) if names is None else None
+        if out is not None:
+            if names is not None or out.numel() < end or out.dtype != src.dtype:
+                raise ValueError(f"out buffer: need {end} bytes for the whole chunk")
+            whole = out[:end]
+            whole.copy_(src[:end], non_blocking=True)
+        else:
+            whole = src[:end].to(device, non_blocking=True) if names is None else None
         out = {}
         for f in want:
             rows_n = n_static if f.name == "static" else n
@@ -467,6 +481,8 @@ class TrainFeed:
             raise ShardError("feed state: data fingerprint differs")
         if tuple(state["sources"]) != tuple(opt.sources):
             raise ShardError("feed state: source codes differ")
+        if (bool(state.get("augment", False)), int(state.get("augment_seed", 0))) != (bool(opt.augment), int(opt.augment_seed) if opt.augment else 0):
+            raise ShardError("feed state: symmetry augmentation differs (035-R8)")
         f = cls(ordered, int(state["lanes"]), int(state["steps"]), seed=seed, epoch=epoch, shuffled=bool(state["shuffled"]),
                 pos=list(state["pos"]), **kw)
         if f.unknown_ratio != float(state["unknown_ratio"]):
@@ -483,7 +499,8 @@ class TrainFeed:
     def state(self) -> dict:
         return {"version": STATE_VERSION, "seed": self.seed, "epoch": self.epoch, "shuffled": self.shuffled, "lanes": self.lanes,
                 "steps": self.steps, "step_frames": self.step_frames, "fingerprint": fingerprint(self.items, self.step_frames),
-                "sources": list(self.sources), "unknown_ratio": self.unknown_ratio, "pos": self.position()}
+                "sources": list(self.sources), "unknown_ratio": self.unknown_ratio, "augment": bool(self.opt.augment),
+                "augment_seed": int(self.opt.augment_seed) if self.opt.augment else 0, "pos": self.position()}
 
     def _game(self, i: int) -> tuple[np.ndarray, list]:
         it = self.items[i]
@@ -515,6 +532,7 @@ class TrainFeed:
         r["unknown_all"] = str(meta.get("src", "")) in self.opt.unknown_sources
         r["unknown_threshold"] = self._unknown
         r["unknown_key"] = unknown_key(meta, self.opt.unknown_seed)
+        r["sym"] = augment_sym(meta, self.opt.augment_seed, self.epoch) if self.opt.augment else 0
         return g, keep
 
     def pump(self) -> int:

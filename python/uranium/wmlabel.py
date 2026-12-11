@@ -115,8 +115,8 @@ def layout_mismatches() -> list[str]:
 def outcome(meta: dict) -> tuple[int, bool]:
     end, res = str(meta.get("end_reason", "")), int(meta.get("result", 0))
     term_known = end in TERM_KNOWN_ENDS
-    if term_known and res in (1, -1):
-        return (RESULT_WIN if res == 1 else RESULT_LOSS), term_known
+    if term_known and res in (1, -1, 0):
+        return {1: RESULT_WIN, -1: RESULT_LOSS, 0: RESULT_DRAW}[res], term_known
     return RESULT_NONE, term_known
 
 

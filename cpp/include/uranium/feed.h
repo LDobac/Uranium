@@ -85,7 +85,7 @@ typedef struct UrFeedRow {
     uint8_t bc_weight;
     uint8_t last_action_unknown;
     uint8_t enemy_last_action_unknown;
-    uint8_t reserved;
+    uint8_t sym;
     uint32_t static_slot;
 } UrFeedRow;
 
@@ -139,6 +139,8 @@ typedef struct UrFeedGame {
     uint8_t bc_excluded;
     uint8_t invalid;
     uint8_t unknown_all;
+    uint8_t sym;
+    uint8_t reserved[3];
     uint32_t unknown_threshold;
     uint64_t unknown_key;
 } UrFeedGame;

@@ -530,3 +530,103 @@ def test_expand_channel_index_cached_k459():
     assert trainfeed._channel_index("bit_channels", dev) is a
     assert a.dtype == torch.int64
     assert a.tolist() == trainfeed.map_spec()["bit_channels"].astype("int64").tolist()
+
+
+def _obs_of(arrays: dict, r: int, row, dims: dict, spatial=None, loc=None) -> feat.Obs:
+    o = feat.Obs(dims)
+    for n in feat.OBS_ARRAYS:
+        if n == "spatial" and spatial is not None:
+            o.spatial[...] = spatial
+        elif n == "loc_class_mask" and loc is not None:
+            o.loc_class_mask[...] = loc
+        else:
+            getattr(o, n)[...] = arrays[n][r]
+    for k, v in (("n", row["n_self"]), ("frame", row["frame"]), ("map_w", row["map_w"]), ("map_h", row["map_h"]),
+                 ("last_action_unknown", row["last_action_unknown"])):
+        o.rec[0][k] = v
+    return o
+
+
+@pytest.mark.parametrize("compact", [False, True])
+def test_augmented_feed_equals_cpp_augment_of_plain_feed_030_ac4_035_r8(tmp_path, compact):
+    torch = pytest.importorskip("torch")
+    for g in range(1, 9):
+        _write_game(tmp_path / "f", g, crowd=True)
+    items = ld.catalog([tmp_path / "f"])
+    dims = None
+    fes: dict = {}
+    syms = set()
+    checked = 0
+    a_opt = _opt(6)
+    b_opt = _opt(6, compact=compact, augment=True, augment_seed=11)
+    with TrainFeed.create(items, 2, 8, seed=3, opt=a_opt) as fa, TrainFeed.create(items, 2, 8, seed=3, opt=b_opt) as fb:
+        dims = fa.dims
+        for a, b in zip(fa, fb):
+            ex = trainfeed.expand(b.to("cpu")) if compact else None
+            for lane in range(2):
+                for t in range(8):
+                    ra, rb = a.rows[lane, t], b.rows[lane, t]
+                    if not int(ra["flags"]) & trainfeed.ROW_VALID:
+                        continue
+                    r = lane * 8 + t
+                    it = fa.items[int(ra["item"])]
+                    sym = int(rb["sym"])
+                    assert sym == trainfeed.augment_sym(it.meta, 11, 0) and int(ra["sym"]) == 0
+                    syms.add(sym)
+                    if it.key not in fes:
+                        fs, fe = feat.Features(), feat.Features()
+                        fs.begin(feed.game_info_msg(it.meta, feed.SELF))
+                        fe.begin(feed.game_info_msg(it.meta, feed.ENEMY))
+                        fes[it.key] = (fs, fe)
+                    fs, fe = fes[it.key]
+                    want = fs.augment(_obs_of(a.self_obs, r, ra, dims), sym) if sym else _obs_of(a.self_obs, r, ra, dims)
+                    sp = ex["spatial"][lane, t].numpy() if compact else None
+                    lc = ex["loc_class_mask"][lane, t].numpy() if compact else None
+                    got = _obs_of(b.self_obs, r, rb, dims, sp, lc)
+                    assert _obs_bytes(got) == _obs_bytes(want)
+                    if sym:
+                        size = (int(ra["map_w"]), int(ra["map_h"]))
+                        back = feat.augment_grid(size, sym, got.spatial)
+                        assert back.tobytes() == a.self_obs["spatial"][r].tobytes()
+                    if not compact:
+                        ea = _obs_of(a.enemy_obs, r, {**{k: ra[k] for k in ("frame", "map_w", "map_h")}, "n_self": ra["n_enemy"],
+                                                      "last_action_unknown": ra["enemy_last_action_unknown"]}, dims)
+                        eb = _obs_of(b.enemy_obs, r, {**{k: rb[k] for k in ("frame", "map_w", "map_h")}, "n_self": rb["n_enemy"],
+                                                      "last_action_unknown": rb["enemy_last_action_unknown"]}, dims)
+                        assert _obs_bytes(eb) == _obs_bytes(fe.augment(ea, sym) if sym else ea)
+                        assert a.privileged[r].tobytes() == b.privileged[r].tobytes()
+                    la, lb = a.label[lane, t].copy(), b.label[lane, t].copy()
+                    if sym and int(la["target_loc"]) >= 0:
+                        try:
+                            loc = fs.augment_loc(int(la["action"]), int(la["target_loc"]), (int(ra["map_w"]), int(ra["map_h"])), sym)
+                        except Exception:
+                            loc = -1
+                        assert int(lb["target_loc"]) == loc
+                    la["target_loc"] = lb["target_loc"] = 0
+                    assert la.tobytes() == lb.tobytes()
+                    x, y = np.array(ra), np.array(rb)
+                    x["sym"] = y["sym"] = 0
+                    x["static_slot"] = y["static_slot"] = 0
+                    if compact:
+                        x["n_enemy"] = x["enemy_last_action_unknown"] = 0
+                    assert x.tobytes() == y.tobytes()
+                    checked += 1
+            a.release()
+            b.release()
+    assert checked > 50 and len(syms - {0}) >= 2
+    assert torch is not None
+
+
+def test_augment_state_checked_on_resume_035_r8(tmp_path):
+    for g in (1, 2, 3):
+        _write_game(tmp_path / "f", g)
+    items = ld.catalog([tmp_path / "f"])
+    with TrainFeed.create(items, 2, 4, seed=3, opt=_opt(6, augment=True, augment_seed=2)) as tf:
+        tf.next().release()
+        st = tf.state()
+    assert st["augment"] is True and st["augment_seed"] == 2
+    with pytest.raises(sh.ShardError, match="augmentation"):
+        TrainFeed.resume(items, st, opt=_opt(6))
+    with pytest.raises(sh.ShardError, match="augmentation"):
+        TrainFeed.resume(items, st, opt=_opt(6, augment=True, augment_seed=3))
+    TrainFeed.resume(items, st, opt=_opt(6, augment=True, augment_seed=2)).close()

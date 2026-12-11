@@ -88,14 +88,26 @@ def _segment(model: Stage1, win: Window, x_target, counts: dict, bel_count, drop
     m = y.mask.float()[:, None]
     bel_loss = (bel.value_nll(gr.reshape(rows, -1), y) * m).sum() / bel_count.clamp_min(1.0)
     loss = o["wm"] + w.belief * bel_loss + w.recon * o["recon"]
+    terms = part_terms(wm, o["terms"])
+    terms["belief"] = w.belief * bel_loss
+    terms["recon"] = w.recon * o["recon"]
     parts = {"wm": o["wm"].detach().float(), "belief": bel_loss.detach().float(), "recon": o["recon"].detach().float()}
     for k, p in o["terms"].items():
         for name in PARTS:
             parts[f"{k}.{name}"] = p[name].detach().float()
-    return loss, parts, out.g, out.h, out.n
+    return loss, parts, terms, out.g, out.h, out.n
 
 
-def window_loss(model: Stage1, win: Window, state: State, drop, weights: LossWeights, seg: int = SEGMENT, recompute: bool = True):
+def part_terms(wm: WorldModel, terms: dict) -> dict:
+    c = wm.cfg
+    near = ["d1"] + [f"r{j}" for j in range(2, c.rollout + 1)]
+    far = [f"d{k}" for k in c.distances[1:]]
+    groups = 1 + len(far)
+    return {p: (sum(terms[k][p] for k in near) / len(near) + sum(terms[k][p] for k in far)) / groups for p in PARTS}
+
+
+def window_loss(model: Stage1, win: Window, state: State, drop, weights: LossWeights, seg: int = SEGMENT, recompute: bool = True,
+                with_terms: bool = False):
     wm = model.wm
     t = win.steps
     if t % seg or seg % model.net.core.every:
@@ -105,11 +117,14 @@ def window_loss(model: Stage1, win: Window, state: State, drop, weights: LossWei
     counts = loss_counts(win.tgt, t, wm.cfg)
     bel_count = win.belief.mask[:, :t].float().sum() * win.belief.idx.shape[-1]
     g, h, n = state.g, state.h, state.n
-    total, parts = None, {}
+    total, parts, terms = None, {}, {}
     for s0 in range(0, t, seg):
         fn = partial(_segment, model, win, x_target, counts, bel_count, drop, s0, seg, weights)
-        loss, p, g, h, n = checkpoint(fn, g, h, n, use_reentrant=False) if recompute else fn(g, h, n)
+        loss, p, tm, g, h, n = checkpoint(fn, g, h, n, use_reentrant=False) if recompute else fn(g, h, n)
         total = loss if total is None else total + loss
         for k, v in p.items():
             parts[k] = parts.get(k, 0.0) + v
-    return total, parts, State(g, h, h.new_empty(0), h.new_empty(0), n)
+        for k, v in tm.items():
+            terms[k] = v if k not in terms else terms[k] + v
+    out = State(g, h, h.new_empty(0), h.new_empty(0), n)
+    return (total, parts, out, terms) if with_terms else (total, parts, out)

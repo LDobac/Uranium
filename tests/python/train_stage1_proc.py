@@ -35,7 +35,7 @@ def build(data: Path) -> train.Trainer:
     torch.set_num_threads(1)
     cfg = train.TrainCfg(lanes=2, steps=32, segment=16, warmup=2, epochs=3, seed=5, game_workers=2, label_threads=2)
     return train.Trainer(cfg, ld.catalog([data]), "cpu", net_sizes=TINY, wm_cfg=WMConfig(action=16, sample=16), belief_kw=BELIEF,
-                         feed_opt={"sources": SOURCES})
+                         feed_opt={"sources": SOURCES}, provisional=True)
 
 
 def main() -> int:

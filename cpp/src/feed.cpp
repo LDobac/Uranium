@@ -150,6 +150,7 @@ struct Game {
     bool bc_excluded = false;
     uint8_t invalid = UR_FEED_INVALID_UNKNOWN;
     bool unknown_all = false;
+    uint8_t sym = 0;
     uint32_t unknown_threshold = 0;
     uint64_t unknown_key = 0;
     uint16_t w = 0;
@@ -298,6 +299,7 @@ struct Worker {
     UrFeat* fe[2] = {nullptr, nullptr};
     ObsBuf scratch[kRing];
     ObsBuf enemy;
+    ObsBuf aug;
     std::unique_ptr<Files> files;
     std::vector<uint8_t> grid, mid, blob;
     ur::MsgBuilder msg;
@@ -778,6 +780,8 @@ public:
         if (in.invalid > UR_FEED_INVALID_YES) return fail(UR_FEED_ERR_ARG, "bad invalid state");
         g->invalid = in.invalid;
         g->unknown_all = in.unknown_all != 0;
+        if (in.sym > (UR_SYM_FLIP_X | UR_SYM_FLIP_Y)) return fail(UR_FEED_ERR_ARG, "bad symmetry");
+        g->sym = in.sym;
         g->unknown_threshold = in.unknown_threshold;
         g->unknown_key = in.unknown_key;
         {
@@ -890,6 +894,7 @@ private:
             if (ur_feat_new(tables_.c_str(), &w->fe[v]) != UR_FEAT_OK) throw Fail{UR_FEED_ERR_ARG, "cannot load feature tables"};
         for (auto& s : w->scratch) s.alloc(dims_, c_.n_cap);
         if (enemy) w->enemy.alloc(dims_, c_.n_cap);
+        w->aug.alloc(dims_, c_.n_cap);
         w->files = std::make_unique<Files>(files_, c_.read_tries, c_.retry_ms, read_retries_, stop_);
         return w;
     }
@@ -1007,6 +1012,23 @@ private:
         o.is_building = at(12);
         o.n_cap = c_.n_cap;
         return o;
+    }
+
+    void augment_row(Worker& w, const UrFeatObs& src, UrFeatObs& so, UrFeatObs* eo, UrLabelHost& h, uint8_t sym) const {
+        if (compact()) {
+            so.spatial = w.aug.spatial.data();
+            so.loc_class_mask = w.aug.loc.data();
+        }
+        int32_t r = ur_feat_augment(w.fe[SELF], &src, &so, sym);
+        if (r != UR_FEAT_OK) throw Fail{UR_FEED_ERR_FEAT, "augment " + std::to_string(r)};
+        if (eo) {
+            r = ur_feat_augment(w.fe[ENEMY], eo, eo, sym);
+            if (r != UR_FEAT_OK) throw Fail{UR_FEED_ERR_FEAT, "enemy augment " + std::to_string(r)};
+        }
+        if (h.target_loc >= 0) {
+            int32_t t = ur_feat_augment_loc(w.fe[SELF], h.action, h.target_loc, so.map_w, so.map_h, sym);
+            h.target_loc = t >= 0 ? t : -1;
+        }
     }
 
     void clear_row(uint8_t* p, uint64_t r) const {
@@ -1130,12 +1152,15 @@ private:
                 so.spatial = sc.spatial.data();
                 so.loc_class_mask = sc.loc.data();
             }
+            const uint8_t sym = cur.game->sym;
+            UrFeatObs* step_out = sym ? &w.scratch[s % kRing].rec : &so;
             UrFeatObs eo{};
             if (enemy) eo = row_obs(p, UR_FEED_F_ENEMY, r);
             float* pv = priv ? reinterpret_cast<float*>(p + c_.offset[UR_FEED_F_PRIVILEGED] + r * c_.row_bytes[UR_FEED_F_PRIVILEGED]) : nullptr;
             uint32_t src = 0;
             bool unk = false;
-            cur.pass->step(s, &so, enemy ? &eo : nullptr, pv, dims_.privileged, &hosts[r], &src, &unk);
+            cur.pass->step(s, step_out, enemy ? &eo : nullptr, pv, dims_.privileged, &hosts[r], &src, &unk);
+            if (sym) augment_row(w, *step_out, so, enemy ? &eo : nullptr, hosts[r], sym);
             UrFeedRow& row = rows[r];
             row = UrFeedRow{};
             row.item = id;
@@ -1155,6 +1180,7 @@ private:
             row.bc_weight = cur.excluded || !train ? 0 : hosts[r].weight;
             row.last_action_unknown = so.last_action_unknown;
             row.enemy_last_action_unknown = enemy ? eo.last_action_unknown : 0;
+            row.sym = sym;
             row.static_slot = UR_FEED_NO_STATIC;
             if (compact()) {
                 pack_map(so, p, r, cur);
@@ -1282,10 +1308,10 @@ private:
 
 const UrLayoutEntry kFeedLayouts[] = {
     UR_LAYOUT(UrFeedHead, chunk), UR_LAYOUT(UrFeedHead, lanes), UR_LAYOUT(UrFeedHead, steps), UR_LAYOUT(UrFeedHead, valid_rows), UR_LAYOUT(UrFeedHead, n_static),
-    UR_LAYOUT(UrFeedRow, item), UR_LAYOUT(UrFeedRow, step), UR_LAYOUT(UrFeedRow, frame), UR_LAYOUT(UrFeedRow, obs_step), UR_LAYOUT(UrFeedRow, flags), UR_LAYOUT(UrFeedRow, loss_mask), UR_LAYOUT(UrFeedRow, n_self), UR_LAYOUT(UrFeedRow, n_enemy), UR_LAYOUT(UrFeedRow, source), UR_LAYOUT(UrFeedRow, map_w), UR_LAYOUT(UrFeedRow, map_h), UR_LAYOUT(UrFeedRow, bc_weight), UR_LAYOUT(UrFeedRow, last_action_unknown), UR_LAYOUT(UrFeedRow, enemy_last_action_unknown), UR_LAYOUT(UrFeedRow, reserved), UR_LAYOUT(UrFeedRow, static_slot),
+    UR_LAYOUT(UrFeedRow, item), UR_LAYOUT(UrFeedRow, step), UR_LAYOUT(UrFeedRow, frame), UR_LAYOUT(UrFeedRow, obs_step), UR_LAYOUT(UrFeedRow, flags), UR_LAYOUT(UrFeedRow, loss_mask), UR_LAYOUT(UrFeedRow, n_self), UR_LAYOUT(UrFeedRow, n_enemy), UR_LAYOUT(UrFeedRow, source), UR_LAYOUT(UrFeedRow, map_w), UR_LAYOUT(UrFeedRow, map_h), UR_LAYOUT(UrFeedRow, bc_weight), UR_LAYOUT(UrFeedRow, last_action_unknown), UR_LAYOUT(UrFeedRow, enemy_last_action_unknown), UR_LAYOUT(UrFeedRow, sym), UR_LAYOUT(UrFeedRow, static_slot),
     UR_LAYOUT(UrFeedConfig, lanes), UR_LAYOUT(UrFeedConfig, steps), UR_LAYOUT(UrFeedConfig, step_frames), UR_LAYOUT(UrFeedConfig, n_buffers), UR_LAYOUT(UrFeedConfig, prepass_threads), UR_LAYOUT(UrFeedConfig, ahead), UR_LAYOUT(UrFeedConfig, flags), UR_LAYOUT(UrFeedConfig, n_cap), UR_LAYOUT(UrFeedConfig, read_tries), UR_LAYOUT(UrFeedConfig, retry_ms), UR_LAYOUT(UrFeedConfig, buffer_bytes), UR_LAYOUT(UrFeedConfig, offset), UR_LAYOUT(UrFeedConfig, row_bytes),
     UR_LAYOUT(UrFeedItem, id), UR_LAYOUT(UrFeedItem, cmd_off), UR_LAYOUT(UrFeedItem, cmd_len), UR_LAYOUT(UrFeedItem, event_off), UR_LAYOUT(UrFeedItem, event_len), UR_LAYOUT(UrFeedItem, bundle_at), UR_LAYOUT(UrFeedItem, lane), UR_LAYOUT(UrFeedItem, grid_file), UR_LAYOUT(UrFeedItem, mid_file), UR_LAYOUT(UrFeedItem, cmd_file), UR_LAYOUT(UrFeedItem, event_file), UR_LAYOUT(UrFeedItem, n_grid), UR_LAYOUT(UrFeedItem, n_steps), UR_LAYOUT(UrFeedItem, n_bundles),
-    UR_LAYOUT(UrFeedGame, game_info), UR_LAYOUT(UrFeedGame, game_info_len), UR_LAYOUT(UrFeedGame, enemy_game_info), UR_LAYOUT(UrFeedGame, enemy_game_info_len), UR_LAYOUT(UrFeedGame, pre), UR_LAYOUT(UrFeedGame, teacher_drop), UR_LAYOUT(UrFeedGame, teacher_drop_len), UR_LAYOUT(UrFeedGame, map_family), UR_LAYOUT(UrFeedGame, cutoff_frame), UR_LAYOUT(UrFeedGame, first_step), UR_LAYOUT(UrFeedGame, loss_mask), UR_LAYOUT(UrFeedGame, source), UR_LAYOUT(UrFeedGame, race_masked), UR_LAYOUT(UrFeedGame, bc_excluded), UR_LAYOUT(UrFeedGame, invalid), UR_LAYOUT(UrFeedGame, unknown_all), UR_LAYOUT(UrFeedGame, unknown_threshold), UR_LAYOUT(UrFeedGame, unknown_key),
+    UR_LAYOUT(UrFeedGame, game_info), UR_LAYOUT(UrFeedGame, game_info_len), UR_LAYOUT(UrFeedGame, enemy_game_info), UR_LAYOUT(UrFeedGame, enemy_game_info_len), UR_LAYOUT(UrFeedGame, pre), UR_LAYOUT(UrFeedGame, teacher_drop), UR_LAYOUT(UrFeedGame, teacher_drop_len), UR_LAYOUT(UrFeedGame, map_family), UR_LAYOUT(UrFeedGame, cutoff_frame), UR_LAYOUT(UrFeedGame, first_step), UR_LAYOUT(UrFeedGame, loss_mask), UR_LAYOUT(UrFeedGame, source), UR_LAYOUT(UrFeedGame, race_masked), UR_LAYOUT(UrFeedGame, bc_excluded), UR_LAYOUT(UrFeedGame, invalid), UR_LAYOUT(UrFeedGame, unknown_all), UR_LAYOUT(UrFeedGame, sym), UR_LAYOUT(UrFeedGame, reserved), UR_LAYOUT(UrFeedGame, unknown_threshold), UR_LAYOUT(UrFeedGame, unknown_key),
     UR_LAYOUT(UrFeedStats, chunks), UR_LAYOUT(UrFeedStats, rows), UR_LAYOUT(UrFeedStats, items), UR_LAYOUT(UrFeedStats, prepass_items), UR_LAYOUT(UrFeedStats, prepass_steps), UR_LAYOUT(UrFeedStats, catch_up_steps), UR_LAYOUT(UrFeedStats, lane_game_wait_ns), UR_LAYOUT(UrFeedStats, lane_buffer_wait_ns), UR_LAYOUT(UrFeedStats, consumer_wait_ns), UR_LAYOUT(UrFeedStats, read_retries),
     UR_LAYOUT(UrFeedMapSpec, static_channels), UR_LAYOUT(UrFeedMapSpec, bit_channels), UR_LAYOUT(UrFeedMapSpec, count_channels), UR_LAYOUT(UrFeedMapSpec, age_channel), UR_LAYOUT(UrFeedMapSpec, reserved), UR_LAYOUT(UrFeedMapSpec, count_table),
 };

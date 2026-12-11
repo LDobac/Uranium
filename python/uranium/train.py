@@ -16,10 +16,12 @@ from uranium import ckpt, feat, wmlabel
 from uranium.shard import loader as ld
 from uranium.shard import trainfeed as tf
 from uranium.shard import wmtargets as wt
+from uranium.step import STEP_FRAMES
 
 VERSION = 1
 STATE = "train_state.json"
 TENSORS = "train_state.pt"
+MODEL = "model.safetensors"
 BINS = "bins.json"
 EPS, BETAS = 1e-5, (0.9, 0.999)
 LOG_EVERY = 1
@@ -38,7 +40,7 @@ class TrainCfg:
     weight_decay: float = 1e-4
     grad_clip: float = 1.0
     total: int = 0
-    epochs: int = 1
+    epochs: int = 0
     seed: int = 1
     checkpoint_every: int = 500
     checkpoint_minutes: float = 60.0
@@ -47,6 +49,8 @@ class TrainCfg:
     race_mask: float = 0.05
     label_threads: int = 4
     game_workers: int = 4
+    augment: bool = True
+    grad_terms_every: int = 500
 
 
 @dataclass
@@ -55,7 +59,10 @@ class DataCfg:
     parts: list = field(default_factory=list)
 
 
-FINGERPRINT_SKIP = ("total", "checkpoint_every", "checkpoint_minutes", "label_threads", "game_workers", "decay_start", "decay_updates")
+FINGERPRINT_SKIP = ("total", "epochs", "checkpoint_every", "checkpoint_minutes", "label_threads", "game_workers", "decay_start", "decay_updates",
+                    "grad_terms_every")
+DECAY_SHARE = 0.05
+GRAD_RATIO = 10.0
 
 
 def load_config(path: Path) -> tuple[TrainCfg, DataCfg, dict]:
@@ -77,9 +84,17 @@ def load_config(path: Path) -> tuple[TrainCfg, DataCfg, dict]:
     return make(TrainCfg, t.get("train", {})), make(DataCfg, t.get("data", {})), net_sizes_from_table(t.get("net"))
 
 
-def lr_at(c: TrainCfg, u: int) -> float:
+def epoch_updates(steps: list[int], lanes: int, t: int) -> int:
+    return max(1, math.ceil(sum(steps) / (lanes * t)))
+
+
+def decay_len(c: TrainCfg, per_epoch: int) -> int:
+    return c.decay_updates if c.decay_updates > 0 else max(1, math.ceil(DECAY_SHARE * per_epoch))
+
+
+def lr_at(c: TrainCfg, u: int, decay: int | None = None) -> float:
     if c.decay_start >= 0 and u >= c.decay_start:
-        p = min(1.0, (u - c.decay_start) / max(1, c.decay_updates))
+        p = min(1.0, (u - c.decay_start) / max(1, decay if decay is not None else c.decay_updates))
         return c.min_lr + (c.lr - c.min_lr) * 0.5 * (1.0 + math.cos(math.pi * p))
     return c.lr * min(1.0, (u + 1) / c.warmup) if c.warmup > 0 else c.lr
 
@@ -91,23 +106,23 @@ def fingerprint(c: TrainCfg, net: dict, bins: dict) -> str:
 
 
 class Data:
-    def __init__(self, chunk: tf.Chunk, device):
+    def __init__(self, chunk: tf.Chunk, device, buf=None, prefix: int | None = None):
         import torch
 
-        t = chunk.to(torch.device("cpu"))
-        pin = device.type == "cuda"
-        self.host, self.dev = {}, {}
-        for k, v in t.items():
-            if k in ("static", "static_slot"):
-                self.dev[k] = v.to(device) if device.type != "cpu" else v.clone()
-            else:
-                h = v.transpose(0, 1).contiguous()
-                self.host[k] = h.pin_memory() if pin else h
-        self.rows = chunk.rows.copy()
-        self.label = chunk.label.copy()
-        chunk.release()
-        self.lanes, self.steps = self.rows.shape
         self.device = device
+        if prefix is None:
+            t = chunk.to(device, out=buf)
+            self.rows = chunk.rows.copy()
+            self.label = chunk.label.copy()
+            chunk.release()
+        else:
+            t = chunk.to(torch.device("cpu"))
+            t = {k: v if k == "static" else v[:, :prefix] for k, v in t.items()}
+            t = {k: (v.clone() if device.type == "cpu" else v.to(device)) for k, v in t.items()}
+            self.rows = chunk.rows[:, :prefix].copy()
+            self.label = chunk.label[:, :prefix].copy()
+        self.dev = t
+        self.lanes, self.steps = self.rows.shape
         self.lau = torch.from_numpy(self.rows["last_action_unknown"].astype(np.bool_)).to(device)
         lab = self.label
         n_sel = lab["n_selected"].astype(np.int64)
@@ -117,25 +132,31 @@ class Data:
                        "target_unit": lab["target_unit"].astype(np.int64), "target_loc": lab["target_loc"].astype(np.int64)}
         self.labels = {k: torch.from_numpy(v).to(device) for k, v in self.labels.items()}
 
+    def spatial(self, a: int, b: int):
+        return tf.expand(self.dev, slice(None), slice(a, b))
+
+    def map_summary(self, a: int, b: int):
+        sp = self.spatial(a, b)["spatial"]
+        lanes, n, c, side, _ = sp.shape
+        blocks = wmlabel.MAP_BLOCKS
+        k = side // blocks
+        s = sp.double().view(lanes, n, c, blocks, k, blocks, k).sum((4, 6)) / float(k * k)
+        return s.float().reshape(lanes, n, -1)
+
     def obs(self, a: int, b: int):
         from uranium.model.batch import ObsBatch
 
+        d = self.dev
         n = max(1, int(self.rows["n_self"][:, a:b].max()))
         lead = self.lanes * (b - a)
 
-        def get(k):
-            return self.host[f"self.{k}"][a:b].to(self.device, non_blocking=True).transpose(0, 1)
-
         def f(k, ent=False):
-            v = get(k)
+            v = d[f"self.{k}"][:, a:b]
             if ent:
                 v = v[:, :, :n]
             return v.reshape(lead, *v.shape[2:])
 
-        seg = {f"self.{k}": get(k) for k in ("map_bits", "map_count", "map_age", "loc_bits")}
-        seg["static"] = self.dev["static"]
-        seg["static_slot"] = self.dev["static_slot"][:, a:b]
-        ex = tf.expand(seg)
+        ex = self.spatial(a, b)
         return ObsBatch(entity_cat=f("entity_cat", True).long(), entity_cont=f("entity_cont", True).float(), entity_mask=f("entity_mask", True).bool(),
                         entity_cell=f("entity_cell", True).long(), entity_pos=f("entity_pos", True).float(),
                         spatial=ex["spatial"].reshape(lead, *ex["spatial"].shape[2:]), scalar=f("scalar").float(), scalar_cat=f("scalar_cat").long(),
@@ -196,7 +217,8 @@ def make_window(main: Data, la: Data | None, raw: dict, rows: np.ndarray, reach:
 
 class Trainer:
     def __init__(self, cfg: TrainCfg, items: list, device, *, net_sizes: dict | None = None, bins: wt.Bins | None = None, pre_of=None,
-                 wm_cfg=None, belief_kw: dict | None = None, inp=None, feed_opt: dict | None = None, recompute: bool = True):
+                 wm_cfg=None, belief_kw: dict | None = None, inp=None, feed_opt: dict | None = None, recompute: bool = True,
+                 provisional: bool = False):
         import torch
 
         from uranium.model.config import new_net_config
@@ -211,6 +233,9 @@ class Trainer:
         self.feed_opt = dict(feed_opt or {})
         self.recompute = recompute
         self.ctx = wt.context()
+        if bins is None and not provisional:
+            self.ctx.close()
+            raise ValueError("no bin table (035 §2.1): give --bins, or --provisional for smoke runs and tests only (K463)")
         self.bins = bins if bins is not None else wt.provisional_bins(wt.tables_dims(self.ctx))
         self.net_sizes = net_sizes or {}
         net_cfg = new_net_config(self.net_sizes, inp)
@@ -228,16 +253,22 @@ class Trainer:
             raise ValueError(f"T {cfg.steps} shorter than the world model reach {self.reach} (035 §7)")
         params = self.model.trained()
         kw = {"fused": True} if self.device.type == "cuda" else {}
-        self.opt = torch.optim.AdamW(params, lr=lr_at(cfg, 0), betas=BETAS, eps=EPS, weight_decay=cfg.weight_decay, **kw)
+        sf = int(self.feed_opt.get("step_frames", STEP_FRAMES))
+        self.per_epoch = epoch_updates([it.steps(sf) for it in items], cfg.lanes, cfg.steps)
+        self.decay = decay_len(cfg, self.per_epoch)
+        self.opt = torch.optim.AdamW(params, lr=lr_at(cfg, 0, self.decay), betas=BETAS, eps=EPS, weight_decay=cfg.weight_decay, **kw)
         self.params = params
         self.drop_gen = torch.Generator().manual_seed(cfg.seed * 1000003 + 7)
         self.state = self._zero_state()
         self.step = 0
         self.epoch = 0
-        self.counters: dict = {"loss": [], "skipped": 0}
+        self.counters: dict = {"loss": [], "skipped": 0, "lane_resets": 0, "grad_terms": []}
         self.known_invalid: dict = {}
         self.feed = None
-        self.held: Data | None = None
+        self.held: tf.Chunk | None = None
+        self.buf = None
+        self.n_map = self.ctx.dims["self_map"]
+        self.map_bins = self.bins.map_table(self.n_map)
         self.pos_before = None
         self.ended = False
         self.cache = wt.GameCache(self.ctx, pre_of, workers=cfg.game_workers)
@@ -251,7 +282,8 @@ class Trainer:
 
     def _opt(self):
         o = tf.Options(compact=True, enemy=False, privileged=False, cutoff_of=None, race_mask=self.cfg.race_mask, race_seed=self.cfg.seed,
-                       unknown_seed=self.cfg.seed, known_invalid=dict(self.known_invalid), pinned=self.device.type == "cuda", buffers=3)
+                       unknown_seed=self.cfg.seed, known_invalid=dict(self.known_invalid), pinned=self.device.type == "cuda", buffers=3,
+                       augment=self.cfg.augment, augment_seed=self.cfg.seed)
         for k, v in self.feed_opt.items():
             setattr(o, k, v)
         return o
@@ -268,6 +300,10 @@ class Trainer:
         sf = self.feed.step_frames
         self.lanes_of = ld.lanes_of([it.steps(sf) for it in self.feed.items], self.cfg.lanes)
         self.ended = False
+        if self.buf is None or self.buf.numel() < self.feed.layout.bytes:
+            import torch
+
+            self.buf = torch.empty(self.feed.layout.bytes, dtype=torch.uint8, device=self.device)
 
     def start(self) -> None:
         if self.feed is None:
@@ -275,13 +311,13 @@ class Trainer:
 
     def _fetch(self) -> Data | None:
         c = self.feed.next()
-        return None if c is None else Data(c, self.device)
+        return None if c is None else Data(c, self.device, self.buf)
 
     def _main(self) -> Data | None:
         self.start()
         if self.held is not None:
-            d, self.held = self.held, None
-            return d
+            c, self.held = self.held, None
+            return Data(c, self.device, self.buf)
         while True:
             if not self.ended:
                 d = self._fetch()
@@ -297,11 +333,12 @@ class Trainer:
         self.pos_before = self.feed.position()
         if self.ended:
             return None
-        d = self._fetch()
-        if d is None:
+        c = self.feed.next()
+        if c is None:
             self.ended = True
-        self.held = d
-        return d
+            return None
+        self.held = c
+        return Data(c, self.device, prefix=self.reach)
 
     def _window(self):
         main = self._main()
@@ -312,16 +349,65 @@ class Trainer:
         extra = la.rows[:, :r] if la is not None else np.zeros((main.lanes, r), tf.ROW)
         rows = np.concatenate([main.rows, extra], 1)
         feed_items = self.feed.items
-        nxt = wt.upcoming(feed_items, self.lanes_of, la.rows if la is not None else main.rows, 1)
-        if la is not None:
-            lok = (la.rows["flags"] & tf.ROW_VALID) != 0
-            nxt = [feed_items[int(i)] for i in np.unique(la.rows["item"][lok])] + nxt
+        ahead = self.held.rows if self.held is not None else main.rows
+        nxt = wt.upcoming(feed_items, self.lanes_of, ahead, 1)
+        if self.held is not None:
+            lok = (ahead["flags"] & tf.ROW_VALID) != 0
+            nxt = [feed_items[int(i)] for i in np.unique(ahead["item"][lok])] + nxt
         self.cache.want(nxt)
         raw = wt.window_targets(self.cache, self.bins, feed_items, rows, threads=self.cfg.label_threads)
+        self._flipped_map(main, la, rows, raw)
         ok = (rows["flags"] & tf.ROW_VALID) != 0
         keep = {feed_items[int(i)].key for i in np.unique(rows["item"][ok])} | {it.key for it in nxt}
         self.cache.keep(keep)
         return make_window(main, la, raw, rows, r, self.device)
+
+    def _flipped_map(self, main: Data, la: Data | None, rows: np.ndarray, raw: dict) -> None:
+        import torch
+
+        flip = ((rows["flags"] & tf.ROW_VALID) != 0) & (rows["sym"] != 0)
+        if not flip.any():
+            return
+        seg = self.cfg.segment
+        parts = [main.map_summary(a, min(main.steps, a + seg)) for a in range(0, main.steps, seg)]
+        if la is not None:
+            parts.append(la.map_summary(0, la.steps))
+        ms = torch.cat(parts, 1).cpu().numpy()
+        full = np.zeros((rows.shape[0], rows.shape[1], self.n_map), np.float32)
+        full[:, :ms.shape[1]] = ms
+        b, w = self.map_bins.bin(full[flip], threads=self.cfg.label_threads)
+        raw["self_bin"][flip, -self.n_map:] = b
+        raw["self_w"][flip, -self.n_map:] = w
+
+    def _grad_terms(self, win, st, drop) -> dict:
+        import torch
+
+        from uranium.model.stage1 import window_loss
+
+        m = self.model
+        trunk = [p for p in list(m.net.encoder.parameters()) + list(m.net.core.parameters()) if p.requires_grad]
+        cuda = self.device.type == "cuda"
+        cpu_rng = torch.get_rng_state()
+        dev_rng = torch.cuda.get_rng_state(self.device) if cuda else None
+        out, names = {}, None
+        k = 0
+        while names is None or k < len(names):
+            with torch.random.fork_rng(devices=[self.device] if cuda else []):
+                torch.set_rng_state(cpu_rng)
+                if cuda:
+                    torch.cuda.set_rng_state(dev_rng, self.device)
+                with torch.autocast(self.device.type, dtype=torch.bfloat16, enabled=cuda):
+                    _, _, _, terms = window_loss(m, win, st, drop, self.weights, self.cfg.segment, self.recompute, with_terms=True)
+                names = names or list(terms)
+                v = terms[names[k]]
+                if v.requires_grad:
+                    gs = torch.autograd.grad(v, trunk, allow_unused=True)
+                    out[names[k]] = math.sqrt(sum(float(g.float().pow(2).sum()) for g in gs if g is not None))
+                else:
+                    out[names[k]] = 0.0
+                del terms, v
+            k += 1
+        return out
 
     def train(self) -> bool:
         import torch
@@ -339,12 +425,14 @@ class Trainer:
         drop = (torch.rand(self.cfg.lanes, self.cfg.steps, generator=self.drop_gen) < m.wm.cfg.detail_drop).to(self.device)
         g, h, n = self.state
         st = State(g, h, h.new_empty(0), h.new_empty(0), n)
+        every = self.cfg.grad_terms_every
+        gt = self._grad_terms(win, st, drop) if every > 0 and (self.step == 0 or (self.step + 1) % every == 0) else None
         amp = torch.autocast(self.device.type, dtype=torch.bfloat16, enabled=self.device.type == "cuda")
         with amp:
             loss, parts, out = window_loss(m, win, st, drop, self.weights, self.cfg.segment, self.recompute)
         vals = {k: float(v) for k, v in parts.items()}
         finite = math.isfinite(float(loss.detach())) and all(math.isfinite(v) for v in vals.values())
-        lr = lr_at(self.cfg, self.step)
+        lr = lr_at(self.cfg, self.step, self.decay)
         norm = float("nan")
         if finite:
             self.opt.zero_grad(set_to_none=True)
@@ -362,7 +450,9 @@ class Trainer:
             self.counters["skipped"] += 1
         g2, h2, n2 = out.g.detach().float(), out.h.detach().float(), out.n.detach()
         bad = ~(torch.isfinite(g2).all(1) & torch.isfinite(h2).flatten(1).all(1))
-        if bool(bad.any()):
+        resets = int(bad.sum())
+        if resets:
+            self.counters["lane_resets"] += resets
             z = self._zero_state()
             g2 = torch.where(bad[:, None], z[0], g2)
             h2 = torch.where(bad[:, None, None, None], z[1], h2)
@@ -375,6 +465,14 @@ class Trainer:
         self.counters["loss"].append(float(loss.detach()) if finite else None)
         self.last = {"update": self.step, "epoch": self.epoch, "loss": float(loss.detach()), "wm": vals.get("wm"), "belief": vals.get("belief"),
                      "recon": vals.get("recon"), "lr": lr, "grad_norm": norm, "skipped": not finite, "data_s": t1 - t0, "update_s": t2 - t0}
+        self.last["lane_resets"] = resets
+        if gt is not None:
+            nz = [v for v in gt.values() if v > 0]
+            ratio = max(nz) / min(nz) if nz else 0.0
+            self.last["grad_terms"] = gt
+            self.last["grad_ratio"] = ratio
+            self.last["grad_ratio_over_10"] = ratio > GRAD_RATIO
+            self.counters["grad_terms"].append({"update": self.step, **gt})
         if self.device.type == "cuda":
             self.last["max_alloc_gib"] = torch.cuda.max_memory_allocated() / 2**30
         return True
@@ -386,7 +484,8 @@ class Trainer:
         self.start()
         self.known_invalid.update(self.feed.known_invalid())
         g, h, n = self.state
-        blob = {"version": VERSION, "model": self.model.state_dict(), "optimizer": self.opt.state_dict(),
+        save_model(self.model, d / MODEL)
+        blob = {"version": VERSION, "optimizer": self.opt.state_dict(),
                 "lanes": {"g": g.cpu(), "h": h.cpu(), "n": n.cpu()}, "drop_gen": self.drop_gen.get_state(), "rng": ckpt.rng_state()}
         torch.save(blob, d / TENSORS)
         fs = self.feed.state()
@@ -407,10 +506,13 @@ class Trainer:
         meta = json.loads((d / STATE).read_text(encoding="utf-8"))
         if meta.get("version") != VERSION:
             raise RuntimeError(f"{d / STATE}: checkpoint version {meta.get('version')}")
+        have = (meta.get("feature_schema"), meta.get("action_schema"))
+        if have != (feat.SCHEMA_VERSION, feat.ACTION_SCHEMA_VERSION):
+            raise RuntimeError(f"{d / STATE}: feature/action schema {have}, this code has {(feat.SCHEMA_VERSION, feat.ACTION_SCHEMA_VERSION)} (032-R6)")
         if meta["fingerprint"] != self.fp:
             raise RuntimeError(f"{d / STATE}: config or bin table differs from the checkpoint (041-R40): resume refused")
         blob = torch.load(d / TENSORS, map_location="cpu", weights_only=False)
-        self.model.load_state_dict(blob["model"])
+        load_model(self.model, d / MODEL)
         self.opt.load_state_dict(blob["optimizer"])
         ln = blob["lanes"]
         self.state = (ln["g"].to(self.device), ln["h"].to(self.device), ln["n"].to(self.device))
@@ -427,11 +529,25 @@ class Trainer:
         ckpt.set_rng_state(blob["rng"])
 
     def close(self) -> None:
+        self.held = None
         if self.feed is not None:
             self.feed.close()
             self.feed = None
         self.cache.close()
         self.ctx.close()
+
+
+def save_model(model, path: Path) -> None:
+    from safetensors.torch import save_file
+
+    sd = model.state_dict()
+    save_file({k: sd[k].detach().cpu().contiguous() for k in sorted(sd)}, str(path))
+
+
+def load_model(model, path: Path) -> None:
+    from safetensors.torch import load_file
+
+    model.load_state_dict(load_file(str(path)))
 
 
 def train_items(folders: list[Path], shared_root: Path) -> list:
@@ -516,7 +632,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--config", type=Path, required=True, help="TOML: [train], [data], [net]")
     p.add_argument("--backend", choices=["cuda", "cpu"], default="cuda")
     p.add_argument("--total", type=int, default=None, help="updates to train (default [train] total; 0 = until the epochs end)")
-    p.add_argument("--bins", type=Path, default=None, help="bin table JSON (default: provisional rule table, 035 §2.1 TBD)")
+    p.add_argument("--bins", type=Path, default=None, help="bin table JSON from the value statistics (035 §2.1)")
+    p.add_argument("--provisional", action="store_true", help="smoke runs and tests only: use the provisional rule bin table (K463)")
     p.add_argument("--take-over", action="store_true", help="take the run lock from another PC (061-R5)")
     p.add_argument("--data-root", type=Path, default=None, help="shared root holding the shards and split lists (default URANIUM_SHARED_DIR)")
     p.add_argument("--log", type=Path, default=None, help="append one JSON line per update (loss curve for 032-R19 comparisons)")
@@ -532,15 +649,18 @@ def main(argv: list[str] | None = None) -> int:
     total = cfg.total if a.total is None else a.total
     sc = StorageConfig.from_env()
     bins = wt.Bins.from_dict(json.loads(a.bins.read_text(encoding="utf-8"))) if a.bins else None
+    if bins is None and not a.provisional:
+        elog("[train] no bin table: give --bins (035 §2.1), or --provisional for smoke runs only (K463)")
+        return 2
     if bins is None:
-        elog("[train] WARNING: provisional bin table (035 §2.1 bins are TBD until the value statistics are done)")
+        elog("[train] WARNING: provisional bin table, smoke run only (K463)")
     if a.backend == "cuda":
         torch.backends.cudnn.benchmark = True
     root = a.data_root or sc.shared
     items = train_items(data_folders(data, root), root)
     elog(f"[train] {len(items)} train-share games from {data.root}")
     stop.install_stop_handler("train")
-    tr = Trainer(cfg, items, torch.device(a.backend), net_sizes=net_sizes, bins=bins, pre_of=map_pre_of())
+    tr = Trainer(cfg, items, torch.device(a.backend), net_sizes=net_sizes, bins=bins, pre_of=map_pre_of(), provisional=a.provisional)
     inner = tr.train
 
     def logged() -> bool:

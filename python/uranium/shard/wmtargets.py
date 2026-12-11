@@ -23,6 +23,7 @@ PROVISIONAL_SUPPLY_MAX = 1000.0
 PROVISIONAL_SELF_MAX = 100000.0
 WANT = ("valid", "event", "term", "term_mask", "result", "opp_event", "priv_bin", "priv_w", "act_cell", "sum_count", "sum_cell", "self_mask",
         "self_bin", "self_w")
+SYM_WANT = ("act_cell", "sum_cell")
 
 
 def log_reps(n: int, hi: float) -> list[float]:
@@ -61,6 +62,9 @@ class Bins:
 
     def self_bins(self) -> list[int]:
         return [int(n) for n in self.self_n]
+
+    def map_table(self, n_map: int) -> wmlabel.BinTable:
+        return wmlabel.BinTable(self.self_mode[-n_map:], self.self_n[-n_map:], self.self_reps[-n_map:])
 
     def belief_bins(self) -> list[int]:
         return self.priv_bins() + [BINARY_BINS] * EVENTS
@@ -219,10 +223,15 @@ def window_targets(cache: GameCache, bins: Bins, items: list, rows: np.ndarray, 
     shapes = cache.ctx.shapes()
     out = {k: np.zeros((flat.size, *shapes[k]), wmlabel.OUT_DTYPES[k]) for k in WANT}
     if ids.size:
-        got = wmlabel.targets(cache.ctx, games, inv.astype(np.uint32), flat["step"][ok], want=WANT, priv_bins=bins.priv, self_bins=bins.self_,
-                              threads=threads)
+        gi, st = inv.astype(np.uint32), flat["step"][ok]
+        got = wmlabel.targets(cache.ctx, games, gi, st, want=WANT, priv_bins=bins.priv, self_bins=bins.self_, threads=threads)
         for k in WANT:
             out[k][ok] = got[k]
+        sym = flat["sym"][ok].astype(np.uint32)
+        if sym.any():
+            got = wmlabel.targets(cache.ctx, games, gi, st, sym, want=SYM_WANT, threads=threads)
+            for k in SYM_WANT:
+                out[k][ok] = got[k]
     out["result"][~ok] = wmlabel.RESULT_NONE
     return {k: v.reshape(*shape, *v.shape[1:]) for k, v in out.items()}
 

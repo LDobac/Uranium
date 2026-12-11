@@ -40,10 +40,12 @@ def make(data, **over):
     from uranium.model.world import WMConfig
 
     torch.set_num_threads(1)
-    cfg = train.TrainCfg(lanes=2, steps=32, segment=16, warmup=2, epochs=3, seed=5, game_workers=2, label_threads=2, **over)
+    kw = dict(lanes=2, steps=32, segment=16, warmup=2, epochs=3, seed=5, game_workers=2, label_threads=2)
+    kw.update(over)
+    cfg = train.TrainCfg(**kw)
     items = ld.catalog([data])
     return train.Trainer(cfg, items, "cpu", net_sizes=TINY, wm_cfg=WMConfig(action=16, sample=16), belief_kw=BELIEF,
-                         feed_opt={"sources": SOURCES})
+                         feed_opt={"sources": SOURCES}, provisional=True)
 
 
 def digest(tr) -> str:
@@ -172,7 +174,7 @@ def test_iron_rows_unknown_and_flagged_k151_k454(data, tmp_path):
     from uranium.model.world import WMConfig
 
     cfg = train.TrainCfg(lanes=2, steps=32, segment=16, warmup=2, epochs=1, seed=5, game_workers=1, label_threads=1)
-    tr = train.Trainer(cfg, ld.catalog([d]), "cpu", net_sizes=TINY, wm_cfg=WMConfig(action=16, sample=16), belief_kw=BELIEF)
+    tr = train.Trainer(cfg, ld.catalog([d]), "cpu", net_sizes=TINY, wm_cfg=WMConfig(action=16, sample=16), belief_kw=BELIEF, provisional=True)
     try:
         win = tr._window()
         ok = win.tgt.valid[:, :32]
@@ -337,3 +339,314 @@ def test_loss_curve_compare_frame_032_r19(tmp_path):
     assert res["loss"]["max_diff"] == pytest.approx(0.5) and "within" not in res
     with pytest.raises(ValueError, match="30"):
         train.compare_curves(train.read_curve(base)[:10], train.read_curve(far))
+
+
+def test_map_summary_from_obs_equals_cpp_self_map_035_r8(data):
+    from uranium import wmlabel
+    from uranium.shard import trainfeed as tfm
+
+    tr = make(data, augment=False)
+    try:
+        tr.start()
+        main = tr._main()
+        ms = torch.cat([main.map_summary(a, a + 16) for a in range(0, 32, 16)], 1).numpy()
+        rows = main.rows
+        ok = (rows["flags"] & tfm.ROW_VALID) != 0
+        ids = rows["item"][ok].astype(np.int64)
+        uniq, inv = np.unique(ids, return_inverse=True)
+        games = [tr.cache.get(tr.feed.items[int(i)]) for i in uniq]
+        got = wmlabel.targets(tr.ctx, games, inv.astype(np.uint32), rows["step"][ok], want=("self_map",))["self_map"]
+        assert ok.sum() > 10
+        assert ms[ok].tobytes() == got.reshape(got.shape[0], -1).tobytes()
+    finally:
+        tr.close()
+
+
+def _full_window(tr):
+    from uranium import train
+    from uranium.shard import wmtargets as wt
+
+    tr.start()
+    main = tr._main()
+    la = tr._lookahead()
+    rows = np.concatenate([main.rows, la.rows], 1)
+    raw = wt.window_targets(tr.cache, tr.bins, tr.feed.items, rows, threads=1)
+    tr._flipped_map(main, la, rows, raw)
+    win = train.make_window(main, la, raw, rows, tr.reach, tr.device)
+    t = win.tgt
+    ms = torch.cat([main.map_summary(0, 16), main.map_summary(16, 32)], 1).numpy()
+    return rows, {k: getattr(t, k).cpu().numpy() for k in t.__dataclass_fields__}, win.acts.cell.cpu().numpy(), ms
+
+
+def _flip_blocks(m: np.ndarray, sym: int, nb: int) -> np.ndarray:
+    from uranium import feat
+
+    g = m.reshape(-1, 8, 8).copy()
+    out = g.copy()
+    if sym & feat.FLIP_X:
+        out[:, :, :nb] = g[:, :, :nb][:, :, ::-1]
+    g = out.copy()
+    if sym & feat.FLIP_Y:
+        out[:, :nb, :] = g[:, :nb, :][:, ::-1, :]
+    return out.reshape(m.shape)
+
+
+def test_augmented_targets_invariant_parts_and_flipped_map_035_r8_030_ac4(data):
+    plain, aug = make(data, augment=False), make(data, augment=True)
+    try:
+        rp, tp, cp, mp = _full_window(plain)
+        ra, ta, ca, ma = _full_window(aug)
+        ok = tp["valid"]
+        assert np.array_equal(ok, ta["valid"]) and np.array_equal(rp["item"], ra["item"])
+        n_map = aug.n_map
+        for k in ("priv_idx", "priv_frac", "event", "terminal", "amask", "outcome", "outcome_ok", "first", "iron"):
+            assert np.array_equal(tp[k][ok], ta[k][ok]), k
+        assert np.array_equal(tp["self_idx"][ok][:, :-n_map], ta["self_idx"][ok][:, :-n_map])
+        sym = ra["sym"]
+        assert not rp["sym"].any() and ((sym != 0) & ok).sum() > 5
+        nb = 96 // 16
+        main_ok = ok[:, :32]
+        flips = 0
+        for lane in range(2):
+            for s in range(32):
+                if not main_ok[lane, s]:
+                    continue
+                sy = int(sym[lane, s])
+                want = _flip_blocks(mp[lane, s], sy, nb)
+                assert want.tobytes() == ma[lane, s].tobytes(), (lane, s, sy)
+                b = aug.map_bins.bin(want[None], threads=1)[0][0]
+                assert np.array_equal(ta["self_idx"][lane, s, -n_map:], b)
+                flips += sy != 0
+        assert flips > 3
+        moved = (ca != cp) & ok & (cp != 64)
+        assert moved.any()
+    finally:
+        plain.close()
+        aug.close()
+
+
+def test_dropout_on_segment_recompute_equals_no_recompute_032_r19(data):
+    from uranium.model.core import State
+    from uranium.model.stage1 import window_loss
+
+    tr = make(data)
+    try:
+        win = tr._window()
+        m = tr.model
+        m.train()
+        drop = torch.rand(2, 32, generator=torch.Generator().manual_seed(1)) < 0.5
+        res = []
+        for recompute in (True, False):
+            m.zero_grad(set_to_none=True)
+            torch.manual_seed(77)
+            g, h, n = tr._zero_state()
+            loss, _, _ = window_loss(m, win, State(g, h, h.new_empty(0), h.new_empty(0), n), drop, tr.weights, 16, recompute)
+            loss.backward()
+            res.append((loss.detach(), {k: p.grad.clone() for k, p in m.named_parameters() if p.grad is not None}))
+        torch.testing.assert_close(res[0][0], res[1][0], rtol=0, atol=0)
+        for k, v in res[0][1].items():
+            torch.testing.assert_close(v, res[1][1][k], rtol=1e-6, atol=1e-8)
+        assert m.net.encoder.entity.layers[0].ffn is not None
+    finally:
+        tr.close()
+
+
+def test_grad_terms_recorded_without_changing_training_035_r5_k254(data):
+    a = make(data, grad_terms_every=1)
+    try:
+        ra = run(a, 2)
+        gt = a.last["grad_terms"]
+        last, n = dict(a.last), len(a.counters["grad_terms"])
+    finally:
+        a.close()
+    b = make(data, grad_terms_every=0)
+    try:
+        rb = run(b, 2)
+        assert "grad_terms" not in b.last
+    finally:
+        b.close()
+    assert ra == rb
+    assert set(gt) == {"latent", "self", "priv", "event", "outcome", "terminal", "mask", "belief", "recon"}
+    assert gt["latent"] > 0 and gt["belief"] > 0 and gt["recon"] > 0 and gt["outcome"] == 0.0
+    assert last["grad_ratio"] > 1.0 and isinstance(last["grad_ratio_over_10"], bool) and n == 2
+
+
+def test_more_epochs_resume_and_auto_decay_k266_k323(data, tmp_path):
+    from uranium import train
+
+    one = make(data, epochs=1)
+    try:
+        while one.train():
+            pass
+        n = one.step
+        one.save(tmp_path)
+        assert one.per_epoch >= 1 and one.decay == max(1, math.ceil(0.05 * one.per_epoch))
+    finally:
+        one.close()
+    two = make(data, epochs=2)
+    try:
+        two.load(tmp_path)
+        assert two.step == n
+        while two.train():
+            pass
+        got = (two.step, list(two.counters["loss"]), digest(two))
+    finally:
+        two.close()
+    full = make(data, epochs=2)
+    try:
+        while full.train():
+            pass
+        want = (full.step, list(full.counters["loss"]), digest(full))
+    finally:
+        full.close()
+    assert got == want and got[0] > n
+    c = train.TrainCfg(decay_start=10, decay_updates=0, lr=1.0, min_lr=0.0)
+    assert train.decay_len(c, 400) == 20 and train.lr_at(c, 20, 20) == pytest.approx(0.5)
+
+
+def test_schema_mismatch_refused_and_weights_safetensors_032_r6_061_r10(data, tmp_path):
+    import json
+
+    from uranium import train
+
+    a = make(data)
+    try:
+        run(a, 1)
+        a.save(tmp_path)
+        (tmp_path / "again").mkdir()
+        train.save_model(a.model, tmp_path / "again" / train.MODEL)
+    finally:
+        a.close()
+    assert (tmp_path / train.MODEL).read_bytes() == (tmp_path / "again" / train.MODEL).read_bytes()
+    st = json.loads((tmp_path / train.STATE).read_text())
+    st["feature_schema"] = st["feature_schema"] + 1
+    (tmp_path / train.STATE).write_text(json.dumps(st))
+    b = make(data)
+    try:
+        with pytest.raises(RuntimeError, match="032-R6"):
+            b.load(tmp_path)
+    finally:
+        b.close()
+
+
+def test_nonfinite_lane_state_reset_and_logged_o1(data):
+    tr = make(data)
+    try:
+        run(tr, 1)
+        g, h, n = tr.state
+        tr.state = (torch.full_like(g, float("nan")), h, n)
+        assert tr.train()
+        assert tr.last["skipped"] and tr.last["lane_resets"] == 2 and tr.counters["lane_resets"] == 2
+        assert torch.isfinite(tr.state[0]).all()
+        assert tr.train() and not tr.last["skipped"]
+    finally:
+        tr.close()
+
+
+def test_outcome_time_limit_and_branch_rows_k233_k452_k234(tmp_path):
+    from uranium import wmlabel
+
+    d = tmp_path / "g"
+    _write_game(d, 1, crowd=True, end_reason="natural", result=1)
+    _write_game(d, 2, crowd=True, end_reason="time_limit", result=0)
+    _write_game(d, 3, crowd=True, src="branch", branch_frame=40, trunk=hashlib_hex(9), end_reason="natural", result=-1)
+    tr = make(d, epochs=1, augment=False)
+    try:
+        tr.start()
+        main = tr._main()
+        win, t, _ = _window_np_from(tr, main)
+        rows = np.concatenate([main.rows, np.zeros((2, tr.reach), main.rows.dtype)], 1)
+        items = tr.feed.items
+        seen = set()
+        for lane in range(2):
+            for s in range(32):
+                r = rows[lane, s]
+                if not r["flags"] & 1:
+                    continue
+                m = items[int(r["item"])].meta
+                seen.add(m["end_reason"] + m["src"])
+                if m["src"] == "branch":
+                    assert bool(t["valid"][lane, s]) == (int(r["step"]) >= 6)
+                    if t["valid"][lane, s]:
+                        assert t["outcome_ok"][lane, s] and t["outcome"][lane, s] == wmlabel.RESULT_LOSS and not t["cut"][lane, s]
+                elif m["end_reason"] == "natural":
+                    assert t["valid"][lane, s] and t["outcome_ok"][lane, s] and t["outcome"][lane, s] == wmlabel.RESULT_WIN
+                    assert not t["cut"][lane, s]
+                else:
+                    assert t["valid"][lane, s] and not t["outcome_ok"][lane, s] and t["cut"][lane, s]
+        assert len(seen) == 3
+        assert tr._opt().race_mask == 0.05 and tr._opt().race_seed == tr.cfg.seed
+    finally:
+        tr.close()
+
+
+def hashlib_hex(n: int) -> str:
+    import hashlib
+
+    return hashlib.sha256(bytes([n, n])).hexdigest()
+
+
+def _window_np_from(tr, main):
+    from uranium import train
+
+    r = tr.reach
+    extra = np.zeros((main.lanes, r), main.rows.dtype)
+    rows = np.concatenate([main.rows, extra], 1)
+    from uranium.shard import wmtargets as wt
+
+    raw = wt.window_targets(tr.cache, tr.bins, tr.feed.items, rows, threads=1)
+    win = train.make_window(main, None, raw, rows, r, tr.device)
+    t = win.tgt
+    return win, {k: getattr(t, k).cpu().numpy() for k in t.__dataclass_fields__}, None
+
+
+def test_cap_and_loc_names_match_cpp_tables():
+    from uranium import feat, tables
+    from uranium.model.heads import CAP_NAMES, LOC_CLASS_NAMES
+
+    with feat.Features() as fx:
+        d = fx.dims
+    assert len(CAP_NAMES) == d["caps"] == len(set(CAP_NAMES)) and len(LOC_CLASS_NAMES) == d["loc_classes"]
+    for r in tables.rows("actions"):
+        for k in ("select_cap", "target_cap"):
+            assert not r[k] or r[k] in CAP_NAMES, (r["id"], k)
+        assert not r["loc_class"] or r["loc_class"] in LOC_CLASS_NAMES
+
+
+def test_one_copy_data_equals_chunk_arrays_041_r16(data):
+    from uranium import train
+    from uranium.shard import trainfeed as tfm
+
+    items = ld.catalog([data])
+    with tfm.TrainFeed.create(items, 2, 32, seed=5, opt=tfm.Options(sources=SOURCES)) as f:
+        buf = torch.empty(f.layout.bytes, dtype=torch.uint8)
+        c = f.next()
+        ref = {k: v.clone() for k, v in c.to("cpu").items()}
+        ex = tfm.expand(ref)
+        rows = c.rows.copy()
+        d = train.Data(c, torch.device("cpu"), buf)
+        c2 = f.next()
+        p = train.Data(c2, torch.device("cpu"), prefix=8)
+        ref2 = {k: v.clone() for k, v in c2.to("cpu").items()}
+        c2.release()
+    o = d.obs(0, 16)
+    n = max(1, int(rows["n_self"][:, :16].max()))
+    assert torch.equal(o.entity_cont, ref["self.entity_cont"][:, :16, :n].reshape(32, n, -1))
+    assert torch.equal(o.spatial, ex["spatial"][:, :16].reshape(32, *ex["spatial"].shape[2:]))
+    assert torch.equal(o.loc_class_mask, ex["loc_class_mask"][:, :16].reshape(32, *ex["loc_class_mask"].shape[2:]).bool())
+    assert torch.equal(o.scalar, ref["self.scalar"][:, :16].reshape(32, -1))
+    po = p.obs(0, 8)
+    m = max(1, int(p.rows["n_self"].max()))
+    assert torch.equal(po.entity_cat, ref2["self.entity_cat"][:, :8, :m].reshape(16, m, -1).long())
+    assert torch.equal(po.spatial, tfm.expand(ref2)["spatial"][:, :8].reshape(16, *ex["spatial"].shape[2:]))
+
+
+def test_no_bin_table_refused_without_provisional_k463(data):
+    from uranium import train
+    from uranium.model.world import WMConfig
+
+    cfg = train.TrainCfg(lanes=2, steps=32, segment=16)
+    with pytest.raises(ValueError, match="K463"):
+        train.Trainer(cfg, ld.catalog([data]), "cpu", net_sizes=TINY, wm_cfg=WMConfig(action=16, sample=16), belief_kw=BELIEF,
+                      feed_opt={"sources": SOURCES})
+    assert train.TrainCfg().epochs == 0 and train.TrainCfg().checkpoint_every == 500

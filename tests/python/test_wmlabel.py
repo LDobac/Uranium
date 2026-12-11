@@ -273,6 +273,8 @@ def test_outcome_from_meta():
     assert wl.outcome({"end_reason": "time_limit", "result": 0}) == (wl.RESULT_NONE, False)
     assert wl.outcome({"end_reason": "time_limit", "result": 1}) == (wl.RESULT_NONE, False)
     assert wl.outcome({"end_reason": "unknown", "result": 0}) == (wl.RESULT_NONE, False)
+    assert wl.outcome({"end_reason": "natural", "result": 0}) == (wl.RESULT_DRAW, True)
+    assert wl.outcome({"end_reason": "natural", "result": 2}) == (wl.RESULT_NONE, True)
 
 
 def test_time_limit_masks_result_and_term_k452(ctx):
