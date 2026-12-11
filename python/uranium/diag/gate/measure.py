@@ -7,11 +7,12 @@ from pathlib import Path
 
 import numpy as np
 
+from uranium.diag.gate import hidden as gh
 from uranium.shard import loader as ld
 from uranium.shard import trainfeed as tf
 from uranium.shard import wmtargets as wt
 
-VERSION = 1
+VERSION = 2
 STATE = "gate.json"
 LANES = "lanes.pt"
 ACC = "acc.npz"
@@ -88,6 +89,13 @@ def start_class(regions: dict) -> str:
     return "diagonal" if dx and dy else "adjacent" if dx or dy else "same"
 
 
+def enemy_name(meta: dict) -> str:
+    for p in (meta.get("game_info") or {}).get("players", []):
+        if p.get("is_enemy"):
+            return str(p.get("name", ""))
+    return ""
+
+
 def _atomic(path: Path, write) -> None:
     tmp = path.with_name(path.name + ".tmp")
     write(tmp)
@@ -137,6 +145,7 @@ class GatePass:
         if self.cfg.segment % m.net.core.every or self.cfg.steps % self.cfg.segment:
             raise ValueError(f"segment {self.cfg.segment} must divide T {self.cfg.steps} and be a multiple of the memory write period {m.net.core.every}")
         self.ctx = wt.context()
+        self.seen_pairs = gh.seen_pairs(self.bins, self.ctx.dims["self_scalar"])
         self.cache = wt.GameCache(self.ctx, pre_of, workers=self.cfg.game_workers)
         self.feed = None
         self.held = None
@@ -591,6 +600,13 @@ class GatePass:
                     "y_idx": y_t[0].cpu().numpy().astype(np.uint16), "y_frac": y_t[1].float().cpu().numpy(),
                     "self_idx": tg.self_idx[lanes, ts].cpu().numpy().astype(np.uint16), "self_frac": tg.self_frac[lanes, ts].float().cpu().numpy(),
                     "gr_gap": (gr_t.float() - gr_seq.float()).abs().amax(-1).cpu().numpy()})
+        rec["hidden"] = gh.hidden_mask(rec["y_idx"], rec["self_idx"], self.seen_pairs, rec["y_idx"].shape[1])
+        fut_s, fut_p = [], []
+        for j in S1_STEPS:
+            fut_s.append(yb(tg.self_idx, tg.self_frac, lanes, ts + j))
+            fut_p.append(yb(tg.priv_idx, tg.priv_frac, lanes, ts + j))
+        rec["fut_self"] = torch.stack(fut_s, 1).cpu().numpy().astype(np.float16)
+        rec["fut_priv"] = torch.stack(fut_p, 1).cpu().numpy().astype(np.float16)
         self.bufs.add("starts", rec)
 
     def _ema_span(self, win, a: int, b: int):
@@ -631,7 +647,7 @@ class GatePass:
         for it in self.items:
             m = it.meta
             out.append({"rep": it.key[0], "persp": int(it.key[1]), "player_id": m.get("perspective_player_id"), "src": str(m.get("src", "")), "trunk": m.get("trunk"), "race": m.get("race"),
-                        "enemy_race": m.get("enemy_race"), "map": m.get("map_family"), "branch_frame": m.get("branch_frame"),
+                        "enemy_race": m.get("enemy_race"), "enemy_name": enemy_name(m), "map": m.get("map_family"), "branch_frame": m.get("branch_frame"),
                         "start_class": self.unit_class.get(it.key)})
         return out
 

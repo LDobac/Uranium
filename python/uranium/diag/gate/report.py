@@ -10,6 +10,7 @@ from uranium.wmlabel import EVENTS
 
 SPLIT_J = (1, 8, 16, 32)
 ROW_CHUNK = 4
+RIDGE_CHUNK = 1024
 
 
 class Run:
@@ -40,6 +41,13 @@ def unit_mask(run: Run, keep=None) -> np.ndarray:
 
 def human(u: dict) -> bool:
     return u["src"] in HUMAN_SOURCES
+
+
+def public_bot(u: dict) -> bool:
+    from uranium.diag.gate.tables import BOTS
+
+    name = str(u.get("enemy_name") or "").lower()
+    return not human(u) and any(b.lower() in name for b in BOTS)
 
 
 def _ratio(num, den):
@@ -170,11 +178,28 @@ def _start_sel(st: dict, mask: np.ndarray, group: int, iron: bool):
     return mask[st["unit"]] & (st["group"] == group) & (st["iron"] == iron)
 
 
-def open_loop(run: Run, w: np.ndarray, mask: np.ndarray) -> dict:
+def ridge_errors(st: dict, ridge: dict) -> tuple[np.ndarray, np.ndarray]:
+    n_priv = st["fut_priv"].shape[2]
+    n_self = st["fut_self"].shape[2]
+    n = len(st["unit"])
+    x = np.concatenate([st["y_idx"][:, :n_priv] + st["y_frac"][:, :n_priv], st["self_idx"] + st["self_frac"], np.ones((n, 1))], 1).astype(np.float32)
+    es = np.zeros((n, len(gm.S1_STEPS)))
+    ep = np.zeros((n, len(gm.S1_STEPS)))
+    for ji, j in enumerate(gm.S1_STEPS):
+        wj = ridge[j].astype(np.float32)
+        for a in range(0, n, RIDGE_CHUNK):
+            pred = x[a:a + RIDGE_CHUNK] @ wj
+            es[a:a + RIDGE_CHUNK, ji] = np.abs(pred[:, :n_self] - st["fut_self"][a:a + RIDGE_CHUNK, ji].astype(np.float32)).mean(1)
+            ep[a:a + RIDGE_CHUNK, ji] = np.abs(pred[:, n_self:] - st["fut_priv"][a:a + RIDGE_CHUNK, ji].astype(np.float32)).mean(1)
+    return es, ep
+
+
+def open_loop(run: Run, w: np.ndarray, mask: np.ndarray, ridge: dict | None = None) -> dict:
     st = run.part("starts")
     out = {}
     if not st:
         return out
+    rid = ridge_errors(st, ridge) if ridge is not None else None
     for iron in (False, True):
         for gi, gname in enumerate(gm.GROUPS):
             sel = _start_sel(st, mask, gi, iron)
@@ -186,9 +211,9 @@ def open_loop(run: Run, w: np.ndarray, mask: np.ndarray) -> dict:
             def tot(x, weights):
                 return weights @ per_unit(unit, x, weights.shape[1])
 
-            def ratio_of(num, den):
-                n = num * ok
-                d = den * ok
+            def ratio_of(num, den, j):
+                n = num * ok[:, j:j + 1]
+                d = den * ok[:, j:j + 1]
                 pt = _ratio(n.sum(0), d.sum(0))
                 reps = _ratio(tot(n, w), tot(d, w))
                 return pt, reps
@@ -200,9 +225,14 @@ def open_loop(run: Run, w: np.ndarray, mask: np.ndarray) -> dict:
                     for nm, num, den in (("self", st["e_self"][sel, ci], st["pers_self"][sel]), ("priv", st["e_priv"][sel, ci], st["pers_priv"][sel]),
                                          ("priv_vs_sample_copy", st["e_priv"][sel, ci], st["pers_priv_sample"][sel]),
                                          ("latent", st["lat"][sel, ci], st["lat_den"][sel])):
-                        pt, reps = ratio_of(num[:, j:j + 1], den[:, j:j + 1])
+                        pt, reps = ratio_of(num[:, j:j + 1], den[:, j:j + 1], j)
                         key = f"①-2.j{js}.{cname}" if nm == "latent" else f"①-1.{nm}.j{js}.{cname}"
                         res[key] = _summ(pt[0], reps[:, 0])
+                    if rid is not None and ci == 0:
+                        ji = gm.S1_STEPS.index(js)
+                        for nm, num, den in (("self", rid[0][sel], st["pers_self"][sel]), ("priv", rid[1][sel], st["pers_priv"][sel])):
+                            pt, reps = ratio_of(num[:, ji:ji + 1], den[:, j:j + 1], j)
+                            res[f"①-1.{nm}.j{js}.ridge"] = _summ(pt[0], reps[:, 0])
                 for ki, k in enumerate(gm.HEAD_K):
                     okk = st["ok_k"][sel, ki].astype(np.float64)[:, None]
                     for nm, num, den in (("self", st["k_self"][sel, ci, ki], st["pers_self"][sel, k - 1]),
@@ -242,7 +272,12 @@ def belief_quality(run: Run, w: np.ndarray, mask: np.ndarray, value_mask=None, b
     unit = st["unit"][sel]
     nv = y.shape[1]
     nev = len(EVENTS)
-    vm = np.ones_like(y, bool) if value_mask is None else value_mask[sel]
+    if value_mask is not None:
+        vm = value_mask[sel]
+    elif "hidden" in st:
+        vm = st["hidden"][sel]
+    else:
+        raise ValueError(f"{run.out}: starts have no hidden-cell mask (measured before version 2); give value_mask")
     U = w.shape[1]
 
     def boot(num, den):
@@ -274,11 +309,12 @@ def belief_quality(run: Run, w: np.ndarray, mask: np.ndarray, value_mask=None, b
                 gap = np.abs(zs.mean(1) - y)
                 res["①-S2"] = {"value": float(_ratio((sd * vm).sum(), vm.sum())) / float(_ratio((gap * vm).sum(), vm.sum()))}
             res["starts"] = int(sel.sum())
+            res["hidden_cells"] = int(vm.sum())
             out[f"{sname}.m{m}"] = res
     return out
 
 
-def report(run: Run, keep=None, value_mask=None, baseline=None, n_boot: int = gs.BOOT, seed: int = gs.BOOT_SEED) -> dict:
+def report(run: Run, keep=None, value_mask=None, baseline=None, n_boot: int = gs.BOOT, seed: int = gs.BOOT_SEED, ridge: dict | None = None) -> dict:
     from uranium.wmlabel import DISTANCES
 
     w = gs.boot_weights(len(run.units), n_boot, seed)
@@ -287,7 +323,7 @@ def report(run: Run, keep=None, value_mask=None, baseline=None, n_boot: int = gs
            "boot": n_boot, "boot_seed": seed}
     out.update(unit_stats(run, w, mask))
     out["①-6"] = rare_events(run, w, mask, DISTANCES)
-    out["①-1·①-2·①-3"] = open_loop(run, w, mask)
+    out["①-1·①-2·①-3"] = open_loop(run, w, mask, ridge)
     out["①-9"] = belief_quality(run, w, mask, value_mask, baseline)
     out["①-S1"] = monitor_s1(run)
     out["①-S3"] = outcome_by_start(run, w, mask, DISTANCES)
@@ -313,11 +349,12 @@ def compare(a: Run, b: Run, keep=None, n_boot: int = gs.BOOT, seed: int = gs.BOO
     return {mid: gs.paired(ua[mid]["value"], ua[mid]["reps"], ub[mid]["value"], ub[mid]["reps"]) for mid in ("①-7", "①-8", "①-10")}
 
 
-def compare_full(a: Run, b: Run, keep=None, value_mask=None, baseline=None, n_boot: int = gs.BOOT, seed: int = gs.BOOT_SEED) -> dict:
+def compare_full(a: Run, b: Run, keep=None, value_mask=None, baseline=None, n_boot: int = gs.BOOT, seed: int = gs.BOOT_SEED,
+                 ridge: dict | None = None) -> dict:
     if a.keys() != b.keys():
         raise ValueError("paired comparison needs the same units in the same order (same data set)")
-    ra = report(a, keep, value_mask, baseline, n_boot, seed)
-    rb = report(b, keep, value_mask, baseline, n_boot, seed)
+    ra = report(a, keep, value_mask, baseline, n_boot, seed, ridge)
+    rb = report(b, keep, value_mask, baseline, n_boot, seed, ridge)
     return {"cur": strip(ra), "ref": strip(rb), "diff": paired_tree(ra, rb)}
 
 

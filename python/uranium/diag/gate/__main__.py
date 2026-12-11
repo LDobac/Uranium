@@ -11,7 +11,7 @@ import numpy as np
 from uranium.diag.gate import stats as gs
 
 DATA = ("half_round", "test", "val", "train")
-KEEP = ("all", "human", "bot")
+KEEP = ("all", "human", "bot", "public_bot")
 
 
 def _items(a):
@@ -71,7 +71,7 @@ def cmd_run(a) -> int:
 def _keep(name):
     from uranium.diag.gate import report as gr
 
-    return {"all": None, "human": gr.human, "bot": lambda u: not gr.human(u)}[name]
+    return {"all": None, "human": gr.human, "bot": lambda u: not gr.human(u), "public_bot": gr.public_bot}[name]
 
 
 def _dump(d, out):
@@ -88,16 +88,23 @@ def _baseline(a, run):
     if not a.pool:
         return None
     from uranium.diag.gate import marginal
-    from uranium.diag.gate import report as gr
 
-    return marginal.baseline(run, gr.Run(a.pool), a.window_s, seed=a.seed)
+    return marginal.baseline(run, a.pool, a.window_s, seed=a.seed)
+
+
+def _ridge(a):
+    if not a.ridge:
+        return None
+    from uranium.diag.gate import trainstats as ts
+
+    return ts.read_ridge(a.ridge)
 
 
 def cmd_report(a) -> int:
     from uranium.diag.gate import report as gr
 
     run = gr.Run(a.run)
-    _dump(gr.report(run, _keep(a.keep), None, _baseline(a, run), a.boot, a.seed), a.out)
+    _dump(gr.report(run, _keep(a.keep), None, _baseline(a, run), a.boot, a.seed, _ridge(a)), a.out)
     return 0
 
 
@@ -105,7 +112,7 @@ def cmd_compare(a) -> int:
     from uranium.diag.gate import report as gr
 
     cur, ref = gr.Run(a.cur), gr.Run(a.ref)
-    _dump(gr.compare_full(cur, ref, _keep(a.keep), None, _baseline(a, cur), a.boot, a.seed), a.out)
+    _dump(gr.compare_full(cur, ref, _keep(a.keep), None, _baseline(a, cur), a.boot, a.seed, _ridge(a)), a.out)
     return 0
 
 
@@ -166,15 +173,46 @@ def cmd_tables(a) -> int:
 
 def cmd_starts(a) -> int:
     from uranium.diag.gate import starts as gst
-    from uranium.step import STEP_FRAMES
 
     items, _ = _items(a)
-    s = gst.interval_starts(items, a.every, STEP_FRAMES, a.first, a.tail)
-    if a.count is not None:
-        s = gst.cap(s, a.count, a.seed)
+    pre_of = None
+    if not a.no_maps:
+        from uranium import train
+        pre_of = train.map_pre_of()
+    s = gst.gate_starts(items, trigger=a.trigger, interval=a.interval, every=a.every, seed=a.seed, pre_of=pre_of)
     gst.write(a.out, s)
-    print(json.dumps({"starts": len(s), "units": len(items)}))
+    print(json.dumps({"starts": len(s), "trigger": sum(x["group"] == "trigger" for x in s), "units": len(items)}))
     return 0
+
+
+def cmd_trainstats(a) -> int:
+    from uranium.diag.gate import trainstats as ts
+    from uranium.storage import stop
+
+    items, _ = _items(a)
+    items = ts.pick_games(items, a.games, a.games_seed)
+    bins = _bins(a)
+    pre_of = None
+    if not a.no_maps:
+        from uranium import train
+        pre_of = train.map_pre_of()
+    c = ts.Collect(items, bins, a.out, every=a.every, seed=a.games_seed, pre_of=pre_of, save_every=a.save_every, ridge=not a.pool_only)
+    c.resume()
+    stop.install_stop_handler("gate-trainstats")
+    try:
+        done = c.run(a.max_games, stop.stop_requested)
+    finally:
+        c.close()
+    print(json.dumps({"out": str(a.out), "done": done, "games": c.done, "of": len(items)}))
+    if done and not a.pool_only:
+        print(json.dumps(ts.fit(a.out)))
+    return 0
+
+
+def _bins(a):
+    from uranium.shard import wmtargets as wt
+
+    return wt.Bins.from_dict(json.loads(Path(a.bins).read_text(encoding="utf-8")))
 
 
 def _data_args(p):
@@ -216,7 +254,8 @@ def main(argv=None) -> int:
         for x in args:
             p.add_argument(f"--{x}", type=Path, required=True)
         p.add_argument("--keep", choices=KEEP, default="all")
-        p.add_argument("--pool", type=Path, help="finished pass over the training share used as the ±window baseline (①-9)")
+        p.add_argument("--pool", type=Path, help="finished trainstats folder: the ±window baseline (①-9)")
+        p.add_argument("--ridge", type=Path, help="trainstats folder with ridge.npz: the ①-1 current-answer ridge baseline")
         p.add_argument("--window-s", type=float, default=60.0)
         _boot_args(p)
         p.set_defaults(fn=fn)
@@ -234,7 +273,7 @@ def main(argv=None) -> int:
     p.add_argument("--run", type=Path, required=True)
     p.add_argument("--job", type=Path, required=True)
     p.add_argument("--manifest", type=Path, required=True)
-    p.add_argument("--event-sign", type=float, default=1.0)
+    p.add_argument("--event-sign", type=float, default=-1.0)
     _boot_args(p)
     p.set_defaults(fn=cmd_branch)
     p = sub.add_parser("tables")
@@ -246,15 +285,27 @@ def main(argv=None) -> int:
     p.add_argument("--table-d", type=Path)
     p.add_argument("--out", type=Path)
     p.set_defaults(fn=cmd_tables)
-    p = sub.add_parser("starts", help="fixed-interval start points")
-    p.add_argument("--every", type=int, required=True)
-    p.add_argument("--first", type=int, required=True)
-    p.add_argument("--tail", type=int, required=True)
-    p.add_argument("--count", type=int)
+    p = sub.add_parser("starts", help="gate start points: search-trigger steps and fixed-interval steps (K470)")
+    p.add_argument("--trigger", type=int, default=5000)
+    p.add_argument("--interval", type=int, default=5000)
+    p.add_argument("--every", type=int, default=40)
     p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--no-maps", action="store_true")
     p.add_argument("--out", type=Path, required=True)
     _data_args(p)
     p.set_defaults(fn=cmd_starts)
+    p = sub.add_parser("trainstats", help="training-share pool for the ①-9 baseline and ridge statistics for ①-1 (K471), resumable")
+    p.add_argument("--bins", type=Path, required=True, help="bins.json of the measured checkpoint")
+    p.add_argument("--games", type=int, default=10000)
+    p.add_argument("--games-seed", type=int, default=0)
+    p.add_argument("--every", type=int, default=40)
+    p.add_argument("--save-every", type=int, default=500)
+    p.add_argument("--max-games", type=int)
+    p.add_argument("--pool-only", action="store_true")
+    p.add_argument("--no-maps", action="store_true")
+    p.add_argument("--out", type=Path, required=True)
+    _data_args(p)
+    p.set_defaults(fn=cmd_trainstats, data="train")
     a = ap.parse_args(argv)
     np.seterr(all="ignore")
     return a.fn(a)

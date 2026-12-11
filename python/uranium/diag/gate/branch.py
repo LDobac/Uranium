@@ -7,6 +7,7 @@ import numpy as np
 from uranium.diag.gate import stats as gs
 
 NONE = "none"
+EVENT_SIGN = -1.0
 PAIRS = (("value", "held_8m"), ("event", "held_s"))
 
 
@@ -128,7 +129,7 @@ def _wspear(a, b, w):
 
 
 def effect(games: list[Game], pred: dict, pred_key: str, meas_key: str, n_boot: int = gs.BOOT, seed: int = gs.BOOT_SEED,
-           event_sign: float = 1.0) -> dict:
+           event_sign: float = EVENT_SIGN) -> dict:
     rows, alts = _cells(games, pred, pred_key, meas_key, event_sign, True)
     if not rows:
         return {"pairs": 0}
@@ -173,7 +174,7 @@ def effect(games: list[Game], pred: dict, pred_key: str, meas_key: str, n_boot: 
 
 
 def branch_report(run, job_dir: Path, manifest: Path, n_boot: int = gs.BOOT, seed: int = gs.BOOT_SEED, heads=(8, 32),
-                  event_sign: float = 1.0) -> dict:
+                  event_sign: float = EVENT_SIGN) -> dict:
     games = read_job(job_dir)
     rel_of = read_manifest(manifest)
     out = {"games": len(games), "event_sign": event_sign}

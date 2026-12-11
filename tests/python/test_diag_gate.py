@@ -63,7 +63,7 @@ def _branch_games():
     return out
 
 
-def test_branch_effect_signs_k265_k321():
+def test_branch_effect_signs_k265_k321_k472():
     games = _branch_games()
     pred = {g: {"value": {"none": 0.0, "force_bunker": 0.3, "ban_bunker_90s": -0.2}[g.alt] + 0.01 * g.repeat,
                 "event": {"none": 0.5, "force_bunker": 0.2, "ban_bunker_90s": 0.9}[g.alt]} for g in games}
@@ -74,9 +74,63 @@ def test_branch_effect_signs_k265_k321():
     assert e["sign_alt"]["force_bunker"]["measured_nonzero"] and e["sign_alt"]["force_bunker"]["agree"]
     assert e["sign_alt_rate"] == pytest.approx(1.0)
     ev = gb.effect(games, pred, "event", "held_s", n_boot=50)
-    assert ev["sign_point"]["value"] == pytest.approx(0.0)
-    flipped = gb.effect(games, pred, "event", "held_s", n_boot=50, event_sign=-1.0)
-    assert flipped["sign_point"]["value"] == pytest.approx(1.0)
+    assert ev["sign_point"]["value"] == pytest.approx(1.0)
+    same = gb.effect(games, pred, "event", "held_s", n_boot=50, event_sign=1.0)
+    assert same["sign_point"]["value"] == pytest.approx(0.0)
+
+
+def test_trigger_steps_k470():
+    from uranium.diag.gate import starts as gst
+
+    ids, early = gst.trigger_table()
+    assert len(ids) == 59 and set(early.values()) == {14400}
+    scv = next(iter(early))
+    build = min(i for i in ids if i not in early and i != 92)
+    acts = np.zeros(3000, np.int64)
+    acts[[10, 20, 30]] = [build, 92, scv]
+    acts[2500] = scv
+    acts[40] = 1
+    assert gst.trigger_steps(acts, 0, 6).tolist() == [10, 20, 30]
+    assert gst.trigger_steps(acts, 15, 6).tolist() == [20, 30]
+
+
+def test_hidden_mask_k475():
+    from uranium.diag.gate import hidden as gh
+
+    pairs = (np.array([2, 4]), np.array([0, 1]), np.array([5, 5]))
+    y = np.array([[0, 0, 3, 0, 5], [0, 0, 1, 0, 2]], np.uint16)
+    me = np.array([[3, 5], [2, 2]], np.uint16)
+    h = gh.hidden_mask(y, me, pairs, 5)
+    assert h.tolist() == [[True, True, False, True, True], [True, True, True, True, False]]
+
+
+def test_seen_pairs_real_table_k475():
+    from types import SimpleNamespace
+
+    from uranium import tables as ut
+    from uranium import wmlabel as wl
+    from uranium.diag import binstats as bs
+    from uranium.diag.gate import hidden as gh
+
+    t = bs.load_table()
+    mode = {grp: [wl.BIN_REPS if m == bs.MODE_REPS else wl.BIN_INT for m in t[grp]["mode"]] for grp in ("priv", "self")}
+    bins = SimpleNamespace(priv_mode=mode["priv"], self_mode=mode["self"], priv_n=t["priv"]["n_bins"], self_n=t["self"]["n_bins"])
+    pc, sc, cap = gh.seen_pairs(bins, ut.sc_enemy_cols().stop)
+    assert len(pc) == len(ut.observed()) and (cap >= 1).all()
+    assert (pc == 115 + 2 * np.arange(len(pc))).all()
+
+
+def test_model_settings_from_state_k475():
+    from uranium.diag.gate import load as gl
+    from uranium.model.world import WMConfig
+
+    meta = {gl.WM_KEY: {"action": 16, "sample": 16}, gl.BELIEF_KEY: {"d": 32}}
+    wm, bel = gl.model_settings(meta, None, None, "x")
+    assert (wm.action, wm.sample, bel) == (16, 16, {"d": 32})
+    with pytest.raises(RuntimeError):
+        gl.model_settings(meta, WMConfig(), None, "x")
+    wm, bel = gl.model_settings({}, None, {"d": 8}, "x")
+    assert wm == WMConfig() and bel == {"d": 8}
 
 
 def test_table_a_counts_050_r12():
@@ -201,15 +255,94 @@ def test_gate_pass_resume_same(tiny, ref_run, stop):
             np.testing.assert_array_equal(pa[n][k], pb[n][k])
 
 
-def test_gate_report_half_round_k321_k333(tiny, ref_run):
+def _collect(tiny, out, **kw):
+    from uranium.diag.gate import trainstats as ts
+
+    items = [it for it in tiny["items"] if it.meta.get("branch_frame") is None]
+    return ts.Collect(items, tiny["loaded"].bins, out, every=5, seed=3, save_every=3, workers=2, threads=2, **kw)
+
+
+@pytest.fixture(scope="module")
+def train_stats(tiny):
+    from uranium.diag.gate import trainstats as ts
+
+    out = tiny["base"] / "trainstats"
+    c = _collect(tiny, out)
+    try:
+        assert c.run()
+    finally:
+        c.close()
+    ts.fit(out, alphas=(1.0, 100.0))
+    return out
+
+
+def test_trainstats_resume_same_k471(tiny, train_stats):
+    from uranium.diag.gate import trainstats as ts
+
+    out = tiny["base"] / "trainstats_res"
+    c = _collect(tiny, out)
+    try:
+        assert not c.run(max_games=1)
+    finally:
+        c.close()
+    c = _collect(tiny, out)
+    try:
+        assert c.resume() and c.done == 1
+        assert c.run()
+    finally:
+        c.close()
+    fa, ya = ts.read_pool(train_stats)
+    fb, yb = ts.read_pool(out)
+    np.testing.assert_array_equal(fa, fb)
+    np.testing.assert_array_equal(ya, yb)
+    assert len(fa) and ya.shape[1] == 387
+    na = sorted(p.name for p in train_stats.glob("ridge_stats_*.npz"))
+    nb = sorted(p.name for p in out.glob("ridge_stats_*.npz"))
+    assert len(na) == 1 and len(nb) == 1
+    with np.load(train_stats / na[0]) as za, np.load(out / nb[0]) as zb:
+        for k in za.files:
+            np.testing.assert_array_equal(za[k], zb[k])
+    w = ts.read_ridge(train_stats)
+    assert set(w) == {1, 8, 16, 32} and np.isfinite(w[8]).all()
+
+
+def test_gate_starts_k470(tiny):
+    from uranium.diag.gate import starts as gst
+
+    ids, _ = gst.trigger_table()
+    trig = min(ids)
+
+    def acts(it):
+        a = np.zeros(int(it.steps(6)), np.int64)
+        a[::7] = trig
+        return a
+
+    kw = dict(trigger=10, interval=8, every=10, seed=4, step_frames=6, actions_of=acts)
+    s = gst.gate_starts(tiny["items"], **kw)
+    assert s == gst.gate_starts(tiny["items"], **kw)
+    groups = [x["group"] for x in s]
+    assert groups.count("trigger") == 10 and groups.count("interval") == 8
+    assert len({(x["rep"], x["persp"], x["step"]) for x in s}) == len(s)
+    firsts = {it.key: (60 if it.meta.get("branch_frame") else 0) for it in tiny["items"]}
+    for x in s:
+        if x["group"] == "trigger":
+            assert x["step"] % 7 == 0
+    assert all(x["step"] >= 0 for x in s) and firsts
+
+
+def test_gate_report_half_round_k321_k333(tiny, ref_run, train_stats):
     from uranium.diag.gate import marginal
     from uranium.diag.gate import report as gr
+    from uranium.diag.gate import trainstats as ts
 
     run = gr.Run(ref_run)
-    base = marginal.baseline(run, run, 60.0, seed=1)
-    rep = gr.strip(gr.report(run, baseline=base, n_boot=20))
+    base = marginal.baseline(run, train_stats, 60.0, seed=1)
+    rep = gr.strip(gr.report(run, baseline=base, n_boot=20, ridge=ts.read_ridge(train_stats)))
     assert np.isfinite(rep["①-7"]["value"]) and np.isfinite(rep["①-8"]["value"]) and np.isfinite(rep["①-10"]["value"])
     assert set(rep["①-9"]) == {"model.m32", "model.m4", "baseline.m32", "baseline.m4"}
+    assert 0 < rep["①-9"]["model.m32"]["hidden_cells"] <= rep["①-9"]["model.m32"]["starts"] * 387
+    ol = rep["①-1·①-2·①-3"]["interval"]
+    assert "①-1.self.j8.ridge" in ol and np.isfinite(ol["①-1.self.j8.ridge"]["value"])
     hr = gr.half_round(run, run, n_boot=20)
     assert hr["stop_candidate"] and hr["①-7"]["diff"] == 0.0
     cmp = gr.compare_full(run, run, n_boot=20)
