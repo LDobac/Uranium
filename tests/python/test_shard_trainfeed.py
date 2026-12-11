@@ -59,7 +59,12 @@ def _rows(tf: TrainFeed, stop: int | None = None) -> tuple[list, dict | None]:
     return out, st
 
 
+SOURCES = trainfeed.SOURCE_TABLE + ("test",)
+
+
 def _opt(s=6, **kw):
+    kw.setdefault("sources", SOURCES)
+    kw.setdefault("unknown_ratio", 0.0)
     return Options(step_frames=s, enemy=True, privileged=True, **kw)
 
 
@@ -130,7 +135,7 @@ def test_known_invalid_skips_prepass_and_is_returned_040_r30(tmp_path):
         again, _ = _rows(tf)
         assert tf.stats()["prepass_items"] == 0
     assert again == first
-    with TrainFeed.create(items, 1, 4, seed=1, opt=_opt(prepass=False)) as tf:
+    with TrainFeed.create(items, 1, 4, seed=1, opt=_opt(prepass=False, validity_unchecked=True)) as tf:
         off, _ = _rows(tf)
     assert not any(f & trainfeed.ROW_INVALID_RATIO for *_, f, _, _ in off)
 
@@ -154,7 +159,7 @@ def test_loss_mask_and_source_reach_rows(tmp_path):
     _write_game(tmp_path / "f", 2, src="branch", trunk=trunk, branch_frame=20, end_reason="natural")
     items = ld.catalog([tmp_path / "f"])
     with TrainFeed.create(items, 2, 4, seed=3, opt=_opt()) as tf:
-        assert tf.sources == ("branch", "iron")
+        assert tf.sources == SOURCES
         rows = []
         for c in tf:
             v = c.rows[c.rows["flags"] & trainfeed.ROW_VALID != 0]
@@ -205,3 +210,132 @@ def test_bad_config_rejected(tmp_path):
     items = ld.catalog([tmp_path / "f"])
     with pytest.raises(Exception, match="steps x"):
         TrainFeed.create(items, 1, 2, seed=1, opt=_opt(buffers=2))
+
+
+def test_prepass_failure_reaches_the_consumer(tmp_path):
+    import threading
+    import time
+
+    for g in (1, 2, 3):
+        _write_game(tmp_path / "f", g)
+    items = ld.catalog([tmp_path / "f"])
+    bad = items[2].meta["rep_sha256"]
+
+    def drop(meta, n):
+        return np.zeros(n + (meta["rep_sha256"] == bad), np.uint8)
+
+    tf = TrainFeed.fixed(items, 1, 4, opt=_opt(prepass_threads=1, ahead=2, buffers=3, teacher_drop_of=drop))
+    c = tf.next()
+    time.sleep(1.0)
+    c.release()
+    out = []
+
+    def consume():
+        try:
+            while (x := tf.next()) is not None:
+                out.append(x.chunk)
+                x.release()
+            out.append("end")
+        except Exception as e:
+            out.append(e)
+
+    t = threading.Thread(target=consume, daemon=True)
+    t.start()
+    t.join(60)
+    assert not t.is_alive(), "next() hangs after a prepass failure"
+    assert isinstance(out[-1], Exception) and "teacher_drop" in str(out[-1])
+    tf.close()
+
+
+def _flags(tf):
+    out = []
+    for c in tf:
+        for r in c.rows[c.rows["flags"] & trainfeed.ROW_VALID != 0]:
+            out.append((tf.items[int(r["item"])].meta["src"], int(r["item"]), int(r["step"]), bool(r["flags"] & trainfeed.ROW_ACTION_UNKNOWN),
+                        int(r["last_action_unknown"])))
+        c.release()
+    return out
+
+
+def test_unknown_action_iron_and_ratio_047_r19_k253_k292(tmp_path):
+    _write_game(tmp_path / "f", 1, src="iron", bc_excluded="iron_world_only")
+    for g in (2, 3, 4):
+        _write_game(tmp_path / "f", g, crowd=True)
+    items = ld.catalog([tmp_path / "f"])
+    with TrainFeed.fixed(items, 1, 8, opt=_opt(unknown_ratio=0.5)) as tf:
+        a = _flags(tf)
+    with TrainFeed.fixed(items, 1, 8, opt=_opt(unknown_ratio=0.5)) as tf:
+        assert _flags(tf) == a
+    with TrainFeed.fixed(items, 1, 8, opt=_opt(unknown_ratio=0.5, unknown_seed=1)) as tf:
+        b = _flags(tf)
+    with TrainFeed.fixed(items, 1, 8, opt=_opt(unknown_ratio=0.0)) as tf:
+        z = _flags(tf)
+    assert all(x[3] for x in a if x[0] == "iron") and all(x[3] for x in z if x[0] == "iron")
+    others = [x[3] for x in a if x[0] != "iron"]
+    assert 0.2 < sum(others) / len(others) < 0.8
+    assert [x[3] for x in a] != [x[3] for x in b]
+    assert not any(x[3] for x in z if x[0] != "iron")
+    for rows in (a, b, z):
+        by = {(x[1], x[2]): x for x in rows}
+        for (item, step), x in by.items():
+            if step:
+                assert x[4] == int(by[(item, step - 1)][3]), (item, step)
+    with pytest.raises(ValueError):
+        TrainFeed.fixed(items, 1, 8, opt=_opt(unknown_unit="game"))
+
+
+def test_source_table_fixed_across_feeds_and_unknown_source_rejected(tmp_path):
+    _write_game(tmp_path / "f", 1, src="iron")
+    _write_game(tmp_path / "f", 2, src="stardata")
+    _write_game(tmp_path / "g", 3, src="stardata")
+    a = ld.catalog([tmp_path / "f"])
+    b = ld.catalog([tmp_path / "g"])
+    codes = []
+    for items in (a, b):
+        with TrainFeed.fixed(items, 1, 8, opt=_opt(sources=trainfeed.SOURCE_TABLE)) as tf:
+            for c in tf:
+                codes += [(tf.items[int(r["item"])].meta["src"], int(r["source"])) for r in c.rows[c.rows["flags"] & trainfeed.ROW_VALID != 0]]
+                c.release()
+    assert set(codes) == {("iron", trainfeed.SOURCE_TABLE.index("iron")), ("stardata", trainfeed.SOURCE_TABLE.index("stardata"))}
+    _write_game(tmp_path / "h", 4)
+    with pytest.raises(sh.ShardError, match="source table"):
+        TrainFeed.fixed(ld.catalog([tmp_path / "h"]), 1, 8, opt=_opt(sources=trainfeed.SOURCE_TABLE))
+
+
+def test_prepass_off_needs_known_validity_040_r30(tmp_path):
+    _write_game(tmp_path / "f", 1)
+    items = ld.catalog([tmp_path / "f"])
+    with pytest.raises(sh.ShardError, match="prepass off"):
+        TrainFeed.fixed(items, 1, 8, opt=_opt(prepass=False))
+    with TrainFeed.fixed(items, 1, 8, opt=_opt(prepass=False, known_invalid={items[0].key: False})) as tf:
+        assert tf.next() is not None
+
+
+def test_feed_saved_at_epoch_end_resumes_to_end_k277(tmp_path):
+    for g in (1, 2, 3):
+        _write_game(tmp_path / "f", g)
+    items = ld.catalog([tmp_path / "f"])
+    states = []
+    with TrainFeed.create(items, 2, 4, seed=4, opt=_opt()) as tf:
+        for c in tf:
+            c.release()
+            states.append(tf.state())
+    last = states[-1]
+    assert all(last["pos"][1 + 2 * l] >= 1 for l in range(2))
+    with TrainFeed.resume(items, last, opt=_opt()) as tf:
+        assert tf.next() is None
+        assert tf.state()["pos"] == last["pos"]
+
+
+def test_to_selected_fields_and_unsigned_ids(tmp_path):
+    torch = pytest.importorskip("torch")
+    _write_game(tmp_path / "f", 1)
+    items = ld.catalog([tmp_path / "f"])
+    with TrainFeed.fixed(items, 1, 8, opt=_opt()) as tf:
+        c = tf.next()
+        t = c.to("cpu", names=("self.scalar", "self.entity_id"))
+        assert set(t) == {"self.scalar", "self.entity_id"} and t["self.entity_id"].dtype == torch.uint32
+        assert np.array_equal(t["self.entity_id"].view(torch.int32).numpy().view(np.uint32).reshape(8, -1), c.self_obs["entity_id"])
+        with pytest.raises(KeyError):
+            c.to("cpu", names=("rows",))
+        c.release()

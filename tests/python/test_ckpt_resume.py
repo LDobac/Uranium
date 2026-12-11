@@ -160,3 +160,37 @@ def test_stop_file_checkpoints_and_releases_then_resumes(tmp_path, data):
     st, d = _final(c)
     assert st["step"] == TOTAL and status.is_done(c, "r")
     assert _result_of(d, data) == want
+
+
+def _take(r: ckpt.Resumable, n: int) -> list:
+    out = []
+    for _ in range(n):
+        c = r.next_chunk()
+        out.append((r.epoch, c.rows.tobytes(), c.label.tobytes(), c.self_obs["scalar"].tobytes()))
+        c.release()
+    return out
+
+
+def test_resumable_saved_exactly_at_epoch_end_k277(tmp_path, data):
+    r, _ = td.build(data)
+    r.start()
+    k = 0
+    while (c := r.feed.next()) is not None:
+        c.release()
+        k += 1
+    r.close()
+    r, _ = td.build(data)
+    want = _take(r, k + 4)
+    r.close()
+    assert want[k - 1][0] == 0 and want[k][0] == 1
+    r, _ = td.build(data)
+    _take(r, k)
+    d = tmp_path / "end"
+    d.mkdir()
+    r.save(d)
+    r.close()
+    r, _ = td.build(data)
+    r.load(d)
+    assert r.epoch == 0
+    assert _take(r, 4) == want[k:]
+    r.close()

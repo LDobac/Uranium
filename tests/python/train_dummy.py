@@ -20,6 +20,7 @@ from uranium.storage.config import StorageConfig  # noqa: E402
 from uranium.storage.session import TrainSession  # noqa: E402
 
 LANES, STEPS, CHUNKS, HIDDEN, ACTIONS, SEED, EPOCHS = 2, 4, 2, 16, 32, 21, 3
+SOURCES = trainfeed.SOURCE_TABLE + ("test",)
 
 
 class Model(nn.Module):
@@ -64,7 +65,7 @@ def build(folder: Path):
     random.seed(SEED)
     np.random.seed(SEED)
     items = ld.catalog([folder])
-    with TrainFeed.create(items, LANES, STEPS, seed=SEED, opt=Options(buffers=3)) as tf:
+    with TrainFeed.create(items, LANES, STEPS, seed=SEED, opt=Options(buffers=3, sources=SOURCES)) as tf:
         n_in = tf.dims["scalar"]
     model = Model(n_in)
     opt = torch.optim.AdamW(model.parameters(), lr=1e-2, weight_decay=0.01)
@@ -73,7 +74,7 @@ def build(folder: Path):
     lanes = Lanes()
 
     def feed_of(epoch: int, state: dict | None, known: dict) -> TrainFeed:
-        o = Options(buffers=3, known_invalid=known)
+        o = Options(buffers=3, known_invalid=known, sources=SOURCES)
         if state is not None:
             return TrainFeed.resume(items, state, opt=o)
         return TrainFeed.create(items, LANES, STEPS, seed=SEED, epoch=epoch, opt=o)

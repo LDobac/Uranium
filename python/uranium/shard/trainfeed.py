@@ -14,7 +14,7 @@ from .loader import ALIGN, Item, _Buffers, bc_cutoff_frame, bc_excluded, branch_
 STATE_VERSION = 1
 END, WAIT = 1, 2
 ENEMY_FLAG, PRIVILEGED_FLAG, PREPASS_FLAG = 1, 2, 4
-ROW_VALID, ROW_START, ROW_TRAIN, ROW_BC_EXCLUDED, ROW_INVALID_RATIO = 1, 2, 4, 8, 16
+ROW_VALID, ROW_START, ROW_TRAIN, ROW_BC_EXCLUDED, ROW_INVALID_RATIO, ROW_ACTION_UNKNOWN = 1, 2, 4, 8, 16, 32
 INVALID_UNKNOWN, INVALID_NO, INVALID_YES = 0, 1, 2
 NO_FILE = 0xFFFFFFFF
 FIELDS = 30
@@ -24,6 +24,11 @@ WAIT_MS = 5
 LOSS_WORLD, LOSS_BC, LOSS_ACTION_EFFECT, LOSS_OUTCOME = 1, 2, 4, 8
 OUTCOME_END_REASONS = ("natural", "surrender")
 NO_ACTION_EFFECT_SOURCES = ("iron",)
+SOURCE_TABLE = ("botgen", "branch", "community", "dagger", "dagger_m2", "dagger_m2b", "distill", "distill_m2b", "iron", "personal",
+                "scr_ladder", "self", "stardata")
+UNKNOWN_SOURCES = ("iron",)
+UNKNOWN_RATIO = 0.10
+UNKNOWN_UNITS = ("step",)
 
 HEAD = np.dtype([("chunk", "<u8"), ("lanes", "<u4"), ("steps", "<u4"), ("valid_rows", "<u4"), ("reserved", "<u4")], align=True)
 ROW = np.dtype([("item", "<u8"), ("step", "<u4"), ("frame", "<u4"), ("obs_step", "<u4"), ("flags", "<u4"), ("loss_mask", "<u4"),
@@ -35,7 +40,8 @@ ITEM = np.dtype([(n, "<u8") for n in ("id", "cmd_off", "cmd_len", "event_off", "
                 [(n, "<u4") for n in ("lane", "grid_file", "mid_file", "cmd_file", "event_file", "n_grid", "n_steps", "n_bundles")], align=True)
 GAME = np.dtype([("game_info", "<u8"), ("game_info_len", "<u8"), ("enemy_game_info", "<u8"), ("enemy_game_info_len", "<u8"), ("pre", "<u8"),
                  ("teacher_drop", "<u8"), ("teacher_drop_len", "<u8"), ("map_family", "<i4"), ("cutoff_frame", "<u4"), ("first_step", "<u4"),
-                 ("loss_mask", "<u4"), ("source", "<u4"), ("race_masked", "u1"), ("bc_excluded", "u1"), ("invalid", "u1"), ("reserved", "u1")],
+                 ("loss_mask", "<u4"), ("source", "<u4"), ("race_masked", "u1"), ("bc_excluded", "u1"), ("invalid", "u1"), ("unknown_all", "u1"),
+                 ("unknown_threshold", "<u4"), ("unknown_key", "<u8")],
                 align=True)
 STATS = np.dtype([(n, "<u8") for n in ("chunks", "rows", "items", "prepass_items", "prepass_steps", "catch_up_steps", "lane_game_wait_ns",
                                        "lane_buffer_wait_ns", "consumer_wait_ns")], align=True)
@@ -107,8 +113,15 @@ def loss_mask(meta: dict) -> int:
     return m
 
 
-def sources_of(items: list[Item]) -> tuple[str, ...]:
-    return tuple(sorted({str(it.meta.get("src", "")) for it in items}))
+def unknown_threshold(ratio: float) -> int:
+    if not 0.0 <= ratio <= 1.0:
+        raise ValueError(f"unknown action ratio {ratio} outside [0, 1]")
+    return min(int(round(ratio * (1 << 32))), (1 << 32) - 1)
+
+
+def unknown_key(meta: dict, seed: int) -> int:
+    d = hashlib.sha256(f"unknown:{int(seed)}:{meta['rep_sha256']}:{int(meta.get('perspective', 0))}".encode()).digest()
+    return int.from_bytes(d[:8], "little")
 
 
 def order(items: list[Item], seed: int, epoch: int) -> list[Item]:
@@ -215,6 +228,12 @@ class Options:
     ahead: int = 2
     pinned: bool = False
     known_invalid: dict = field(default_factory=dict)
+    validity_unchecked: bool = False
+    sources: tuple = SOURCE_TABLE
+    unknown_sources: tuple = UNKNOWN_SOURCES
+    unknown_ratio: float = UNKNOWN_RATIO
+    unknown_unit: str = "step"
+    unknown_seed: int = 0
 
 
 def _pre_rec(pre: feat.Precompute | None, keep: list) -> int:
@@ -268,17 +287,19 @@ class Chunk:
 
         lay = self._feed.layout
         src = self._feed._bufs.tensors[self.index] if self._feed._bufs.tensors else torch.from_numpy(self.buffer)
-        dev = src[:lay.bytes].to(device, non_blocking=True)
-        if dev.device.type == "cuda":
+        n = lay.lanes * lay.steps
+        want = [f for name, f in lay.fields.items() if f.dtype.names is None and (names is None or name in names)]
+        if names is not None and len(want) != len(set(names)):
+            raise KeyError(f"unknown or structured fields: {sorted(set(names) - {f.name for f in want})}")
+        whole = src[:lay.bytes].to(device, non_blocking=True) if names is None else None
+        out = {}
+        for f in want:
+            a, b = f.offset, f.offset + f.row_bytes * n
+            t = whole[a:b] if whole is not None else src[a:b].to(device, non_blocking=True)
+            out[f.name] = t.view(_torch_dtype(f.dtype)).view((lay.lanes, lay.steps) + f.shape)
+        if any(t.device.type == "cuda" for t in out.values()):
             self._event = torch.cuda.Event()
             self._event.record()
-        out = {}
-        n = lay.lanes * lay.steps
-        for name, f in lay.fields.items():
-            if f.dtype.names is not None or (names is not None and name not in names):
-                continue
-            t = dev[f.offset:f.offset + f.row_bytes * n].view(_torch_dtype(f.dtype))
-            out[name] = t.view((lay.lanes, lay.steps) + f.shape)
         return out
 
     def release(self) -> None:
@@ -293,12 +314,12 @@ class Chunk:
 def _torch_dtype(dt: np.dtype):
     import torch
 
-    return {np.dtype("<f4"): torch.float32, np.dtype("<i4"): torch.int32, np.dtype("u1"): torch.uint8, np.dtype("<u4"): torch.int32}[np.dtype(dt)]
+    return {np.dtype("<f4"): torch.float32, np.dtype("<i4"): torch.int32, np.dtype("u1"): torch.uint8, np.dtype("<u4"): torch.uint32}[np.dtype(dt)]
 
 
 class TrainFeed:
     def __init__(self, items: list[Item], lanes: int, steps: int, *, seed: int, epoch: int = 0, shuffled: bool = True, pos: list[int] | None = None,
-                 pre_of=None, opt: Options | None = None, sources: tuple[str, ...] | None = None):
+                 pre_of=None, opt: Options | None = None):
         self._h = None
         self._lib = _lib()
         self.opt = opt or Options()
@@ -307,8 +328,18 @@ class TrainFeed:
         self.lanes, self.steps = int(lanes), int(steps)
         self.step_frames = int(self.opt.step_frames)
         self.pre_of = pre_of
-        self.sources = sources if sources is not None else sources_of(items)
+        self.sources = tuple(self.opt.sources)
         self._source = {s: i for i, s in enumerate(self.sources)}
+        self._unknown = unknown_threshold(self.opt.unknown_ratio)
+        if self.opt.unknown_unit not in UNKNOWN_UNITS:
+            raise ValueError(f"unknown action unit {self.opt.unknown_unit!r}: only {UNKNOWN_UNITS}")
+        missing = sorted({str(it.meta.get("src", "")) for it in items} - set(self.sources))
+        if missing:
+            raise ShardError(f"sources {missing} not in the source table (add them to Options.sources)")
+        if not self.opt.prepass and not self.opt.validity_unchecked:
+            unchecked = [it.key for it in items if not bc_excluded(it.meta) and it.key not in self.opt.known_invalid]
+            if unchecked:
+                raise ShardError(f"prepass off but {len(unchecked)} games have no known validity (first {unchecked[0]}): rows would differ (040-R30)")
         with feat.Features() as fe:
             self.dims = dict(fe.dims)
         self.layout = layout(self.dims, self.lanes, self.steps, self.opt.n_cap, self.opt.enemy, self.opt.privileged)
@@ -382,9 +413,8 @@ class TrainFeed:
         ordered = order(items, seed, epoch) if state["shuffled"] else list(items)
         if fingerprint(ordered, opt.step_frames) != state["fingerprint"]:
             raise ShardError("feed state: data fingerprint differs")
-        if tuple(state["sources"]) != (kw.get("sources") or sources_of(items)):
+        if tuple(state["sources"]) != tuple(opt.sources):
             raise ShardError("feed state: source codes differ")
-        kw["sources"] = tuple(state["sources"])
         return cls(ordered, int(state["lanes"]), int(state["steps"]), seed=seed, epoch=epoch, shuffled=bool(state["shuffled"]),
                    pos=list(state["pos"]), **kw)
 
@@ -426,6 +456,9 @@ class TrainFeed:
         r["bc_excluded"] = bool(bc_excluded(meta))
         known = self.opt.known_invalid.get(it.key)
         r["invalid"] = INVALID_UNKNOWN if known is None else INVALID_YES if known else INVALID_NO
+        r["unknown_all"] = str(meta.get("src", "")) in self.opt.unknown_sources
+        r["unknown_threshold"] = self._unknown
+        r["unknown_key"] = unknown_key(meta, self.opt.unknown_seed)
         return g, keep
 
     def pump(self) -> int:

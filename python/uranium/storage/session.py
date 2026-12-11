@@ -121,9 +121,9 @@ class TrainSession:
         self.device({"event": "start", "step": trainer.step, **self.start_line})
         start_step = trainer.step
         last_ckpt = last_beat = self.clock()
-        lock_lost = exhausted = yielded = yield_waiting = False
+        lock_lost = exhausted = yielded = yield_waiting = by_file = False
         saved_at: int | None = None
-        while trainer.step < self.total and not stop.stop_requested() and not self.stop_file_seen():
+        while trainer.step < self.total and not stop.stop_requested() and not (by_file := self.stop_file_seen()):
             if not trainer.train():
                 exhausted = True
                 self.log(f"data exhausted after {trainer.step} updates")
@@ -180,7 +180,7 @@ class TrainSession:
             pushed = Pushed()
         else:
             pushed = self.checkpoint(trainer)
-        reason = "yield" if yielded else "done" if finished else "stop-file" if self.stop_file_seen() else "ctrl-c"
+        reason = "yield" if yielded else "done" if finished else "stop-file" if by_file else "ctrl-c"
         self.device({"event": "stop", "step": trainer.step, "reason": reason})
         if pushed == Pushed():
             if finished and not yielded:

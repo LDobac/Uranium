@@ -82,7 +82,20 @@ struct Game {
     bool race_masked = false;
     bool bc_excluded = false;
     uint8_t invalid = UR_FEED_INVALID_UNKNOWN;
+    bool unknown_all = false;
+    uint32_t unknown_threshold = 0;
+    uint64_t unknown_key = 0;
     uint16_t w = 0;
+
+    bool action_unknown(uint32_t s) const {
+        if (unknown_all) return true;
+        if (!unknown_threshold) return false;
+        uint64_t z = unknown_key ^ (uint64_t(s) * 0x9E3779B97F4A7C15ull);
+        z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
+        z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
+        z ^= z >> 31;
+        return (z >> 32) < unknown_threshold;
+    }
     uint16_t h = 0;
 
     UrMapPre pre() const {
@@ -252,7 +265,8 @@ public:
 
     const UrLabelValidity& validity() const { return validity_; }
 
-    void step(uint32_t s, UrFeatObs* self_out, UrFeatObs* enemy_out, float* priv, uint32_t priv_cap, UrLabelHost* host, uint32_t* obs_step) {
+    void step(uint32_t s, UrFeatObs* self_out, UrFeatObs* enemy_out, float* priv, uint32_t priv_cap, UrLabelHost* host, uint32_t* obs_step,
+              bool* unknown = nullptr) {
         if (s != next_ || s >= it_.n_steps) throw Fail{UR_FEED_ERR_STATE, who_ + ": step " + std::to_string(s) + " after " + std::to_string(next_)};
         const uint32_t frame = 1 + sf_ * s;
         const ur::shard::Obs* o[2];
@@ -276,8 +290,10 @@ public:
         const std::vector<uint8_t>& raw = ring_raw_[src % kRing];
         r = ur_label_resolve(w_.fe[SELF], lab, raw.data(), raw.size(), &ls, sf_, &h);
         if (r < 0) throw Fail{UR_FEED_ERR_LABEL, who_ + ": label resolve " + std::to_string(r) + " at step " + std::to_string(s)};
-        r = ur_feat_record(w_.fe[SELF], h.record_action, h.n_acting ? h.acting : nullptr, h.n_acting);
+        const bool unk = g_->action_unknown(s);
+        r = unk ? ur_feat_record_unknown(w_.fe[SELF]) : ur_feat_record(w_.fe[SELF], h.record_action, h.n_acting ? h.acting : nullptr, h.n_acting);
         if (r != UR_FEAT_OK) throw Fail{UR_FEED_ERR_FEAT, who_ + ": record " + std::to_string(r)};
+        if (unknown) *unknown = unk;
         r = ur_label_tally(&validity_, &ls, &h);
         if (r < 0) throw Fail{UR_FEED_ERR_LABEL, who_ + ": tally " + std::to_string(r)};
         if (enemy_) {
@@ -654,6 +670,9 @@ public:
         g->bc_excluded = in.bc_excluded != 0;
         if (in.invalid > UR_FEED_INVALID_YES) return fail(UR_FEED_ERR_ARG, "bad invalid state");
         g->invalid = in.invalid;
+        g->unknown_all = in.unknown_all != 0;
+        g->unknown_threshold = in.unknown_threshold;
+        g->unknown_key = in.unknown_key;
         {
             std::lock_guard<std::mutex> lk(mu_);
             if (finished_[id]) return 0;
@@ -674,9 +693,10 @@ public:
         std::unique_lock<std::mutex> g(mu_);
         Buffer& b = buf_[take_];
         if (b.state == BufState::Held) return fail(UR_FEED_ERR_STATE, "every buffer is held: release a chunk before the next");
-        bool ok = cv_.wait_for(g, std::chrono::milliseconds(timeout_ms), [&] { return b.state == BufState::Ready; });
+        bool ok = cv_.wait_for(g, std::chrono::milliseconds(timeout_ms), [&] { return b.state == BufState::Ready || failed_; });
         consumer_wait_ns_ += ns_since(t0);
         if (!ok) return UR_FEED_WAIT;
+        if (b.state != BufState::Ready) return fail(fail_code_, fail_what_);
         if (b.status != 0) {
             if (b.status < 0) return fail(b.status, b.err);
             return UR_FEED_END;
@@ -947,8 +967,9 @@ private:
             if (enemy) eo = row_obs(p, UR_FEED_F_ENEMY, r);
             float* pv = priv ? reinterpret_cast<float*>(p + c_.offset[UR_FEED_F_PRIVILEGED] + r * c_.row_bytes[UR_FEED_F_PRIVILEGED]) : nullptr;
             uint32_t src = 0;
+            bool unk = false;
             const uint32_t s = ln.step;
-            cur.pass->step(s, &so, enemy ? &eo : nullptr, pv, dims_.privileged, &hosts[r], &src);
+            cur.pass->step(s, &so, enemy ? &eo : nullptr, pv, dims_.privileged, &hosts[r], &src, &unk);
             UrFeedRow& row = rows[r];
             row = UrFeedRow{};
             row.item = id;
@@ -957,7 +978,8 @@ private:
             row.obs_step = src;
             const bool train = s >= cur.game->first_step;
             row.flags = UR_FEED_ROW_VALID | (s == 0 ? UR_FEED_ROW_START : 0u) | (train ? UR_FEED_ROW_TRAIN : 0u) |
-                        (cur.game->bc_excluded ? UR_FEED_ROW_BC_EXCLUDED : 0u) | (cur.invalid ? UR_FEED_ROW_INVALID_RATIO : 0u);
+                        (cur.game->bc_excluded ? UR_FEED_ROW_BC_EXCLUDED : 0u) | (cur.invalid ? UR_FEED_ROW_INVALID_RATIO : 0u) |
+                        (unk ? UR_FEED_ROW_ACTION_UNKNOWN : 0u);
             row.loss_mask = cur.game->loss_mask;
             row.source = cur.game->source;
             row.n_self = so.n;
@@ -1084,7 +1106,7 @@ const UrLayoutEntry kFeedLayouts[] = {
     UR_LAYOUT(UrFeedRow, item), UR_LAYOUT(UrFeedRow, step), UR_LAYOUT(UrFeedRow, frame), UR_LAYOUT(UrFeedRow, obs_step), UR_LAYOUT(UrFeedRow, flags), UR_LAYOUT(UrFeedRow, loss_mask), UR_LAYOUT(UrFeedRow, n_self), UR_LAYOUT(UrFeedRow, n_enemy), UR_LAYOUT(UrFeedRow, source), UR_LAYOUT(UrFeedRow, map_w), UR_LAYOUT(UrFeedRow, map_h), UR_LAYOUT(UrFeedRow, bc_weight), UR_LAYOUT(UrFeedRow, last_action_unknown), UR_LAYOUT(UrFeedRow, enemy_last_action_unknown), UR_LAYOUT(UrFeedRow, reserved),
     UR_LAYOUT(UrFeedConfig, lanes), UR_LAYOUT(UrFeedConfig, steps), UR_LAYOUT(UrFeedConfig, step_frames), UR_LAYOUT(UrFeedConfig, n_buffers), UR_LAYOUT(UrFeedConfig, prepass_threads), UR_LAYOUT(UrFeedConfig, ahead), UR_LAYOUT(UrFeedConfig, flags), UR_LAYOUT(UrFeedConfig, n_cap), UR_LAYOUT(UrFeedConfig, buffer_bytes), UR_LAYOUT(UrFeedConfig, offset), UR_LAYOUT(UrFeedConfig, row_bytes),
     UR_LAYOUT(UrFeedItem, id), UR_LAYOUT(UrFeedItem, cmd_off), UR_LAYOUT(UrFeedItem, cmd_len), UR_LAYOUT(UrFeedItem, event_off), UR_LAYOUT(UrFeedItem, event_len), UR_LAYOUT(UrFeedItem, bundle_at), UR_LAYOUT(UrFeedItem, lane), UR_LAYOUT(UrFeedItem, grid_file), UR_LAYOUT(UrFeedItem, mid_file), UR_LAYOUT(UrFeedItem, cmd_file), UR_LAYOUT(UrFeedItem, event_file), UR_LAYOUT(UrFeedItem, n_grid), UR_LAYOUT(UrFeedItem, n_steps), UR_LAYOUT(UrFeedItem, n_bundles),
-    UR_LAYOUT(UrFeedGame, game_info), UR_LAYOUT(UrFeedGame, game_info_len), UR_LAYOUT(UrFeedGame, enemy_game_info), UR_LAYOUT(UrFeedGame, enemy_game_info_len), UR_LAYOUT(UrFeedGame, pre), UR_LAYOUT(UrFeedGame, teacher_drop), UR_LAYOUT(UrFeedGame, teacher_drop_len), UR_LAYOUT(UrFeedGame, map_family), UR_LAYOUT(UrFeedGame, cutoff_frame), UR_LAYOUT(UrFeedGame, first_step), UR_LAYOUT(UrFeedGame, loss_mask), UR_LAYOUT(UrFeedGame, source), UR_LAYOUT(UrFeedGame, race_masked), UR_LAYOUT(UrFeedGame, bc_excluded), UR_LAYOUT(UrFeedGame, invalid), UR_LAYOUT(UrFeedGame, reserved),
+    UR_LAYOUT(UrFeedGame, game_info), UR_LAYOUT(UrFeedGame, game_info_len), UR_LAYOUT(UrFeedGame, enemy_game_info), UR_LAYOUT(UrFeedGame, enemy_game_info_len), UR_LAYOUT(UrFeedGame, pre), UR_LAYOUT(UrFeedGame, teacher_drop), UR_LAYOUT(UrFeedGame, teacher_drop_len), UR_LAYOUT(UrFeedGame, map_family), UR_LAYOUT(UrFeedGame, cutoff_frame), UR_LAYOUT(UrFeedGame, first_step), UR_LAYOUT(UrFeedGame, loss_mask), UR_LAYOUT(UrFeedGame, source), UR_LAYOUT(UrFeedGame, race_masked), UR_LAYOUT(UrFeedGame, bc_excluded), UR_LAYOUT(UrFeedGame, invalid), UR_LAYOUT(UrFeedGame, unknown_all), UR_LAYOUT(UrFeedGame, unknown_threshold), UR_LAYOUT(UrFeedGame, unknown_key),
     UR_LAYOUT(UrFeedStats, chunks), UR_LAYOUT(UrFeedStats, rows), UR_LAYOUT(UrFeedStats, items), UR_LAYOUT(UrFeedStats, prepass_items), UR_LAYOUT(UrFeedStats, prepass_steps), UR_LAYOUT(UrFeedStats, catch_up_steps), UR_LAYOUT(UrFeedStats, lane_game_wait_ns), UR_LAYOUT(UrFeedStats, lane_buffer_wait_ns), UR_LAYOUT(UrFeedStats, consumer_wait_ns),
 };
 

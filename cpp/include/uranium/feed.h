@@ -29,6 +29,7 @@ extern "C" {
 #define UR_FEED_ROW_TRAIN 4u
 #define UR_FEED_ROW_BC_EXCLUDED 8u
 #define UR_FEED_ROW_INVALID_RATIO 16u
+#define UR_FEED_ROW_ACTION_UNKNOWN 32u
 
 #define UR_FEED_INVALID_UNKNOWN 0u
 #define UR_FEED_INVALID_NO 1u
@@ -119,7 +120,9 @@ typedef struct UrFeedGame {
     uint8_t race_masked;
     uint8_t bc_excluded;
     uint8_t invalid;
-    uint8_t reserved;
+    uint8_t unknown_all;
+    uint32_t unknown_threshold;
+    uint64_t unknown_key;
 } UrFeedGame;
 
 typedef struct UrFeedStats {
