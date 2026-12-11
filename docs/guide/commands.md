@@ -9,7 +9,7 @@
 |---|---|
 | `uranium-hostd serve` | `python -m uranium hostd serve` |
 | `uranium-env run`·`calibrate` | `python -m uranium run`·`calibrate` |
-| `uranium-agent serve --listen --out` | `python -m uranium agent --listen <주소> [--policy t0\|random] [--results <jsonl>]`(모델 정책 없음) |
+| `uranium-agent serve --listen --out` | `python -m uranium agent --listen <주소> [--policy t0\|random\|model] [--checkpoint <공용 드라이브 상대 경로>] [--results <jsonl>]` |
 | `uranium-agent summarize` | 이관 안 됨(`run`이 `summary.md`를 씀) |
 | `uranium-train worker`·`supervise`·`manifest` | `python -m uranium worker`·`supervise`·`manifest <dir> [--verify] [--jobs N] [--work <로컬>]`(자식 `bc`·`rl`은 없음, 8절) |
 | 이관 안 됨 `bc-epoch`·`split-stats`·`eval-games`·`feed-digest`·`label-check`·`mix-fractions`·`z-table` | 이관 안 됨 |
@@ -84,7 +84,7 @@ tools/cpp/build.sh
 
 ### OpenBW·브리지·T1 봇 ([spec 011](../spec/2026_10_15_22_24_011-bridge-openbw.md), [spec 021](../spec/2026_10_15_22_24_021-opponent-pool.md))
 - OpenBW/BWAPI: `tools/openbw/build.sh` → `third_party/bwapi/build/bin/BWAPILauncher`. 패치 `third_party/patches/`(0001~0017) 순서대로. `URANIUM_OPENBW_TREE=<폴더>`면 `third_party` 대신 `<폴더>/openbw`·`<폴더>/bwapi`에 받아(없으면 clone) 패치·빌드(`<폴더>/bwapi/build`), 쓰고 있는 빌드는 그대로. OpenBW·BWAPI·T1 봇의 URL·커밋·sha256·패치 이름은 `tools/pins.txt`(`<키> <값>` 줄, 두 셸이 같이 읽음).
-- 브리지: `tools/openbw/build_bridge.sh` → `bridge/openbw/build/liburanium_bridge.so`. C++ 하나(`bridge/openbw/src`, 프로토콜·전송은 `cpp/`의 `uranium_proto`를 같이 빌드). 프로토콜 버전 6(고정 레이아웃, [010-R1](../spec/2026_10_15_22_24_010-game-protocol.md)). 에이전트 서버는 `python -m uranium agent`(정책 `t0`·`random`만). 브리지·에이전트는 모든 PC에서 같은 커밋으로 빌드.
+- 브리지: `tools/openbw/build_bridge.sh` → `bridge/openbw/build/liburanium_bridge.so`. C++ 하나(`bridge/openbw/src`, 프로토콜·전송은 `cpp/`의 `uranium_proto`를 같이 빌드). 프로토콜 버전 6(고정 레이아웃, [010-R1](../spec/2026_10_15_22_24_010-game-protocol.md)). 에이전트 서버는 `python -m uranium agent`(정책 `t0`·`random`, `--checkpoint`면 `model`). 브리지·에이전트는 모든 PC에서 같은 커밋으로 빌드.
 - Windows: `tools\openbw\build.ps1` → `tools\openbw\build_bridge.ps1` → `tools\oss\build_<bot>.ps1`([13 Windows](#13-windows)).
 - T1 봇: `tools/oss/build_<bot>.sh`(`ualbertabot`, `steamhammer`, `zzzkbot`, `stardust`, `mcrave`, `iron`) → `<URANIUM_OSS_BOTS_DIR>/<bot>/{module.so, VERSION}`. 상대 ID `<bot>@<버전>`([021-R3](../spec/2026_10_15_22_24_021-opponent-pool.md)).
   - `-DNDEBUG`(원본 Release·Windows 빌드와 같음). 플래그가 바뀌면 오브젝트 재생성(`build/obj/<bot>/.flags`).
@@ -115,7 +115,7 @@ cp -n <shared>/datasets/replays/build/maps/*.toml <URANIUM_MAPS_DIR>/     # Wind
 | `URANIUM_LINEAR_WGRAD` | Linear 가중치 gradient(f32만) | `vendor` | `splitk` |
 | `URANIUM_ENTITY_ATTN` | 엔티티 attention 직접 작성 커널([060-R1](../spec/2026_10_15_22_24_060-infra.md)) | `fused` | `fused` |
 | `URANIUM_INFER_GRAPH` | 추론 `act`를 CUDA/HIP graph로 | `on` | `on` |
-| `URANIUM_INFER_GRAPH_MAX_BATCH` | graph 최대 배치(넘으면 eager) | 제한 없음 | `4`([060-R3](../spec/2026_10_15_22_24_060-infra.md) 추론 2.5 GiB) |
+| `URANIUM_INFER_GRAPH_MAX_BATCH` | graph 최대 배치(넘으면 eager) | 제한 없음 | 제한 없음(새 모델 예산 TBD(M10), [060-R3](../spec/2026_10_15_22_24_060-infra.md)) |
 | `URANIUM_INFER_COMPILE` | 추론 `act` torch.compile(그래프 안) | `default` | `off` |
 | `URANIUM_H2D` | 호스트→GPU 복사를 page-locked에서 비동기로(BC는 collate 스레드에서 준비) | 학습 `pinned` | `sync` |
 | `URANIUM_CHANNELS_LAST` | 공간 인코더·위치 헤드 activation·conv 가중치 channels-last | 학습 `on` | `off` |
@@ -173,7 +173,7 @@ URANIUM_BC_FEED_THREADS=2                # 공급 스레드 (이 호스트는 3�
 - 동시 게임 수([020-R10](../spec/2026_10_15_22_24_020-env-orchestration.md)): 게임 호스트에서 `python -m uranium calibrate [--max N] [--frames 8000] [--fresh]` → `<URANIUM_CACHE_DIR>/hostd_calibration.toml`(`URANIUM_HOSTD_MAX_GAMES` 없을 때 사용). 단계 결과 `<cache>/calibrate/n<N>/step.json`, 다시 실행하면 이어 감.
 - 스케줄러: `python -m uranium run --plan <plan> [--out runs/<dir>] [--hosts <file> | --host <addr>]`
   - T0 플레이어: 내장 에이전트 서버(`--agent-listen`, 기본 `URANIUM_AGENT_LISTEN`; 다른 호스트 판이면 `URANIUM_AGENT_PUBLIC_ADDR` 또는 `--agent-public`을 LAN 주소로), 판마다 라우팅 등록([020-R11](../spec/2026_10_15_22_24_020-env-orchestration.md)).
-  - 모델 플레이어: 원격 추론 서버 `--agent <bridge 주소> --agent-control <제어 주소>`(내장 모델 추론은 아직 없음).
+  - 모델 플레이어: 원격 추론 서버 `--agent <bridge 주소> --agent-control <제어 주소>`(그 서버는 `agent --checkpoint <경로> --control <주소>`, 내장 모델 추론은 아직 없음).
   - 출력: `games.jsonl`(`hostd_id` = 시도 × 10,000,000 + 판 번호), `results.jsonl`, `summary.md`(Wilson 95%, 브리지 미접속 판 따로). 같은 `--out`으로 다시 실행하면 이어 감. 호스트 목록 `URANIUM_HOSTS_FILE`(예시 `config/hosts.example.toml`).
 - hostd·스케줄러는 같은 커밋으로 빌드(제어 프로토콜 v3).
 - 멈춘 Python 프로세스(Linux): `kill -USR1 <pid>` → 모든 스레드 스택을 그 프로세스 stderr(작업자·학습 로그)에 쓰고 계속 돔(root 불필요).
@@ -225,7 +225,8 @@ URANIUM_BC_FEED_THREADS=2                # 공급 스레드 (이 호스트는 3�
 - botgen·보충·재레이블·t1: [4 교사·DAgger·증류 데이터](#4-교사dagger증류-데이터).
 
 ### 에이전트 서버·기타
-- 에이전트 서버: `python -m uranium agent --listen 127.0.0.1:7600 [--policy t0|random] [--results runs/x.jsonl]`(스크립트 정책만, `--help`). 모델 정책 서버(`serve --policy model`)·`uranium-agent summarize`는 이관 안 됨(`run`은 `summary.md`를 씀).
+- 에이전트 서버: `python -m uranium agent --listen 127.0.0.1:7600 [--policy t0|random|model] [--results runs/x.jsonl]`(`--help`). `uranium-agent summarize`는 이관 안 됨(`run`은 `summary.md`를 씀).
+- 모델 추론 서버([032-R14·R16](../spec/2026_10_15_22_24_032-model-architecture.md), [060-R5](../spec/2026_10_15_22_24_060-infra.md)): `python -m uranium agent --listen <주소> --checkpoint checkpoints/<run>/ckpt-<step> --control <주소> [--backend auto|cuda|rocm|cpu] [--sample stochastic|argmax] [--capacity 16]`. 체크포인트는 `URANIUM_SHARED_DIR` 기준 상대 경로(manifest 검증 뒤 캐시로 pull, 061-R11) 또는 절대 경로. 라우팅 `name`이 다른 체크포인트면 세션 거부. 가중치 교체: 제어 한 줄 `{"op": "load", "checkpoint": "<경로>"}`(다음 배치부터, 크기 같아야 함), 확인 `{"op": "model"}`. CUDA는 bf16, ROCm은 f32, `URANIUM_INFER_GRAPH=on`(기본)이면 배치(2의 거듭제곱)·엔티티 폭(64 단위)별 graph. 세션 기록 `policy_version`(`<체크포인트 폴더>@<sha256 12자>:<샘플링>`, 020-R5)·`policy_versions`·`exec_rejected`·`act_ms`.
 - 셀프매치: `tools/openbw/selfmatch.sh`는 삭제됨. 같은 일은 `python -m uranium run --plan <plan>`.
 - OpenBW LAN 매칭([011-R16](../spec/2026_10_15_22_24_011-bridge-openbw.md)): Linux `$XDG_RUNTIME_DIR/uranium/` LOCAL 소켓(경로 108바이트 제한), Windows `URANIUM_HOSTD_PORT_BASE`부터 TCP 포트 쌍.
 - SC:R 실전(보류, 재개 때 C++ 플러그인 새로 작성, `tools\scr\`·`python -m uranium scr`는 지금 없음 — 아래는 옛 절차 기록, [spec 012](../spec/2026_10_15_22_24_012-bridge-remastered.md), 설치·절차 [scr.md](scr.md)): `tools\scr\build.ps1`(테스트·빌드·모드 폴더 설치) → `python -m uranium scr --checkpoint <ckpt> [--backend cuda] [--sample stochastic] [--listen 127.0.0.1:7700] [--out runs/scr/sessions.jsonl]`(realtime: Act 기한 관측 + 24프레임 [012-R7](../spec/2026_10_15_22_24_012-bridge-remastered.md), `last_failed` 0 [012-R14](../spec/2026_10_15_22_24_012-bridge-remastered.md), 항복 기본 `on` [012-R11](../spec/2026_10_15_22_24_012-bridge-remastered.md)) → `tools\scr\run.ps1`(samase64 해시 확인 후 실행) → 게임 시작은 사람.

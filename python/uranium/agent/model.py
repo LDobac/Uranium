@@ -1,0 +1,424 @@
+import hashlib
+import json
+import os
+import threading
+import time
+from dataclasses import dataclass, field, fields
+from pathlib import Path
+
+import numpy as np
+import torch
+
+from uranium import feat, maps, proto
+from uranium.agent.batch import FeatBatch
+from uranium.agent.policies import act_msg
+from uranium.agent.server import Frame, Game, Result
+from uranium.env import env_choice
+from uranium.model.batch import ObsBatch
+from uranium.model.config import UraniumNetConfig
+from uranium.model.core import State
+from uranium.model.net import UraniumNet
+from uranium.step import STEP_FRAMES
+
+MODEL_FILE = "model.safetensors"
+META_FILES = ("train_state.json", "meta.json")
+NET_PREFIX = "net."
+SAMPLES = {"stochastic": 1.0, "argmax": 0.0}
+DEFAULT_SAMPLE = "stochastic"
+GRAPH_MODES = ("off", "on")
+GRAPH_KEY = "URANIUM_INFER_GRAPH"
+GRAPH_MAX_KEY = "URANIUM_INFER_GRAPH_MAX_BATCH"
+ENTITY_PAD = 64
+HEADS = ("action", "queued", "selected", "target_unit", "target_loc")
+
+
+class CheckpointError(RuntimeError):
+    pass
+
+
+class WrongModel(RuntimeError):
+    rejected = True
+
+
+@dataclass
+class Weights:
+    name: str
+    dir: Path
+    version: str
+    sha256: str
+    cfg: UraniumNetConfig
+    state: dict
+
+
+def checkpoint_dir(ckpt: str) -> Path:
+    p = Path(ckpt)
+    if p.is_absolute():
+        if (p / "manifest.json").is_file():
+            from uranium.storage.manifest import verify_dir
+
+            verify_dir(p)
+        return p
+    from uranium.storage.config import StorageConfig
+    from uranium.storage.manifest import pull_tree, verify_dir
+
+    cfg = StorageConfig.from_env()
+    src = cfg.shared / p
+    if not (src / "manifest.json").is_file():
+        raise CheckpointError(f"{src}: no manifest.json; checkpoints on the shared drive are read through their manifest (061-R7, 061-R11)")
+    if cfg.shared_local:
+        verify_dir(src)
+        return src
+    dst = cfg.cache / p
+    pull_tree(src, dst)
+    return dst
+
+
+def _sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def read_weights(ckpt: str, locate=checkpoint_dir) -> Weights:
+    from safetensors.torch import load_file
+
+    d = locate(ckpt)
+    meta = None
+    for name in META_FILES:
+        if (d / name).is_file():
+            meta = json.loads((d / name).read_text(encoding="utf-8"))
+            break
+    if meta is None or "net_config" not in meta:
+        raise CheckpointError(f"{d}: no {' or '.join(META_FILES)} with net_config; model sizes come from the checkpoint (032-R28 ④)")
+    have = (meta.get("feature_schema"), meta.get("action_schema"))
+    if have != (feat.SCHEMA_VERSION, feat.ACTION_SCHEMA_VERSION):
+        raise CheckpointError(f"{d}: feature/action schema {have}, this code has {(feat.SCHEMA_VERSION, feat.ACTION_SCHEMA_VERSION)} (032-R6)")
+    model = d / MODEL_FILE
+    if not model.is_file():
+        raise CheckpointError(f"{model}: missing (061-R10)")
+    sd = load_file(str(model))
+    if any(k.startswith(NET_PREFIX) for k in sd):
+        sd = {k[len(NET_PREFIX):]: v for k, v in sd.items() if k.startswith(NET_PREFIX)}
+    sha = _sha256(model)
+    return Weights(ckpt, d, f"{d.name}@{sha[:12]}", sha, UraniumNetConfig.from_dict(meta["net_config"]), sd)
+
+
+def entity_width(n: int, cap: int) -> int:
+    return max(ENTITY_PAD, min(cap, -(-n // ENTITY_PAD) * ENTITY_PAD))
+
+
+def state_copy_(dst: State, src: State) -> None:
+    for f in fields(State):
+        getattr(dst, f.name).copy_(getattr(src, f.name))
+
+
+def state_put_(bank: State, rows, sub: State) -> None:
+    for f in fields(State):
+        full = getattr(bank, f.name)
+        full.index_copy_(0, rows, getattr(sub, f.name).to(full.dtype))
+
+
+def obs_copy_(dst: ObsBatch, src: ObsBatch) -> None:
+    for f in fields(ObsBatch):
+        getattr(dst, f.name).copy_(getattr(src, f.name))
+
+
+def autocast(device: torch.device, precision: str):
+    return torch.autocast(device.type, dtype=torch.bfloat16, enabled=device.type == "cuda" and precision == "bf16")
+
+
+@dataclass
+class Step:
+    chosen: dict
+    head_logp: torch.Tensor
+    state: State
+
+
+class GraphedAct:
+    def __init__(self, net: UraniumNet, device: torch.device, precision: str, max_batch: int = 0):
+        self.net, self.device, self.precision, self.max_batch = net, device, precision, max_batch
+        self.graphs: dict = {}
+        self.pool = torch.cuda.graph_pool_handle()
+        self.captures = 0
+
+    def eager(self, obs: ObsBatch, state: State, temp: float) -> Step:
+        with autocast(self.device, self.precision):
+            out = self.net.act(obs, state, temp)
+        return Step(out.chosen, out.head_logp, out.state)
+
+    def reset(self) -> None:
+        for g in self.graphs.values():
+            g["graph"].reset()
+        self.graphs.clear()
+
+    def _capture(self, obs: ObsBatch, state: State, temp: float) -> dict:
+        g = {"obs": ObsBatch(**{f.name: getattr(obs, f.name).clone() for f in fields(ObsBatch)}),
+             "state": State(*(getattr(state, f.name).clone() for f in fields(State))), "graph": torch.cuda.CUDAGraph()}
+        side = torch.cuda.Stream(self.device)
+        side.wait_stream(torch.cuda.current_stream(self.device))
+        with torch.cuda.stream(side):
+            for _ in range(2):
+                self.eager(g["obs"], g["state"], temp)
+        torch.cuda.current_stream(self.device).wait_stream(side)
+        with torch.cuda.graph(g["graph"], pool=self.pool):
+            g["out"] = self.eager(g["obs"], g["state"], temp)
+        self.captures += 1
+        return g
+
+    def __call__(self, obs: ObsBatch, state: State, temp: float) -> Step:
+        b = obs.rows
+        if self.max_batch and b > self.max_batch:
+            return self.eager(obs, state, temp)
+        bp = 1 << (b - 1).bit_length()
+        if bp != b:
+            idx = torch.cat([torch.arange(b, device=self.device), torch.zeros(bp - b, dtype=torch.long, device=self.device)])
+            obs, state = obs.index(idx), state.index(idx)
+        key = (float(temp), bp, obs.entity_mask.shape[1])
+        g = self.graphs.get(key)
+        if g is None:
+            g = self.graphs[key] = self._capture(obs, state, temp)
+        obs_copy_(g["obs"], obs)
+        state_copy_(g["state"], state)
+        g["graph"].replay()
+        out: Step = g["out"]
+        if bp == b:
+            return out
+        return Step({k: v[:b] for k, v in out.chosen.items()}, out.head_logp[:b], out.state.index(slice(0, b)))
+
+
+@dataclass
+class Session:
+    slot: int
+    fe: feat.Features
+    sampling: str
+    temp: float
+    versions: list
+    observations: int = 0
+    decisions: int = 0
+    feature_errors: int = 0
+    rejected: dict = field(default_factory=dict)
+    act_ms: list = field(default_factory=list)
+
+
+def _pct(xs: list, q: float) -> float | None:
+    return float(np.percentile(np.asarray(xs), q)) if xs else None
+
+
+class ModelPolicy:
+    def __init__(self, checkpoint: str, device: str | torch.device = "cpu", precision: str = "f32", capacity: int = 16, batch: int = 64,
+                 feat_threads: int = 1, sample: str = DEFAULT_SAMPLE, graph: bool | None = None, graph_max_batch: int | None = None,
+                 locate=checkpoint_dir, seed: int = 0):
+        from uranium import kernels
+        from uranium.model.heads import table_columns
+
+        if sample not in SAMPLES:
+            raise ValueError(f"sampling {sample!r}: expected one of {tuple(SAMPLES)}")
+        self.device = torch.device(device)
+        self.precision = precision
+        self.locate = locate
+        self.sample = sample
+        torch.manual_seed(seed)
+        w = read_weights(checkpoint, locate)
+        probe = feat.Features()
+        self.dims = probe.dims
+        probe.close()
+        self._check_dims(w.cfg)
+        self.net = UraniumNet(w.cfg, table_columns()).to(self.device).eval()
+        self.net.load_state_dict(w.state)
+        self.kernels = kernels.meta(self.net, self.device)
+        self.cfg_dict = w.cfg.to_dict()
+        self.checkpoint, self.version, self.sha256 = w.name, w.version, w.sha256
+        self.bank = self.net.zero_state(capacity, self.device)
+        self.free = list(range(capacity))
+        self.sessions: dict[int, Session] = {}
+        self.fb = FeatBatch(self.dims, batch, device=self.device, threads=feat_threads)
+        on = env_choice(GRAPH_KEY, GRAPH_MODES, "on") == "on" if graph is None else graph
+        mb = graph_max_batch if graph_max_batch is not None else int(os.environ.get(GRAPH_MAX_KEY, "") or 0)
+        self.graphed = GraphedAct(self.net, self.device, precision, mb) if on and self.device.type == "cuda" else None
+        self.pending: Weights | None = None
+        self.lock = threading.Lock()
+        self.swaps = 0
+        self.batches = 0
+        self.rows = 0
+        self.act_ms: list[float] = []
+        self.last: dict | None = None
+
+    def _check_dims(self, cfg: UraniumNetConfig) -> None:
+        inp, d = cfg.input, self.dims
+        want = {"scalar": (inp.scalar, d["scalar"]), "actions": (inp.actions, d["actions"]), "entity_cont": (inp.entity_cont, d["entity_cont"]),
+                "spatial": (inp.spatial_channels, d["spatial"]), "caps": (inp.caps, d["caps"]), "loc_classes": (inp.loc_classes, d["loc_classes"]),
+                "map": (inp.map_size, feat.MAP)}
+        bad = {k: v for k, v in want.items() if v[0] != v[1]}
+        if bad:
+            raise CheckpointError(f"checkpoint input sizes differ from the feature extractor (model, features): {bad} (032-R6)")
+
+    def request_load(self, checkpoint: str) -> str:
+        w = read_weights(checkpoint, self.locate)
+        if w.cfg.to_dict() != self.cfg_dict:
+            raise CheckpointError(f"{checkpoint}: model sizes differ from the served model; a weight swap keeps the shape (032-R16)")
+        have = {k: tuple(v.shape) for k, v in self.net.state_dict().items()}
+        got = {k: tuple(v.shape) for k, v in w.state.items()}
+        if have != got:
+            raise CheckpointError(f"{checkpoint}: parameter names or shapes differ from the served model (032-R16)")
+        with self.lock:
+            self.pending = w
+        return w.version
+
+    @torch.no_grad()
+    def _apply_pending(self) -> None:
+        with self.lock:
+            w, self.pending = self.pending, None
+        if w is None:
+            return
+        self.net.load_state_dict(w.state)
+        self.bank = self.net.refresh_state(self.bank)
+        if self.graphed is not None:
+            self.graphed.reset()
+        self.checkpoint, self.version, self.sha256 = w.name, w.version, w.sha256
+        self.swaps += 1
+
+    def _grow(self) -> None:
+        cap = self.bank.rows
+        more = self.net.zero_state(cap, self.device)
+        self.bank = State(*(torch.cat([getattr(self.bank, f.name), getattr(more, f.name)]) for f in fields(State)))
+        self.free += list(range(cap, 2 * cap))
+
+    def start(self, game: Game) -> None:
+        spec = game.spec
+        if spec is not None and spec.name and spec.name != self.checkpoint:
+            raise WrongModel(f"route asks for checkpoint {spec.name!r}, this server serves {self.checkpoint!r} (K246)")
+        sampling = (spec.sampling if spec is not None else "") or self.sample
+        if sampling not in SAMPLES:
+            raise WrongModel(f"sampling {sampling!r}: expected one of {tuple(SAMPLES)} (032-R15)")
+        m = maps.for_session(game.info)
+        fe = feat.Features()
+        try:
+            fe.begin(game.info, m.pre, maps.family_index(m.family))
+        except Exception:
+            fe.close()
+            raise
+        if not self.free:
+            self._grow()
+        slot = self.free.pop(0)
+        mask = torch.zeros(self.bank.rows, dtype=torch.bool, device=self.device)
+        mask[slot] = True
+        with torch.no_grad():
+            self.bank = self.net.reset_rows(self.bank, mask)
+        self.sessions[game.session] = Session(slot, fe, sampling, SAMPLES[sampling], [[0, self.version]])
+
+    def end(self, game: Game, result: Result) -> dict:
+        s = self.sessions.pop(game.session, None)
+        if s is None:
+            return {}
+        s.fe.close()
+        self.free.append(s.slot)
+        return {"policy": "model", "policy_version": f"{s.versions[-1][1]}:{s.sampling}", "checkpoint": self.checkpoint,
+                "sampling": s.sampling, "policy_versions": s.versions, "decisions": s.decisions, "feature_errors": s.feature_errors,
+                "exec_rejected": dict(sorted(s.rejected.items())), "kernels": self.kernels,
+                "act_ms": {"p50": _pct(s.act_ms, 50), "p95": _pct(s.act_ms, 95), "max": max(s.act_ms) if s.act_ms else None}}
+
+    def act(self, batch: list[Frame]) -> list[bytes]:
+        self._apply_pending()
+        out: list[bytes | None] = [None] * len(batch)
+        groups: dict[float, list[int]] = {}
+        for i, f in enumerate(batch):
+            groups.setdefault(self.sessions[f.game.session].temp, []).append(i)
+        for temp, idx in groups.items():
+            for c in range(0, len(idx), self.fb.batch):
+                part = idx[c:c + self.fb.batch]
+                for i, m in zip(part, self._run([batch[i] for i in part], temp), strict=True):
+                    out[i] = m
+        return out
+
+    def _obs(self, t: dict, meta: dict, ok: np.ndarray, ns: np.ndarray, width: int) -> ObsBatch:
+        dev = self.device
+        whole = len(ok) == len(ns)
+        idx = None if whole else torch.as_tensor(ok, device=dev)
+
+        def rows(x):
+            return x if idx is None else x.index_select(0, idx)
+
+        def ent(x):
+            return rows(x[:, :width])
+
+        n = torch.as_tensor(ns[ok], device=dev)
+        live = torch.arange(width, device=dev)[None] < n[:, None]
+        mask = ent(t["entity_mask"]).bool() & live
+        building = torch.from_numpy(np.ascontiguousarray(meta["is_building"][ok, :width])).to(dev).bool() & mask
+        return ObsBatch(entity_cat=ent(t["entity_cat"]).long(), entity_cont=ent(t["entity_cont"]), entity_mask=mask,
+                        entity_cell=ent(t["entity_cell"]).long(), entity_pos=ent(t["entity_pos"]), spatial=rows(t["spatial"]),
+                        scalar=rows(t["scalar"]), scalar_cat=rows(t["scalar_cat"]).long(), type_mask=rows(t["type_mask"]).bool(),
+                        unit_cap=ent(t["unit_cap"]).bool(), loc_class_mask=rows(t["loc_class_mask"]).bool(), is_building=building,
+                        last_action_unknown=torch.from_numpy(meta["last_action_unknown"][ok]).to(dev))
+
+    @torch.no_grad()
+    def forward(self, obs: ObsBatch, state: State, temp: float) -> Step:
+        if self.graphed is not None:
+            return self.graphed(obs, state, temp)
+        with autocast(self.device, self.precision):
+            out = self.net.act(obs, state, temp)
+        return Step(out.chosen, out.head_logp, out.state)
+
+    def _run(self, frames: list[Frame], temp: float) -> list[bytes]:
+        sess = [self.sessions[f.game.session] for f in frames]
+        rc = self.fb.write([s.fe for s in sess], [f.msg for f in frames])
+        ns = self.fb.views[self.fb.slot]["n"][:len(frames)].copy()
+        t, meta = self.fb.upload()
+        out = [act_msg(STEP_FRAMES) for _ in frames]
+        for s, r in zip(sess, rc):
+            s.observations += 1
+            if r != 0:
+                s.feature_errors += 1
+        ok = np.flatnonzero(rc == 0)
+        if not len(ok):
+            return out
+        width = entity_width(int(ns[ok].max()), self.fb.n_cap)
+        t0 = time.perf_counter()
+        with torch.no_grad():
+            obs = self._obs(t, meta, ok, ns, width)
+            rows = torch.as_tensor([sess[i].slot for i in ok], device=self.device)
+            step = self.forward(obs, self.bank.index(rows), temp)
+            state_put_(self.bank, rows, step.state)
+            ch = step.chosen
+            packed = torch.cat([ch["action"][:, None], ch["queued"][:, None], ch["selected"], ch["target_unit"][:, None],
+                                ch["target_loc"][:, None]], 1).cpu().numpy()
+            head_logp = step.head_logp.float().cpu()
+        ms = (time.perf_counter() - t0) * 1000.0
+        self.batches += 1
+        self.rows += len(ok)
+        self.act_ms.append(ms)
+        self.last = {"rows": ok.copy(), "packed": packed, "head_logp": head_logp, "width": width}
+        k = self.net.cfg.heads.max_select
+        for j, i in enumerate(ok):
+            s = sess[i]
+            p = packed[j]
+            action, queued, sel, tu, tl = int(p[0]), bool(p[1]), [int(c) for c in p[2:2 + k] if c < width], int(p[2 + k]), int(p[3 + k])
+            ids = [int(x) for x in meta["entity_id"][i][sel]]
+            status, cmd = s.fe.execute(action, sel, tu, tl, queued)
+            s.fe.record(action, ids)
+            s.decisions += 1
+            s.act_ms.append(ms)
+            if s.versions[-1][1] != self.version:
+                s.versions.append([s.observations - 1, self.version])
+            if status != "ok":
+                s.rejected[status] = s.rejected.get(status, 0) + 1
+            elif cmd is not None:
+                out[i] = command_msg(cmd)
+        return out
+
+    def stats(self) -> dict:
+        return {"batches": self.batches, "rows": self.rows, "swaps": self.swaps, "version": self.version,
+                "graphs": 0 if self.graphed is None else len(self.graphed.graphs),
+                "act_ms": {"p50": _pct(self.act_ms, 50), "p95": _pct(self.act_ms, 95), "max": max(self.act_ms) if self.act_ms else None}}
+
+
+def command_msg(cmd: dict) -> bytes:
+    c = np.zeros(1, proto.CMD)
+    for k in proto.CMD.names:
+        c[0][k] = cmd[k]
+    n = int(cmd["n_units"])
+    c[0]["units_offset"] = 0
+    pool = np.asarray(cmd["units"][:n], np.int32) if n else None
+    return act_msg(STEP_FRAMES, c, pool)

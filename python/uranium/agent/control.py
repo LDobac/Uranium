@@ -47,8 +47,18 @@ def handle(router: Router, line: bytes) -> dict:
             return {"ok": True}
         if op == "sessions":
             return {"ok": True, "sessions": router.sessions(int(req["game_id"]), bool(req.get("pop", True)))}
+        if op in ("load", "model"):
+            model = router.policies.get("model")
+            if model is None:
+                return {"ok": False, "error": "no model served here"}
+            if op == "load":
+                ckpt = req.get("checkpoint")
+                if not isinstance(ckpt, str) or not ckpt:
+                    return {"ok": False, "error": "load needs a checkpoint path"}
+                return {"ok": True, "version": model.request_load(ckpt)}
+            return {"ok": True, "checkpoint": model.checkpoint, "version": model.version, "swaps": model.swaps}
         return {"ok": False, "error": f"unknown op {op!r}"}
-    except (ValueError, KeyError, TypeError) as e:
+    except (ValueError, KeyError, TypeError, OSError, RuntimeError) as e:
         return {"ok": False, "error": f"{type(e).__name__}: {e}"}
 
 
@@ -107,6 +117,18 @@ class Client:
         if not r.get("ok"):
             raise RuntimeError(f"sessions ({game_id}) failed: {r.get('error')}")
         return int(r["sessions"])
+
+    def load(self, checkpoint: str) -> str:
+        r = self.call({"op": "load", "checkpoint": checkpoint})
+        if not r.get("ok"):
+            raise RuntimeError(f"load {checkpoint} failed: {r.get('error')}")
+        return str(r["version"])
+
+    def model(self) -> dict:
+        r = self.call({"op": "model"})
+        if not r.get("ok"):
+            raise RuntimeError(f"model query failed: {r.get('error')}")
+        return r
 
     def close(self) -> None:
         self.rf.close()
