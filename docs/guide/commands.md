@@ -116,7 +116,6 @@ cp -n <shared>/datasets/replays/build/maps/*.toml <URANIUM_MAPS_DIR>/     # Wind
 | `URANIUM_ENTITY_ATTN` | 엔티티 attention 직접 작성 커널([060-R1](../spec/2026_10_15_22_24_060-infra.md)) | `fused` | `fused` |
 | `URANIUM_INFER_GRAPH` | 추론 `act`를 CUDA/HIP graph로 | `on` | `on` |
 | `URANIUM_INFER_GRAPH_MAX_BATCH` | graph 최대 배치(넘으면 eager) | 제한 없음 | 제한 없음(새 모델 예산 TBD(M10), [060-R3](../spec/2026_10_15_22_24_060-infra.md)) |
-| `URANIUM_INFER_COMPILE` | 추론 `act` torch.compile(그래프 안) | `default` | `off` |
 | `URANIUM_H2D` | 호스트→GPU 복사를 page-locked에서 비동기로(BC는 collate 스레드에서 준비) | 학습 `pinned` | `sync` |
 | `URANIUM_CHANNELS_LAST` | 공간 인코더·위치 헤드 activation·conv 가중치 channels-last | 학습 `on` | `off` |
 | `URANIUM_SPATIAL_BF16` | 관측 평면을 호스트에서 bf16으로(bf16 autocast만, 비트 동일) | 학습 `on` | `off`(f32) |
@@ -125,7 +124,7 @@ cp -n <shared>/datasets/replays/build/maps/*.toml <URANIUM_MAPS_DIR>/     # Wind
 | `URANIUM_COMPILE` | BC forward torch.compile(Triton 필요); `reduce-overhead` = CUDA graph 재생 | 학습 `reduce-overhead` | `off` |
 | `URANIUM_RL_COMPILE` | RL 학습기 forward·KL 참조 forward torch.compile(값은 `URANIUM_COMPILE`과 같음, Triton 필요). graph 모드(`reduce-overhead`)는 바깥 LSTM 모델의 실게임 RL에서 추론 서버를 오래 멈출 수 있어 권장하지 않음 | `off` | `off` |
 | `URANIUM_RL_CHANNELS_LAST` | RL 학습기·KL 참조 모델만 channels-last + stem 채움(추론 서버 모델은 그대로) | `off` | `off` |
-| `URANIUM_ADAM`, `URANIUM_COMPILE_DYNAMIC`, `URANIUM_COMPILE_RNG`, `URANIUM_INFER_STREAM` | 기본값 유지(`INFER_STREAM=own`은 Linux ROCm 호스트에서 멈춤, `COMPILE_DYNAMIC=on`은 재컴파일 못 없앰) | - | - |
+| `URANIUM_ADAM`, `URANIUM_COMPILE_DYNAMIC`, `URANIUM_COMPILE_RNG` | 기본값 유지(`COMPILE_DYNAMIC=on`은 재컴파일 못 없앰) | - | - |
 
 - 장비별 기본값 다시 고르기(모델 구조 변경 뒤 등): `python -m uranium bench bc --groups 1 --updates 12`를 스위치 값만 바꿔 비교, 손실 동등성은 `bench loss`(30 update).
 - 직접 작성 커널: 첫 사용 때 빌드해 `URANIUM_KERNEL_DIR`(기본 `~/.cache/uranium/kernels`). Windows는 `cl`이 PATH에 없으면 최신 Visual Studio vcvars64를 불러옴. 콘솔 코드 페이지(65001·949)와 무관하게 로드(로드 동안 torch 컴파일러 ABI 검사 끔).
@@ -156,7 +155,7 @@ URANIUM_BC_FEED_THREADS=2                # 공급 스레드 (이 호스트는 3�
   - 커널·모델·추론 케이스 forward / forward+backward 중앙값·p95, CPU f32 대비 오차, 최대 GPU 할당.
   - 반복은 표준오차 < 평균 1%까지(워밍업 제외, 케이스당 `--budget`초까지).
   - 모델·추론 케이스 모델([032-R28](../spec/2026_10_15_22_24_032-model-architecture.md) ⑤): 기본은 코드 기본 크기. `--config <BC 설정>` = 그 설정 `[net]`·`[model]`, `--checkpoint <ckpt>` = 그 체크포인트 meta 모델 설정(둘 중 하나, 코어는 케이스 이름대로). 커널 케이스는 그대로.
-  - `--served`: 추론 케이스를 추론 서버 act 경로로(`URANIUM_INFER_COMPILE`, GPU면 `URANIUM_INFER_GRAPH`·`URANIUM_INFER_GRAPH_MAX_BATCH` graph). 예: B 구성 추론 지연·메모리 `bench suite --suite infer --config config/bc_m2b_s1.toml --served --out <md> --json <json>`.
+  - `--served`: 추론 케이스를 추론 서버 act 경로로(GPU면 `URANIUM_INFER_GRAPH`·`URANIUM_INFER_GRAPH_MAX_BATCH` graph). 예: B 구성 추론 지연·메모리 `bench suite --suite infer --config config/bc_m2b_s1.toml --served --out <md> --json <json>`.
 - 실데이터 BC update(060-R2, [AMB-041-7](../spec/README.md)): `python -m uranium bench bc (--dataset <rel> | --shards <dir>)... [--config config/bc.toml] [--groups 1,2,4,8] [--updates 20] [--seed 1] [--phases] [--ops 25] [--json <log>]`
   - 그룹 크기마다 같은 초기 가중치·batch로 update 시간, 데이터 대기, 최대 GPU 할당·상주 메모리([060-R3](../spec/2026_10_15_22_24_060-infra.md)), update별 손실. 첫 update는 워밍업(중앙값 제외).
   - 모델은 `--config`의 `[net]`·`[model]`([032-R28](../spec/2026_10_15_22_24_032-model-architecture.md) ⑤, `bc`와 같은 크기 경로). JSON 그룹마다 `params`(파라미터 수).
@@ -174,6 +173,7 @@ URANIUM_BC_FEED_THREADS=2                # 공급 스레드 (이 호스트는 3�
 - 스케줄러: `python -m uranium run --plan <plan> [--out runs/<dir>] [--hosts <file> | --host <addr>]`
   - T0 플레이어: 내장 에이전트 서버(`--agent-listen`, 기본 `URANIUM_AGENT_LISTEN`; 다른 호스트 판이면 `URANIUM_AGENT_PUBLIC_ADDR` 또는 `--agent-public`을 LAN 주소로), 판마다 라우팅 등록([020-R11](../spec/2026_10_15_22_24_020-env-orchestration.md)).
   - 모델 플레이어: 원격 추론 서버 `--agent <bridge 주소> --agent-control <제어 주소>`(그 서버는 `agent --checkpoint <경로> --control <주소>`, 내장 모델 추론은 아직 없음).
+  - 모델 플레이어 샘플링: plan 기본값은 `argmax`. DAgger·관문 plan([041-R38](../spec/2026_10_15_22_24_041-imitation-learning.md), [050-R1](../spec/2026_10_15_22_24_050-evaluation.md): 확률 표본 온도 1)은 모델 쪽에 `sample = "stochastic"`을 명시.
   - 출력: `games.jsonl`(`hostd_id` = 시도 × 10,000,000 + 판 번호), `results.jsonl`, `summary.md`(Wilson 95%, 브리지 미접속 판 따로). 같은 `--out`으로 다시 실행하면 이어 감. 호스트 목록 `URANIUM_HOSTS_FILE`(예시 `config/hosts.example.toml`).
 - hostd·스케줄러는 같은 커밋으로 빌드(제어 프로토콜 v3).
 - 멈춘 Python 프로세스(Linux): `kill -USR1 <pid>` → 모든 스레드 스택을 그 프로세스 stderr(작업자·학습 로그)에 쓰고 계속 돔(root 불필요).
