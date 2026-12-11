@@ -225,13 +225,13 @@ def test_prepass_failure_reaches_the_consumer(tmp_path):
         return np.zeros(n + (meta["rep_sha256"] == bad), np.uint8)
 
     tf = TrainFeed.fixed(items, 1, 4, opt=_opt(prepass_threads=1, ahead=2, buffers=3, teacher_drop_of=drop))
-    c = tf.next()
-    time.sleep(1.0)
-    c.release()
     out = []
 
     def consume():
         try:
+            c = tf.next()
+            time.sleep(1.0)
+            c.release()
             while (x := tf.next()) is not None:
                 out.append(x.chunk)
                 x.release()
