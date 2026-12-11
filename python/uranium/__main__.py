@@ -11,12 +11,13 @@ def main(argv: list[str] | None = None) -> int:
         ctypes.windll.kernel32.SetConsoleCtrlHandler(None, False)
     import signal
 
-    if hasattr(signal, "SIGUSR1"):
+    if hasattr(signal, "SIGUSR1") and sys.stderr is not None:
         import faulthandler
+        import io
 
         try:
             faulthandler.register(signal.SIGUSR1, all_threads=True)
-        except (OSError, ValueError, RuntimeError):
+        except io.UnsupportedOperation:
             pass
     env.load()
     from uranium.worker.supervise import adopt_parent_death
