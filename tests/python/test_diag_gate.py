@@ -7,6 +7,8 @@ import test_shard_feed as tsf
 from uranium.diag.gate import branch as gb
 from uranium.diag.gate import stats as gs
 from uranium.diag.gate import tables as gt
+from uranium.diag.gate import understand as gu
+from uranium.shard import loader as ld
 from uranium.measure import eval_common as ec
 
 pytestmark = pytest.mark.cpp
@@ -15,6 +17,8 @@ torch = pytest.importorskip("torch")
 
 GAME_STEPS = 70
 BRANCH_GAMES = (5, 6)
+ZERG_GAMES = (1, 2, 3)
+PROBE_ROWS = 10
 
 
 def test_stats_ap_auc_known_050_r11():
@@ -168,6 +172,8 @@ def tiny(tmp_path_factory):
     finally:
         tsf.STEPS = old
     items = ld.catalog([base / "data"])
+    for it in items:
+        it.meta["enemy_race"] = "Z" if it.key[0] in {tsf.hashlib.sha256(bytes([g])).hexdigest() for g in ZERG_GAMES} else "P"
     torch.set_num_threads(2)
     cfg = train.TrainCfg(lanes=2, steps=32, segment=16, warmup=2, epochs=3, seed=5, game_workers=2, label_threads=2)
     wm = WMConfig(action=16, sample=16)
@@ -187,7 +193,7 @@ def tiny(tmp_path_factory):
 def _pass(t, out):
     from uranium.diag.gate import measure as gm
 
-    cfg = gm.GateCfg(lanes=2, steps=32, segment=16, save_every=2, label_threads=2, game_workers=2)
+    cfg = gm.GateCfg(lanes=2, steps=32, segment=16, save_every=2, label_threads=2, game_workers=2, probe_rows=PROBE_ROWS)
     return gm.GatePass(t["loaded"], t["items"], "cpu", out, cfg, starts=t["starts"], feed_opt={"sources": t["sources"]})
 
 
@@ -227,6 +233,20 @@ def test_gate_pass_shapes_050_r11(tiny, ref_run):
     assert st["z"].shape[1] == gm.SAMPLES
     br = parts["branch"]
     assert len(br["unit"]) == len(BRANCH_GAMES)
+    pr, tl = parts["probe"], parts["timeline"]
+    assert len(pr["unit"]) == PROBE_ROWS * len(tiny["items"]) and pr["x"].ndim == 2 and np.isfinite(pr["x"]).all()
+    assert len(set(zip(pr["unit"].tolist(), pr["step"].tolist()))) == len(pr["unit"])
+    zerg = np.array([gu.is_zerg(u["enemy_race"]) for u in meta["units"]])
+    have = np.isfinite(tl["p_bunker"])
+    assert zerg.sum() == len(ZERG_GAMES) and (have == zerg[tl["unit"]]).all() and have.any()
+    pb = tl["p_bunker"][have]
+    assert ((pb >= 0) & (pb <= 1)).all() and (pb[tl["open"][have] == 0] == 0).all()
+    per_unit = np.bincount(tl["unit"], minlength=len(meta["units"]))
+    its = sorted(tiny["items"], key=lambda it: it.key)
+    firsts = np.array([ld.branch_first_step(it.meta, meta["step_frames"]) for it in its])
+    steps = np.array([it.steps(meta["step_frames"]) for it in its])
+    np.testing.assert_array_equal(per_unit, steps - firsts)
+    assert set(np.unique(tl["arrive"]).tolist()) <= {0, 1, gu.UNKNOWN}
     assert br["value"].shape == (len(BRANCH_GAMES), len(meta["distances"]))
 
 
@@ -360,3 +380,116 @@ def test_gate_branch_predictions_join(tiny, ref_run):
     games = [gb.Game("p0", "t0", "none", 0, f"g{i}.rep", 1.0, 1.0) for i, u in enumerate(run.units)]
     pred, missing = gb.predictions(run, rel_of, games, 8)
     assert len(pred) == len(BRANCH_GAMES) and len(missing) == len(run.units) - len(BRANCH_GAMES)
+
+
+def _tl(steps, **cols):
+    tl = np.zeros(len(steps), gu.TIMELINE)
+    tl["unit"], tl["step"] = 0, steps
+    tl["p_bunker"] = np.nan
+    for k, v in cols.items():
+        tl[k] = v
+    return tl
+
+
+def test_understanding_labels_k476():
+    sf = 6
+    steps = np.arange(0, 1200)
+    f = 1 + sf * steps
+    pool = (f >= 1801).astype(int)
+    town = 1 + (f >= 3001)
+    arrive = np.zeros(len(steps), int)
+    arrive[np.flatnonzero(f == 3001)] = 1
+    arrive[-1] = gu.UNKNOWN
+    army = steps // 100
+    seen = steps // 200
+    g = gu.Game(_tl(steps, pool=pool, town=town, arrive=arrive, army=army, seen=seen, scv=steps // 50, own_army=steps // 25, rax=2), sf)
+    assert g.first_arrival == 3007 and g.known_until == 1 + sf * 1198 + sf
+    rows = np.array([0, 299, 300, 400, 480, 501, 900, 1190])
+    lb = gu.labels(g, rows, {"enemy_race": "Z", "result": 0})
+    fr = 1 + sf * rows
+    y, ok = lb["pool_time"]
+    np.testing.assert_array_equal(ok, fr >= 1801)
+    assert (y[ok] == 1801 / 24).all()
+    assert lb["rush_z"][0][0] == 1.0 and lb["rush_z"][1].all()
+    assert lb["exp_time"][1].tolist() == (fr >= 3001).tolist()
+    np.testing.assert_array_equal(lb["hidden_army"][0], rows // 100 - rows // 200)
+    y, ok = lb["ge1_in60"]
+    np.testing.assert_array_equal(ok, fr < 3007)
+    np.testing.assert_array_equal(y[ok], (3007 - fr[ok] <= 1440).astype(float))
+    y, ok = lb["arrive_1m"]
+    np.testing.assert_array_equal(y, ((fr < 3007) & (3007 <= fr + 1440)).astype(float))
+    assert not ok[-1] and ok[:-1].all()
+    y, ok = lb["dscv_1m"]
+    j = (1440 + fr - 1 + sf - 1) // sf
+    sel = j < 1200
+    np.testing.assert_array_equal(ok, sel)
+    np.testing.assert_array_equal(y[sel], j[sel] // 50 - rows[sel] // 50)
+    assert lb["win"][1].all() and (lb["win"][0] == 1).all()
+    assert not gu.labels(g, rows, {"enemy_race": "P", "result": 2})["win"][1].any()
+    assert not gu.labels(g, rows, {"enemy_race": "P", "result": 2})["rush_z"][1].any()
+
+
+def test_bunker_prior_values_k477():
+    sf = 6
+    steps = np.arange(0, 600)
+    f = 1 + sf * steps
+    zl = (f >= 1201).astype(int)
+    arrive = np.zeros(len(steps), int)
+    arrive[400] = 1
+    p = np.where(steps % 10 == 0, 0.2, 0.01)
+    op = (steps >= 250).astype(int)
+    g = gu.Game(_tl(steps, zergling=zl, arrive=arrive, p_bunker=p, open=op), sf)
+    v = gu.bunker_values(g)
+    seen = (f >= 1201) & (f < 1201 + 1440)
+    assert v["seen_n"] == seen.sum() and v["seen_p_max"] == pytest.approx(0.2)
+    assert v["seen_open"] == pytest.approx(op[seen].mean()) and v["seen_p_mean"] == pytest.approx(p[seen].mean())
+    pre = steps <= 400
+    assert v["pre_n"] == pre.sum() and v["pre_open"] == pytest.approx(op[pre].mean())
+
+
+def test_understanding_and_bunker_report_k476_k477(tiny, ref_run, monkeypatch):
+    from uranium.diag.gate import report as gr
+
+    monkeypatch.setattr(gu, "MIN_GAMES", 2)
+    run = gr.Run(ref_run)
+    res = gu.understanding(run, n_boot=20)
+    assert set(res) == {q[1] for q in gu.QUESTIONS}
+    assert res["arrive_1m"]["changed"] and res["time_s"]["rows"] > 0
+    fitted = [k for k, v in res.items() if "x" in v]
+    assert "time_s" in fitted
+    assert all(np.isfinite(res[k]["x"]["value"]) for k in fitted)
+    assert res == gu.understanding(run, n_boot=20)
+    b = gu.bunker_prior(run, n_boot=20)
+    assert b["games"] == len(ZERG_GAMES) and b["pre_n"]["n"] == len(ZERG_GAMES)
+
+
+def test_bunker_p_matches_policy_forward_k477(tiny):
+    from uranium import tables as ut
+    from uranium.diag.gate import measure as gm
+    from uranium.shard import trainfeed as tf
+
+    gaps, seen = [], []
+
+    class Check(gm.GatePass):
+        def _bunker(self, c, tl, want):
+            super()._bunker(c, tl, want)
+            s0, s1 = c["s0"], c["s1"]
+            u = c["units"][:, s0:s1]
+            m = want[:, s0:s1] & self.zerg[u]
+            if not m.any():
+                return
+            first = torch.from_numpy((c["rows"]["flags"][:, s0:s1] & tf.ROW_START) != 0)
+            out = self.model.net.forward_seq(c["obs"], None, c["base"], s1 - s0, first)
+            ref = out.heads["dists"]["action"].view(m.shape[0], m.shape[1], -1)[..., self.bunker_id].float().exp().numpy()
+            gaps.append(float(np.abs(ref[m] - tl["p_bunker"][:, s0:s1][m]).max()))
+            seen.append(float(tl["p_bunker"][:, s0:s1][m].max()))
+
+    cfg = gm.GateCfg(lanes=2, steps=32, segment=16, save_every=2, label_threads=2, game_workers=2)
+    p = Check(tiny["loaded"], tiny["items"], "cpu", tiny["base"] / "bunker_check", cfg, feed_opt={"sources": tiny["sources"]})
+    p.bunker_id = ut.action_id("Move_Pos")
+    try:
+        with torch.no_grad():
+            assert p.run()
+    finally:
+        p.close()
+    assert gaps and max(gaps) < 1e-5 and max(seen) > 0

@@ -1,4 +1,4 @@
-"""Gate metric tools (050-R11, 036 §6, gate metrics plan): run a checkpoint pass, then report, compare, half-round, branch and tables."""
+"""Gate metric tools (050-R11, 036 §6, gate metrics plan): run a checkpoint pass, then report, compare, half-round, branch, understanding, bunker and tables."""
 
 import argparse
 import json
@@ -48,7 +48,7 @@ def cmd_run(a) -> int:
     if not a.no_maps:
         from uranium import train
         pre_of = train.map_pre_of()
-    cfg = gm.GateCfg(lanes=a.lanes, steps=a.steps, segment=a.segment, save_every=a.save_every, seed=a.seed)
+    cfg = gm.GateCfg(lanes=a.lanes, steps=a.steps, segment=a.segment, save_every=a.save_every, seed=a.seed, probe_rows=a.probe_rows)
     starts = gst.read(a.starts) if a.starts else []
     feed_opt = None
     if a.extra_sources:
@@ -105,6 +105,22 @@ def cmd_report(a) -> int:
 
     run = gr.Run(a.run)
     _dump(gr.report(run, _keep(a.keep), None, _baseline(a, run), a.boot, a.seed, _ridge(a)), a.out)
+    return 0
+
+
+def cmd_understanding(a) -> int:
+    from uranium.diag.gate import report as gr
+    from uranium.diag.gate import understand as gu
+
+    _dump(gu.understanding(gr.Run(a.run), _keep(a.keep), a.boot, a.seed), a.out)
+    return 0
+
+
+def cmd_bunker(a) -> int:
+    from uranium.diag.gate import report as gr
+    from uranium.diag.gate import understand as gu
+
+    _dump(gu.bunker_prior(gr.Run(a.run), _keep(a.keep), a.boot, a.seed), a.out)
     return 0
 
 
@@ -247,6 +263,7 @@ def main(argv=None) -> int:
     p.add_argument("--max-windows", type=int)
     p.add_argument("--no-maps", action="store_true")
     p.add_argument("--extra-sources", nargs="*", help="source names added to the feed source table (test data)")
+    p.add_argument("--probe-rows", type=int, default=0, help="[g, r] rows kept per game for the ①-11 understanding probe (100 = old probe), 0 = off")
     _data_args(p)
     p.set_defaults(fn=cmd_run)
     for name, fn, args in (("report", cmd_report, ("run",)), ("compare", cmd_compare, ("cur", "ref"))):
@@ -257,6 +274,13 @@ def main(argv=None) -> int:
         p.add_argument("--pool", type=Path, help="finished trainstats folder: the ±window baseline (①-9)")
         p.add_argument("--ridge", type=Path, help="trainstats folder with ridge.npz: the ①-1 current-answer ridge baseline")
         p.add_argument("--window-s", type=float, default=60.0)
+        _boot_args(p)
+        p.set_defaults(fn=fn)
+    for name, fn, hp in (("understanding", cmd_understanding, "①-11 understanding re-probe Q1-Q13 from a run made with --probe-rows (K476)"),
+                         ("bunker", cmd_bunker, "②-5 bunker prior and mask over zerg-opponent games, every step a decision (K477)")):
+        p = sub.add_parser(name, help=hp)
+        p.add_argument("--run", type=Path, required=True)
+        p.add_argument("--keep", choices=KEEP, default="all")
         _boot_args(p)
         p.set_defaults(fn=fn)
     p = sub.add_parser("half-round")

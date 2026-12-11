@@ -7,16 +7,19 @@ from pathlib import Path
 
 import numpy as np
 
+from uranium import tables as ut
+from uranium import wmlabel
 from uranium.diag.gate import hidden as gh
+from uranium.diag.gate import understand as gu
 from uranium.shard import loader as ld
 from uranium.shard import trainfeed as tf
 from uranium.shard import wmtargets as wt
 
-VERSION = 2
+VERSION = 3
 STATE = "gate.json"
 LANES = "lanes.pt"
 ACC = "acc.npz"
-PARTS = ("rows", "starts", "branch")
+PARTS = ("rows", "starts", "branch", "probe", "timeline")
 TERMS = ("priv", "self", "event", "outcome")
 J = 32
 S1_STEPS = (1, 8, 16, 32)
@@ -38,6 +41,9 @@ class GateCfg:
     label_threads: int = 4
     game_workers: int = 4
     buffers: int = 3
+    probe_rows: int = 0
+    probe_seed: int = gu.PROBE_SEED
+    probe_max_frame: int = gu.PROBE_MAX_FRAME
 
 
 @dataclass
@@ -52,6 +58,8 @@ class Buffers:
     rows: dict = field(default_factory=dict)
     starts: dict = field(default_factory=dict)
     branch: dict = field(default_factory=dict)
+    probe: dict = field(default_factory=dict)
+    timeline: dict = field(default_factory=dict)
 
     def add(self, name: str, rec: dict) -> None:
         d = getattr(self, name)
@@ -146,6 +154,8 @@ class GatePass:
             raise ValueError(f"segment {self.cfg.segment} must divide T {self.cfg.steps} and be a multiple of the memory write period {m.net.core.every}")
         self.ctx = wt.context()
         self.seen_pairs = gh.seen_pairs(self.bins, self.ctx.dims["self_scalar"])
+        gu.check_dims(self.ctx.dims)
+        self.bunker_id = ut.action_id("Build_Bunker")
         self.cache = wt.GameCache(self.ctx, pre_of, workers=self.cfg.game_workers)
         self.feed = None
         self.held = None
@@ -155,6 +165,11 @@ class GatePass:
         self.buf = None
         self.starts = self._start_keys(starts or [])
         self.branch = self._branch_keys()
+        self.probe = self._probe_keys()
+        self.zerg = np.array([gu.is_zerg(it.meta.get("enemy_race")) for it in self.items] + [False], bool)
+        self.tl_unit = self.zerg.copy()
+        for u, _ in self.probe:
+            self.tl_unit[u] = True
         self.n_units = len(self.items)
         self.unit_class: dict = {}
         self.windows = 0
@@ -180,6 +195,17 @@ class GatePass:
         for u, it in enumerate(self.items):
             if it.meta.get("branch_frame") is not None:
                 out[(u, ld.branch_first_step(it.meta, self._step_frames()))] = 1
+        return out
+
+    def _probe_keys(self) -> dict:
+        if self.cfg.probe_rows <= 0:
+            return {}
+        sf = self._step_frames()
+        out = {}
+        for u, it in enumerate(self.items):
+            for s in gu.probe_steps(it.key, ld.branch_first_step(it.meta, sf), it.steps(sf), sf, self.cfg.probe_rows, self.cfg.probe_seed,
+                                    self.cfg.probe_max_frame):
+                out[(u, int(s))] = 0
         return out
 
     def _step_frames(self) -> int:
@@ -316,6 +342,7 @@ class GatePass:
         pers = prev & ~first_np[:, :T, None] & (prev_unit == units[:, :T])[..., None]
         last_ok = (rows["flags"][:, T - 1] & tf.ROW_VALID) != 0
         self.carry = (np.where(last_ok[:, None], ev1[:, T - 1], False), np.where(last_ok, units[:, T - 1], -1))
+        tl, tl_want = self._timeline(rows, raw, valid_np, units)
         with torch.no_grad():
             for s0 in range(0, T, seg):
                 s1 = s0 + seg
@@ -323,12 +350,72 @@ class GatePass:
                 enc = net.encode(obs)
                 x = enc.x.view(L, seg, -1)
                 base = net.core.refresh(st)
-                gr, _, st, _ = net.core.seq_bank(x, st, win.first[:, s0:s1])
-                ctx = {"s0": s0, "s1": s1, "enc": enc, "gr": gr, "base": base, "x": x, "masks": masks, "units": units, "valid": valid_np,
+                gr, uu, st, _ = net.core.seq_bank(x, st, win.first[:, s0:s1])
+                ctx = {"s0": s0, "s1": s1, "enc": enc, "obs": obs, "gr": gr, "u": uu, "base": base, "x": x, "masks": masks, "units": units, "valid": valid_np,
                        "game": game_np, "pers": pers, "rows": rows, "raw": raw}
                 self._rows(win, ctx)
                 self._specials(win, ctx)
+                self._probe(ctx)
+                self._bunker(ctx, tl, tl_want)
         self.state = (st.g.float(), st.h.float(), st.n)
+        if tl_want.any():
+            self.bufs.add("timeline", {k: tl[k][tl_want] for k in gu.TIMELINE.names})
+
+    def _timeline(self, rows, raw, valid_np, units):
+        T = self.cfg.steps
+        u = units[:, :T]
+        want = valid_np[:, :T] & self.tl_unit[np.where(u >= 0, u, len(self.items))]
+        tl = np.zeros(want.shape, gu.TIMELINE)
+        tl["p_bunker"] = np.nan
+        if not want.any():
+            return tl, want
+        r = rows[:, :T][want]
+        uniq, inv = np.unique(r["item"].astype(np.int64), return_inverse=True)
+        games = [self.cache.get(self.feed.items[int(i)]) for i in uniq]
+        got = wmlabel.targets(self.ctx, games, inv.astype(np.uint32), r["step"].astype(np.uint32), want={"priv", "self_scalar", "self_visible"},
+                              threads=self.cfg.label_threads)
+        for k, v in gu.timeline_values(got["priv"], got["self_scalar"], got["self_visible"]).items():
+            tl[k][want] = v
+        ev = raw["event"][:, :T, 0, ARRIVE]
+        ok = raw["valid"][:, :T, 0] != 0
+        tl["arrive"][want] = np.where(ok[want], ev[want] != 0, gu.UNKNOWN)
+        tl["unit"][want] = u[want]
+        tl["step"][want] = r["step"]
+        return tl, want
+
+    def _probe(self, c) -> None:
+        import torch
+
+        pr = self._special_rows(c, self.probe)
+        if not pr:
+            return
+        lanes = torch.tensor([r[0] for r in pr], device=c["gr"].device)
+        ts = torch.tensor([r[1] - c["s0"] for r in pr], device=c["gr"].device)
+        self.bufs.add("probe", {"unit": np.array([int(c["units"][r[0], r[1]]) for r in pr], np.int32),
+                                "step": np.array([int(c["rows"]["step"][r[0], r[1]]) for r in pr], np.uint32),
+                                "x": c["gr"][lanes, ts].float().cpu().numpy().astype(np.float16)})
+
+    def _bunker(self, c, tl, want) -> None:
+        import torch
+
+        s0, s1 = c["s0"], c["s1"]
+        u = c["units"][:, s0:s1]
+        m = want[:, s0:s1] & self.zerg[np.where(u >= 0, u, len(self.items))]
+        if not m.any():
+            return
+        net = self.model.net
+        dev = c["gr"].device
+        rr = torch.from_numpy(np.flatnonzero(m.reshape(-1))).to(dev)
+        R = m.size
+        sp = net.skip(c["gr"].reshape(R, -1)[rr], c["u"].reshape(R, -1)[rr])
+        enc = self._enc_rows(c["enc"], rr)
+        obs = c["obs"]
+        tm = obs.type_mask[rr]
+        ub = net.heads.bypass(sp, enc, obs.entity_mask[rr])
+        lp = net.heads.action_logp(sp, enc.c, tm, ub)
+        lane, t = np.nonzero(m)
+        tl["p_bunker"][lane, t + s0] = lp[:, self.bunker_id].float().exp().cpu().numpy()
+        tl["open"][lane, t + s0] = tm[:, self.bunker_id].bool().cpu().numpy()
 
     def _rows(self, win, c) -> None:
         import torch
@@ -647,7 +734,7 @@ class GatePass:
         for it in self.items:
             m = it.meta
             out.append({"rep": it.key[0], "persp": int(it.key[1]), "player_id": m.get("perspective_player_id"), "src": str(m.get("src", "")), "trunk": m.get("trunk"), "race": m.get("race"),
-                        "enemy_race": m.get("enemy_race"), "enemy_name": enemy_name(m), "map": m.get("map_family"), "branch_frame": m.get("branch_frame"),
+                        "enemy_race": m.get("enemy_race"), "enemy_name": enemy_name(m), "result": wmlabel.outcome(m)[0], "map": m.get("map_family"), "branch_frame": m.get("branch_frame"),
                         "start_class": self.unit_class.get(it.key)})
         return out
 
@@ -673,7 +760,7 @@ class GatePass:
             fs["pos"] = list(self.pos_before)
         meta = {"version": VERSION, "checkpoint": str(self.loaded.path), "checkpoint_sha256": self.loaded.sha256, "data": self.data_tag,
                 "items": items_fingerprint(self.items), "n_units": self.n_units, "windows": self.windows, "parts": self.parts, "done": self.done,
-                "ended": self.ended and self.held is None, "feed": fs, "cfg": asdict(self.cfg), "starts": len(self.starts),
+                "ended": self.ended and self.held is None, "feed": fs, "cfg": asdict(self.cfg), "starts": len(self.starts), "probe": len(self.probe), "step_frames": self._step_frames(),
                 "device": str(self.device), "precision": "f32", "distances": [int(k) for k in self.model.wm.cfg.distances], "units": self.units_info(), "unit_class": [[k[0], int(k[1]), v] for k, v in self.unit_class.items()],
                 "wall_s": time.time() - self.started_at}
         _atomic(self.out / STATE, lambda p: p.write_text(json.dumps(meta), encoding="utf-8"))
