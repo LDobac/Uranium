@@ -58,6 +58,7 @@ uranium_fixed_options(uranium_shard)
 
 add_library(uranium_cpp SHARED
   src/abi.cpp
+  src/feed.cpp
   src/loader.cpp
   src/pkware.cpp
   src/shard_abi.cpp

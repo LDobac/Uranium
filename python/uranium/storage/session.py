@@ -24,7 +24,7 @@ class Trainer(Protocol):
 
 class TrainSession:
     def __init__(self, cfg: StorageConfig, run_id: str, total_steps: int, checkpoint_every: int, checkpoint_minutes: float,
-                 start_line: dict, take: TakeOver = NO_TAKE_OVER, tag: str = "train", clock=time.monotonic):
+                 start_line: dict, take: TakeOver = NO_TAKE_OVER, tag: str = "train", clock=time.monotonic, stop_file: Path | None = None):
         self.cfg = cfg
         self.run_id = run_id
         self.total = total_steps
@@ -34,8 +34,12 @@ class TrainSession:
         self.take = take
         self.tag = tag
         self.clock = clock
+        self.stop_file = Path(stop_file) if stop_file is not None else None
         self.run: Run | None = None
         self.sealed_at: int | None = None
+
+    def stop_file_seen(self) -> bool:
+        return self.stop_file is not None and self.stop_file.exists()
 
     def log(self, msg: str) -> None:
         elog(f"[{self.tag}] {msg}")
@@ -89,6 +93,9 @@ class TrainSession:
         if stop.stop_requested():
             self.log("Ctrl+C before start: not started")
             return 0
+        if self.stop_file_seen():
+            self.log(f"{self.stop_file} exists before start: not started")
+            return 0
         try:
             self.run = self.acquire()
         except LockBusy as e:
@@ -116,7 +123,7 @@ class TrainSession:
         last_ckpt = last_beat = self.clock()
         lock_lost = exhausted = yielded = yield_waiting = False
         saved_at: int | None = None
-        while trainer.step < self.total and not stop.stop_requested():
+        while trainer.step < self.total and not stop.stop_requested() and not self.stop_file_seen():
             if not trainer.train():
                 exhausted = True
                 self.log(f"data exhausted after {trainer.step} updates")
@@ -173,7 +180,7 @@ class TrainSession:
             pushed = Pushed()
         else:
             pushed = self.checkpoint(trainer)
-        reason = "yield" if yielded else "done" if finished else "ctrl-c"
+        reason = "yield" if yielded else "done" if finished else "stop-file" if self.stop_file_seen() else "ctrl-c"
         self.device({"event": "stop", "step": trainer.step, "reason": reason})
         if pushed == Pushed():
             if finished and not yielded:
