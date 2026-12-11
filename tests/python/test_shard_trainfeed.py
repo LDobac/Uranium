@@ -514,3 +514,19 @@ def test_time_limit_masks_world_result_and_critic_k452_k457():
     assert t & trainfeed.LOSS_WORLD and not t & trainfeed.LOSS_CRITIC and not t & trainfeed.LOSS_RESULT
     for end in ("natural", "surrender"):
         assert m(dict(base, end_reason=end)) & trainfeed.LOSS_CRITIC
+
+
+def test_read_tries_first_plus_eight_retries_k459():
+    assert trainfeed.READ_RETRIES == 8
+    assert trainfeed.READ_TRIES == 9
+    assert trainfeed.RETRY_MS == 500
+    assert trainfeed.Options().read_tries == 9
+
+
+def test_expand_channel_index_cached_k459():
+    torch = pytest.importorskip("torch")
+    dev = torch.device("cpu")
+    a = trainfeed._channel_index("bit_channels", dev)
+    assert trainfeed._channel_index("bit_channels", dev) is a
+    assert a.dtype == torch.int64
+    assert a.tolist() == trainfeed.map_spec()["bit_channels"].astype("int64").tolist()

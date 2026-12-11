@@ -242,7 +242,7 @@ public:
                 retries_ += 1;
                 for (uint64_t t = 0; t < wait && !stop_; t += 50) std::this_thread::sleep_for(std::chrono::milliseconds(std::min<uint64_t>(50, wait - t)));
                 if (stop_) break;
-                wait = std::min<uint64_t>(wait * 2, 30000);
+                wait *= 2;
             }
             if (once(f, off, len, v, why)) return;
             s_[f].reset();

@@ -26,7 +26,8 @@ F_MAP_BITS, F_MAP_COUNT, F_MAP_AGE, F_LOC_BITS, F_STATIC = 30, 31, 32, 33, 34
 STATIC_CHANNELS, BIT_CHANNELS, COUNT_CHANNELS, COUNT_MAX, PLANE_BYTES = 10, 11, 4, 255, 2048
 COMPACT_DROPS = ("spatial", "loc_class_mask")
 WAIT_MS = 5
-READ_TRIES, RETRY_MS = 8, 500
+READ_RETRIES, RETRY_MS = 8, 500
+READ_TRIES = 1 + READ_RETRIES
 
 LOSS_WORLD, LOSS_BC, LOSS_ACTION_EFFECT, LOSS_OUTCOME = 1, 2, 4, 8
 LOSS_RESULT = LOSS_CRITIC = LOSS_OUTCOME
@@ -588,6 +589,19 @@ def unpack_bits(b):
     return ((b.unsqueeze(-1) >> shift) & 1).reshape(*b.shape[:-1], feat.MAP, feat.MAP)
 
 
+_CHANNELS: dict = {}
+
+
+def _channel_index(name, dev):
+    import torch
+
+    key = (name, str(dev))
+    t = _CHANNELS.get(key)
+    if t is None:
+        t = _CHANNELS[key] = torch.as_tensor(map_spec()[name].astype(np.int64), device=dev)
+    return t
+
+
 def expand_spatial(map_bits, map_count, map_age, static, static_slot):
     import torch
 
@@ -595,7 +609,7 @@ def expand_spatial(map_bits, map_count, map_age, static, static_slot):
     dev = map_bits.device
     lead = tuple(map_bits.shape[:-2])
     out = torch.zeros(lead + (feat.SPATIAL, feat.MAP, feat.MAP), dtype=torch.float32, device=dev)
-    ch = lambda k: torch.as_tensor(sp[k].astype(np.int64), device=dev)
+    ch = lambda k: _channel_index(k, dev)
     valid = static_slot != NO_STATIC
     if static.shape[0]:
         planes = unpack_bits(static)
