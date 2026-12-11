@@ -78,6 +78,8 @@ def gate_starts(items, *, trigger: int, interval: int, every: int, seed: int, st
     for name in sets:
         if name not in SET_RULES:
             raise ValueError(f"start set {name!r} not in {tuple(SET_RULES)}")
+    if "all" not in sets:
+        raise ValueError("start sets need 'all': ①-1·①-2·①-3 and ①-S1 read only the 'all' set (050-R11)")
     cands = {}
     for it in sorted(items, key=lambda x: x.key):
         if not any(SET_RULES[n] is None or SET_RULES[n](it) for n in sets):

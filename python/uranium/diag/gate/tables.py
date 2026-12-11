@@ -161,16 +161,21 @@ def _leaves(d, prefix=()):
             yield from _leaves(v, prefix + (k,))
 
 
+TABLE_B_ROWS = (("①-7", "①-7"), ("①-7.iron", "①-7 Iron 관점"), ("①-8", "①-8"), ("①-10", "①-10"), ("①-1·①-2·①-3", "①-1·①-2·①-3"),
+                ("①-6", "①-6"), ("①-6.iron", "①-6 Iron 관점"), ("①-9", "①-9"), ("BC", "단계 ② BC 검증 NLL"),
+                ("agree", "②-6 교사 일치율(행동 종류, 주)"), ("agree_full", "②-6 교사 일치율(전체 행동)"))
+
+
 def table_b(cmp: dict, branch: dict | None = None, branch_ref: dict | None = None) -> list[dict]:
     rows = []
-    for mid in ("①-7", "①-8", "①-10", "①-1·①-2·①-3", "①-6", "①-9"):
+    for mid, label in TABLE_B_ROWS:
         cur, ref, diff = cmp["cur"].get(mid, {}), cmp["ref"].get(mid, {}), cmp["diff"].get(mid, {})
         for path, leaf in _leaves(cur):
             r, d = ref, diff
             for k in path:
                 r = r.get(k, {}) if isinstance(r, dict) else {}
                 d = d.get(k, {}) if isinstance(d, dict) else {}
-            rows.append({"metric": " ".join((mid,) + path), "cur": leaf, "ref": r, "diff": d})
+            rows.append({"metric": " ".join((label,) + path), "cur": leaf, "ref": r, "diff": d})
     if branch:
         rows += _branch_rows(branch, branch_ref)
     return rows

@@ -29,8 +29,14 @@ SETS = ("all", "human", "public_bot")
 SAMPLES = 33
 M_BIG, M_SMALL, ROLL = 32, 4, 4
 HEAD_K = (8, 32)
+ROLL_SHAPES = (("e_self", (2, J)), ("e_priv", (2, J)), ("lat", (2, J)), ("pers_self", (J,)), ("pers_priv", (J,)), ("pers_priv_sample", (J,)),
+               ("lat_den", (J,)), ("k_self", (2, 2)), ("k_priv", (2, 2)), ("k_lat", (2, 2)))
 ENGAGE, ARRIVE = 0, 1
 
+
+
+def _yb(idx, frac, li, ti):
+    return idx[li, ti].float() + frac[li, ti].float()
 
 @dataclass
 class GateCfg:
@@ -209,6 +215,8 @@ class GatePass:
             sets = s.get("sets") or {"all": s["group"]}
             sg = tuple(GROUPS.index(sets[n]) if n in sets else -1 for n in SETS)
             out[(u, int(s["step"]))] = (sg[0], sg)
+        if out and all(v[0] < 0 for v in out.values()):
+            raise ValueError("no start point is in the 'all' set: ①-1·①-2·①-3 and ①-S1 would be empty (make the starts with --sets all ...)")
         return out
 
     def _branch_keys(self) -> dict:
@@ -652,10 +660,9 @@ class GatePass:
     def _open_loop(self, win, c, starts) -> None:
         import torch
 
-        m = self.model
-        net, wm, bel = m.net, m.wm, m.belief
+        bel = self.model.belief
         dev = c["gr"].device
-        s0, seg = c["s0"], self.cfg.segment
+        s0 = c["s0"]
         n = len(starts)
         lanes = torch.tensor([s[0] for s in starts], device=dev)
         ts = torch.tensor([s[1] for s in starts], device=dev)
@@ -670,6 +677,42 @@ class GatePass:
             gen = torch.Generator().manual_seed(start_seed(self.cfg.seed, key, int(c["rows"]["step"][s[0], s[1]])))
             z.append(bel.sample(gr_t[i:i + 1], SAMPLES, 1.0, gen)[0])
         z = torch.stack(z)
+        tg = win.tgt
+        rec = {k: np.zeros((n,) + shp, np.float32) for k, shp in ROLL_SHAPES}
+        ok = np.zeros((n, J), bool)
+        ok_k = np.zeros((n, 2), bool)
+        roll = [i for i, s in enumerate(starts) if s[2][0] >= 0]
+        if roll:
+            ri = torch.tensor(roll, device=dev)
+            sub, sub_ok, sub_ok_k = self._roll(win, c, [starts[i] for i in roll], lanes[ri], ts[ri], state.index(ri), gr_t[ri], z[ri])
+            for k in rec:
+                rec[k][roll] = sub[k]
+            ok[roll], ok_k[roll] = sub_ok, sub_ok_k
+        u_np = np.array([int(c["units"][s[0], s[1]]) for s in starts], np.int32)
+        rec.update({"unit": u_np, "step": np.array([int(c["rows"]["step"][s[0], s[1]]) for s in starts], np.uint32),
+                    "frame": np.array([int(c["rows"]["frame"][s[0], s[1]]) for s in starts], np.uint32),
+                    "group": np.array([s[2][0] for s in starts], np.int8), "set_group": np.array([s[2][1] for s in starts], np.int8).reshape(-1, len(SETS)), "ok": ok, "ok_k": ok_k,
+                    "iron": (win.tgt.iron.bool()[lanes, ts]).cpu().numpy(), "z": z.cpu().numpy().astype(np.uint16),
+                    "y_idx": y_t[0].cpu().numpy().astype(np.uint16), "y_frac": y_t[1].float().cpu().numpy(),
+                    "self_idx": tg.self_idx[lanes, ts].cpu().numpy().astype(np.uint16), "self_frac": tg.self_frac[lanes, ts].float().cpu().numpy(),
+                    "gr_gap": (gr_t.float() - gr_seq.float()).abs().amax(-1).cpu().numpy()})
+        rec["hidden"] = gh.hidden_mask(rec["y_idx"], rec["self_idx"], self.seen_pairs, rec["y_idx"].shape[1])
+        fut_s, fut_p = [], []
+        for j in S1_STEPS:
+            fut_s.append(_yb(tg.self_idx, tg.self_frac, lanes, ts + j))
+            fut_p.append(_yb(tg.priv_idx, tg.priv_frac, lanes, ts + j))
+        rec["fut_self"] = torch.stack(fut_s, 1).cpu().numpy().astype(np.float16)
+        rec["fut_priv"] = torch.stack(fut_p, 1).cpu().numpy().astype(np.float16)
+        self.bufs.add("starts", rec)
+
+    def _roll(self, win, c, starts, lanes, ts, state, gr_t, z):
+        import torch
+
+        m = self.model
+        net, wm, bel = m.net, m.wm, m.belief
+        dev = c["gr"].device
+        s0 = c["s0"]
+        n = len(starts)
         b_samp = bel.vector(bel.normalize_bins(z[:, :ROLL].reshape(n * ROLL, -1))).view(n, ROLL, -1)
         b_true = self._truth_b(win, gr_t, lanes, ts)
         b_rows = torch.cat([b_samp, b_true[:, None].to(b_samp.dtype)], 1).reshape(n * (ROLL + 1), -1)
@@ -688,23 +731,18 @@ class GatePass:
         ema = self._ema_span(win, s0, c["s1"] + self.reach)
         x_true = ema[lanes]
 
-        def yb(idx, frac, li, ti):
-            return idx[li, ti].float() + frac[li, ti].float()
-
-        y_self0 = yb(tg.self_idx, tg.self_frac, lanes, ts)
-        y_priv0 = yb(tg.priv_idx, tg.priv_frac, lanes, ts)
+        y_self0 = _yb(tg.self_idx, tg.self_frac, lanes, ts)
+        y_priv0 = _yb(tg.priv_idx, tg.priv_frac, lanes, ts)
         x0 = x_true[torch.arange(n, device=dev), ts - s0]
         zp = z[:, :ROLL, :y_priv0.shape[1]].float()
-        rec = {k: np.zeros((n,) + shp, np.float32) for k, shp in (("e_self", (2, J)), ("e_priv", (2, J)), ("lat", (2, J)), ("pers_self", (J,)),
-                                                                  ("pers_priv", (J,)), ("pers_priv_sample", (J,)), ("lat_den", (J,)),
-                                                                  ("k_self", (2, 2)), ("k_priv", (2, 2)), ("k_lat", (2, 2)))}
+        rec = {k: np.zeros((n,) + shp, np.float32) for k, shp in ROLL_SHAPES}
         ok = np.zeros((n, J), bool)
         ok_k = np.zeros((n, 2), bool)
 
         def err(out, j_idx):
             tt = ts + j_idx
-            ys = yb(tg.self_idx, tg.self_frac, lanes, tt)
-            yp = yb(tg.priv_idx, tg.priv_frac, lanes, tt)
+            ys = _yb(tg.self_idx, tg.self_frac, lanes, tt)
+            yp = _yb(tg.priv_idx, tg.priv_frac, lanes, tt)
             es = (wm.self_layout.expected(out.self_logits) - ys[rep]).abs().mean(-1).view(n, ROLL + 1)
             ep = (wm.priv_layout.expected(out.priv_logits) - yp[rep]).abs().mean(-1).view(n, ROLL + 1)
             xt = x_true[torch.arange(n, device=dev), tt - s0]
@@ -742,22 +780,7 @@ class GatePass:
             rec["k_priv"][:, :, ki] = ep.cpu().numpy()
             rec["k_lat"][:, :, ki] = el.cpu().numpy()
             ok_k[:, ki] = live.cpu().numpy()
-        u_np = np.array([int(c["units"][s[0], s[1]]) for s in starts], np.int32)
-        rec.update({"unit": u_np, "step": np.array([int(c["rows"]["step"][s[0], s[1]]) for s in starts], np.uint32),
-                    "frame": np.array([int(c["rows"]["frame"][s[0], s[1]]) for s in starts], np.uint32),
-                    "group": np.array([s[2][0] for s in starts], np.int8), "set_group": np.array([s[2][1] for s in starts], np.int8).reshape(-1, len(SETS)), "ok": ok, "ok_k": ok_k,
-                    "iron": (win.tgt.iron.bool()[lanes, ts]).cpu().numpy(), "z": z.cpu().numpy().astype(np.uint16),
-                    "y_idx": y_t[0].cpu().numpy().astype(np.uint16), "y_frac": y_t[1].float().cpu().numpy(),
-                    "self_idx": tg.self_idx[lanes, ts].cpu().numpy().astype(np.uint16), "self_frac": tg.self_frac[lanes, ts].float().cpu().numpy(),
-                    "gr_gap": (gr_t.float() - gr_seq.float()).abs().amax(-1).cpu().numpy()})
-        rec["hidden"] = gh.hidden_mask(rec["y_idx"], rec["self_idx"], self.seen_pairs, rec["y_idx"].shape[1])
-        fut_s, fut_p = [], []
-        for j in S1_STEPS:
-            fut_s.append(yb(tg.self_idx, tg.self_frac, lanes, ts + j))
-            fut_p.append(yb(tg.priv_idx, tg.priv_frac, lanes, ts + j))
-        rec["fut_self"] = torch.stack(fut_s, 1).cpu().numpy().astype(np.float16)
-        rec["fut_priv"] = torch.stack(fut_p, 1).cpu().numpy().astype(np.float16)
-        self.bufs.add("starts", rec)
+        return rec, ok, ok_k
 
     def _ema_span(self, win, a: int, b: int):
         import torch

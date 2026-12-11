@@ -177,6 +177,12 @@ def test_table_b_branch_rows_050_r11():
     assert by["㉮ sign_point"]["diff"]["diff"] == pytest.approx(0.2) and by["㉯ sign_alt_rate"]["diff"]["diff"] == pytest.approx(-0.5)
     assert by["㉯ ban"]["cur"]["value"] == 1.0 and by["㉯ force"]["diff"] == {}
     md = gt.md_table_b(rows)
+    leaf = {"value": 1.0, "lo": 0.5, "hi": 1.5}
+    cmp = {"cur": {k: leaf for k in ("①-7.iron", "①-6.iron", "BC", "agree", "agree_full")}, "ref": {"BC": {"value": 2.0, "lo": 1.0, "hi": 3.0}},
+           "diff": {"BC": {"diff": -1.0, "lo": -1.5, "hi": -0.5}}}
+    names = [r["metric"] for r in gt.table_b(cmp)]
+    assert names == ["①-7 Iron 관점", "①-6 Iron 관점", "단계 ② BC 검증 NLL", "②-6 교사 일치율(행동 종류, 주)", "②-6 교사 일치율(전체 행동)"]
+    assert "| 단계 ② BC 검증 NLL | 1.0000 | 0.5000~1.5000 | 2.0000 | -1.0000 | -1.5000~-0.5000 |" in gt.md_table_b(gt.table_b(cmp))
     assert "㉯ sign_alt_rate | 0.5000 |  | 1.0000 | -0.5000 |" in md
 
 
@@ -253,7 +259,7 @@ def test_gate_pass_shapes_050_r11(tiny, ref_run):
     assert acc["exp_cnt"].sum() > 0 and acc["bel_cnt"].sum() > 0
     st = parts["starts"]
     assert len(st["unit"]) == len(tiny["starts"])
-    trunk = np.array([meta["units"][u]["branch_frame"] is None for u in st["unit"]])
+    trunk = np.array([meta["units"][u]["branch_frame"] is None for u in st["unit"]]) & (st["group"] >= 0)
     early = trunk & (st["step"] <= 20)
     assert early.any() and st["ok"][early].all()
     assert not st["ok"][trunk & (st["step"] == 40)].all()
@@ -441,6 +447,16 @@ def test_gate_starts_k470(tiny, monkeypatch):
         assert g.count("trigger") == 10 and g.count("interval") == 8
     assert all((x["rep"], x["persp"]) in half for x in s2 if "human" in x["sets"])
     assert [{k: v for k, v in x.items() if k != "sets"} for x in s2 if "all" in x["sets"]] == [{k: v for k, v in x.items() if k != "sets"} for x in s]
+    with pytest.raises(ValueError, match="'all'"):
+        gst.gate_starts(tiny["items"], sets=("human",), **kw)
+    from types import SimpleNamespace
+
+    from uranium.diag.gate import measure as gm
+    fake = SimpleNamespace(unit_of_key={(x["rep"], int(x["persp"])): 0 for x in s2})
+    only_h = [x for x in s2 if "human" in x["sets"]]
+    with pytest.raises(ValueError, match="'all' set"):
+        gm.GatePass._start_keys(fake, [{**x, "sets": {"human": x["sets"]["human"]}} for x in only_h])
+    assert gm.GatePass._start_keys(fake, s2)
 
 
 def test_gate_report_half_round_k321_k333(tiny, ref_run, train_stats):
@@ -458,6 +474,10 @@ def test_gate_report_half_round_k321_k333(tiny, ref_run, train_stats):
     rh = gr.strip(gr.report(run, baseline=base, n_boot=20, start_set="human"))
     assert rh["①-9"]["model.m32"]["starts"] == 3 and rh["①-9"]["start_set"] == "human"
     assert sum(v["starts"] for k, v in rep["①-1·①-2·①-3"].items()) == n_all
+    st = run.part("starts")
+    only9 = st["group"] < 0
+    assert only9.any() and not st["ok"][only9].any() and not st["ok_k"][only9].any() and not st["e_self"][only9].any()
+    assert st["ok"][~only9].any() and (st["set_group"][only9, 1] >= 0).all()
     assert 0 < rep["①-9"]["model.m32"]["hidden_cells"] <= rep["①-9"]["model.m32"]["starts"] * 387
     ol = rep["①-1·①-2·①-3"]["interval"]
     assert "①-1.self.j8.ridge" in ol and np.isfinite(ol["①-1.self.j8.ridge"]["value"])
