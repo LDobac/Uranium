@@ -1,7 +1,7 @@
-"""Value bin statistics over the train share and the world model / belief bin table (035 §2.1-2.2, 036, R12).
+"""Value bin statistics over the train share and the world model / belief bin table (035 §2.1-2.2, 036, hyperparameter K215: count bins to p99.9, log 64 bins).
 
-collect: per-part partial counts (resumable, one file per shard part, per source inside).
-merge:   exact sum of partial counts.
+collect: per-part partial counts (resumable, one file per shard part, per source inside), part list in parts.json.
+merge:   exact sum of partial counts, fails on a missing part unless --partial.
 table:   bin table TOML from merged counts.
 sizes:   output widths and parameter counts from a bin table.
 """
@@ -35,6 +35,7 @@ UPGRADES, TECHS = 63, 47
 KEY_SHIFT = 40
 KEY_BIAS = 1 << 39
 GROUPS = ("priv", "self")
+PART_LIST = "parts.json"
 
 
 def priv_kinds(n_priv: int = 383) -> list[str]:
@@ -217,11 +218,13 @@ def cmd_collect(a) -> None:
     out = Path(a.out)
     (out / "parts").mkdir(parents=True, exist_ok=True)
     (out / "claims").mkdir(parents=True, exist_ok=True)
+    only = tuple(x for x in a.parts.split(",") if x)
+    write_part_list(out, [p.name for p in part_dirs(Path(a.root)) if not only or p.name in only])
     tag = a.tag or socket.gethostname()
     freed = release_stale(out, tag)
     if freed:
         print(f"released {len(freed)} unfinished claims of {tag}", flush=True)
-    procs = [mp.Process(target=_worker, args=(a.root, a.out, a.shared, tag, a.limit, tuple(x for x in a.parts.split(",") if x))) for _ in range(a.jobs)]
+    procs = [mp.Process(target=_worker, args=(a.root, a.out, a.shared, tag, a.limit, only)) for _ in range(a.jobs)]
     for p in procs:
         p.start()
     bad = 0
@@ -232,13 +235,31 @@ def cmd_collect(a) -> None:
         sys.exit(f"{bad} worker(s) failed")
 
 
-def merge_dir(out: Path, root: Path | None = None) -> tuple[Stats, list[dict]]:
+def write_part_list(out: Path, names: list[str]) -> None:
+    path = Path(out) / PART_LIST
+    names = sorted(names)
+    if path.exists():
+        have = json.loads(path.read_text(encoding="utf-8"))
+        if have != names:
+            raise SystemExit(f"{path}: part list differs from this run ({len(have)} vs {len(names)} parts), use another --out")
+        return
+    tmp = path.with_name(path.name + f".tmp{os.getpid()}")
+    tmp.write_text(json.dumps(names), encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def merge_dir(out: Path, root: Path | None = None, partial: bool = False) -> tuple[Stats, list[dict]]:
     files = sorted((Path(out) / "parts").glob("part_*.npz"))
-    if root is not None:
-        want = {p.name for p in part_dirs(root)}
-        have = {f.stem for f in files}
-        if want - have:
-            raise SystemExit(f"{len(want - have)} parts missing, e.g. {sorted(want - have)[:5]}")
+    if not partial:
+        if root is not None:
+            want = {p.name for p in part_dirs(root)}
+        elif (Path(out) / PART_LIST).exists():
+            want = set(json.loads((Path(out) / PART_LIST).read_text(encoding="utf-8")))
+        else:
+            raise SystemExit(f"{Path(out) / PART_LIST} missing: give --root or --partial")
+        missing = want - {f.stem for f in files}
+        if missing:
+            raise SystemExit(f"{len(missing)} parts missing, e.g. {sorted(missing)[:5]}")
     total, infos = Stats(), []
     for f in files:
         st, meta = Stats.load(f)
@@ -248,7 +269,7 @@ def merge_dir(out: Path, root: Path | None = None) -> tuple[Stats, list[dict]]:
 
 
 def cmd_merge(a) -> None:
-    total, infos = merge_dir(Path(a.out), Path(a.root) if a.root else None)
+    total, infos = merge_dir(Path(a.out), Path(a.root) if a.root else None, a.partial)
     info = {"parts": len(infos), "skipped": {}, "entries": sum(i["entries"] for i in infos)}
     for i in infos:
         for s, n in i["skipped"].items():
@@ -460,7 +481,8 @@ def main(argv=None) -> None:
     c.set_defaults(fn=cmd_collect)
     m = sub.add_parser("merge")
     m.add_argument("--out", required=True)
-    m.add_argument("--root", default="", help="shard folder: fail if a part is missing")
+    m.add_argument("--root", default="", help="shard folder: expected parts (default: parts.json written by collect)")
+    m.add_argument("--partial", action="store_true", help="merge whatever parts exist (no missing-part check)")
     m.add_argument("--merged", required=True)
     m.set_defaults(fn=cmd_merge)
     t = sub.add_parser("table")

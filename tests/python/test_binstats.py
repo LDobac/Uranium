@@ -21,7 +21,7 @@ def test_kinds_layout_035_r2():
     assert s[227:583] == ["count"] * 356 and s[583:] == ["map"] * 1664
 
 
-def test_partial_sums_equal_one_pass_r12():
+def test_partial_sums_equal_one_pass_k215():
     a, b, c = rows(0, 50, 7), rows(1, 30, 7), rows(2, 20, 7)
     one = bs.Stats()
     for x in (a, b, c):
@@ -52,7 +52,7 @@ def test_save_load_roundtrip(tmp_path):
         assert np.array_equal(x[0], y[0]) and np.array_equal(x[1], y[1]) and x[2:] == y[2:]
 
 
-def test_percentile_and_reps_r12():
+def test_percentile_and_reps_k215():
     vals, cnt = np.array([0, 1, 2, 9]), np.array([9000, 985, 10, 5])
     assert bs.percentile(vals, cnt) == 2
     assert bs.percentile(vals, cnt, 0.9997) == 9
@@ -96,13 +96,40 @@ def test_bin_table_matches_cpp_rules():
         pytest.skip("C++ library not built")
     t = {"reps": {"r": bs.log_reps(100)}, "priv": {"mode": ["reps", "int"], "n_bins": [64, 5], "reps": ["r", ""]}}
     tb = bs.bin_table(t, "priv")
-    b, w = tb.bin(np.array([[100.0, 2.0], [0.0, 9.0], [5000.0, 4.0]], np.float32))
-    assert b.tolist() == [[63, 2], [0, 4], [63, 4]]
+    r = t["reps"]["r"]
+    mid = np.float32(r[10] + 0.25 * (r[11] - r[10]))
+    b, w = tb.bin(np.array([[100.0, 2.0], [0.0, 9.0], [5000.0, 4.0], [mid, 3.7]], np.float32))
+    assert b.tolist() == [[63, 2], [0, 4], [63, 4], [10, 3]]
     assert w[0, 0] == 0.0 and w[1, 0] == 0.0
+    assert w[3, 0] == pytest.approx(0.25, abs=1e-4) and w[3, 1] == 0.0
 
 
 def test_committed_table_matches_layout_035_r2():
     t = bs.load_table()
     assert t["priv"]["kind"] == bs.priv_kinds() and t["self"]["kind"] == bs.self_kinds(DIMS)
     assert all(b == 64 for k, b in zip(t["priv"]["kind"], t["priv"]["n_bins"]) if k in bs.LOG_KINDS)
-    assert all(b == p + 2 for k, b, p in zip(t["self"]["kind"], t["self"]["n_bins"], t["self"]["p999"]) if k == "count")
+    for g in bs.GROUPS:
+        x = t[g]
+        assert all(b == p + 2 for k, b, p in zip(x["kind"], x["n_bins"], x["p999"]) if k == "count")
+        for k, r, p in zip(x["kind"], x["reps"], x["p999"]):
+            if k in bs.LOG_KINDS:
+                assert t["reps"][r][0] == 0.0 and t["reps"][r][-1] == pytest.approx(p, rel=1e-6)
+
+
+def test_merge_checks_missing_parts(tmp_path):
+    st = bs.Stats()
+    st.add_rows("s", rows(5, 4, 3))
+    (tmp_path / "parts").mkdir()
+    st.save(tmp_path / "parts" / "part_0.npz", {"part": "part_0", "entries": 1, "skipped": {}})
+    bs.write_part_list(tmp_path, ["part_0", "part_1"])
+    with pytest.raises(SystemExit):
+        bs.merge_dir(tmp_path)
+    got, infos = bs.merge_dir(tmp_path, partial=True)
+    assert len(infos) == 1
+    st.save(tmp_path / "parts" / "part_1.npz", {"part": "part_1", "entries": 1, "skipped": {}})
+    got, infos = bs.merge_dir(tmp_path)
+    assert got.final()["s"][2] == 2
+    with pytest.raises(SystemExit):
+        bs.write_part_list(tmp_path, ["part_0"])
+    with pytest.raises(SystemExit):
+        bs.merge_dir(tmp_path / "parts")
