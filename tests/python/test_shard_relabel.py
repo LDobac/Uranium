@@ -104,6 +104,31 @@ def test_unit_command_groups_by_unit_command_and_grouped_check_011_r20():
     assert out[2][1] == (rcmd.TARGETED_ORDER, struct.pack("<HHHH", 400, 300, 40, R.NO_TYPE) + bytes([follow, 0]))
 
 
+def test_never_grouped_commands_issued_one_by_one_in_pool_order_011_r20():
+    units = _units([(50, ME, "Terran_Dropship", 100, 100), (51, ME, "Terran_Bunker", 200, 100), (52, ME, "Terran_Dropship", 300, 100),
+                    (53, ME, "Terran_Marine", 100, 100)])
+    units[3]["flags"] |= proto.FLAG_LOADED
+    units[3]["loaded_in"] = 50
+    a = _act([{"kind": proto.CMD_UNIT, "order": proto.ORD_UNLOAD_ALL, "units": [52, 51, 50]}])
+    out = R.act_to_replay(a, units, ME)
+    assert _sels(out) == [[52], [51], [50]]
+    assert out[1][1] == (0x28, b"\0")
+    assert out[0][1] == (rcmd.TARGETED_ORDER, struct.pack("<HHHH", 300, 100, 0, R.NO_TYPE) + bytes([_order("MoveUnload"), 0]))
+    a = _act([{"kind": proto.CMD_UNIT, "order": proto.ORD_UNLOAD_ALL, "x": 640, "y": 320, "units": [52, 50]}])
+    assert _sels(R.act_to_replay(a, units, ME)) == [[52, 50]]
+
+
+def test_split_by_12_after_excluded_units_011_r20():
+    rows = [(200 + i, ME, "Terran_Marine", 10 + i, 10) for i in range(16)]
+    units = _units(rows)
+    units[1]["flags"] = 0
+    units[6]["flags"] |= proto.FLAG_LOADED
+    units[13]["flags"] = 0
+    a = _act([{"kind": proto.CMD_UNIT, "order": proto.ORD_MOVE, "x": 640, "y": 320, "units": [215] + [200 + i for i in range(15)]}])
+    kept = [215] + [200 + i for i in range(15) if i not in (1, 6, 13)]
+    assert _sels(R.act_to_replay(a, units, ME)) == [kept[:12], kept[12:]]
+
+
 def test_build_train_research_rally_cancel_041_r22():
     depot, marine = tables.unit_id("Terran_Supply_Depot"), tables.unit_id("Terran_Marine")
     a = _act([{"kind": proto.CMD_BUILD, "unit": 10, "type": depot, "x": 30, "y": 40},

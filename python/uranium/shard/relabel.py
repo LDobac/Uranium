@@ -105,6 +105,11 @@ def bridge_order(c, u, units: dict, me: int):
     return c
 
 
+def never_grouped(c) -> bool:
+    k = int(c["order"])
+    return k in (proto.ORD_LIFT, proto.ORD_LAND, proto.ORD_UNLOAD) or (k == proto.ORD_UNLOAD_ALL and int(c["x"]) == NONE)
+
+
 def grouped(u, c) -> bool:
     ids = _ids()
     ut, f = int(u["type"]), int(u["flags"])
@@ -241,7 +246,7 @@ def act_to_replay(act_msg: bytes, units: np.ndarray, me: int) -> list[tuple[tupl
                 cmd = unit_order(cu, bool(c["queued"]), u, by_id)
                 if cmd is None:
                     continue
-                if int(u["type"]) in ids["buildings"]:
+                if int(u["type"]) in ids["buildings"] or never_grouped(cu):
                     out.append((select_op([i]), cmd))
                 elif grouped(u, cu):
                     groups.setdefault(cmd, []).append(i)
