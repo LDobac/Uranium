@@ -121,7 +121,9 @@ class Core(nn.Module):
     def pos_kv_cached(self):
         if torch.is_grad_enabled():
             return self.pos_kv()
-        key = tuple((p.data_ptr(), p._version, p.dtype) for p in self.pos_params())
+        dev = self.pos.device.type
+        amp = (torch.is_autocast_enabled(dev), torch.get_autocast_dtype(dev))
+        key = (amp, *((p.data_ptr(), p._version, p.dtype) for p in self.pos_params()))
         if self._pos_cache is None or self._pos_cache[0] != key:
             self._pos_cache = (key, *self.pos_kv())
         return self._pos_cache[1], self._pos_cache[2]
@@ -260,8 +262,7 @@ class Core(nn.Module):
     def step(self, x, s: State, first=None):
         pk, pv = self.pos_kv_cached()
         alive = torch.ones_like(s.n, dtype=torch.bool)
-        rows = None if self.dense_writes else self.write_rows(s.n, None if first is None else first[:, None], 1)[0]
-        out, u, g, n, _, ext = self.step_in_block(x, first, s.g, s.n, alive, self.empty_ext(s), s, pk, pv, rows)
+        out, u, g, n, _, ext = self.step_in_block(x, first, s.g, s.n, alive, self.empty_ext(s), s, pk, pv)
         return out, u, self.merge(s, g, n, ext)
 
     def seq(self, x, s0: State, first=None):

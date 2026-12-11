@@ -1,5 +1,6 @@
 import math
 
+import pytest
 import torch
 import torch.nn.functional as F
 
@@ -222,7 +223,7 @@ def test_sparse_writes_equal_dense_writes_032_r19():
         torch.testing.assert_close(getattr(a[3], name), getattr(b2[3], name), rtol=1e-6, atol=1e-6)
 
 
-def test_write_rows_only_on_write_steps_032_r32():
+def test_seq_writes_only_writing_rows_step_stays_dense_032_r9_r32():
     net, core = setup()
     every = net.cfg.memory.write_every
     calls = []
@@ -234,10 +235,12 @@ def test_write_rows_only_on_write_steps_032_r32():
             s.n[1] = 1
             for _ in range(4 * every):
                 _, _, s = net.core_step(torch.randn(2, net.cfg.summary.x), s)
-            net.core_seq(torch.randn(2, 4 * every, net.cfg.summary.x), net.zero_state(2))
+            s2 = net.zero_state(2)
+            s2.n[1] = 1
+            net.core_seq(torch.randn(2, 4 * every, net.cfg.summary.x), s2)
     finally:
         del core.new_token
-    assert calls == [1] * 8 + [2] * 4
+    assert calls == [2] * 8 + [1] * 8
 
 
 def test_position_projection_cache_follows_weights_032_r16():
@@ -254,3 +257,72 @@ def test_position_projection_cache_follows_weights_032_r16():
     with torch.enable_grad():
         pk, _ = core.pos_kv_cached()
     assert pk.requires_grad
+
+
+def test_step_never_reads_state_on_host_032_r9(monkeypatch):
+    net, core = setup()
+
+    def boom(*a, **k):
+        raise AssertionError("host read in core.step")
+
+    monkeypatch.setattr(core, "write_rows", boom)
+    monkeypatch.setattr(torch.Tensor, "cpu", boom)
+    monkeypatch.setattr(torch.Tensor, "tolist", boom)
+    monkeypatch.setattr(torch.Tensor, "item", boom)
+    o = kit.obs(net.cfg, 2, 5, seed=13)
+    with torch.no_grad():
+        s = net.zero_state(2)
+        for _ in range(3 * net.cfg.memory.write_every):
+            _, _, s = net.core_step(torch.randn(2, net.cfg.summary.x), s, torch.tensor([False, True]))
+        net.act(o, s, 1.0)
+
+
+def test_position_cache_keyed_on_autocast_032_r8():
+    net, core = setup()
+    with torch.no_grad():
+        f32 = core.pos_kv_cached()
+        with torch.autocast("cpu", dtype=torch.bfloat16):
+            half = core.pos_kv_cached()
+        again = core.pos_kv_cached()
+    assert half[0].dtype == torch.bfloat16 and f32[0].dtype == torch.float32
+    assert again[0].dtype == torch.float32
+    torch.testing.assert_close(again[0], core.pos_kv()[0])
+
+
+@pytest.mark.gpu
+def test_step_has_no_sync_and_captures_in_cuda_graph_032_r9():
+    if not torch.cuda.is_available() or torch.version.hip:
+        pytest.skip("CUDA host check")
+    net = kit.tiny_net().to("cuda")
+    assert not net.core.dense_writes
+    b = 3
+    o = kit.obs(net.cfg, b, 6, seed=14).to("cuda")
+    s = net.zero_state(b)
+    with torch.no_grad():
+        net.act(o, s, 1.0)
+        torch.cuda.synchronize()
+        torch.cuda.set_sync_debug_mode("error")
+        try:
+            for _ in range(4):
+                s = net.act(o, s, 1.0).state
+        finally:
+            torch.cuda.set_sync_debug_mode("default")
+        static_x = torch.randn(b, net.cfg.summary.x, device="cuda")
+        static_s = net.zero_state(b)
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            for _ in range(2):
+                net.core_step(static_x, static_s)
+        torch.cuda.current_stream().wait_stream(stream)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            out, _, nxt = net.core_step(static_x, static_s)
+        eager = net.zero_state(b)
+        for i in range(2 * net.cfg.memory.write_every + 1):
+            static_x.copy_(torch.randn(b, net.cfg.summary.x, device="cuda"))
+            graph.replay()
+            want, _, eager = net.core_step(static_x, eager)
+            torch.testing.assert_close(out, want, rtol=1e-5, atol=1e-5)
+            for name in ("g", "h", "k", "v", "n"):
+                getattr(static_s, name).copy_(getattr(nxt, name))
