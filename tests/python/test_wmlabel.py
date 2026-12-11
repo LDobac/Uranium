@@ -373,6 +373,19 @@ def test_action_summary_original_time_048_ac9(ctx):
                     assert cel[c] == sum(1 for _, x in want if x == c)
 
 
+def test_coarse_cell_none_where_feed_target_loc_is_none_035_r8(ctx):
+    cmds = [{"frame": 31, "action": BUILD_RAX, "sel": [3], "target": -1, "x": W - 2, "y": 10, "queued": 0, "op": OP_BUILD},
+            {"frame": 37, "action": MOVE, "sel": [1], "target": -1, "x": W * 32 + 40, "y": 3 * 32, "queued": 0, "op": 0},
+            {"frame": 43, "action": BUILD_RAX, "sel": [3], "target": -1, "x": W - 4, "y": H - 3, "queued": 0, "op": OP_BUILD}]
+    tl = frames(61, lambda f: (obs(f, [unit(1, SELF, "Terran_Marine", 320, 320), unit(3, SELF, "Terran_SCV", 200, 200)]), obs(f, [])))
+    g = make(ctx, tl, 11, cmds)
+    assert [int(s["obs_step"]) for s in g.labels() if s["kind"] == label.KIND_CMD] == [5, 6, 7]
+    for sym in (0, feat.FLIP_X, feat.FLIP_Y, feat.FLIP_X | feat.FLIP_Y):
+        got = rows(ctx, g, sym=sym)["act_cell"][5:8].tolist()
+        edge = cell(W - 2, 10) if sym == 0 else wl.COARSE_NONE
+        assert got == [edge, wl.COARSE_NONE, cell(0 if sym & feat.FLIP_X else W - 4, 0 if sym & feat.FLIP_Y else H - 3)], sym
+
+
 def test_deferred_command_counts_at_original_step_048_ac9(ctx):
     cmds = [{"frame": f, "action": TRAIN, "sel": [5], "target": -1, "x": 0xFFFF, "y": 0xFFFF, "queued": 0, "op": 0} for f in (7, 8, 9, 10)]
     tl = frames(61, lambda f: (obs(f, [unit(5, SELF, "Terran_Barracks", 400, 400)]), obs(f, [])))

@@ -50,6 +50,10 @@ def main(argv: list[str] | None = None) -> int:
         from uranium import train
 
         return train.main(args[1:])
+    if args[:1] == ["train-check"]:
+        from uranium import train
+
+        return train.check_main(args[1:])
     if args[:1] == ["train-compare"]:
         from uranium import train
 
@@ -94,6 +98,7 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("eval-status", help="evaluation job progress, merged records and summaries per stage (020-R15)", add_help=False)
     sub.add_parser("calibrate", help="measure concurrent games for hostd (020-R10)", add_help=False)
     sub.add_parser("train", help="stage 1 world model + belief training (035, 036, 041-R2)", add_help=False)
+    sub.add_parser("train-check", help="first short run checks: gradient size per term, seed spread, update size / lr (K254, D13, D14)", add_help=False)
     sub.add_parser("train-compare", help="compare 30-update loss curves of two training runs (032-R19)", add_help=False)
     a = p.parse_args(args)
     return a.fn(a)

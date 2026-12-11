@@ -375,7 +375,16 @@ def _full_window(tr):
     win = train.make_window(main, la, raw, rows, tr.reach, tr.device)
     t = win.tgt
     ms = torch.cat([main.map_summary(0, 16), main.map_summary(16, 32)], 1).numpy()
-    return rows, {k: getattr(t, k).cpu().numpy() for k in t.__dataclass_fields__}, win.acts.cell.cpu().numpy(), ms
+    return rows, {k: getattr(t, k).cpu().numpy() for k in t.__dataclass_fields__}, win.acts.cell.cpu().numpy(), ms, _label_cells(tr, main)
+
+
+def _label_cells(tr, main):
+    from uranium.model.heads import coarse_label
+
+    net = tr.model.net
+    ob = main.obs(0, main.steps)
+    got = coarse_label(main.actions(0, main.steps), net.table, ob.entity_cell, net.cfg.input.map_size, net.cfg.heads.imagine_grid, ob.entity_mask)
+    return got.view(main.lanes, main.steps).cpu().numpy()
 
 
 def _flip_blocks(m: np.ndarray, sym: int, nb: int) -> np.ndarray:
@@ -394,8 +403,8 @@ def _flip_blocks(m: np.ndarray, sym: int, nb: int) -> np.ndarray:
 def test_augmented_targets_invariant_parts_and_flipped_map_035_r8_030_ac4(data):
     plain, aug = make(data, augment=False), make(data, augment=True)
     try:
-        rp, tp, cp, mp = _full_window(plain)
-        ra, ta, ca, ma = _full_window(aug)
+        rp, tp, cp, mp, lp = _full_window(plain)
+        ra, ta, ca, ma, la = _full_window(aug)
         ok = tp["valid"]
         assert np.array_equal(ok, ta["valid"]) and np.array_equal(rp["item"], ra["item"])
         n_map = aug.n_map
@@ -418,8 +427,9 @@ def test_augmented_targets_invariant_parts_and_flipped_map_035_r8_030_ac4(data):
                 assert np.array_equal(ta["self_idx"][lane, s, -n_map:], b)
                 flips += sy != 0
         assert flips > 3
-        moved = (ca != cp) & ok & (cp != 64)
-        assert moved.any()
+        loc = main_ok & (lp != 64)
+        assert loc.sum() > 3 and ((ca[:, :32] != cp[:, :32]) & loc).any()
+        assert np.array_equal(cp[:, :32][main_ok], lp[main_ok]) and np.array_equal(ca[:, :32][main_ok], la[main_ok])
     finally:
         plain.close()
         aug.close()
@@ -467,6 +477,11 @@ def test_grad_terms_recorded_without_changing_training_035_r5_k254(data):
         b.close()
     assert ra == rb
     assert set(gt) == {"latent", "self", "priv", "event", "outcome", "terminal", "mask", "belief", "recon"}
+    assert set(last["grad_term_loss"]) == set(gt) and all(math.isfinite(v) for v in last["grad_term_loss"].values())
+    sizes = last["update_over_lr"]
+    assert {"net.encoder", "net.core"} <= set(sizes) and sum(v["params"] for v in sizes.values()) == sum(
+        p.numel() for p in a.params)
+    assert all(v["update_over_lr"] > 0 and math.isfinite(v["rms_over_lr"]) for v in sizes.values())
     assert gt["latent"] > 0 and gt["belief"] > 0 and gt["recon"] > 0 and gt["outcome"] == 0.0
     assert last["grad_ratio"] > 1.0 and isinstance(last["grad_ratio_over_10"], bool) and n == 2
 
@@ -518,6 +533,12 @@ def test_schema_mismatch_refused_and_weights_safetensors_032_r6_061_r10(data, tm
     finally:
         a.close()
     assert (tmp_path / train.MODEL).read_bytes() == (tmp_path / "again" / train.MODEL).read_bytes()
+    assert sorted(p.name for p in tmp_path.iterdir() if p.is_file()) == sorted([train.MODEL, train.OPTIM, train.LANES, train.STATE, train.BINS])
+    from safetensors.torch import load_file
+
+    opt = load_file(str(tmp_path / train.OPTIM))
+    names = {n for n, p in a.model.named_parameters() if p.requires_grad}
+    assert {k.rsplit(".", 1)[0] for k in opt} == names and {k.rsplit(".", 1)[1] for k in opt} == {"step", "exp_avg", "exp_avg_sq"}
     st = json.loads((tmp_path / train.STATE).read_text())
     st["feature_schema"] = st["feature_schema"] + 1
     (tmp_path / train.STATE).write_text(json.dumps(st))
@@ -650,3 +671,47 @@ def test_no_bin_table_refused_without_provisional_k463(data):
         train.Trainer(cfg, ld.catalog([data]), "cpu", net_sizes=TINY, wm_cfg=WMConfig(action=16, sample=16), belief_kw=BELIEF,
                       feed_opt={"sources": SOURCES})
     assert train.TrainCfg().epochs == 0 and train.TrainCfg().checkpoint_every == 500
+
+
+def test_check_report_flags_terms_seeds_and_updates_k254_d13_d14(tmp_path):
+    import json
+
+    from uranium import train
+
+    def rows(off):
+        out = []
+        for u in range(1, 4):
+            r = {"update": u, "loss": 5.0 - u + off, "wm": 3.0 - u + off, "belief": 1.0 + off, "recon": 0.5, "lr": 1e-4}
+            if u in (1, 3):
+                r["grad_terms"] = {"latent": 0.01, "self": 0.5, "belief": 2.0 if u == 1 else 0.05, "outcome": 0.0}
+                r["update_over_lr"] = {"net.encoder": {"rms_over_lr": 1.0, "update_over_lr": 10.0, "relative": 1e-4, "params": 100},
+                                       "net.core": {"rms_over_lr": 0.01, "update_over_lr": 0.1, "relative": 1e-6, "params": 100},
+                                       "wm.heads": {"rms_over_lr": 0.8, "update_over_lr": 8.0, "relative": 1e-4, "params": 100}}
+            out.append(r)
+        return out
+
+    a, b = tmp_path / "a.jsonl", tmp_path / "b.jsonl"
+    a.write_text("".join(json.dumps(r) + "\n" for r in rows(0.0)))
+    b.write_text("".join(json.dumps(r) + "\n" for r in rows(0.2)))
+    assert train.check_main([str(a), "--seed2", str(b), "--out", str(tmp_path / "r.json")]) == 0
+    res = json.loads((tmp_path / "r.json").read_text())
+    g1, g3 = res["grad_terms"]
+    assert (g1["largest"], g1["smallest"], g1["over"]) == ("belief", "latent", True) and g1["ratio"] == pytest.approx(200.0)
+    assert "belief/latent" in g1["over_pairs"] and "self/latent" in g1["over_pairs"] and "belief/self" not in g1["over_pairs"]
+    assert g3["ratio"] == pytest.approx(50.0) and all("outcome" not in x for x in g3["over_pairs"])
+    u = res["update_over_lr"][0]
+    assert u["median_rms_over_lr"] == 0.8 and u["modules"]["net.core"]["over_median"] == pytest.approx(0.0125)
+    s = res["seeds"]
+    assert s["updates"] == 3 and s["loss"]["mean_diff"] == pytest.approx(0.2) and s["recon"]["max_diff"] == 0.0
+
+
+def test_formal_bin_table_loads_with_spec_widths_035_r2_k463():
+    from uranium.shard import wmtargets as wt
+
+    b = wt.table_bins()
+    assert (len(b.self_bins()), sum(b.self_bins()), len(b.priv_bins()), sum(b.priv_bins())) == (2247, 31746, 383, 3473)
+    assert b.source.startswith("wm_bins.toml sha256:")
+    with wt.context() as ctx:
+        d = wt.tables_dims(ctx)
+        assert (len(b.self_bins()), len(b.priv_bins())) == (d["self_scalar"] + d["self_visible"] + d["self_map"], d["privileged"])
+    assert wt.Bins.from_dict(b.to_dict()).to_dict() == b.to_dict()

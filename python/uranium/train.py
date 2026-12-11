@@ -20,7 +20,8 @@ from uranium.step import STEP_FRAMES
 
 VERSION = 1
 STATE = "train_state.json"
-TENSORS = "train_state.pt"
+OPTIM = "optim-adamw.safetensors"
+LANES = "lanes.safetensors"
 MODEL = "model.safetensors"
 BINS = "bins.json"
 EPS, BETAS = 1e-5, (0.9, 0.999)
@@ -389,7 +390,7 @@ class Trainer:
         cuda = self.device.type == "cuda"
         cpu_rng = torch.get_rng_state()
         dev_rng = torch.cuda.get_rng_state(self.device) if cuda else None
-        out, names = {}, None
+        out, vals, names = {}, {}, None
         k = 0
         while names is None or k < len(names):
             with torch.random.fork_rng(devices=[self.device] if cuda else []):
@@ -400,6 +401,7 @@ class Trainer:
                     _, _, _, terms = window_loss(m, win, st, drop, self.weights, self.cfg.segment, self.recompute, with_terms=True)
                 names = names or list(terms)
                 v = terms[names[k]]
+                vals[names[k]] = float(v.detach())
                 if v.requires_grad:
                     gs = torch.autograd.grad(v, trunk, allow_unused=True)
                     out[names[k]] = math.sqrt(sum(float(g.float().pow(2).sum()) for g in gs if g is not None))
@@ -407,7 +409,22 @@ class Trainer:
                     out[names[k]] = 0.0
                 del terms, v
             k += 1
-        return out
+        return out, vals
+
+    def _module_names(self) -> list[str]:
+        names = {id(p): n for n, p in self.model.named_parameters()}
+        return [".".join(names[id(p)].split(".")[:2]) for p in self.params]
+
+    def _update_sizes(self, before: list, lr: float) -> dict:
+        acc: dict = {}
+        for key, p, b in zip(self._module_names(), self.params, before):
+            d = p.detach().float() - b.float()
+            a = acc.setdefault(key, [0.0, 0.0, 0])
+            a[0] += float(d.pow(2).sum())
+            a[1] += float(b.float().pow(2).sum())
+            a[2] += p.numel()
+        return {k: {"update_over_lr": math.sqrt(a[0]) / lr, "rms_over_lr": math.sqrt(a[0] / a[2]) / lr, "relative": math.sqrt(a[0] / max(a[1], 1e-30)),
+                    "params": a[2]} for k, a in sorted(acc.items())}
 
     def train(self) -> bool:
         import torch
@@ -426,7 +443,9 @@ class Trainer:
         g, h, n = self.state
         st = State(g, h, h.new_empty(0), h.new_empty(0), n)
         every = self.cfg.grad_terms_every
-        gt = self._grad_terms(win, st, drop) if every > 0 and (self.step == 0 or (self.step + 1) % every == 0) else None
+        check = every > 0 and (self.step == 0 or (self.step + 1) % every == 0)
+        gt, gv = self._grad_terms(win, st, drop) if check else (None, None)
+        sizes = None
         amp = torch.autocast(self.device.type, dtype=torch.bfloat16, enabled=self.device.type == "cuda")
         with amp:
             loss, parts, out = window_loss(m, win, st, drop, self.weights, self.cfg.segment, self.recompute)
@@ -444,7 +463,11 @@ class Trainer:
                         p.grad.zero_()
             for grp in self.opt.param_groups:
                 grp["lr"] = lr
+            before = [p.detach().clone() for p in self.params] if check else None
             self.opt.step()
+            if before is not None:
+                sizes = self._update_sizes(before, lr)
+                del before
             m.wm.ema.update(m.net.encoder, m.wm.cfg.ema_tau)
         else:
             self.counters["skipped"] += 1
@@ -470,24 +493,26 @@ class Trainer:
             nz = [v for v in gt.values() if v > 0]
             ratio = max(nz) / min(nz) if nz else 0.0
             self.last["grad_terms"] = gt
+            self.last["grad_term_loss"] = gv
             self.last["grad_ratio"] = ratio
             self.last["grad_ratio_over_10"] = ratio > GRAD_RATIO
             self.counters["grad_terms"].append({"update": self.step, **gt})
+        if sizes is not None:
+            self.last["update_over_lr"] = sizes
         if self.device.type == "cuda":
             self.last["max_alloc_gib"] = torch.cuda.max_memory_allocated() / 2**30
         return True
 
     def save(self, d: Path) -> None:
-        import torch
+        from safetensors.torch import save_file
 
         d = Path(d)
         self.start()
         self.known_invalid.update(self.feed.known_invalid())
         g, h, n = self.state
         save_model(self.model, d / MODEL)
-        blob = {"version": VERSION, "optimizer": self.opt.state_dict(),
-                "lanes": {"g": g.cpu(), "h": h.cpu(), "n": n.cpu()}, "drop_gen": self.drop_gen.get_state(), "rng": ckpt.rng_state()}
-        torch.save(blob, d / TENSORS)
+        groups = save_optimizer(self.opt, self.model, d / OPTIM)
+        save_file({"g": g.detach().cpu().contiguous(), "h": h.detach().cpu().contiguous(), "n": n.detach().cpu().contiguous()}, str(d / LANES))
         fs = self.feed.state()
         if self.pos_before is not None:
             fs["pos"] = list(self.pos_before)
@@ -495,12 +520,13 @@ class Trainer:
                 "counters": self.counters, "known_invalid": [[k[0], int(k[1]), bool(v)] for k, v in sorted(self.known_invalid.items())],
                 "fingerprint": self.fp, "train": asdict(self.cfg), "net": self.net_sizes, "net_config": self.model.net.cfg.to_dict(),
                 "feature_schema": feat.SCHEMA_VERSION, "action_schema": feat.ACTION_SCHEMA_VERSION, "bins_source": self.bins.source,
-                "precision": "bf16-mixed" if self.device.type == "cuda" else "f32", "recompute": f"segment {self.cfg.segment}" if self.recompute else "none"}
+                "precision": "bf16-mixed" if self.device.type == "cuda" else "f32", "recompute": f"segment {self.cfg.segment}" if self.recompute else "none",
+                "optimizer_groups": groups, "drop_gen": rng_json(self.drop_gen.get_state()), "rng": rng_to_json(ckpt.rng_state())}
         (d / BINS).write_text(json.dumps(self.bins.to_dict()), encoding="utf-8")
         (d / STATE).write_text(json.dumps(meta, sort_keys=True), encoding="utf-8")
 
     def load(self, d: Path) -> None:
-        import torch
+        from safetensors.torch import load_file
 
         d = Path(d)
         meta = json.loads((d / STATE).read_text(encoding="utf-8"))
@@ -511,12 +537,11 @@ class Trainer:
             raise RuntimeError(f"{d / STATE}: feature/action schema {have}, this code has {(feat.SCHEMA_VERSION, feat.ACTION_SCHEMA_VERSION)} (032-R6)")
         if meta["fingerprint"] != self.fp:
             raise RuntimeError(f"{d / STATE}: config or bin table differs from the checkpoint (041-R40): resume refused")
-        blob = torch.load(d / TENSORS, map_location="cpu", weights_only=False)
         load_model(self.model, d / MODEL)
-        self.opt.load_state_dict(blob["optimizer"])
-        ln = blob["lanes"]
+        load_optimizer(self.opt, self.model, d / OPTIM, meta["optimizer_groups"])
+        ln = load_file(str(d / LANES))
         self.state = (ln["g"].to(self.device), ln["h"].to(self.device), ln["n"].to(self.device))
-        self.drop_gen.set_state(blob["drop_gen"])
+        self.drop_gen.set_state(rng_tensor(meta["drop_gen"]))
         self.step, self.epoch, self.counters = int(meta["step"]), int(meta["epoch"]), meta["counters"]
         self.known_invalid = {(h, p): bool(v) for h, p, v in meta["known_invalid"]}
         if self.feed is not None:
@@ -526,7 +551,7 @@ class Trainer:
         self._open(meta["feed"])
         self.ended = bool(meta.get("ended", False))
         self.pos_before = None
-        ckpt.set_rng_state(blob["rng"])
+        ckpt.set_rng_state(rng_from_json(meta["rng"]))
 
     def close(self) -> None:
         self.held = None
@@ -535,6 +560,80 @@ class Trainer:
             self.feed = None
         self.cache.close()
         self.ctx.close()
+
+
+def _param_names(opt, model) -> list[str]:
+    names = {id(p): n for n, p in model.named_parameters()}
+    out = [names[id(p)] for grp in opt.param_groups for p in grp["params"]]
+    if len(set(out)) != len(out):
+        raise ValueError("optimizer holds a parameter twice")
+    return out
+
+
+def save_optimizer(opt, model, path: Path) -> list[dict]:
+    import torch
+    from safetensors.torch import save_file
+
+    names = _param_names(opt, model)
+    sd = opt.state_dict()
+    flat = {}
+    for i, st in sd["state"].items():
+        for k, v in st.items():
+            if not isinstance(v, torch.Tensor):
+                raise TypeError(f"optimizer state {names[i]}.{k} is not a tensor")
+            flat[f"{names[i]}.{k}"] = v.detach().cpu().contiguous()
+    save_file({k: flat[k] for k in sorted(flat)}, str(path))
+    groups = []
+    for grp in sd["param_groups"]:
+        g = {k: v for k, v in grp.items() if k != "params"}
+        g["params"] = [names[i] for i in grp["params"]]
+        groups.append(g)
+    return groups
+
+
+def load_optimizer(opt, model, path: Path, groups: list[dict]) -> None:
+    from safetensors.torch import load_file
+
+    names = _param_names(opt, model)
+    if [n for g in groups for n in g["params"]] != names:
+        raise RuntimeError(f"{path}: optimizer parameters differ from the model (041-R40)")
+    flat = load_file(str(path))
+    idx = {n: i for i, n in enumerate(names)}
+    state: dict = {}
+    for key, v in flat.items():
+        n, k = key.rsplit(".", 1)
+        state.setdefault(idx[n], {})[k] = v
+    pg = [{**{k: (tuple(v) if k == "betas" else v) for k, v in g.items() if k != "params"}, "params": [idx[n] for n in g["params"]]} for g in groups]
+    opt.load_state_dict({"state": state, "param_groups": pg})
+
+
+def rng_json(t) -> list[int]:
+    return t.cpu().tolist()
+
+
+def rng_tensor(v: list[int]):
+    import torch
+
+    return torch.tensor(v, dtype=torch.uint8)
+
+
+def rng_to_json(s: dict) -> dict:
+    py = s["python"]
+    np_name, np_keys, np_pos, np_gauss, np_cached = s["numpy"]
+    out = {"python": [py[0], list(py[1]), py[2]], "numpy": [np_name, np_keys.tolist(), int(np_pos), int(np_gauss), float(np_cached)],
+           "torch": rng_json(s["torch"])}
+    if "cuda" in s:
+        out["cuda"] = [rng_json(x) for x in s["cuda"]]
+    return out
+
+
+def rng_from_json(s: dict) -> dict:
+    py = s["python"]
+    nm = s["numpy"]
+    out = {"python": (py[0], tuple(py[1]), py[2]), "numpy": (nm[0], np.array(nm[1], np.uint32), nm[2], nm[3], nm[4]), "torch": rng_tensor(s["torch"])}
+    if "cuda" in s:
+        out["cuda"] = [rng_tensor(x) for x in s["cuda"]]
+    return out
 
 
 def save_model(model, path: Path) -> None:
@@ -626,13 +725,70 @@ def compare_main(argv: list[str] | None = None) -> int:
     return 0 if res.get("within", True) else 1
 
 
+def check_report(log: list[dict], other: list[dict] | None = None) -> dict:
+    out: dict = {"grad_terms": [], "update_over_lr": [], "threshold": GRAD_RATIO}
+    for row in log:
+        if "grad_terms" in row:
+            gt = row["grad_terms"]
+            nz = {k: v for k, v in gt.items() if v > 0}
+            hi, lo = (max(nz, key=nz.get), min(nz, key=nz.get)) if nz else (None, None)
+            ratio = nz[hi] / nz[lo] if nz else 0.0
+            out["grad_terms"].append({"update": row["update"], "norm": gt, "loss": row.get("grad_term_loss"), "largest": hi, "smallest": lo,
+                                      "ratio": ratio, "over": ratio > GRAD_RATIO,
+                                      "over_pairs": sorted(f"{a}/{b}" for a in nz for b in nz if nz[a] / nz[b] > GRAD_RATIO)})
+        if "update_over_lr" in row:
+            m = row["update_over_lr"]
+            rms = sorted(v["rms_over_lr"] for v in m.values())
+            med = rms[len(rms) // 2] if rms else 0.0
+            out["update_over_lr"].append({"update": row["update"], "lr": row.get("lr"), "median_rms_over_lr": med,
+                                          "modules": {k: {**v, "over_median": v["rms_over_lr"] / med if med > 0 else 0.0} for k, v in m.items()}})
+    if other is not None:
+        n = min(len(log), len(other))
+        seeds = {"updates": n}
+        for k in CURVE_KEYS:
+            a = [r[k] for r in log[:n] if r.get(k) is not None]
+            b = [r[k] for r in other[:n] if r.get(k) is not None]
+            m = min(len(a), len(b))
+            if m == 0:
+                continue
+            d = [abs(a[i] - b[i]) for i in range(m)]
+            mean = sum(a[:m] + b[:m]) / (2 * m)
+
+            def jitter(x):
+                s = [x[i + 1] - x[i] for i in range(len(x) - 1)]
+                if not s:
+                    return 0.0
+                mu = sum(s) / len(s)
+                return math.sqrt(sum((v - mu) ** 2 for v in s) / len(s))
+
+            seeds[k] = {"mean_diff": sum(d) / m, "max_diff": max(d), "mean_diff_rel": sum(d) / m / abs(mean) if mean else 0.0,
+                        "step_jitter": [jitter(a[:m]), jitter(b[:m])], "last": [a[m - 1], b[m - 1]]}
+        out["seeds"] = seeds
+    return out
+
+
+def check_main(argv: list[str] | None = None) -> int:
+    p = argparse.ArgumentParser(prog="python -m uranium train-check",
+                                description="first short run checks: per-term gradient size (K254), two-seed loss spread (D13), update size / lr per module (D14)")
+    p.add_argument("log", type=Path, help="--log JSON lines of a training run")
+    p.add_argument("--seed2", type=Path, default=None, help="--log of the same config with another seed")
+    p.add_argument("--out", type=Path, default=None, help="write the report JSON here")
+    a = p.parse_args(argv)
+    res = check_report(read_curve(a.log), read_curve(a.seed2) if a.seed2 else None)
+    text = json.dumps(res, indent=1)
+    if a.out:
+        a.out.write_text(text, encoding="utf-8")
+    print(text)
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="python -m uranium train", description=__doc__)
     p.add_argument("--run", required=True, help="run id (checkpoints/<run> on the shared drive, 061)")
     p.add_argument("--config", type=Path, required=True, help="TOML: [train], [data], [net]")
     p.add_argument("--backend", choices=["cuda", "cpu"], default="cuda")
     p.add_argument("--total", type=int, default=None, help="updates to train (default [train] total; 0 = until the epochs end)")
-    p.add_argument("--bins", type=Path, default=None, help="bin table JSON from the value statistics (035 §2.1)")
+    p.add_argument("--bins", type=Path, default=None, help="bin table: TOML (default tables/wm_bins.toml, 035 §2.1) or a checkpoint bins.json")
     p.add_argument("--provisional", action="store_true", help="smoke runs and tests only: use the provisional rule bin table (K463)")
     p.add_argument("--take-over", action="store_true", help="take the run lock from another PC (061-R5)")
     p.add_argument("--data-root", type=Path, default=None, help="shared root holding the shards and split lists (default URANIUM_SHARED_DIR)")
@@ -648,10 +804,15 @@ def main(argv: list[str] | None = None) -> int:
     cfg, data, net_sizes = load_config(a.config)
     total = cfg.total if a.total is None else a.total
     sc = StorageConfig.from_env()
-    bins = wt.Bins.from_dict(json.loads(a.bins.read_text(encoding="utf-8"))) if a.bins else None
-    if bins is None and not a.provisional:
-        elog("[train] no bin table: give --bins (035 §2.1), or --provisional for smoke runs only (K463)")
-        return 2
+    bins = None
+    if a.bins is not None and a.bins.suffix == ".json":
+        bins = wt.Bins.from_dict(json.loads(a.bins.read_text(encoding="utf-8")))
+    elif a.bins is not None or not a.provisional:
+        try:
+            bins = wt.table_bins(a.bins)
+        except FileNotFoundError as e:
+            elog(f"[train] no bin table {e.filename}: give --bins (035 §2.1), or --provisional for smoke runs only (K463)")
+            return 2
     if bins is None:
         elog("[train] WARNING: provisional bin table, smoke run only (K463)")
     if a.backend == "cuda":

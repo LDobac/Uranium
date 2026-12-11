@@ -285,7 +285,9 @@ def coarse_label(actions: ActionBatch, table: ActionTable, entity_cell, side: in
     if entity_mask is not None:
         has_unit = has_unit & entity_mask.gather(1, idx).squeeze(1)
     out = torch.where(info["target_unit"] & has_unit, coarse_of_tile(unit_tile, side, grid), none)
-    return torch.where(info["target_loc"], coarse_of_tile(actions.target_loc, side, grid), out)
+    loc = actions.target_loc.long()
+    out = torch.where(info["target_loc"], none, out)
+    return torch.where(info["target_loc"] & (loc >= 0), coarse_of_tile(loc.clamp(min=0), side, grid), out)
 
 
 def threshold_mask(prob, threshold: float = IMAGINE_THRESHOLD):

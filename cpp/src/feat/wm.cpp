@@ -100,10 +100,12 @@ int32_t cell_of_tile(int32_t tx, int32_t ty) {
 uint8_t coarse_cell(const ActTarget& tg, int w, int h, uint32_t sym) {
     if (tg.kind == kTile) {
         int x = tg.a, y = tg.b;
-        if (sym & UR_SYM_FLIP_X) x = w - x - tg.fw;
-        if (sym & UR_SYM_FLIP_Y) y = h - y - tg.fh;
-        x = std::clamp(x, 0, std::min(w, MAP) - 1);
-        y = std::clamp(y, 0, std::min(h, MAP) - 1);
+        if (x >= std::min(w, MAP) || y >= std::min(h, MAP)) return static_cast<uint8_t>(UR_WM_COARSE_NONE);
+        if (sym) {
+            if (x + tg.fw > w || y + tg.fh > h) return static_cast<uint8_t>(UR_WM_COARSE_NONE);
+            if (sym & UR_SYM_FLIP_X) x = w - x - tg.fw;
+            if (sym & UR_SYM_FLIP_Y) y = h - y - tg.fh;
+        }
         return static_cast<uint8_t>(cell_of_tile(x, y));
     }
     if (tg.kind == kPixel) {

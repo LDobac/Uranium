@@ -232,6 +232,9 @@ def test_coarse_location_labels_k257():
     mask = torch.tensor([[True, False, True]] * 2)
     assert coarse_label(missing, net.table, cell[:2], side, grid, mask).tolist() == [grid * grid, grid * grid]
     assert coarse_label(missing, net.table, cell[:2], side, grid).tolist() == [grid * grid, (3 * grid // side) * grid + 20 * grid // side]
+    no_loc = ActionBatch(a[[1, 1]], torch.zeros(2, dtype=torch.long), torch.zeros(2, 12, dtype=torch.long), torch.zeros(2, dtype=torch.long),
+                         torch.tensor([-1, (side - 1) * side + side - 1]))
+    assert coarse_label(no_loc, net.table, cell[:2], side, grid).tolist() == [grid * grid, grid * grid - 1]
 
 
 @pytest.mark.parametrize("hidden,approx", [([1024, 1024], 6.5e6), ([512], 2.7e6), ([2048, 2048], 15.0e6)])

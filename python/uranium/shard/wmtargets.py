@@ -95,6 +95,25 @@ class Bins:
                    [int(x) for x in s["n"]], [list(r) for r in s["reps"]], str(d["source"]))
 
 
+def table_bins(path: Path | None = None) -> Bins:
+    import hashlib
+
+    from uranium.diag import binstats as bs
+
+    path = Path(path) if path is not None else bs.TABLE_FILE
+    t = bs.load_table(path)
+
+    def grp(g):
+        x = t[g]
+        mode = [wmlabel.BIN_REPS if m == bs.MODE_REPS else wmlabel.BIN_INT for m in x["mode"]]
+        return mode, [int(b) for b in x["n_bins"]], [list(t["reps"][r]) if r else [] for r in x["reps"]]
+
+    pm, pn, pr = grp("priv")
+    sm, sn, sr = grp("self")
+    digest = hashlib.sha256(path.read_bytes()).hexdigest()[:16]
+    return Bins(pm, pn, pr, sm, sn, sr, f"{path.name} sha256:{digest}")
+
+
 def provisional_bins(dims: dict) -> Bins:
     pm, pn, pr = [], [], []
     for k in priv_kinds():
