@@ -281,7 +281,7 @@ def main(argv=None) -> int:
     p.add_argument("--max-windows", type=int)
     p.add_argument("--no-maps", action="store_true")
     p.add_argument("--extra-sources", nargs="*", help="source names added to the feed source table (test data)")
-    p.add_argument("--policy", action="store_true", help="also run the policy heads with the data labels: BC NLL and action agreement (stage ② half round, ②-6)")
+    p.add_argument("--policy", action="store_true", help="also run the policy heads with the data labels: BC NLL and greedy action agreement, type only and type + target + position (stage ② half round, ②-6)")
     p.add_argument("--probe-rows", type=int, default=0, help="[g, r] rows kept per game for the ①-11 understanding probe (100 = old probe), 0 = off")
     _data_args(p)
     p.set_defaults(fn=cmd_run)

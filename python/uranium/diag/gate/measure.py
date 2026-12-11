@@ -15,7 +15,7 @@ from uranium.shard import loader as ld
 from uranium.shard import trainfeed as tf
 from uranium.shard import wmtargets as wt
 
-VERSION = 4
+VERSION = 5
 STATE = "gate.json"
 LANES = "lanes"
 ACC = "acc"
@@ -241,7 +241,7 @@ class GatePass:
                 "exp_all_cnt": np.zeros((u, nk, len(TERMS))), "bel_sum": np.zeros(u), "bel_cnt": np.zeros(u),
                 "rec_sum": np.zeros(u), "rec_cnt": np.zeros(u), "s1_sum": np.zeros((3, len(S1_STEPS), dx)), "s1_sq": np.zeros((3, len(S1_STEPS), dx)),
                 "s1_n": np.zeros((3, len(S1_STEPS))), "s1_ent": np.zeros((3, len(S1_STEPS))), "bc_sum": np.zeros(u), "bc_cnt": np.zeros(u),
-                "agree_sum": np.zeros(u), "bc_bad": np.zeros(u)}
+                "agree_sum": np.zeros(u), "agree_full_sum": np.zeros(u), "bc_bad": np.zeros(u)}
 
     def _zero_state(self):
         z = self.model.net.zero_state(self.cfg.lanes, self.device)
@@ -432,7 +432,12 @@ class GatePass:
         labels = win.labels_of(s0, s1)
         out = net.heads(sp, c["enc"], c["obs"], labels, 1.0, None)
         nll = (-out["joint"]).double().cpu().numpy()
-        agree = (out["dists"]["action"].argmax(-1) == labels.action.long()).cpu().numpy()
+        greedy = net.heads(sp, c["enc"], c["obs"], None, 0.0, None)["chosen"]
+        la = labels.action.long()
+        info = net.table.info(la)
+        same = greedy["action"] == la
+        full = same & (~info["target_unit"] | (greedy["target_unit"] == labels.target_unit.long())) & (~info["target_loc"] | (greedy["target_loc"] == labels.target_loc.long()))
+        agree, agree_full = same.cpu().numpy(), full.cpu().numpy()
         wf = w.reshape(R)
         ok = np.isfinite(nll)
         units = c["units"][:, s0:s1].reshape(R)
@@ -440,6 +445,7 @@ class GatePass:
         np.add.at(a["bc_sum"], units, np.where(ok, wf * np.where(ok, nll, 0.0), 0.0))
         np.add.at(a["bc_cnt"], units, np.where(ok, wf, 0.0))
         np.add.at(a["agree_sum"], units, np.where(ok, wf * agree, 0.0))
+        np.add.at(a["agree_full_sum"], units, np.where(ok, wf * agree_full, 0.0))
         np.add.at(a["bc_bad"], units, np.where(ok, 0.0, wf))
 
     def _bunker(self, c, tl, want) -> None:

@@ -605,26 +605,38 @@ def test_army_types_k478():
     assert len(c["army"]) == len(c["seen"]) == len(gu.army_types())
 
 
-def test_policy_bc_nll_agree_half_round_dagger(tiny):
+def test_policy_bc_nll_agree_half_round_dagger_050_r11(tiny):
     from uranium.diag.gate import measure as gm
     from uranium.diag.gate import report as gr
     from uranium.shard import trainfeed as tf
 
-    gaps = []
+    gaps, flips, weights = [], [], []
 
     class Check(gm.GatePass):
         def _policy(self, win, c):
-            before = self.acc["bc_sum"].copy()
+            before = {k: self.acc[k].copy() for k in ("bc_sum", "agree_sum", "agree_full_sum")}
             super()._policy(win, c)
             s0, s1 = c["s0"], c["s1"]
             w = c["rows"]["bc_weight"][:, s0:s1].astype(np.float64) * c["valid"][:, s0:s1]
             first = torch.from_numpy((c["rows"]["flags"][:, s0:s1] & tf.ROW_START) != 0)
             out = self.model.net.forward_seq(c["obs"], win.labels_of(s0, s1), c["base"], s1 - s0, first)
             ref = (-out.heads["joint"]).double().numpy() * w.reshape(-1)
-            got = self.acc["bc_sum"] - before
+            units = c["units"][:, s0:s1].reshape(-1)
+            got = self.acc["bc_sum"] - before["bc_sum"]
             exp = np.zeros_like(got)
-            np.add.at(exp, c["units"][:, s0:s1].reshape(-1), np.where(np.isfinite(ref), ref, 0.0))
+            np.add.at(exp, units, np.where(np.isfinite(ref), ref, 0.0))
             gaps.append(float(np.abs(got - exp).max()))
+            lab = win.labels_of(s0, s1)
+            g = self.model.net.heads(out.sp, out.enc, c["obs"], None, 0.0, None)["chosen"]
+            kind = self.model.net.table.target_kind[lab.action.long()]
+            same = (g["action"] == lab.action.long()).numpy()
+            tu = (g["target_unit"] == lab.target_unit.long()).numpy() | (kind != 1).numpy()
+            tl = (g["target_loc"] == lab.target_loc.long()).numpy() | (kind != 2).numpy()
+            for k, v in (("agree_sum", same), ("agree_full_sum", same & tu & tl)):
+                e = np.zeros_like(got)
+                np.add.at(e, units, w.reshape(-1) * v)
+                flips.append(float(np.abs(self.acc[k] - before[k] - e).max()))
+            weights.append(float(w.sum()))
 
     cfg = gm.GateCfg(lanes=2, steps=32, segment=16, save_every=2, label_threads=2, game_workers=2, policy=True)
     p = Check(tiny["loaded"], tiny["items"], "cpu", tiny["base"] / "policy", cfg, starts=tiny["starts"], feed_opt={"sources": tiny["sources"]})
@@ -632,12 +644,15 @@ def test_policy_bc_nll_agree_half_round_dagger(tiny):
         assert p.run()
     finally:
         p.close()
-    assert gaps and max(gaps) < 1e-6
+    assert gaps and max(gaps) < 1e-6 and max(flips) == 0.0
     run = gr.Run(tiny["base"] / "policy")
-    assert run.acc["bc_cnt"].sum() > 0 and run.acc["bc_bad"].sum() == 0
+    assert run.acc["bc_cnt"].sum() == pytest.approx(sum(weights)) and run.acc["bc_bad"].sum() == 0
+    assert (run.acc["agree_full_sum"] <= run.acc["agree_sum"]).all()
     u = gr.unit_stats(run, gs.boot_weights(len(run.units), 20, 0), gr.unit_mask(run))
-    assert u["BC"]["value"] > 0 and 0 <= u["agree"]["value"] <= 1
+    assert u["BC"]["value"] > 0 and 0 <= u["agree_full"]["value"] <= u["agree"]["value"] <= 1
     hr = gr.half_round(run, run, n_boot=20, stage=2)
     assert hr["decides"] == ["BC"] and hr["stop_candidate"] and hr["BC"]["diff"] == 0.0
     d = gr.dagger_round(run, run, n_boot=20)
-    assert d["vs_prev"]["paired"] and d["vs_prev"]["diff"] == 0.0 and d["②-6.agree"]["value"] == pytest.approx(u["agree"]["value"])
+    assert d["main"] == "②-6.agree" and d["②-6.agree"]["value"] == pytest.approx(u["agree"]["value"])
+    assert d["②-6.agree_full"]["value"] == pytest.approx(u["agree_full"]["value"])
+    assert all(d["vs_prev"][k]["paired"] and d["vs_prev"][k]["diff"] == 0.0 for k in ("agree", "agree_full"))

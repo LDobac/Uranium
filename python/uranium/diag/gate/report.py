@@ -84,7 +84,7 @@ def unit_stats(run: Run, w: np.ndarray, mask: np.ndarray) -> dict:
         out[mid]["reps"] = reps
         out[mid]["steps"] = float(tot(a[c], one))
     if "bc_cnt" in a and float(tot(a["bc_cnt"], one)) > 0:
-        for mid, s in (("BC", "bc_sum"), ("agree", "agree_sum")):
+        for mid, s in (("BC", "bc_sum"), ("agree", "agree_sum"), ("agree_full", "agree_full_sum")):
             reps = _ratio(tot(a[s], W), tot(a["bc_cnt"], W))
             out[mid] = _summ(_ratio(tot(a[s], one), tot(a["bc_cnt"], one)), reps)
             out[mid]["reps"] = reps
@@ -379,7 +379,7 @@ def compare(a: Run, b: Run, keep=None, n_boot: int = gs.BOOT, seed: int = gs.BOO
     w = gs.boot_weights(len(a.units), n_boot, seed)
     mask = unit_mask(a, keep)
     ua, ub = unit_stats(a, w, mask), unit_stats(b, w, mask)
-    return {mid: gs.paired(ua[mid]["value"], ua[mid]["reps"], ub[mid]["value"], ub[mid]["reps"]) for mid in ("①-7", "①-8", "①-10", "BC", "agree")
+    return {mid: gs.paired(ua[mid]["value"], ua[mid]["reps"], ub[mid]["value"], ub[mid]["reps"]) for mid in ("①-7", "①-8", "①-10", "BC", "agree", "agree_full")
             if mid in ua and mid in ub}
 
 
@@ -409,23 +409,25 @@ def half_round(prev: Run, cur: Run, n_boot: int = gs.BOOT, seed: int = gs.BOOT_S
 
 
 def dagger_round(cur: Run, prev: Run | None = None, n_boot: int = gs.BOOT, seed: int = gs.BOOT_SEED) -> dict:
+    keys = ("agree", "agree_full")
     w = gs.boot_weights(len(cur.units), n_boot, seed)
     uc = unit_stats(cur, w, unit_mask(cur))
     if "agree" not in uc:
         raise ValueError(f"{cur.out}: no policy rows (run with --policy)")
-    out = {"②-6.agree": strip(uc["agree"]), "BC": strip(uc["BC"])}
+    out = {f"②-6.{k}": strip(uc[k]) for k in keys}
+    out["main"] = "②-6.agree"
+    out["BC"] = strip(uc["BC"])
     if prev is None:
         return out
     if prev.keys() == cur.keys():
-        out["vs_prev"] = compare(cur, prev, None, n_boot, seed)["agree"]
-        out["vs_prev"]["paired"] = True
+        d = compare(cur, prev, None, n_boot, seed)
+        out["vs_prev"] = {k: dict(d[k], paired=True) for k in keys}
         return out
     wp = gs.boot_weights(len(prev.units), n_boot, seed + 1)
     up = unit_stats(prev, wp, unit_mask(prev))
     if "agree" not in up:
         raise ValueError(f"{prev.out}: no policy rows (run with --policy)")
-    out["vs_prev"] = gs.paired(uc["agree"]["value"], uc["agree"]["reps"], up["agree"]["value"], up["agree"]["reps"])
-    out["vs_prev"]["paired"] = False
+    out["vs_prev"] = {k: dict(gs.paired(uc[k]["value"], uc[k]["reps"], up[k]["value"], up[k]["reps"]), paired=False) for k in keys}
     return out
 
 
