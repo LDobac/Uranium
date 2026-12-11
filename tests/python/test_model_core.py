@@ -193,3 +193,64 @@ def test_imagined_step_with_real_x_equals_real_step_032_ac22_5():
         out, u, s_im = net.core_step(enc.x.clone(), s)
     torch.testing.assert_close(s_im.g, real.state.g, rtol=0, atol=0)
     torch.testing.assert_close(s_im.h, real.state.h, rtol=0, atol=0)
+
+
+def test_sparse_writes_equal_dense_writes_032_r19():
+    net, core = setup()
+    b, t = 3, 30
+    torch.manual_seed(12)
+    xs = torch.randn(b, t, net.cfg.summary.x)
+    first = torch.zeros(b, t, dtype=torch.bool)
+    first[1, 9] = True
+    res = {}
+    with torch.no_grad():
+        for dense in (False, True):
+            core.dense_writes = dense
+            s = net.zero_state(b)
+            steps = []
+            for i in range(t):
+                out, _, s = net.core_step(xs[:, i], s, first[:, i])
+                steps.append(out)
+            seq, _, sq = net.core_seq(xs, net.zero_state(b), first)
+            res[dense] = (torch.stack(steps, 1), s, seq, sq)
+    core.dense_writes = False
+    a, b2 = res[False], res[True]
+    torch.testing.assert_close(a[0], b2[0], rtol=1e-6, atol=1e-6)
+    torch.testing.assert_close(a[2], b2[2], rtol=1e-6, atol=1e-6)
+    for name in ("h", "k", "v", "n"):
+        torch.testing.assert_close(getattr(a[1], name), getattr(b2[1], name), rtol=1e-6, atol=1e-6)
+        torch.testing.assert_close(getattr(a[3], name), getattr(b2[3], name), rtol=1e-6, atol=1e-6)
+
+
+def test_write_rows_only_on_write_steps_032_r32():
+    net, core = setup()
+    every = net.cfg.memory.write_every
+    calls = []
+    orig = core.new_token
+    core.new_token = lambda g, *a: calls.append(g.shape[0]) or orig(g, *a)
+    try:
+        with torch.no_grad():
+            s = net.zero_state(2)
+            s.n[1] = 1
+            for _ in range(4 * every):
+                _, _, s = net.core_step(torch.randn(2, net.cfg.summary.x), s)
+            net.core_seq(torch.randn(2, 4 * every, net.cfg.summary.x), net.zero_state(2))
+    finally:
+        del core.new_token
+    assert calls == [1] * 8 + [2] * 4
+
+
+def test_position_projection_cache_follows_weights_032_r16():
+    net, core = setup()
+    with torch.no_grad():
+        a = core.pos_kv_cached()
+        assert core.pos_kv_cached()[0] is a[0]
+        core.layers[0].k.weight.add_(0.1)
+        b = core.pos_kv_cached()
+        want = core.pos_kv()
+    assert b[0] is not a[0]
+    torch.testing.assert_close(b[0], want[0])
+    torch.testing.assert_close(b[1], want[1])
+    with torch.enable_grad():
+        pk, _ = core.pos_kv_cached()
+    assert pk.requires_grad

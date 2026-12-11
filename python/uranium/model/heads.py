@@ -269,7 +269,7 @@ def coarse_label(actions: ActionBatch, table: ActionTable, entity_cell, side: in
 
 
 def threshold_mask(prob, threshold: float = IMAGINE_THRESHOLD):
-    return prob >= threshold
+    return prob > threshold
 
 
 class ImagineHead(nn.Module):

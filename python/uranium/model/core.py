@@ -82,6 +82,8 @@ class Core(nn.Module):
         self.hidden, self.d, self.tokens, self.every = c.hidden, d, m.tokens, m.write_every
         self.levels = m.layers + 1
         self.read_heads = m.read_heads
+        self.dense_writes = False
+        self._pos_cache = None
 
     def zero_state(self, b: int, device, dtype=torch.float32) -> State:
         z = torch.zeros
@@ -108,6 +110,21 @@ class Core(nn.Module):
     def refresh(self, s: State) -> State:
         k, v = self.token_kv(s.h)
         return State(s.g, s.h, k.to(s.k.dtype), v.to(s.v.dtype), s.n)
+
+    def pos_params(self):
+        out = [self.pos]
+        for lv in range(self.levels):
+            _, fk, fv = self.kv_proj(lv)
+            out += [fk.weight, fv.weight]
+        return out
+
+    def pos_kv_cached(self):
+        if torch.is_grad_enabled():
+            return self.pos_kv()
+        key = tuple((p.data_ptr(), p._version, p.dtype) for p in self.pos_params())
+        if self._pos_cache is None or self._pos_cache[0] != key:
+            self._pos_cache = (key, *self.pos_kv())
+        return self._pos_cache[1], self._pos_cache[2]
 
     def pos_kv(self):
         pk, pv = [], []
@@ -190,7 +207,18 @@ class Core(nn.Module):
         return Ext(z(b, self.levels, self.d), z(b, self.levels, self.d), z(b, self.levels, self.d),
                    torch.zeros(b, dtype=torch.long, device=s.g.device), torch.zeros(b, dtype=torch.bool, device=s.g.device))
 
-    def step_in_block(self, x, first, g, n, alive, ext: Ext, base: State, pk, pv):
+    def write_rows(self, n0, first, t: int) -> list:
+        n = n0.detach().cpu().clone()
+        fs = None if first is None else first.detach().cpu()
+        out = []
+        for i in range(t):
+            if fs is not None:
+                n[fs[:, i]] = 0
+            out.append((n % self.every == self.every - 1).nonzero().squeeze(1))
+            n += 1
+        return out
+
+    def step_in_block(self, x, first, g, n, alive, ext: Ext, base: State, pk, pv, rows=None):
         if first is not None:
             g = torch.where(first[:, None], torch.zeros_like(g), g)
             n = torch.where(first, torch.zeros_like(n), n)
@@ -205,13 +233,19 @@ class Core(nn.Module):
         r = self.read(g, base.k, base.v, pk, pv, wc, ok, (ext.k[:, lv], ext.v[:, lv], ext.ok), e_age)
         u = self.inp(torch.cat([x, r.to(x.dtype)], 1))
         g = self.gru(u, g)
-        write = n % self.every == self.every - 1
         slot = wc % self.tokens
         w_ok = valid & alive[:, None] & (slots[None] != slot[:, None])
-        nh, nk, nv = self.new_token(g, base.k, base.v, pk, pv, wc + 1, w_ok)
-        wm = write[:, None, None]
-        ext = Ext(torch.where(wm, nh.to(ext.h.dtype), ext.h), torch.where(wm, nk.to(ext.k.dtype), ext.k), torch.where(wm, nv.to(ext.v.dtype), ext.v),
-                  torch.where(write, slot, ext.slot), ext.ok | write)
+        if rows is None:
+            write = n % self.every == self.every - 1
+            nh, nk, nv = self.new_token(g, base.k, base.v, pk, pv, wc + 1, w_ok)
+            wm = write[:, None, None]
+            ext = Ext(torch.where(wm, nh.to(ext.h.dtype), ext.h), torch.where(wm, nk.to(ext.k.dtype), ext.k), torch.where(wm, nv.to(ext.v.dtype), ext.v),
+                      torch.where(write, slot, ext.slot), ext.ok | write)
+        elif rows.numel():
+            rows = rows.to(g.device)
+            nh, nk, nv = self.new_token(g[rows], base.k[rows], base.v[rows], pk, pv, wc[rows] + 1, w_ok[rows])
+            ext = Ext(ext.h.index_copy(0, rows, nh.to(ext.h.dtype)), ext.k.index_copy(0, rows, nk.to(ext.k.dtype)), ext.v.index_copy(0, rows, nv.to(ext.v.dtype)),
+                      ext.slot.index_copy(0, rows, slot[rows]), ext.ok.index_fill(0, rows, True))
         out = torch.cat([g, r.to(g.dtype)], 1)
         return out, u, g, n + 1, alive, ext
 
@@ -224,9 +258,10 @@ class Core(nn.Module):
         return State(g, h, k, v, n)
 
     def step(self, x, s: State, first=None):
-        pk, pv = self.pos_kv()
+        pk, pv = self.pos_kv_cached()
         alive = torch.ones_like(s.n, dtype=torch.bool)
-        out, u, g, n, _, ext = self.step_in_block(x, first, s.g, s.n, alive, self.empty_ext(s), s, pk, pv)
+        rows = None if self.dense_writes else self.write_rows(s.n, None if first is None else first[:, None], 1)[0]
+        out, u, g, n, _, ext = self.step_in_block(x, first, s.g, s.n, alive, self.empty_ext(s), s, pk, pv, rows)
         return out, u, self.merge(s, g, n, ext)
 
     def seq(self, x, s0: State, first=None):
@@ -235,11 +270,13 @@ class Core(nn.Module):
         pk, pv = self.pos_kv()
         outs, us = [], []
         g, n = s.g, s.n
+        sched = None if self.dense_writes else self.write_rows(s.n, first, t)
         for t0 in range(0, t, self.every):
             alive = torch.ones_like(n, dtype=torch.bool)
             ext = self.empty_ext(s)
             for i in range(t0, min(t, t0 + self.every)):
-                out, u, g, n, alive, ext = self.step_in_block(x[:, i], None if first is None else first[:, i], g, n, alive, ext, s, pk, pv)
+                out, u, g, n, alive, ext = self.step_in_block(x[:, i], None if first is None else first[:, i], g, n, alive, ext, s, pk, pv,
+                                                                     None if sched is None else sched[i])
                 outs.append(out)
                 us.append(u)
             s = self.merge(s, g, n, ext)

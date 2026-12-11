@@ -114,7 +114,7 @@ def gumbel_argmax(logp, temp: float, generator=None):
     if temp <= 0:
         return logp.argmax(-1)
     u = torch.empty(logp.shape, dtype=torch.float32, device=logp.device).uniform_(1e-6, 1.0 - 1e-6, generator=generator)
-    return (logp / temp - torch.log(-torch.log(u))).argmax(-1)
+    return (logp - torch.log(-torch.log(u))).argmax(-1)
 
 
 def tempered(logp, temp: float):

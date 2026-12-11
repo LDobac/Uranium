@@ -215,6 +215,7 @@ def test_act_captures_in_cuda_graph_with_empty_entity_rows_032_r19_ac23_5():
     if not torch.cuda.is_available() or torch.version.hip:
         pytest.skip("CUDA graph check runs on the CUDA training host")
     net = kit.tiny_net().to("cuda")
+    net.core.dense_writes = True
     b, n = 3, 6
     static_o = kit.obs(net.cfg, b, n, seed=60).to("cuda")
     static_o.entity_mask[1] = False
@@ -241,3 +242,159 @@ def test_act_captures_in_cuda_graph_with_empty_entity_rows_032_r19_ac23_5():
         copy_into(static_s, out.state)
         s_eager = want.state
     assert torch.isfinite(out.head_logp).all()
+
+
+def gpu_or_skip():
+    if not torch.cuda.is_available():
+        pytest.skip("no CUDA or ROCm device")
+
+
+def full_net(seed=0):
+    torch.manual_seed(seed)
+    cfg = UraniumNetConfig()
+    cfg.entity.dropout = 0.0
+    return UraniumNet(cfg, kit.cols()).eval()
+
+
+def seq_case(net, b=2, t=8, n=32, seed=70):
+    o = kit.obs(net.cfg, b * t, n, seed=seed)
+    with torch.no_grad():
+        lab = kit.labels_from(net.act(o, net.zero_state(b * t), 1.0, torch.Generator().manual_seed(seed)).chosen)
+    return o, lab, b, t
+
+
+def run_seq(net, o, lab, b, t, device, bf16=False):
+    net = net.to(device)
+    with torch.autocast("cuda", dtype=torch.bfloat16, enabled=bf16):
+        out = net.forward_seq(o.to(device), lab.to(device), net.zero_state(b), t)
+        v = net.critic(out.sp, kit.priv(net.cfg, b * t).to(device))
+    return out, v
+
+
+def kl_mean(p_lp, q_lp, mask=None):
+    p = p_lp.float().exp()
+    kl = (p * (p_lp.float() - q_lp.float())).sum(-1)
+    return kl.mean() if mask is None else kl[mask].mean()
+
+
+@pytest.mark.gpu
+def test_bf16_forward_within_ac1_limits_032_ac1():
+    gpu_or_skip()
+    if torch.version.hip:
+        pytest.skip("bf16 mix is the CUDA training host setting (032-R8)")
+    net = full_net()
+    o, lab, b, t = seq_case(net)
+    with torch.no_grad():
+        cpu, v_cpu = run_seq(net, o, lab, b, t, "cpu")
+        cpu = {k: x.clone() for k, x in cpu.heads["dists"].items()}, cpu.heads["logp"].clone(), v_cpu.clone()
+        o1 = kit.obs(net.cfg, 256, 32, seed=71)
+        greedy_cpu = net.act(o1, net.zero_state(256), 0.0).chosen
+        gpu, v_gpu = run_seq(net, o, lab, b, t, "cuda", bf16=True)
+        with torch.autocast("cuda", dtype=torch.bfloat16):
+            greedy_gpu = net.act(o1.to("cuda"), net.zero_state(256), 0.0).chosen
+    dists, logp, v = cpu
+    assert (gpu.heads["logp"].cpu() - logp).abs().max() <= 0.15
+    assert (v_gpu.cpu() - v).abs().max() <= 0.15
+    for k in ("action", "queued", "target_unit", "target_loc"):
+        assert kl_mean(dists[k], gpu.heads["dists"][k].cpu()) <= 1e-3, k
+    assert (greedy_gpu["action"].cpu() == greedy_cpu["action"]).float().mean() >= 0.95
+
+
+def grad_of(net, o, lab, b, t, device, bf16=False):
+    net.zero_grad()
+    out, v = run_seq(net, o, lab, b, t, device, bf16)
+    loss = -out.heads["logp"].float().sum() / (b * t) + v.float().square().mean()
+    loss.backward()
+    return loss.item(), {k: p.grad.detach().float().cpu().clone() for k, p in net.named_parameters() if p.grad is not None}
+
+
+def backward_case():
+    net = full_net(1)
+    net.train()
+    o, lab, b, t = seq_case(net, seed=72)
+    loss_c, g_c = grad_of(net, o, lab, b, t, "cpu")
+    floor = 1e-3 * max(g.norm() for g in g_c.values())
+
+    def rel(g):
+        return {k: ((g[k] - g_c[k]).norm() / max(g_c[k].norm(), floor)).item() for k in g_c}
+
+    return net, (o, lab, b, t), loss_c, rel
+
+
+def set_tf32(monkeypatch, on: bool):
+    monkeypatch.setattr(torch.backends.cuda.matmul, "allow_tf32", on)
+    monkeypatch.setattr(torch.backends.cudnn, "allow_tf32", on)
+
+
+TF32_CONV = pytest.mark.xfail(reason="TF32 cudnn conv gives 5-7% grad error on the map CNN params, over the 1e-2 limit (reported, 12-11)", strict=False)
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("tf32", [False, pytest.param(True, marks=TF32_CONV)])
+def test_f32_backward_matches_cpu_032_ac8(monkeypatch, tf32):
+    gpu_or_skip()
+    if torch.version.hip:
+        pytest.skip("ROCm runs inference only (032-R1)")
+    net, case, loss_c, rel = backward_case()
+    set_tf32(monkeypatch, tf32)
+    loss_f, g_f = grad_of(net, *case, "cuda")
+    assert abs(loss_f - loss_c) <= 1e-2 * max(1.0, abs(loss_c))
+    r = rel(g_f)
+    assert max(r.values()) <= 1e-2, max(r, key=r.get)
+
+
+@pytest.mark.gpu
+def test_bf16_backward_matches_cpu_032_ac8(monkeypatch):
+    gpu_or_skip()
+    if torch.version.hip:
+        pytest.skip("ROCm runs inference only (032-R1)")
+    net, case, loss_c, rel = backward_case()
+    set_tf32(monkeypatch, True)
+    loss_h, g_h = grad_of(net, *case, "cuda", bf16=True)
+    assert abs(loss_h - loss_c) / abs(loss_c) <= 1e-3
+    r = sorted(rel(g_h).values())
+    assert r[len(r) // 2] <= 0.03
+
+
+@pytest.mark.gpu
+def test_distance_bias_backward_within_5x_forward_032_r13(monkeypatch):
+    gpu_or_skip()
+    if torch.version.hip:
+        pytest.skip("CUDA training host only (032-R13)")
+    from uranium.kernels.attention import available
+
+    if not available("cuda"):
+        pytest.skip("attn_bias kernel not built")
+    monkeypatch.setenv("URANIUM_ENTITY_ATTN", "fused")
+    torch.manual_seed(2)
+    cfg = UraniumNetConfig()
+    cfg.entity.dropout = 0.0
+    from uranium.model.encoder import EntityEncoder
+
+    ent = EntityEncoder(cfg).cuda()
+    o = kit.obs(cfg, 64, 256, seed=73).to("cuda")
+    e0 = torch.randn(64, 256, cfg.entity.d_model, device="cuda", requires_grad=True)
+    assert ent.use_kernel(e0)
+
+    def timed(fn, reps=10):
+        for _ in range(3):
+            fn()
+        torch.cuda.synchronize()
+        a, b = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+        a.record()
+        for _ in range(reps):
+            fn()
+        b.record()
+        torch.cuda.synchronize()
+        return a.elapsed_time(b) / reps
+
+    with torch.autocast("cuda", dtype=torch.bfloat16):
+        fwd = timed(lambda: ent(e0, o))
+        y = ent(e0, o)
+        gy = torch.randn_like(y)
+
+        def fwd_bwd():
+            torch.autograd.grad(ent(e0, o), [e0, ent.bias_table, *ent.layers.parameters(), *ent.ln_out.parameters()], gy)
+
+        both = timed(fwd_bwd)
+    assert (both - fwd) / fwd <= 5.0, (fwd, both)

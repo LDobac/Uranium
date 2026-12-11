@@ -87,7 +87,8 @@ def test_joint_log_prob_sums_used_heads_only_032_r10():
     with torch.no_grad():
         out = net.act(o, net.zero_state(64), 1.0, torch.Generator().manual_seed(1))
         info = net.table.info(out.chosen["action"])
-    assert torch.equal(out.head_logp[:, 1] != 0, (out.head_logp[:, 1] != 0) & info["uses_queued"])
+    assert (out.head_logp[~info["uses_queued"], 1] == 0).all()
+    torch.testing.assert_close(out.logp, out.head_logp.sum(1))
     assert (out.head_logp[~info["uses_select"], 2] == 0).all()
     assert (out.head_logp[~info["target_unit"], 3] == 0).all()
     assert (out.head_logp[~info["target_loc"], 4] == 0).all()
@@ -203,10 +204,12 @@ def test_imagine_head_predicted_mask_threshold_k280():
     net = kit.tiny_net()
     prob = torch.rand(500, net.cfg.input.actions, generator=torch.Generator().manual_seed(9))
     prob[:, 0] = 0.9
+    prob[:, 5] = 0.5
     mask = threshold_mask(prob)
+    assert not mask[:, 5].any()
     with torch.no_grad():
         out = net.imagine(torch.randn(500, net.cfg.state_width()), mask, generator=torch.Generator().manual_seed(9))
-    assert (prob.gather(1, out["action"][:, None]) >= 0.5).all()
+    assert (prob.gather(1, out["action"][:, None]) > 0.5).all()
     cell_ok = torch.zeros(500, net.imagine.cells, dtype=torch.bool)
     cell_ok[:, 1] = True
     with torch.no_grad():
@@ -233,3 +236,37 @@ def test_imagine_head_size_candidates_k207(hidden, approx):
     head = ImagineHead(cfg, ActionTable(kit.cols()), hidden)
     n = sum(p.numel() for p in head.parameters())
     assert abs(n - approx) / approx < 0.06
+
+
+def test_temperature_sample_matches_reported_log_prob_032_r15():
+    from uranium.model.layers import gumbel_argmax, tempered
+
+    raw = torch.log_softmax(torch.tensor([[2.0, 0.0, -1.0]]), -1).expand(200000, 3).contiguous()
+    for temp in (0.5, 1.0, 2.0):
+        lp = tempered(raw, temp)
+        torch.testing.assert_close(lp[0], torch.log_softmax(raw[0] / temp, -1))
+        c = gumbel_argmax(lp, temp, torch.Generator().manual_seed(0))
+        emp = torch.bincount(c, minlength=3).float() / c.numel()
+        torch.testing.assert_close(emp, lp[0].exp(), rtol=0, atol=0.005)
+    assert torch.equal(gumbel_argmax(tempered(raw[:2], 0.0), 0.0), torch.zeros(2, dtype=torch.long))
+
+
+def test_heads_sample_from_reported_distribution_at_temperature_032_r15():
+    net = kit.tiny_net(side=16)
+    rows = 20000
+    o = kit.obs(net.cfg, 1, 6, seed=11).index(torch.zeros(rows, dtype=torch.long))
+    g = torch.Generator().manual_seed(11)
+    one = random_encoded(net.cfg, 1, 6, g)
+
+    def rep(t):
+        return t.expand(rows, *t.shape[1:])
+
+    enc = Encoded(x=rep(one.x), e=rep(one.e), s8=rep(one.s8), skips=[rep(k) for k in one.skips], c=rep(one.c), s_raw=rep(one.s_raw))
+    sp = torch.randn(1, net.cfg.state_width(), generator=g).expand(rows, -1) * 3
+    for temp in (0.5, 2.0):
+        with torch.no_grad():
+            out = net.heads(sp, enc, o, None, temp, g)
+        p = out["dists"]["action"][0].exp()
+        emp = torch.bincount(out["chosen"]["action"], minlength=p.numel()).float() / rows
+        assert (emp - p).abs().max() < 0.02
+        torch.testing.assert_close(out["logp"][:, 0], out["dists"]["action"].gather(1, out["chosen"]["action"][:, None]).squeeze(1))
