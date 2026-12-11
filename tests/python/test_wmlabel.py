@@ -540,7 +540,21 @@ def test_self_bins_cover_all_columns(ctx):
     assert np.array_equal(b, out["self_bin"]) and np.array_equal(w, out["self_w"])
 
 
-def random_game(ctx, seed: int):
+OPP_FIELDS = ("id", "owner", "type", "x", "y", "flags", "order_target", "loaded_in")
+
+
+def reduced_opp(frame: int, units) -> bytes:
+    out = []
+    for u in units:
+        r = np.zeros(1, proto.UNIT)
+        for k in OPP_FIELDS:
+            r[k] = u[k]
+        out.append(r)
+    g = (W * H + 7) // 8
+    return obs(frame, out, vis=bytes(g))
+
+
+def random_game(ctx, seed: int, reduce_opp: bool = False):
     rng = np.random.default_rng(seed)
     n = int(rng.integers(5, 60))
     last = 1 + S * (n - 1) + 2 * int(rng.integers(0, 3))
@@ -563,7 +577,7 @@ def random_game(ctx, seed: int):
         pv["minerals"], pv["gas"], pv["supply_total"] = int(rng.integers(0, 5000)), int(rng.integers(0, 3000)), int(rng.integers(0, 800))
         pv["upgrades"] = rng.integers(0, 4, (1, 63))
         tl.append((obs(f, s_units + o_units[::3], priv=pv, completed=[(tables.observed()[int(rng.integers(0, 50))], int(rng.integers(0, 9)))]),
-                   obs(f, o_units + s_units[::2])))
+                   reduced_opp(f, o_units + s_units[::2]) if reduce_opp else obs(f, o_units + s_units[::2])))
     acts = [MOVE, ATTACK_U, TRAIN, STOP]
     cmds = sorted(({"frame": int(rng.integers(0, last)), "action": acts[int(rng.integers(0, 4))], "sel": [int(rng.choice(ids_self))],
                     "target": int(rng.choice(ids_opp)), "x": int(rng.integers(0, W * 32)), "y": int(rng.integers(0, H * 32)), "queued": 0,
@@ -580,6 +594,18 @@ def all_rows(ctx, games, threads=1):
                      [[float(2 ** i) for i in range(8)]] * 5 + [[]] * (d["privileged"] - 5))
     want = [k for k in wl.OUT_FIELDS if k not in ("self_bin", "self_w")]
     return wl.targets(ctx, games, gi, st, None, want=want, priv_bins=pb, threads=threads)
+
+
+def test_reduced_enemy_view_gives_same_targets_048_ac11(ctx):
+    for s in range(6):
+        g = random_game(ctx, 200 + s)
+        full = all_rows(ctx, [g])
+        r = random_game(ctx, 200 + s, reduce_opp=True)
+        part = all_rows(ctx, [r])
+        assert full.keys() == part.keys()
+        for k in full:
+            assert np.array_equal(full[k], part[k]), (s, k)
+        assert g.frame_events()[1].tobytes() == r.frame_events()[1].tobytes()
 
 
 def test_deterministic_twice_and_threads(ctx):

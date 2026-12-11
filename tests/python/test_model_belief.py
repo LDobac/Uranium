@@ -1,4 +1,5 @@
 import itertools
+import math
 
 import pytest
 import torch
@@ -176,3 +177,20 @@ def test_belief_config_from_net_table_036_r3():
     cfg = apply_net(UraniumNetConfig(), net_sizes_from_table({"belief": {"size": "L", "tokens": "value", "cond": "cross5"}}))
     b = BeliefConfig.from_net(cfg)
     assert (b.size, b.tokens, b.cond, b.dims()) == ("L", "value", "cross5", (1024, 4))
+
+
+def test_piece_cond_init_matches_linear_default_036():
+    from uranium.model.belief import PieceCond
+
+    torch.manual_seed(0)
+    pc = PieceCond(5 * 64, 5, 48)
+    torch.manual_seed(0)
+    lin = torch.nn.Linear(64, 48)
+    bound = 1.0 / math.sqrt(64)
+    for p in (pc.weight, pc.bias):
+        assert float(p.abs().max()) <= bound
+        assert float(p.abs().max()) > 0.9 * bound
+    torch.testing.assert_close(pc.weight.std(), lin.weight.std(), rtol=0.05, atol=0.0)
+    torch.testing.assert_close(pc.bias.std(), lin.bias.std(), rtol=0.25, atol=0.0)
+    for i in range(5):
+        assert not torch.equal(pc.weight[0], pc.weight[i]) or i == 0

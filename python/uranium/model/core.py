@@ -278,9 +278,9 @@ class Core(nn.Module):
         outs, us, s, _ = self.seq_bank(x, s0, first)
         return outs, us, s
 
-    def seq_bank(self, x, s0: State, first=None):
+    def seq_bank(self, x, s0: State, first=None, detach: bool = True):
         b, t, _ = x.shape
-        s = self.refresh(s0.detach())
+        s = self.refresh(s0.detach() if detach else s0)
         base = s
         pk, pv = self.pos_kv()
         outs, us, written = [], [], []

@@ -26,7 +26,6 @@ class WMConfig:
     sample: int = 512
     distances: list = field(default_factory=lambda: [1, 8, 32])
     rollout: int = 5
-    unknown_rate: float = 0.1
     detail_drop: float = 0.5
     ema_tau: float = 0.05
     events: int = 4
@@ -40,7 +39,7 @@ class WMConfig:
             raise ValueError("rollout K must be at least 1 (035 §5)")
         if self.loss_chunk < 0:
             raise ValueError(f"world model loss_chunk = {self.loss_chunk}: expected >= 0 (0 = no chunking)")
-        for name in ("unknown_rate", "detail_drop", "ema_tau"):
+        for name in ("detail_drop", "ema_tau"):
             v = getattr(self, name)
             if not 0.0 <= v <= 1.0:
                 raise ValueError(f"world model {name} = {v}: expected [0, 1]")
@@ -266,9 +265,13 @@ def row_parts(wm: WorldModel, out: WMOut, x_t, tg: dict):
     ], 1)
 
 
-def part_weights(ok: dict):
+def part_counts(ok: dict):
+    return torch.stack([ok[k] for k in PART_MASK], 1).float().sum(0)
+
+
+def part_weights(ok: dict, count=None):
     m = torch.stack([ok[k] for k in PART_MASK], 1).float()
-    return m / m.sum(0).clamp_min(1.0)
+    return m / (m.sum(0) if count is None else count.to(m.device)).clamp_min(1.0)
 
 
 def _head_chunk(wm: WorldModel, k: int, gr, a, b, x_t, w, *tg):
@@ -290,16 +293,16 @@ def chunked(fn, chunk: int, rows: int, *args):
     return out
 
 
-def head_loss(wm: WorldModel, k: int, gr, a, b, x_t, tg: dict, ok: dict):
+def head_loss(wm: WorldModel, k: int, gr, a, b, x_t, tg: dict, ok: dict, count=None):
     rows = gr.shape[0]
-    res = chunked(partial(_head_chunk, wm, k), wm.cfg.loss_chunk, rows, gr, a, b, x_t, part_weights(ok), *[tg[n] for n in TARGET_KEYS])
+    res = chunked(partial(_head_chunk, wm, k), wm.cfg.loss_chunk, rows, gr, a, b, x_t, part_weights(ok, count), *[tg[n] for n in TARGET_KEYS])
     parts = torch.stack([r[0] for r in res]).sum(0)
     return dict(zip(PARTS, parts.unbind())), torch.cat([r[1] for r in res])
 
 
-def recon_loss(wm: WorldModel, x, idx, frac, ok):
+def recon_loss(wm: WorldModel, x, idx, frac, ok, count=None):
     m = ok.float()
-    w = m / m.sum().clamp_min(1.0)
+    w = m / (m.sum() if count is None else count.to(m.device)).clamp_min(1.0)
     return torch.stack(chunked(partial(_recon_chunk, wm), wm.cfg.loss_chunk, x.shape[0], x, idx, frac, w)).sum()
 
 
@@ -349,18 +352,29 @@ def combine_terms(terms: dict, cfg: WMConfig):
     return torch.stack([near] + [sums[f"d{k}"] for k in cfg.distances[1:]]).mean()
 
 
-def wm_loss(wm: WorldModel, net, gr, enc: Encoded, labels: ActionBatch, bank: Bank, x_target, b, tgt: WMTarget, acts: WMActions,
-            generator=None) -> dict:
+def loss_counts(tgt: WMTarget, steps: int, cfg: WMConfig) -> dict:
+    masks = target_masks(tgt, steps, cfg)
+    out = {k: part_counts({p: m.reshape(-1) for p, m in v.items()}) for k, v in masks.items() if k != "start"}
+    out["start"] = masks["start"].float().sum()
+    return out
+
+
+def wm_loss(wm: WorldModel, net, gr, enc: Encoded, labels: ActionBatch, bank: Bank, x_target, b, tgt: WMTarget, acts: WMActions, unknown,
+            generator=None, drop=None, counts: dict | None = None) -> dict:
     c = wm.cfg
     lanes, steps, _ = gr.shape
     check_lengths(c, lanes, steps, x_target, tgt, acts)
+    if tuple(unknown.shape) != (lanes, steps):
+        raise ValueError(f"unknown {tuple(unknown.shape)}: need ({lanes}, {steps}), the feed's action-unknown row flag (035 §3.4, K454)")
     dev = gr.device
     rows = lanes * steps
     masks = target_masks(tgt, steps, c)
     iron = shifted(tgt.iron.bool(), 0, steps)
-    draw = torch.rand(2, lanes, steps, generator=generator, device=dev)
-    unknown = (draw[0] < c.unknown_rate) | iron
-    drop = draw[1] < c.detail_drop
+    unknown = unknown.bool().to(dev) | iron
+    if drop is None:
+        drop = torch.rand(lanes, steps, generator=generator, device=dev) < c.detail_drop
+    drop = drop.bool().to(dev)
+    cnt = counts or {}
 
     def flat(d):
         return {k: v.reshape(rows, *v.shape[2:]) for k, v in d.items()}
@@ -382,7 +396,8 @@ def wm_loss(wm: WorldModel, net, gr, enc: Encoded, labels: ActionBatch, bank: Ba
         else:
             a = wm.unknown(wm.action_summary(acts.sum_kind[:, :, di - 1].reshape(rows, -1), acts.sum_cell[:, :, di - 1].reshape(rows, -1)),
                            unknown.reshape(rows))
-        terms[f"d{k}"], x = head_loss(wm, k, gr_f, a, b_f, shifted(x_target, k, steps).reshape(rows, -1), targets(k, 0, di), flat(masks[f"d{k}"]))
+        terms[f"d{k}"], x = head_loss(wm, k, gr_f, a, b_f, shifted(x_target, k, steps).reshape(rows, -1), targets(k, 0, di), flat(masks[f"d{k}"]),
+                                      cnt.get(f"d{k}"))
         xs[f"d{k}"] = x.view(lanes, steps, -1)
     if c.rollout > 1:
         im = Imaginer(net.core, bank, gr, tgt.first[:, :steps], c.rollout - 1, max(1, c.loss_chunk // lanes) if c.loss_chunk > 0 else 0)
@@ -394,8 +409,9 @@ def wm_loss(wm: WorldModel, net, gr, enc: Encoded, labels: ActionBatch, bank: Ba
             cell = torch.where(live, shifted(acts.cell, j - 1, steps), 0)
             a = wm.unknown(wm.action_coarse(kind, cell), unknown)
             terms[f"r{j}"], x = head_loss(wm, 1, g_j.reshape(rows, -1), a.reshape(rows, -1), b_f, shifted(x_target, j, steps).reshape(rows, -1),
-                                          targets(j, j - 1, 0), flat(masks[f"r{j}"]))
+                                          targets(j, j - 1, 0), flat(masks[f"r{j}"]), cnt.get(f"r{j}"))
             x_prev = x.view(lanes, steps, -1)
             xs[f"r{j}"] = x_prev
-    recon = recon_loss(wm, enc.x, tgt.self_idx[:, :steps].reshape(rows, -1), tgt.self_frac[:, :steps].reshape(rows, -1), masks["start"].reshape(rows))
+    recon = recon_loss(wm, enc.x, tgt.self_idx[:, :steps].reshape(rows, -1), tgt.self_frac[:, :steps].reshape(rows, -1), masks["start"].reshape(rows),
+                       cnt.get("start"))
     return {"wm": combine_terms(terms, c), "recon": recon, "terms": terms, "x": xs, "unknown": unknown, "drop": drop}

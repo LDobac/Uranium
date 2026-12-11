@@ -66,10 +66,10 @@ def segment(net, model, lanes=2, steps=12, n=6, seed=0, first=None, valid=None, 
     first_t = torch.zeros(lanes, tp, dtype=torch.bool) if first is None else first
     labels = rand_actions(net, lanes * steps, n, g)
     return dict(obs=obs, seg_rows=seg_rows, labels=labels, tgt=rand_target(net, model, lanes, tp, g, first_t, valid, iron),
-                acts=rand_acts(net, lanes, steps, tp, g), lanes=lanes, steps=steps, tp=tp)
+                acts=rand_acts(net, lanes, steps, tp, g), lanes=lanes, steps=steps, tp=tp, unknown=torch.zeros(lanes, steps, dtype=torch.bool))
 
 
-def run_loss(net, model, d, generator_seed=0):
+def run_loss(net, model, d, generator_seed=0, **kw):
     lanes, steps = d["lanes"], d["steps"]
     sub = d["obs"].index(d["seg_rows"])
     enc = net.encode(sub)
@@ -78,7 +78,7 @@ def run_loss(net, model, d, generator_seed=0):
     x_target = model.ema_targets(d["obs"], lanes)
     b = torch.zeros(lanes, steps, model.cfg.sample)
     gen = torch.Generator().manual_seed(generator_seed)
-    return wm_loss(model, net, s, enc, d["labels"], bank, x_target, b, d["tgt"], d["acts"], gen)
+    return wm_loss(model, net, s, enc, d["labels"], bank, x_target, b, d["tgt"], d["acts"], d["unknown"], gen, **kw)
 
 
 def test_heads_shapes_and_simnorm_035_ac1():
@@ -245,21 +245,18 @@ def test_iron_steps_drop_rollout_and_long_distance_losses_035_ac5():
     assert model.heads_k[1].l1.weight.grad is None or float(model.heads_k[1].l1.weight.grad.abs().sum()) == 0.0
 
 
-def test_unknown_rate_matches_setting_035_ac5():
+def test_unknown_comes_from_feed_flag_only_035_ac5_k454():
     net, model = setup()
     lanes, steps = 4, 8
     d = segment(net, model, lanes, steps, seed=7)
-    hits, total = 0, 0
+    g = torch.Generator().manual_seed(3)
+    d["unknown"] = torch.rand(lanes, steps, generator=g) < 0.3
     with torch.no_grad():
-        for s in range(40):
-            out = run_loss(net, model, d, generator_seed=s)
-            hits += int(out["unknown"].sum())
-            total += out["unknown"].numel()
-            drop = out["drop"].float().mean()
-    rate = hits / total
-    sigma = (0.1 * 0.9 / total) ** 0.5
-    assert abs(rate - 0.1) < 4 * sigma
-    assert 0.0 <= float(drop) <= 1.0
+        outs = [run_loss(net, model, d, generator_seed=s) for s in range(3)]
+    for out in outs:
+        assert torch.equal(out["unknown"], d["unknown"])
+    with pytest.raises(ValueError, match="unknown"):
+        run_loss(net, model, {**d, "unknown": d["unknown"][:, :3]})
 
 
 def test_loss_backprops_into_encoder_and_core_not_ema_035_r5():
@@ -319,7 +316,7 @@ def test_chunked_recomputed_loss_equals_one_pass_032_r19():
 
 
 def test_rollout_wiring_matches_imagine_step_chain_035_r6():
-    net, model = setup(unknown_rate=0.0, detail_drop=0.0)
+    net, model = setup(detail_drop=0.0)
     lanes, steps = 2, 9
     d = segment(net, model, lanes, steps, seed=11)
     with torch.no_grad():
@@ -352,8 +349,9 @@ def test_loss_weights_distance_groups_one_to_one_035_k447():
 
 
 def test_unknown_rows_keep_unknown_through_rollout_035_k448():
-    net, model = setup(unknown_rate=1.0, detail_drop=0.0)
+    net, model = setup(detail_drop=0.0)
     d = segment(net, model, 2, 9, seed=13)
+    d["unknown"] = torch.ones(2, 9, dtype=torch.bool)
     with torch.no_grad():
         base = run_loss(net, model, d)
         acts = d["acts"]
@@ -364,6 +362,28 @@ def test_unknown_rows_keep_unknown_through_rollout_035_k448():
     assert bool(base["unknown"].all())
     for j in range(2, model.cfg.rollout + 1):
         torch.testing.assert_close(base["x"][f"r{j}"], after["x"][f"r{j}"])
+
+
+def test_some_rows_unknown_keep_unknown_through_rollout_others_follow_actions_035_k448():
+    net, model = setup(detail_drop=0.0)
+    lanes, steps = 2, 9
+    d = segment(net, model, lanes, steps, seed=14)
+    unknown = torch.zeros(lanes, steps, dtype=torch.bool)
+    unknown[0, 1] = unknown[0, 4] = unknown[1, 0] = unknown[1, 6] = True
+    d["unknown"] = unknown
+    with torch.no_grad():
+        base = run_loss(net, model, d)
+        acts = d["acts"]
+        g = torch.Generator().manual_seed(6)
+        acts.kind = (acts.kind + 1 + torch.randint(0, net.cfg.input.actions - 1, acts.kind.shape, generator=g)) % net.cfg.input.actions
+        acts.sum_kind = acts.sum_kind + 1
+        after = run_loss(net, model, d)
+    assert torch.equal(base["unknown"], unknown)
+    for name in ["d8", "d32"] + [f"r{j}" for j in range(2, model.cfg.rollout + 1)]:
+        same = (base["x"][name] - after["x"][name]).abs().amax(-1) == 0
+        assert bool(same[unknown].all()), name
+        assert not bool(same[~unknown].any()), name
+    torch.testing.assert_close(base["x"]["d1"], after["x"]["d1"])
 
 
 def test_target_lengths_checked_035_r7():
@@ -451,7 +471,8 @@ def measure_wm_memory(chunk: int, lanes: int = 4, steps: int = 1024, n: int = 64
     torch.cuda.reset_peak_memory_stats()
     t0 = time.perf_counter()
     with amp:
-        out = wm_loss(model, net, gr, enc, labels, bank, x_target, b, tgt, acts, torch.Generator(device=dev).manual_seed(2))
+        out = wm_loss(model, net, gr, enc, labels, bank, x_target, b, tgt, acts, torch.zeros(lanes, steps, dtype=torch.bool, device=dev),
+                      torch.Generator(device=dev).manual_seed(2))
     fwd = torch.cuda.max_memory_allocated()
     (out["wm"] + 0.5 * out["recon"]).backward()
     torch.cuda.synchronize()

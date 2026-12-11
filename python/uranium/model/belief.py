@@ -53,8 +53,18 @@ class PieceCond(nn.Module):
         if width % pieces:
             raise ValueError(f"belief condition width {width} does not split into {pieces} pieces (036 §2)")
         self.pieces, self.piece = pieces, width // pieces
-        self.weight = nn.Parameter(torch.randn(pieces, self.piece, d) / math.sqrt(self.piece))
-        self.bias = nn.Parameter(torch.zeros(pieces, d))
+        self.weight = nn.Parameter(torch.empty(pieces, self.piece, d))
+        self.bias = nn.Parameter(torch.empty(pieces, d))
+        self.reset_parameters()
+
+    def reset_parameters(self):
+        for p in range(self.pieces):
+            w = torch.empty(self.weight.shape[2], self.piece)
+            nn.init.kaiming_uniform_(w, a=math.sqrt(5))
+            with torch.no_grad():
+                self.weight[p].copy_(w.t())
+        bound = 1.0 / math.sqrt(self.piece)
+        nn.init.uniform_(self.bias, -bound, bound)
 
     def forward(self, gr):
         x = gr.reshape(*gr.shape[:-1], self.pieces, self.piece)
