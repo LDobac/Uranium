@@ -162,7 +162,7 @@ class GraphedAct:
             for _ in range(2):
                 self.eager(g["obs"], g["state"], temp)
         torch.cuda.current_stream(self.device).wait_stream(side)
-        with torch.cuda.graph(g["graph"], pool=self.pool):
+        with torch.cuda.graph(g["graph"], pool=self.pool, capture_error_mode="thread_local"):
             g["out"] = self.eager(g["obs"], g["state"], temp)
         self.captures += 1
         return g
