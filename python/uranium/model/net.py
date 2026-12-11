@@ -5,7 +5,7 @@ import torch.nn as nn
 
 from uranium.model.batch import ActionBatch, ObsBatch, PrivBatch
 from uranium.model.config import UraniumNetConfig
-from uranium.model.core import Core, HostState, State
+from uranium.model.core import Bank, Core, HostState, State
 from uranium.model.critic import Critic
 from uranium.model.encoder import Encoded, Encoder
 from uranium.model.heads import ActionTable, ImagineHead, PolicyHeads
@@ -28,6 +28,7 @@ class SeqOutput:
     sp: torch.Tensor
     enc: Encoded
     state: State
+    bank: Bank | None = None
 
 
 class UraniumNet(nn.Module):
@@ -74,11 +75,11 @@ class UraniumNet(nn.Module):
         enc = self.encode(obs)
         b = s0.rows
         x = enc.x.view(b, t, -1)
-        s, u, state = self.core_seq(x, s0, first)
+        s, u, state, bank = self.core.seq_bank(x, s0, first)
         s = s.reshape(b * t, -1)
         sp = self.skip(s, u.reshape(b * t, -1))
         out = self.heads(sp, enc, obs, labels, 1.0, None, loc_rows)
-        return SeqOutput(out, enc.x, s, sp, enc, state)
+        return SeqOutput(out, enc.x, s, sp, enc, state, bank)
 
     def critic(self, sp, priv: PrivBatch):
         return self.value(sp, priv)

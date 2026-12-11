@@ -1,0 +1,129 @@
+import math
+
+import torch
+import torch.nn.functional as F
+
+from uranium.kernels import MASKED
+from uranium.model.core import Bank, Core, split_heads
+
+
+def step_counts(n0, first, t: int):
+    b = n0.shape[0]
+    dev = n0.device
+    steps = torch.arange(t, device=dev)[None].expand(b, t)
+    if first is None:
+        return n0[:, None] + steps, torch.zeros(b, t, dtype=torch.long, device=dev)
+    first = first.bool()
+    last = torch.where(first, steps, torch.full_like(steps, -1)).cummax(1).values
+    n_pre = torch.where(last >= 0, steps - last, n0[:, None] + steps)
+    return n_pre, first.long().cumsum(1)
+
+
+def bank_tokens(core: Core, bank: Bank, n_pre, game):
+    base = bank.base
+    a, every = core.tokens, core.every
+    b, t = n_pre.shape
+    wc0 = base.n // every
+    slots = torch.arange(a, device=n_pre.device)[None]
+    base_widx = wc0[:, None] - 1 - (wc0[:, None] - 1 - slots) % a
+    base_ok = slots < wc0.clamp(max=a)[:, None]
+    blocks = bank.ok.shape[1]
+    pad = blocks * every - t
+    wrote = (n_pre + 1) % every == 0
+    widx = F.pad(torch.where(wrote, n_pre // every, 0), (0, pad)).view(b, blocks, every).sum(2)
+    gid = F.pad(torch.where(wrote, game, 0), (0, pad)).view(b, blocks, every).sum(2)
+    k = torch.cat([base.k.transpose(1, 2), bank.k.to(base.k.dtype)], 1)
+    v = torch.cat([base.v.transpose(1, 2), bank.v.to(base.v.dtype)], 1)
+    return k, v, torch.cat([base_widx, widx], 1), torch.cat([torch.zeros_like(base_widx), gid], 1), torch.cat([base_ok, bank.ok], 1)
+
+
+def window_attend(q, kc, vc, pk, pv, age, vis, heads: int, ext, ext_age):
+    b, t, _ = q.shape
+    a = pk.shape[0]
+    m = kc.shape[1]
+    qh = split_heads(q, heads)
+    kh = split_heads(kc.to(q.dtype), heads)
+    vh = split_heads(vc.to(q.dtype), heads)
+    pkh = split_heads(pk.to(q.dtype), heads)
+    pvh = split_heads(pv.to(q.dtype), heads)
+    scale = 1.0 / math.sqrt(qh.shape[-1])
+    age_c = age.clamp(0, a - 1)
+    s_pos = torch.einsum("bthd,ahd->btha", qh, pkh).float()
+    s = torch.einsum("bthd,bmhd->bthm", qh, kh).float() + s_pos.gather(3, age_c[:, :, None, :].expand(b, t, heads, m))
+    s = (s * scale).masked_fill(~vis[:, :, None, :], MASKED)
+    ek, ev, e_ok = ext
+    ekh = split_heads(ek.to(q.dtype), heads)
+    e_age_c = ext_age.clamp(0, a - 1)
+    se = torch.einsum("bthd,bthd->bth", qh, ekh).float() + s_pos.gather(3, e_age_c[:, :, None, None].expand(b, t, heads, 1)).squeeze(3)
+    se = (se * scale).masked_fill(~e_ok[:, :, None], MASKED)
+    p = torch.softmax(torch.cat([s, se[..., None]], 3), 3)
+    p = p * (vis.any(2) | e_ok)[:, :, None, None].to(p.dtype)
+    pm = p[..., :m].to(vh.dtype)
+    by_age = torch.zeros(b, t, heads, a, dtype=pm.dtype, device=pm.device).scatter_add(3, age_c[:, :, None, :].expand(b, t, heads, m), pm)
+    out = torch.einsum("bthm,bmhd->bthd", pm, vh) + torch.einsum("btha,ahd->bthd", by_age, pvh)
+    pe = p[..., m].to(vh.dtype)
+    out = out + pe[..., None] * (split_heads(ev.to(q.dtype), heads) + pvh[e_age_c])
+    return out.reshape(b, t, -1)
+
+
+class Imaginer:
+    def __init__(self, core: Core, bank: Bank, gr, first=None, max_steps: int | None = None):
+        b, t, _ = gr.shape
+        if max_steps is not None and max_steps > core.every:
+            raise ValueError(f"{max_steps} imagined steps can write the slow memory more than once (write every {core.every}, 035 §5)")
+        self.core = core
+        n_pre, game = step_counts(bank.base.n, first, t)
+        self.k, self.v, self.widx, self.gid, self.ok = bank_tokens(core, bank, n_pre, game)
+        self.game = game
+        self.n = n_pre + 1
+        self.wc_real = self.n // core.every
+        self.g = gr[..., :core.hidden]
+        self.pk, self.pv = core.pos_kv()
+        d = core.d
+        self.ek = gr.new_zeros(b, t, d)
+        self.ev = gr.new_zeros(b, t, d)
+        self.e_widx = torch.zeros(b, t, dtype=torch.long, device=gr.device)
+        self.e_ok = torch.zeros(b, t, dtype=torch.bool, device=gr.device)
+
+    def visible(self, wc):
+        age = wc[..., None] - 1 - self.widx[:, None, :]
+        vis = self.ok[:, None, :] & (self.gid[:, None, :] == self.game[..., None]) & (self.widx[:, None, :] < self.wc_real[..., None])
+        return age, vis & (age >= 0) & (age < self.core.tokens)
+
+    def new_token(self, g, wc):
+        core = self.core
+        age, vis = self.visible(wc + 1)
+        h = core.write(g)
+        p0 = core.pos[0].to(h.dtype)
+        ones = torch.ones_like(self.e_ok)
+        zero = torch.zeros_like(wc)
+        for lv, layer in enumerate(core.layers):
+            y = layer.ln1(h)
+            kn, vn = layer.k(y), layer.v(y)
+            a = window_attend(layer.q(y + p0), self.k[:, :, lv], self.v[:, :, lv], self.pk[lv], self.pv[lv], age, vis, layer.heads, (kn, vn, ones), zero)
+            h = h + layer.o(a)
+            h = h + layer.l2(F.gelu(layer.l1(layer.ln2(h))))
+        y = core.ln_out(h)
+        return core.read_k(y), core.read_v(y)
+
+    def step(self, x):
+        core = self.core
+        b, t, _ = x.shape
+        wc = self.n // core.every
+        age, vis = self.visible(wc)
+        lv = core.levels - 1
+        q = core.read_q(self.g)
+        r = core.read_o(window_attend(q, self.k[:, :, lv], self.v[:, :, lv], self.pk[lv], self.pv[lv], age, vis, core.read_heads,
+                                      (self.ek, self.ev, self.e_ok), wc - 1 - self.e_widx))
+        u = core.inp(torch.cat([x, r.to(x.dtype)], -1))
+        g = core.gru(u.reshape(b * t, -1), self.g.reshape(b * t, -1)).view(b, t, -1)
+        write = self.n % core.every == core.every - 1
+        nk, nv = self.new_token(g, wc)
+        wm = write[..., None]
+        self.ek = torch.where(wm, nk.to(self.ek.dtype), self.ek)
+        self.ev = torch.where(wm, nv.to(self.ev.dtype), self.ev)
+        self.e_widx = torch.where(write, wc, self.e_widx)
+        self.e_ok = self.e_ok | write
+        self.g = g
+        self.n = self.n + 1
+        return torch.cat([g, r.to(g.dtype)], -1)

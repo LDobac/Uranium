@@ -46,6 +46,15 @@ class Ext:
     ok: torch.Tensor
 
 
+@dataclass
+class Bank:
+    base: State
+    h: torch.Tensor
+    k: torch.Tensor
+    v: torch.Tensor
+    ok: torch.Tensor
+
+
 class MemLayer(nn.Module):
     def __init__(self, d: int, heads: int, ffn: int):
         super().__init__()
@@ -266,22 +275,34 @@ class Core(nn.Module):
         return out, u, self.merge(s, g, n, ext)
 
     def seq(self, x, s0: State, first=None):
+        outs, us, s, _ = self.seq_bank(x, s0, first)
+        return outs, us, s
+
+    def seq_bank(self, x, s0: State, first=None):
         b, t, _ = x.shape
         s = self.refresh(s0.detach())
+        base = s
         pk, pv = self.pos_kv()
-        outs, us = [], []
+        outs, us, written = [], [], []
         g, n = s.g, s.n
         sched = None if self.dense_writes else self.write_rows(s.n, first, t)
         for t0 in range(0, t, self.every):
             alive = torch.ones_like(n, dtype=torch.bool)
             ext = self.empty_ext(s)
+            cap = ext
             for i in range(t0, min(t, t0 + self.every)):
                 out, u, g, n, alive, ext = self.step_in_block(x[:, i], None if first is None else first[:, i], g, n, alive, ext, s, pk, pv,
                                                                      None if sched is None else sched[i])
+                hit = n % self.every == 0
+                cap = Ext(torch.where(hit[:, None, None], ext.h, cap.h), torch.where(hit[:, None, None], ext.k, cap.k),
+                          torch.where(hit[:, None, None], ext.v, cap.v), ext.slot, cap.ok | hit)
                 outs.append(out)
                 us.append(u)
+            written.append(cap)
             s = self.merge(s, g, n, ext)
-        return torch.stack(outs, 1), torch.stack(us, 1), s
+        bank = Bank(base, torch.stack([c.h for c in written], 1), torch.stack([c.k for c in written], 1),
+                    torch.stack([c.v for c in written], 1), torch.stack([c.ok for c in written], 1))
+        return torch.stack(outs, 1), torch.stack(us, 1), s, bank
 
     def reset_rows(self, s: State, rows) -> State:
         m = rows
