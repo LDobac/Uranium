@@ -270,8 +270,16 @@ def test_termination_valid_result_masks_035_r9(ctx):
 def test_outcome_from_meta():
     assert wl.outcome({"end_reason": "surrender", "result": 1}) == (wl.RESULT_WIN, True)
     assert wl.outcome({"end_reason": "natural", "result": -1}) == (wl.RESULT_LOSS, True)
-    assert wl.outcome({"end_reason": "time_limit", "result": 0}) == (wl.RESULT_DRAW, True)
+    assert wl.outcome({"end_reason": "time_limit", "result": 0}) == (wl.RESULT_NONE, False)
+    assert wl.outcome({"end_reason": "time_limit", "result": 1}) == (wl.RESULT_NONE, False)
     assert wl.outcome({"end_reason": "unknown", "result": 0}) == (wl.RESULT_NONE, False)
+
+
+def test_time_limit_masks_result_and_term_k452(ctx):
+    result, term_known = wl.outcome({"end_reason": "time_limit", "result": 0})
+    tl = frames(31, lambda f: (obs(f, []), obs(f, [])))
+    out = rows(ctx, make(ctx, tl, 6, result=result, term_known=term_known))
+    assert set(out["result"].tolist()) == {255} and set(out["term_mask"].tolist()) == {0}
 
 
 def test_privileged_raw_layout(ctx):

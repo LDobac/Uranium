@@ -16,7 +16,7 @@ MAP_BLOCKS = 8
 RESULT_WIN, RESULT_LOSS, RESULT_DRAW, RESULT_NONE = 0, 1, 2, 255
 SELF_STATE = 1
 BIN_INT, BIN_REPS = 0, 1
-TERM_KNOWN_ENDS = ("natural", "surrender", "time_limit")
+TERM_KNOWN_ENDS = ("natural", "surrender")
 ERRORS = {-1: "bad argument", -2: "bad state", -3: "bad format", -4: "bad tables", -5: "feature error", -6: "label error", -7: "internal"}
 
 DIMS = np.dtype([(n, "<u4") for n in ("version", "events", "distances", "summaries")] + [("distance", "<u4", (3,)), ("summary", "<u4", (2,))] +
@@ -115,8 +115,6 @@ def layout_mismatches() -> list[str]:
 def outcome(meta: dict) -> tuple[int, bool]:
     end, res = str(meta.get("end_reason", "")), int(meta.get("result", 0))
     term_known = end in TERM_KNOWN_ENDS
-    if end == "time_limit":
-        return RESULT_DRAW, term_known
     if term_known and res in (1, -1):
         return (RESULT_WIN if res == 1 else RESULT_LOSS), term_known
     return RESULT_NONE, term_known
