@@ -118,6 +118,38 @@ def test_fused_ce_nan_inf_like_groups_032_r19():
     assert torch.isfinite(out[0, 1:]).all() and torch.isfinite(gout[0, off[1]:]).all()
 
 
+def test_fused_ce_nan_inf_on_padded_values_032_r19():
+    lay = BinLayout([2, 3, 4, 5, 6, 7, 9, 11, 13, 16, 64, 5, 7, 2, 9])
+    top = {}
+    counts = [n for n, _ in lay.fused_shapes]
+    for (n, b), v in zip(lay.fused_shapes, lay.fperm.split(counts)):
+        top.update({int(x): b for x in v})
+    padded = [v for v in range(lay.values) if top[v] > lay.bins[v]]
+    assert len(set(lay.bins)) > FUSED_BUCKETS and len(padded) >= 3
+    logits, idx, frac = pair(lay, (5,), torch.float32, 6)
+    off = lay.offset.tolist()
+    a, b, c = padded[:3]
+    logits[0, off[a]] = float("nan")
+    logits[1, off[b]] = float("-inf")
+    idx[1, b], frac[1, b] = 1, 0.5
+    logits[2, off[c]] = float("-inf")
+    idx[2, c], frac[2, c] = 0, 0.0
+    logits[3, off[a]] = float("inf")
+    logits[4, off[b]] = float("nan")
+    logits[4, off[c]] = float("-inf")
+    idx[4, c], frac[4, c] = 1, 0.25
+    ref, gref = run(lay.ce_groups, logits, idx, frac)
+    out, gout = run(lay.ce_fused, logits, idx, frac)
+    torch.testing.assert_close(out, ref, rtol=1e-5, atol=1e-5, equal_nan=True)
+    torch.testing.assert_close(gout, gref, rtol=1e-5, atol=1e-7, equal_nan=True)
+    assert torch.isnan(out[0, a]) and torch.isnan(out[3, a]) and torch.isnan(out[4, b]) and torch.isinf(out[2, c])
+    for row, bad in ((0, {a}), (1, set()), (3, {a}), (4, {b})):
+        keep = [v for v in range(lay.values) if v not in bad]
+        assert torch.isfinite(out[row, keep]).all()
+        cols = [off[v] + j for v in keep for j in range(lay.bins[v])]
+        assert torch.isfinite(gout[row, cols]).all()
+
+
 @pytest.mark.gpu
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 @pytest.mark.parametrize("name", ["self", "priv"])
