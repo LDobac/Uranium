@@ -11,9 +11,9 @@ from uranium.kernels.attention import HEAD_DIM, MAX_TABLE_ROWS, available, requi
 REASON = "simulated: 'cp1' codec can't decode bytes in position 0--1"
 
 
-def fake_net(heads: int = 1, rows: int = 32, tokens: int = 0):
-    cfg = SimpleNamespace(entity=SimpleNamespace(d_model=HEAD_DIM * heads, heads=heads), variant=SimpleNamespace(tokens=lambda: tokens))
-    return SimpleNamespace(cfg=cfg, entity=SimpleNamespace(bias_table=torch.zeros(rows, heads)))
+def fake_net(heads: int = 1, rows: int | None = 32):
+    cfg = SimpleNamespace(entity=SimpleNamespace(d_model=HEAD_DIM * heads, heads=heads))
+    return SimpleNamespace(cfg=cfg, entity=SimpleNamespace(bias_table=None if rows is None else torch.zeros(rows, heads)))
 
 
 @pytest.fixture
@@ -69,10 +69,10 @@ def test_060_r1_reference_on_cpu_or_torch_switch(monkeypatch, fresh):
     assert fresh == []
 
 
-@pytest.mark.parametrize("heads,rows,tokens,why", [(4, 32, 0, "head width"), (1, 66, 0, "rows 66 > 64"), (1, 64, 1, "rows 65 > 64")])
-def test_060_r1_unsupported_shape_warns_once_without_loading(monkeypatch, capsys, fresh, gpu, heads, rows, tokens, why):
+@pytest.mark.parametrize("heads,rows,why", [(4, 32, "head width"), (1, 66, "rows 66 > 64"), (1, None, "distance bias off")])
+def test_060_r1_unsupported_shape_warns_once_without_loading(monkeypatch, capsys, fresh, gpu, heads, rows, why):
     monkeypatch.setenv(ENTITY_ATTN, "fused")
-    net = fake_net(heads, rows, tokens)
+    net = fake_net(heads, rows)
     if heads != 1:
         net.cfg.entity.d_model = 32
     assert kernels.entity_attn_unsupported(net) is not None

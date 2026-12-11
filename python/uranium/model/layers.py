@@ -1,0 +1,136 @@
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+from uranium.kernels import MASKED
+
+GROUP_CHANNELS = 16
+GROUP_NORM_EPS = 1e-5
+
+
+class Mlp(nn.Module):
+    def __init__(self, d_in: int, d_hidden: int, d_out: int):
+        super().__init__()
+        self.l1 = nn.Linear(d_in, d_hidden)
+        self.l2 = nn.Linear(d_hidden, d_out)
+
+    def forward(self, x):
+        return self.l2(F.relu(self.l1(x)))
+
+
+class ResMlp(nn.Module):
+    def __init__(self, d: int):
+        super().__init__()
+        self.l1 = nn.Linear(d, d)
+        self.l2 = nn.Linear(d, d)
+
+    def forward(self, x):
+        return x + self.l2(F.relu(self.l1(F.relu(x))))
+
+
+class GruCell(nn.Module):
+    def __init__(self, d_in: int, d: int):
+        super().__init__()
+        self.x = nn.Linear(d_in, 3 * d)
+        self.h = nn.Linear(d, 3 * d)
+
+    def forward(self, x, h):
+        gx = self.x(x).chunk(3, -1)
+        gh = self.h(h).chunk(3, -1)
+        r = torch.sigmoid(gx[0] + gh[0])
+        z = torch.sigmoid(gx[1] + gh[1])
+        cand = torch.tanh(gx[2] + r * gh[2])
+        return (z * h + (1.0 - z) * cand).to(h.dtype)
+
+
+class FeedForward(nn.Module):
+    def __init__(self, d: int, ffn: int, dropout: float = 0.0):
+        super().__init__()
+        self.l1 = nn.Linear(d, ffn)
+        self.l2 = nn.Linear(ffn, d)
+        self.dropout = nn.Dropout(dropout)
+
+    def forward(self, x):
+        return self.l2(self.dropout(F.gelu(self.l1(x))))
+
+
+def zero_linear(d_in: int, d_out: int) -> nn.Linear:
+    lin = nn.Linear(d_in, d_out)
+    with torch.no_grad():
+        lin.weight.zero_()
+        lin.bias.zero_()
+    return lin
+
+
+def group_norm(channels: int) -> nn.GroupNorm:
+    return nn.GroupNorm(channels // GROUP_CHANNELS, channels, eps=GROUP_NORM_EPS, affine=True)
+
+
+def conv3x3(c_in: int, c_out: int, stride: int = 1) -> nn.Conv2d:
+    return nn.Conv2d(c_in, c_out, 3, stride=stride, padding=1)
+
+
+class Stem(nn.Module):
+    def __init__(self, c_in: int, c_out: int):
+        super().__init__()
+        self.conv = conv3x3(c_in, c_out)
+        self.norm = group_norm(c_out)
+
+    def forward(self, x):
+        return F.relu(self.norm(self.conv(x)))
+
+
+class DownBlock(nn.Module):
+    def __init__(self, c_in: int, c_out: int):
+        super().__init__()
+        self.conv = conv3x3(c_in, c_out, 2)
+        self.norm = group_norm(c_out)
+        self.c1 = conv3x3(c_out, c_out)
+        self.n1 = group_norm(c_out)
+        self.c2 = conv3x3(c_out, c_out)
+
+    def forward(self, x):
+        x = F.relu(self.norm(self.conv(x)))
+        return x + self.c2(F.relu(self.n1(self.c1(x))))
+
+
+class ResBlock(nn.Module):
+    def __init__(self, c: int):
+        super().__init__()
+        self.n0 = group_norm(c)
+        self.c1 = conv3x3(c, c)
+        self.n1 = group_norm(c)
+        self.c2 = conv3x3(c, c)
+
+    def forward(self, x):
+        return x + self.c2(F.relu(self.n1(self.c1(F.relu(self.n0(x))))))
+
+
+def masked_log_softmax(logits, allowed):
+    return F.log_softmax(logits.float().masked_fill(~allowed, MASKED), -1)
+
+
+def gumbel_argmax(logp, temp: float, generator=None):
+    if temp <= 0:
+        return logp.argmax(-1)
+    u = torch.empty(logp.shape, dtype=torch.float32, device=logp.device).uniform_(1e-6, 1.0 - 1e-6, generator=generator)
+    return (logp / temp - torch.log(-torch.log(u))).argmax(-1)
+
+
+def tempered(logp, temp: float):
+    if temp <= 0 or abs(temp - 1.0) < 1e-6:
+        return logp
+    return F.log_softmax(logp / temp, -1)
+
+
+def pick(logp, choice):
+    return logp.gather(-1, choice.unsqueeze(-1)).squeeze(-1)
+
+
+def entropy(logp):
+    return -(logp.exp() * logp).sum(-1)
+
+
+def simnorm(x, group: int):
+    shape = x.shape
+    return F.softmax(x.float().view(*shape[:-1], shape[-1] // group, group), -1).view(shape)
