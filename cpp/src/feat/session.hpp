@@ -23,6 +23,7 @@ inline uint32_t privileged_size(const Tables& t) { return static_cast<uint32_t>(
 void extract(UrFeat& f, UrFeatObs& out);
 bool valid_obs(const UrFeatObs& o);
 float* player_features(const UrPlayerStateRec& p, float* out);
+std::vector<uint32_t> own_in_production(const World& w);
 uint32_t privileged(const Tables& t, const UrPrivilegedMsg& m, const std::vector<UrTypeCountRec>& completed,
                     const std::vector<UrTypeCountRec>& in_production, float* out);
 

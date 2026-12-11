@@ -73,8 +73,6 @@ bool is_loaded(const UrUnitRec& u) { return (u.flags & UR_FLAG_LOADED) != 0 || u
 
 bool attack_frame(const UrUnitRec& u) { return (u.flags & (UR_FLAG_ATTACK_FRAME | UR_FLAG_STARTING_ATTACK)) != 0; }
 
-int32_t attack_target(const UrUnitRec& u, bool unit_target) { return unit_target ? u.target : u.order_target; }
-
 const UrUnitRec* find_unit(const std::vector<UrUnitRec>& units, int32_t id) {
     if (id < 0) return nullptr;
     auto it = std::lower_bound(units.begin(), units.end(), static_cast<uint32_t>(id), [](const UrUnitRec& u, uint32_t v) { return u.id < v; });
@@ -284,13 +282,7 @@ void self_state_of(const UrFeat& f, const UrFeatObs& o, int32_t* sc, uint16_t* v
         for (int i = 0; i < 47; ++i) *out++ = static_cast<int32_t>((p.tech >> i) & 1u);
         for (int i = 0; i < 47; ++i) *out++ = static_cast<int32_t>((p.researching >> i) & 1u);
         for (int i = 0; i < 63; ++i) *out++ = static_cast<int32_t>((p.upgrading >> i) & 1u);
-        std::vector<uint32_t> in_production(t.units.size(), 0);
-        for (const Unit& u : w.frame.units) {
-            if (u.owner != w.mem.self_player) continue;
-            if (!has(u, fl::COMPLETED) && u.type < in_production.size()) ++in_production[u.type];
-            for (uint16_t q : u.build_queue)
-                if (q < in_production.size()) ++in_production[q];
-        }
+        const std::vector<uint32_t> in_production = own_in_production(w);
         for (uint16_t ty : t.terran_types) {
             auto it = w.own_completed.find(ty);
             *out++ = static_cast<int32_t>(it == w.own_completed.end() ? 0 : it->second);
@@ -330,8 +322,7 @@ void bin_one(const UrWmBinTable& t, uint32_t v, float y, uint16_t& bin, float& w
     const uint16_t n = t.n_bins[v];
     if (t.mode[v] == UR_WM_BIN_INT) {
         double r = static_cast<double>(y);
-        int64_t i = r <= 0.0 ? 0 : static_cast<int64_t>(r);
-        bin = static_cast<uint16_t>(std::min<int64_t>(i, n - 1));
+        bin = !(r > 0.0) ? 0 : r >= static_cast<double>(n - 1) ? static_cast<uint16_t>(n - 1) : static_cast<uint16_t>(static_cast<int64_t>(r));
         w = 0.0f;
         return;
     }
@@ -451,10 +442,9 @@ struct UrWmGame {
     uint8_t judge(const ur::shard::Obs& s, const ur::shard::Obs& o) {
         uint8_t b = 0;
         bool engage = false;
-        const bool ut = (flags & UR_WM_ENGAGE_UNIT_TARGET) != 0;
         for (const UrUnitRec& u : s.units) {
             if (u.owner != self_id || !attack_frame(u)) continue;
-            const UrUnitRec* v = find_unit(s.units, attack_target(u, ut));
+            const UrUnitRec* v = find_unit(s.units, u.order_target);
             if (v && v->owner == opp_id) {
                 engage = true;
                 break;
@@ -463,7 +453,7 @@ struct UrWmGame {
         for (const UrUnitRec& u : o.units) {
             if (engage) break;
             if (u.owner != opp_id || !attack_frame(u)) continue;
-            const UrUnitRec* v = find_unit(o.units, attack_target(u, ut));
+            const UrUnitRec* v = find_unit(o.units, u.order_target);
             if (v && v->owner == self_id) engage = true;
         }
         if (engage) b |= (1u << UR_WM_EV_ENGAGE) | (1u << (kOppShift + UR_WM_EV_ENGAGE));

@@ -10,7 +10,7 @@ from feat_kit import ENEMY, SELF
 from uranium import cpp, feat, label, proto, tables
 from uranium import shard as sh
 from uranium import wmlabel as wl
-from uranium.shard.feed import raw_frame_msg
+from uranium.shard.feed import Events, raw_frame_msg
 
 pytestmark = pytest.mark.cpp
 
@@ -61,16 +61,17 @@ def unit(uid: int, owner: int, name: str, px: int, py: int, flags: int = kit.COM
     return u
 
 
-def obs(frame: int, units, size=(W, H), state=None, priv=None, completed=(), producing=()) -> bytes:
+def obs(frame: int, units, size=(W, H), state=None, priv=None, completed=(), producing=(), vis: bytes | None = None) -> bytes:
     w, h = size
     g = (w * h + 7) // 8
+    vis = b"\xff" * g if vis is None else vis
     us = np.concatenate(units) if len(units) else np.zeros(0, proto.UNIT)
     us = us[np.argsort(us["id"], kind="stable")]
     st = np.zeros(1, proto.PLAYER_STATE) if state is None else state
     pv = np.zeros(1, proto.PLAYER_STATE) if priv is None else priv
     tc = lambda rows: np.array(list(rows), proto.TYPE_COUNT) if rows else np.zeros(0, proto.TYPE_COUNT)
     z = np.zeros(sh.UNIT_TYPES, "<u2")
-    return sh.Obs(frame, st, np.zeros(1, proto.PLAYER_SCORE), z, z.copy(), us, np.zeros(0, proto.EFFECT), b"\xff" * g, b"\xff" * g, bytes(g), pv,
+    return sh.Obs(frame, st, np.zeros(1, proto.PLAYER_SCORE), z, z.copy(), us, np.zeros(0, proto.EFFECT), vis, b"\xff" * g, bytes(g), pv,
                   tc(completed), tc(producing)).to_bytes()
 
 
@@ -78,10 +79,17 @@ def frames(last: int, fn) -> list:
     return [fn(f) for f in range(1, last + 1, 2)]
 
 
-def make(ctx, timeline, n_steps, cmds=(), *, gi=None, pre=None, result=wl.RESULT_WIN, term_known=True, self_state=False, engage="order_target"):
-    events = cpp.shard_pack({f"e.{k}": b"" for k in ("frame", "view", "kind", "command", "unit_type", "unit", "x", "y")}, 9)
+EVENT_COLS = (("frame", "<u4"), ("view", "u1"), ("kind", "u1"), ("command", "u1"), ("unit_type", "<u2"), ("unit", "<i4"), ("x", "<i4"),
+              ("y", "<i4"))
+
+
+def event_blob(rows=()) -> bytes:
+    return cpp.shard_pack({f"e.{k}": np.array([r[i] for r in rows], dt).tobytes() for i, (k, dt) in enumerate(EVENT_COLS)}, 9)
+
+
+def make(ctx, timeline, n_steps, cmds=(), *, gi=None, pre=None, result=wl.RESULT_WIN, term_known=True, self_state=False, events=None):
     g = wl.Game(ctx, gi or game_info(), label.Commands.from_rows(list(cmds)), n_steps, result=result, term_known=term_known, pre=pre,
-                events=events, self_state=self_state, engage_field=engage)
+                events=event_blob() if events is None else events, self_state=self_state)
     for s, o in timeline:
         g.push_obs(s, o)
     return g.finish()
@@ -141,7 +149,7 @@ def test_engage_both_views_and_intervals_035_ac2(ctx):
         assert out["opp_event"][t, EV_ENGAGE] == (1 + S * t >= 31)
 
 
-def test_engage_target_field_choice(ctx):
+def test_engage_uses_order_target_not_move_target_035_ac2(ctx):
     def at(f):
         me = unit(1, SELF, "Terran_Marine", 320, 320)
         ling = unit(2, ENEMY, "Zerg_Zergling", 340, 320)
@@ -151,7 +159,18 @@ def test_engage_target_field_choice(ctx):
         return obs(f, [me, ling]), obs(f, [ling])
 
     assert bits_at(make(ctx, frames(61, at), 11)) == {}
-    assert bits_at(make(ctx, frames(61, at), 11, engage="target")) == {31: 0x11}
+
+
+def test_engage_excludes_repair_and_gather_035_ac2(ctx):
+    def at(f):
+        scv = unit(1, SELF, "Terran_SCV", 320, 320, flags=kit.COMPLETED | (ATTACK_FRAME if f in (21, 41) else 0))
+        scv["order_target"] = 3 if f == 21 else 4
+        bunker = unit(3, SELF, "Terran_Bunker", 360, 320)
+        mineral = unit(4, 11, "Resource_Mineral_Field", 400, 320)
+        ling = unit(5, ENEMY, "Zerg_Zergling", 600, 600)
+        return obs(f, [scv, bunker, mineral, ling]), obs(f, [ling])
+
+    assert bits_at(make(ctx, frames(61, at), 11)) == {}
 
 
 def pre_with(bases):
@@ -365,47 +384,129 @@ def test_push_order_and_mid_required(ctx):
         g2.finish()
 
 
-def test_self_state_matches_features_035_ac2(ctx):
-    obs_t = tables.observed()
-    marine, ling = kit.ty("Terran_Marine"), kit.ty("Zerg_Zergling")
+def ref_self_scalars(frame: int, st, units, max_seen: dict) -> list:
+    p = st[0]
+    out = [frame, frame, max(int(p["minerals"]), 0), max(int(p["gas"]), 0), int(p["supply_used"]), int(p["supply_total"]),
+           min(400, int(p["supply_total"]))]
+    out += [int(x) for x in p["upgrades"]]
+    out += [(int(p["tech"]) >> i) & 1 for i in range(47)] + [(int(p["researching"]) >> i) & 1 for i in range(47)]
+    out += [(int(p["upgrading"]) >> i) & 1 for i in range(63)]
+    own = [u for u in units if int(u["owner"]) == SELF]
+    for ty in tables.terran():
+        done = sum(1 for u in own if int(u["type"]) == ty and int(u["flags"]) & kit.COMPLETED)
+        making = sum(1 for u in own if int(u["type"]) == ty and not int(u["flags"]) & kit.COMPLETED)
+        making += sum(int(q) == ty for u in own for q in u["build_queue"])
+        out += [done, making]
+    out += [max_seen.get(ty, 0) for ty in tables.observed()]
+    return out
 
-    def at(f):
+
+def test_self_state_independent_reference_035_ac2(ctx):
+    obs_t = tables.observed()
+    ling, pool = kit.ty("Zerg_Zergling"), kit.ty("Zerg_Spawning_Pool")
+    marine = kit.ty("Terran_Marine")
+    left = proto.pack_bits(np.array([[1 if x < 32 else 0 for x in range(W)] for _ in range(H)], np.uint8).reshape(-1))
+
+    def units_at(f):
         st = np.zeros(1, proto.PLAYER_STATE)
-        st["minerals"], st["gas"], st["supply_used"], st["supply_total"] = 50 + f, 10, 8, 20
+        st["minerals"], st["gas"], st["supply_used"], st["supply_total"] = 50 + f, -3, 8, 900
         st["upgrades"][0, 1] = 1
-        st["researching"] = 1 << 3
+        st["tech"], st["researching"], st["upgrading"] = 1 << 4, 1 << 3, 1 << 60
+        rax = unit(4, SELF, "Terran_Barracks", 20 * 32 + 64, 10 * 32 + 48)
+        rax["build_queue"][0, :2] = marine
         u = [unit(1, SELF, "Terran_Command_Center", 2 * 32 + 64, 2 * 32 + 48), unit(2, SELF, "Terran_Marine", 400, 400),
-             unit(3, SELF, "Terran_Marine", 420, 400, flags=0)]
+             unit(3, SELF, "Terran_Marine", 420, 400, flags=0), rax]
         if f >= 31:
-            u += [unit(10, ENEMY, "Zerg_Zergling", 900, 900), unit(11, ENEMY, "Zerg_Zergling", 920, 900)]
+            u += [unit(10, ENEMY, "Zerg_Zergling", 300, 900), unit(11, ENEMY, "Zerg_Zergling", 320, 900)]
         if f >= 61:
             u = u[:-1]
-        return obs(f, u, state=st), obs(f, [])
+        if f < 31:
+            u.append(unit(20, ENEMY, "Zerg_Spawning_Pool", 40 * 32 + 48, 40 * 32 + 32))
+        return st, u
+
+    def at(f):
+        st, u = units_at(f)
+        return obs(f, u, state=st, vis=left.tobytes() if f >= 31 else None), obs(f, [])
 
     tl = frames(91, at)
-    g = make(ctx, tl, 16, self_state=True)
+    destroy = event_blob([(20, 1, 1, 0, pool, 20, 0, 0), (50, 0, 1, 0, pool, 20, 0, 0)])
+    g = make(ctx, tl, 16, self_state=True, events=destroy)
     out = rows(ctx, g, self_=True)
+    kept = rows(ctx, make(ctx, tl, 16, self_state=True), self_=True)
     fe = feat.Features()
     fe.begin(game_info(), None, 0, replay_labels=True)
+    ev = Events(destroy)
+    max_seen = {}
     for t in range(16):
-        own = sh.parse_obs(tl[3 * t][0])[0]
-        o = fe.step(raw_frame_msg(own, np.zeros(0, proto.EVENT), W, H))
-        sc, vi, mp = wl.self_state(ctx, fe, o)
-        assert np.array_equal(sc, out["self_scalar"][t]) and np.array_equal(vi, out["self_visible"][t])
-        assert np.array_equal(mp, out["self_map"][t]) and np.array_equal(o.type_mask, out["self_mask"][t])
-        blocks = o.spatial.astype(np.float64).reshape(feat.SPATIAL, 8, 16, 8, 16).sum(axis=(2, 4)) / 256
-        assert np.array_equal(blocks.astype(np.float32), mp)
         f = 1 + S * t
-        assert sc[:7].tolist() == [f, f, 50 + f, 10, 8, 20, 20] and sc[7 + 1] == 1 and sc[117 + 3] == 1
-        assert sc[tables.sc_own_cols(marine)[0]] == 1 and sc[tables.sc_own_cols(marine)[1]] == 1
-        seen = 0 if f < 31 else 2
-        assert sc[tables.sc_seen_col(ling)] == seen
-        assert vi[obs_t.index(ling)] == (0 if f < 31 else 2 if f < 61 else 1)
+        st, u = units_at(f)
+        u = np.concatenate(u)
+        for ty in {int(x["type"]) for x in u if int(x["owner"]) == ENEMY}:
+            max_seen[ty] = max(max_seen.get(ty, 0), sum(1 for x in u if int(x["owner"]) == ENEMY and int(x["type"]) == ty))
+        assert out["self_scalar"][t].tolist() == ref_self_scalars(f, st, u, max_seen)
+        vis_want = np.zeros(len(obs_t), np.uint16)
+        for x in u:
+            if int(x["owner"]) == ENEMY:
+                vis_want[obs_t.index(int(x["type"]))] += 1
+        assert np.array_equal(out["self_visible"][t], vis_want)
+        mp = out["self_map"][t]
+        assert mp[9].tolist() == [[1.0] * 4 + [0.0] * 4] * 4 + [[0.0] * 8] * 4
+        assert mp[10].tolist() == [[1.0] * 4 + [0.0] * 4] * 4 + [[0.0] * 8] * 4 if f < 31 else [[1.0] * 2 + [0.0] * 6] * 4 + [[0.0] * 8] * 4
+        assert mp[14][0, 0] == np.float32(12 / 256) and mp[14][0, 1] == np.float32(12 / 256) and mp[14][1, 0] == 0
+        remembered = f < 55
+        assert (mp[15][2, 2] > 0) == remembered and (kept["self_map"][t][15][2, 2] > 0)
+        own = sh.parse_obs(tl[3 * t][0])[0]
+        o = fe.step(raw_frame_msg(own, ev.window(0, f - S if t else -1, f), W, H))
+        sc, vi, m2 = wl.self_state(ctx, fe, o)
+        assert np.array_equal(sc, out["self_scalar"][t]) and np.array_equal(vi, out["self_visible"][t])
+        assert np.array_equal(m2, mp) and np.array_equal(o.type_mask, out["self_mask"][t])
     fe.close()
     with pytest.raises(wl.WmError, match="augmented"):
         rows(ctx, g, sym=feat.FLIP_X, self_=True)
     with pytest.raises(wl.WmError, match="without self state"):
         rows(ctx, make(ctx, tl, 16), self_=True)
+
+
+def test_arrival_radius_boundary_035_ac2(ctx):
+    def at(dx):
+        return lambda f: (obs(f, []), obs(f, [unit(10, ENEMY, "Zerg_Zergling", 128 + dx if f >= 21 else 1500, 112)]))
+
+    assert bits_at(make(ctx, frames(61, at(384)), 11)) == {21: 1 << EV_ARRIVE}
+    assert bits_at(make(ctx, frames(61, at(385)), 11)) == {}
+
+
+def test_opponent_arrival_needs_opponent_sight_036(ctx):
+    def at(f):
+        mine = unit(20, SELF, "Terran_Marine", 50 * 32 + 64 + 100, 50 * 32 + 48)
+        return obs(f, [mine]), obs(f, [mine] if f >= 41 else [])
+
+    assert bits_at(make(ctx, frames(61, at), 11)) == {41: 1 << (4 + EV_ARRIVE)}
+
+
+def test_events_past_last_step_035_r9(ctx):
+    def at(f):
+        return obs(f, [unit(5, SELF, "Terran_Barracks", 400, 400, flags=kit.COMPLETED if f >= 123 else 0)]), obs(f, [])
+
+    g = make(ctx, frames(125, at), 21)
+    assert bits_at(g) == {123: 1 << EV_COMPLETE}
+    out = rows(ctx, g)
+    assert out["event"][20, :, EV_COMPLETE].tolist() == [1, 1, 1] and out["valid"][20].tolist() == [0, 0, 0]
+    assert out["event"][19, :, EV_COMPLETE].tolist() == [0, 1, 1] and out["event"][12, :, EV_COMPLETE].tolist() == [0, 0, 1]
+
+
+def test_missing_unit_target_cell_is_none_035(ctx):
+    cmds = [{"frame": 7, "action": ATTACK_U, "sel": [1], "target": 99, "x": 0, "y": 0, "queued": 0, "op": 0}]
+    tl = frames(31, lambda f: (obs(f, [unit(1, SELF, "Terran_Marine", 320, 320)]), obs(f, [])))
+    out = rows(ctx, make(ctx, tl, 6, cmds), sym=feat.FLIP_X)
+    assert out["act_cell"][1] == wl.COARSE_NONE and out["sum_cell"][0, 0, wl.COARSE_NONE] == 1 and out["sum_count"][0, 0, ATTACK_U] == 1
+
+
+def test_int_bins_nan_and_huge(ctx):
+    tb = wl.BinTable([wl.BIN_INT, wl.BIN_REPS], [5, 3], [[], [0.0, 1.0, 2.0]])
+    v = np.array([[np.nan, np.nan], [np.inf, np.inf], [-np.inf, -np.inf], [1e30, 3e38], [4.99, 1.5]], np.float32)
+    b, w = tb.bin(v)
+    assert b.tolist() == [[0, 0], [4, 2], [0, 0], [4, 2], [4, 1]] and w[:, 0].tolist() == [0] * 5 and w[4, 1] == np.float32(0.5)
+
 
 
 def test_self_bins_cover_all_columns(ctx):

@@ -15,8 +15,6 @@ COARSE, COARSE_NONE = 65, 64
 MAP_BLOCKS = 8
 RESULT_WIN, RESULT_LOSS, RESULT_DRAW, RESULT_NONE = 0, 1, 2, 255
 SELF_STATE = 1
-ENGAGE_UNIT_TARGET = 2
-ENGAGE_FIELDS = ("order_target", "target")
 BIN_INT, BIN_REPS = 0, 1
 TERM_KNOWN_ENDS = ("natural", "surrender", "time_limit")
 ERRORS = {-1: "bad argument", -2: "bad state", -3: "bad format", -4: "bad tables", -5: "feature error", -6: "label error", -7: "internal"}
@@ -186,7 +184,7 @@ def _pre_struct(pre: feat.Precompute | None):
 class Game:
     def __init__(self, ctx: Context, game_info_msg: bytes, cmds: label.Commands, n_steps: int, *, result: int, term_known: bool,
                  step_frames: int = STEP_FRAMES, pre: feat.Precompute | None = None, events: bytes | None = None, self_state: bool = False,
-                 map_family: int = 0, engage_field: str = "order_target"):
+                 map_family: int = 0):
         self._h = None
         self.ctx = ctx
         self.n_steps = n_steps
@@ -201,9 +199,7 @@ class Game:
         if ev is not None:
             spec[0]["events"], spec[0]["events_len"] = ev.ctypes.data, ev.size
         spec[0]["map_family"], spec[0]["step_frames"], spec[0]["n_steps"] = map_family, step_frames, n_steps
-        if engage_field not in ENGAGE_FIELDS:
-            raise WmError(f"engage_field must be one of {ENGAGE_FIELDS}")
-        spec[0]["flags"] = (SELF_STATE if self_state else 0) | (ENGAGE_UNIT_TARGET if engage_field == "target" else 0)
+        spec[0]["flags"] = SELF_STATE if self_state else 0
         spec[0]["result"], spec[0]["term_known"] = result, int(term_known)
         h = ctypes.c_void_p()
         _check(lib().ur_wm_game_new(ctx.handle, _ptr(spec), ctypes.byref(h)), "ur_wm_game_new")
@@ -252,7 +248,7 @@ class Game:
 
 
 def game_from_shard(ctx: Context, reader, entry, *, meta: dict | None = None, pre: feat.Precompute | None = None, self_state: bool = False,
-                    step_frames: int = STEP_FRAMES, engage_field: str = "order_target") -> Game:
+                    step_frames: int = STEP_FRAMES) -> Game:
     from uranium import maps
     from uranium import shard as sh
     from uranium.shard.feed import SELF, game_info_msg
@@ -262,7 +258,7 @@ def game_from_shard(ctx: Context, reader, entry, *, meta: dict | None = None, pr
     result, term_known = outcome(meta)
     g = Game(ctx, game_info_msg(meta, SELF), label.Commands.from_blob(reader.cmd(entry)), n, result=result, term_known=term_known,
              step_frames=step_frames, pre=pre, events=reader.event(entry), self_state=self_state,
-             map_family=maps.family_index(str(meta.get("map_family", ""))), engage_field=engage_field)
+             map_family=maps.family_index(str(meta.get("map_family", ""))))
     for i in range(len(entry.bundles)):
         grid, mid = reader.bundle(entry, i, mid=True)
         g.push_bundle(grid, mid)

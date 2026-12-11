@@ -40,7 +40,6 @@ extern "C" {
 #define UR_WM_RESULT_NONE 255u
 
 #define UR_WM_SELF_STATE 1u
-#define UR_WM_ENGAGE_UNIT_TARGET 2u
 
 #define UR_WM_BIN_INT 0u
 #define UR_WM_BIN_REPS 1u

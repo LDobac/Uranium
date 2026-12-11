@@ -27,13 +27,7 @@ float* scalar(const World& w, float* out) {
     out = player_features(p, out);
     for (int i = 0; i < 47; ++i) *out++ = static_cast<float>((p.researching >> i) & 1u);
     for (int i = 0; i < 63; ++i) *out++ = static_cast<float>((p.upgrading >> i) & 1u);
-    std::vector<uint32_t> in_production(w.t.units.size(), 0);
-    for (const Unit& u : w.frame.units) {
-        if (u.owner != w.mem.self_player) continue;
-        if (!has(u, fl::COMPLETED) && u.type < in_production.size()) ++in_production[u.type];
-        for (uint16_t q : u.build_queue)
-            if (q < in_production.size()) ++in_production[q];
-    }
+    const std::vector<uint32_t> in_production = own_in_production(w);
     for (uint16_t ty : w.t.terran_types) {
         auto it = w.own_completed.find(ty);
         *out++ = count_feature(it == w.own_completed.end() ? 0 : it->second);
@@ -165,6 +159,17 @@ void spatial(const World& w, uint32_t n, float* s) {
     }
 }
 
+}
+
+std::vector<uint32_t> own_in_production(const World& w) {
+    std::vector<uint32_t> n(w.t.units.size(), 0);
+    for (const Unit& u : w.frame.units) {
+        if (u.owner != w.mem.self_player) continue;
+        if (!has(u, fl::COMPLETED) && u.type < n.size()) ++n[u.type];
+        for (uint16_t q : u.build_queue)
+            if (q < n.size()) ++n[q];
+    }
+    return n;
 }
 
 int32_t cell_of_pixel(float px, float py, int w, int h) {
