@@ -521,7 +521,8 @@ class Trainer:
                 "fingerprint": self.fp, "train": asdict(self.cfg), "net": self.net_sizes, "net_config": self.model.net.cfg.to_dict(),
                 "feature_schema": feat.SCHEMA_VERSION, "action_schema": feat.ACTION_SCHEMA_VERSION, "bins_source": self.bins.source,
                 "precision": "bf16-mixed" if self.device.type == "cuda" else "f32", "recompute": f"segment {self.cfg.segment}" if self.recompute else "none",
-                "optimizer_groups": groups, "drop_gen": rng_json(self.drop_gen.get_state()), "rng": rng_to_json(ckpt.rng_state())}
+                "optimizer_groups": groups, "drop_gen": rng_json(self.drop_gen.get_state()), "rng": rng_to_json(ckpt.rng_state()),
+                "world_model": model_meta(self.model), "bins_sha256": bins_digest(self.bins)}
         (d / BINS).write_text(json.dumps(self.bins.to_dict()), encoding="utf-8")
         (d / STATE).write_text(json.dumps(meta, sort_keys=True), encoding="utf-8")
 
@@ -634,6 +635,22 @@ def rng_from_json(s: dict) -> dict:
     if "cuda" in s:
         out["cuda"] = [rng_tensor(x) for x in s["cuda"]]
     return out
+
+
+def bins_digest(bins: wt.Bins) -> str:
+    return hashlib.sha256(json.dumps(bins.to_dict(), sort_keys=True).encode()).hexdigest()
+
+
+def model_meta(model) -> dict:
+    d, blocks = model.belief.cfg.dims()
+
+    def count(m) -> int:
+        return sum(p.numel() for p in m.parameters())
+
+    return {"wm_config": asdict(model.wm.cfg), "belief_config": {**asdict(model.belief.cfg), "d": d, "blocks": blocks, "tokens_n": model.belief.n_tok},
+            "self_bins": model.wm.self_layout.width, "priv_bins": model.wm.priv_layout.width,
+            "params": {"net": count(model.net), "world_model": count(model.wm) - count(model.wm.ema), "belief": count(model.belief),
+                       "ema_encoder": count(model.wm.ema)}}
 
 
 def save_model(model, path: Path) -> None:

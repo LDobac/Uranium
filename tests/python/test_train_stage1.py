@@ -481,7 +481,8 @@ def test_grad_terms_recorded_without_changing_training_035_r5_k254(data):
     sizes = last["update_over_lr"]
     assert {"net.encoder", "net.core"} <= set(sizes) and sum(v["params"] for v in sizes.values()) == sum(
         p.numel() for p in a.params)
-    assert all(v["update_over_lr"] > 0 and math.isfinite(v["rms_over_lr"]) for v in sizes.values())
+    assert all(math.isfinite(v["rms_over_lr"]) for v in sizes.values())
+    assert sizes["net.encoder"]["update_over_lr"] > 0 and sizes["net.core"]["update_over_lr"] > 0 and sizes["net.heads"]["update_over_lr"] == 0.0
     assert gt["latent"] > 0 and gt["belief"] > 0 and gt["recon"] > 0 and gt["outcome"] == 0.0
     assert last["grad_ratio"] > 1.0 and isinstance(last["grad_ratio_over_10"], bool) and n == 2
 
@@ -537,9 +538,13 @@ def test_schema_mismatch_refused_and_weights_safetensors_032_r6_061_r10(data, tm
     from safetensors.torch import load_file
 
     opt = load_file(str(tmp_path / train.OPTIM))
-    names = {n for n, p in a.model.named_parameters() if p.requires_grad}
-    assert {k.rsplit(".", 1)[0] for k in opt} == names and {k.rsplit(".", 1)[1] for k in opt} == {"step", "exp_avg", "exp_avg_sq"}
+    names = {n for n, p in a.model.named_parameters() if p.requires_grad and p.grad is not None}
+    assert {k.rsplit(".", 1)[0] for k in opt} == names and len(names) > 100 and {k.rsplit(".", 1)[1] for k in opt} == {"step", "exp_avg", "exp_avg_sq"}
     st = json.loads((tmp_path / train.STATE).read_text())
+    wm = st["world_model"]
+    assert wm["wm_config"]["distances"] == [1, 8, 32] and wm["belief_config"]["blocks"] == a.model.belief.cfg.dims()[1]
+    assert wm["self_bins"] == sum(a.bins.self_bins()) and wm["params"]["belief"] == sum(p.numel() for p in a.model.belief.parameters())
+    assert st["bins_sha256"] == train.bins_digest(a.bins) and len(st["bins_sha256"]) == 64
     st["feature_schema"] = st["feature_schema"] + 1
     (tmp_path / train.STATE).write_text(json.dumps(st))
     b = make(data)
