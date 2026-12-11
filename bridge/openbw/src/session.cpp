@@ -32,6 +32,21 @@ bool read_array(const uint8_t* base, const UrArray& a, std::vector<T>& out) {
 
 }
 
+bool hex_hash(const std::string& s, std::array<uint8_t, 32>& out) {
+    if (s.size() != 64) return false;
+    auto nib = [](char c) -> int {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+        return -1;
+    };
+    for (size_t i = 0; i < 32; ++i) {
+        int a = nib(s[2 * i]), b = nib(s[2 * i + 1]);
+        if (a < 0 || b < 0) return false;
+        out[i] = (uint8_t)(a * 16 + b);
+    }
+    return true;
+}
+
 std::string env(const char* name) {
     const char* v = std::getenv(name);
     return v ? v : "";
@@ -150,7 +165,12 @@ bool Session::start(const StaticInfo& info) {
     if (!send(b_.finish())) return false;
 
     std::array<uint8_t, 32> hash{};
-    if (!ur::sha256_file(info.map_path, hash)) {
+    if (!info.map_hash_hex.empty()) {
+        if (!hex_hash(info.map_hash_hex, hash)) {
+            log("bad map hash " + info.map_hash_hex);
+            return false;
+        }
+    } else if (!ur::sha256_file(info.map_path, hash)) {
         log("cannot read map " + info.map_path + " for hashing");
         hash.fill(0);
     }

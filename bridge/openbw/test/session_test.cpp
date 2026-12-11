@@ -110,6 +110,18 @@ void frame_order_independent_010_r1() {
     check(x == y, "frame bytes independent of unit and effect order");
 }
 
+void map_hash_hex_022_r9() {
+    std::array<uint8_t, 32> h{};
+    std::string ok(64, '0');
+    ok[0] = 'a';
+    ok[63] = 'f';
+    check(urb::hex_hash(ok, h) && h[0] == 0xa0 && h[31] == 0x0f, "lowercase hex map hash parsed");
+    check(!urb::hex_hash(std::string(63, '0'), h), "short map hash rejected");
+    std::string bad = ok;
+    bad[5] = 'G';
+    check(!urb::hex_hash(bad, h), "non-hex map hash rejected");
+}
+
 }
 
 int main() {
@@ -117,6 +129,7 @@ int main() {
     act_parse_011_r24();
     event_order_010_r14();
     frame_order_independent_010_r1();
+    map_hash_hex_022_r9();
     if (failures == 0) std::printf("ok\n");
     return failures == 0 ? 0 : 1;
 }

@@ -14,7 +14,7 @@ target_link_libraries(uranium_bridge_test PRIVATE uranium_proto)
 uranium_fixed_options(uranium_bridge_test)
 set_target_properties(uranium_bridge_test PROPERTIES CXX_STANDARD 17 RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/$<0:>")
 
-add_library(uranium_bridge SHARED src/bridge.cpp src/session.cpp src/ext0018.cpp src/observe.cpp src/replay_build.cpp)
+add_library(uranium_bridge SHARED src/bridge.cpp src/session.cpp src/ext0018.cpp src/observe.cpp src/replay_build.cpp src/replay_session.cpp)
 target_include_directories(uranium_bridge PRIVATE "${BWAPI_DIR}/bwapi/include")
 target_link_libraries(uranium_bridge PRIVATE uranium_proto uranium_shard)
 set_target_properties(uranium_bridge PROPERTIES CXX_STANDARD 17)

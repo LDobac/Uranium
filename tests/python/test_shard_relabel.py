@@ -1,0 +1,178 @@
+import hashlib
+import json
+import struct
+
+import numpy as np
+import pytest
+
+from uranium import proto, tables
+from uranium.agent.policies import act_msg
+from uranium.replay import cmd as rcmd
+from uranium.replay import header
+from uranium.shard import relabel as R
+
+ME, ENEMY = 0, 1
+
+
+class Killed(RuntimeError):
+    pass
+
+
+def _units(rows):
+    a = np.zeros(len(rows), proto.UNIT)
+    for i, (uid, owner, name, x, y) in enumerate(rows):
+        a[i]["id"], a[i]["owner"], a[i]["type"], a[i]["x"], a[i]["y"] = uid, owner, tables.unit_id(name), x, y
+        a[i]["loaded_in"] = -1
+    return a
+
+
+def _act(cmds):
+    c = np.zeros(len(cmds), proto.CMD)
+    pool = []
+    for i, d in enumerate(cmds):
+        units = d.pop("units", [])
+        c[i]["unit"], c[i]["target_unit"], c[i]["x"], c[i]["y"] = -1, -1, -1, -1
+        for k, v in d.items():
+            c[i][k] = v
+        c[i]["units_offset"], c[i]["n_units"] = len(pool), len(units)
+        pool += units
+    return act_msg(8, c, np.asarray(pool, "<i4"))
+
+
+UNITS = _units([(10, ME, "Terran_SCV", 100, 100), (11, ME, "Terran_Marine", 120, 100), (12, ME, "Terran_Barracks", 300, 200),
+                (13, ME, "Terran_Command_Center", 500, 500), (20, ENEMY, "Zerg_Zergling", 400, 300)])
+
+
+def _order(name):
+    return tables.order_id(name)
+
+
+def test_unit_commands_become_replay_select_and_order_041_r22():
+    a = _act([{"kind": proto.CMD_UNIT, "order": proto.ORD_MOVE, "x": 640, "y": 320, "units": [10, 11, 12, 20]},
+              {"kind": proto.CMD_UNIT, "order": proto.ORD_ATTACK, "target_unit": 20, "units": [11]}])
+    out = R.act_to_replay(a, UNITS, ME)
+    sel = [s for s, _ in out]
+    assert sel[0] == (rcmd.SELECT, bytes([2]) + struct.pack("<HH", 10, 11))
+    assert sel[1] == (rcmd.SELECT, bytes([1]) + struct.pack("<H", 12))
+    assert out[0][1] == (rcmd.TARGETED_ORDER, struct.pack("<HHHH", 640, 320, 0, R.NO_TYPE) + bytes([_order("Move"), 0]))
+    assert out[2][1] == (rcmd.TARGETED_ORDER, struct.pack("<HHHH", 400, 300, 20, R.NO_TYPE) + bytes([_order("Attack1"), 0]))
+    assert len(out) == 3
+
+
+def test_build_train_research_rally_cancel_041_r22():
+    depot, marine = tables.unit_id("Terran_Supply_Depot"), tables.unit_id("Terran_Marine")
+    a = _act([{"kind": proto.CMD_BUILD, "unit": 10, "type": depot, "x": 30, "y": 40},
+              {"kind": proto.CMD_TRAIN, "unit": 12, "type": marine},
+              {"kind": proto.CMD_SET_RALLY, "unit": 12, "x": 800, "y": 900},
+              {"kind": proto.CMD_CANCEL, "unit": 12, "cancel_kind": proto.CANCEL_TRAIN},
+              {"kind": proto.CMD_TRAIN, "unit": 20, "type": marine}])
+    out = R.act_to_replay(a, UNITS, ME)
+    assert [c for _, c in out] == [
+        (rcmd.BUILD, bytes([_order("PlaceBuilding")]) + struct.pack("<HHH", 30, 40, depot)),
+        (rcmd.TRAIN, struct.pack("<H", marine)),
+        (rcmd.TARGETED_ORDER, struct.pack("<HHHH", 800, 900, 0, R.NO_TYPE) + bytes([_order("RallyPointTile"), 0])),
+        (rcmd.CANCEL_TRAIN, struct.pack("<H", R.LAST_SLOT))]
+    assert all(s == (rcmd.SELECT, bytes([1]) + struct.pack("<H", u)) for (s, _), u in zip(out, (10, 12, 12, 12)))
+
+
+def test_stim_and_unmodeled_tech_041_r22():
+    stim = next(t["id"] for t in tables.rows("tech_types") if t["name"] == "Stim_Packs")
+    a = _act([{"kind": proto.CMD_UNIT, "order": proto.ORD_USE_TECH, "type": stim, "units": [11]},
+              {"kind": proto.CMD_UNIT, "order": proto.ORD_USE_TECH, "type": stim, "x": 5, "y": 5, "units": [11]}])
+    assert [c for _, c in R.act_to_replay(a, UNITS, ME)] == [(0x36, b""), (R.UNMODELED_OP, b"")]
+
+
+def test_tracker_labels_and_repeat_window_048_r7():
+    a = _act([{"kind": proto.CMD_UNIT, "order": proto.ORD_MOVE, "x": 640, "y": 320, "units": [11]}])
+    idle = act_msg(8)
+    ds = [R.Decision(1, a, UNITS), R.Decision(9, idle, None), R.Decision(17, a, UNITS), R.Decision(41, a, UNITS)]
+    tr, repeats, n = R.teacher_commands(ds, ME, 3, record_delay=2)
+    assert n == 3
+    assert repeats == [19]
+    assert [(r.frame, r.action, r.selected, r.x, r.y) for r in tr.raws] == [(3, tables.action_id("Move_Pos"), [11], 640, 320),
+                                                                             (43, tables.action_id("Move_Pos"), [11], 640, 320)]
+    cols, rep = R.read_teacher(R.teacher_blob(tr, repeats))
+    assert rep.tolist() == [19]
+    assert np.frombuffer(cols["c.frame"], "<u4").tolist() == [3, 43]
+    assert set(cols) == {"c.frame", "c.op", "c.action", "c.n_sel", "c.sel", "c.target", "c.x", "c.y", "c.queued", "c.unknown", "c.raw_len",
+                         "c.raw"}
+
+
+def test_measured_alignment_constants_022_r9_011_r24():
+    assert (R.SHIFT, R.RECORD_DELAY, R.REPEAT_WINDOW) == (-1, 2, 32)
+
+
+def test_teacher_by_enemy_race_022_r2_041_r22():
+    assert R.pick_teacher("", header.RACE_ZERG)[0] == "terran_react"
+    assert R.pick_teacher("", header.RACE_PROTOSS)[0] == "terran_tp"
+    assert R.pick_teacher("", header.RACE_TERRAN)[0] == "terran_tp"
+    assert R.pick_teacher("", header.RACE_RANDOM)[0] is None
+    assert R.pick_teacher("terran_tp", header.RACE_ZERG)[0] is None
+    assert R.pick_teacher("standard", header.RACE_ZERG)[0] is None
+    assert R.pick_teacher("terran_react", header.RACE_ZERG)[0] == "terran_react"
+
+
+def _rows(tmp_path, n):
+    rows = []
+    for i in range(n):
+        data = f"game{i}".encode()
+        (tmp_path / "in").mkdir(exist_ok=True)
+        (tmp_path / "in" / f"g{i}.rep").write_bytes(data)
+        rows.append(R.Row("self", f"g{i}.rep", hashlib.sha256(data).hexdigest(), 0))
+    return rows
+
+
+def _fake(kill_at=None, calls=None):
+    def f(data, row, cfg, work, *a, **k):
+        if calls is not None:
+            calls.append(row.key)
+        if kill_at is not None and row.key == kill_at:
+            raise Killed
+        if data.endswith(b"3"):
+            return {"status": "filtered", "why": "random enemy"}
+        return {"status": "written", "blob": b"blob-" + data, "meta": {"rep_sha256": row.sha, "n": len(data)}}
+
+    return f
+
+
+def _snapshot(out):
+    files = {p.relative_to(out).as_posix(): p.read_bytes() for p in (out / "games").rglob("*") if p.is_file()}
+    done = sorted((out / R.DONE).read_text().splitlines())
+    return files, done
+
+
+def test_resume_per_game_after_kill_048_r15_041_r40(tmp_path, monkeypatch):
+    rows = _rows(tmp_path, 5)
+    monkeypatch.setattr(R, "relabel_game", _fake())
+    full = tmp_path / "full"
+    R.run(rows, tmp_path / "in", full, tmp_path / "w1", None)
+    want = _snapshot(full)
+    assert len(want[1]) == 5 and len(want[0]) == 8
+    out = tmp_path / "resumed"
+    monkeypatch.setattr(R, "relabel_game", _fake(kill_at=rows[2].key))
+    with pytest.raises(Killed):
+        R.run(rows, tmp_path / "in", out, tmp_path / "w2", None)
+    (out / "games" / (rows[4].key + ".part")).mkdir()
+    (out / "games" / rows[3].key).mkdir()
+    (out / "games" / rows[3].key / "teacher.zst").write_bytes(b"half")
+    calls = []
+    monkeypatch.setattr(R, "relabel_game", _fake(calls=calls))
+    r = R.run(rows, tmp_path / "in", out, tmp_path / "w2", None)
+    assert calls == [rows[2].key, rows[3].key, rows[4].key]
+    assert r["done_before"] == 2 and r["left"] == 0
+    assert _snapshot(out) == want
+    assert [json.loads(x)["status"] for x in want[1]].count("filtered") == 1
+
+
+def test_sha_mismatch_refused_040_r17(tmp_path, monkeypatch):
+    rows = _rows(tmp_path, 1)
+    rows[0].sha = "0" * 64
+    monkeypatch.setattr(R, "relabel_game", _fake())
+    with pytest.raises(R.ShardError):
+        R.run(rows, tmp_path / "in", tmp_path / "o", tmp_path / "w", None)
+
+
+def test_list_row_teacher_column_048():
+    r = R.Row.parse("dagger\traw/x/g1.rep\t" + "AB" * 32 + "\t2\t14400\t\tterran_tp\tplan.toml")
+    assert (r.src, r.rel, r.sha, r.player_id, r.teacher) == ("dagger", "raw/x/g1.rep", "ab" * 32, 2, "terran_tp")
+    assert R.Row.parse("self\ta.rep\t" + "c" * 64 + "\t1").teacher == ""

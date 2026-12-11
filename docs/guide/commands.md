@@ -3,7 +3,7 @@
 옵션·동작·운영 주의. 요구사항은 괄호 안 spec ID.
 
 ## 0. 명령 현황 (2026-12-06, Rust 삭제 뒤)
-`python -m uranium <명령> --help`로 확인한 명령: `ladder`·`hostd serve`·`agent`·`supervise`·`worker`·`manifest`·`devices`·`plan-check`·`run`·`cmddump`·`opsdump`·`eval-worker`·`eval-status`·`calibrate`. 그 밖에 `python -m uranium.shard.{build,teacher,model_games,automation,remeta,split}`, `tools/eval/{protocol,tables,granularity,rush_check_plan,iron_botgen_plan}.py`.
+`python -m uranium <명령> --help`로 확인한 명령: `ladder`·`hostd serve`·`agent`·`supervise`·`worker`·`manifest`·`devices`·`plan-check`·`run`·`cmddump`·`opsdump`·`eval-worker`·`eval-status`·`calibrate`. 그 밖에 `python -m uranium.shard.{build,teacher,model_games,automation,remeta,split,relabel}`, `tools/eval/{protocol,tables,granularity,rush_check_plan,iron_botgen_plan}.py`.
 
 | 옛 명령 (Rust, 삭제) | 지금 |
 |---|---|

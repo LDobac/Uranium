@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "ext0018.hpp"
+#include "session.hpp"
 #include "uranium/proto.h"
 
 namespace urb {
@@ -34,5 +35,6 @@ void fill_unit(const View& v, BWAPI::Unit u, UrUnitRec& o);
 void fill_grids(const View& v, std::vector<uint8_t>& visible, std::vector<uint8_t>& explored, std::vector<uint8_t>& creep);
 void fill_effects(const View& v, std::vector<UrEffectRec>& out);
 void fill_type_counts(BWAPI::Player p, std::vector<UrTypeCountRec>& completed, std::vector<UrTypeCountRec>& producing);
+StaticInfo static_info(BWAPI::Player me);
 
 }

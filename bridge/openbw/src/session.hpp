@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -15,6 +16,7 @@ constexpr uint32_t kSurrenderLeaveFrames = 24;
 struct StaticInfo {
     std::string map_name;
     std::string map_path;
+    std::string map_hash_hex;
     uint16_t width = 0;
     uint16_t height = 0;
     std::vector<uint8_t> walkable;
@@ -53,6 +55,7 @@ struct Act {
     std::string chat;
 };
 
+bool hex_hash(const std::string& s, std::array<uint8_t, 32>& out);
 std::string env(const char* name);
 uint64_t env_u64(const char* name, uint64_t fallback);
 void log(const std::string& msg);

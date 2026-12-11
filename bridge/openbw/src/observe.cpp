@@ -267,4 +267,44 @@ void fill_type_counts(Player p, std::vector<UrTypeCountRec>& completed, std::vec
     }
 }
 
+StaticInfo static_info(Player me) {
+    int w = Broodwar->mapWidth(), h = Broodwar->mapHeight();
+    size_t tiles = (size_t)w * h;
+    StaticInfo info;
+    info.walkable.resize((size_t)w * 4 * h * 4);
+    info.buildable.resize(tiles);
+    info.ground_height.resize(tiles);
+    for (int y = 0; y < h * 4; ++y)
+        for (int x = 0; x < w * 4; ++x) info.walkable[(size_t)y * w * 4 + x] = Broodwar->isWalkable(x, y);
+    for (int y = 0; y < h; ++y)
+        for (int x = 0; x < w; ++x) {
+            info.buildable[(size_t)y * w + x] = Broodwar->isBuildable(x, y, false);
+            info.ground_height[(size_t)y * w + x] = (uint8_t)Broodwar->getGroundHeight(x, y);
+        }
+    for (TilePosition t : Broodwar->getStartLocations()) {
+        info.starts.push_back((uint16_t)t.x);
+        info.starts.push_back((uint16_t)t.y);
+    }
+    for (Player p : Broodwar->getPlayers()) {
+        if (p->isNeutral()) continue;
+        UrPlayerRec o{};
+        o.id = (uint8_t)p->getID();
+        o.race = (uint8_t)p->getRace().getID();
+        o.is_self = p == me;
+        o.is_enemy = me->isEnemy(p);
+        TilePosition s = p->getStartLocation();
+        bool known = s.isValid() && s != TilePositions::None && s != TilePositions::Unknown;
+        o.start_x = known ? s.x : UR_ID_NONE;
+        o.start_y = known ? s.y : UR_ID_NONE;
+        std::strncpy(o.name, p->getName().c_str(), sizeof o.name - 1);
+        info.players.push_back(o);
+    }
+    info.map_name = Broodwar->mapName();
+    info.map_path = Broodwar->mapPathName();
+    info.width = (uint16_t)w;
+    info.height = (uint16_t)h;
+    info.self_id = (uint8_t)me->getID();
+    return info;
+}
+
 }

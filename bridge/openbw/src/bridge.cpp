@@ -11,6 +11,7 @@
 #include "ext0018.hpp"
 #include "observe.hpp"
 #include "replay_build.hpp"
+#include "replay_session.hpp"
 #include "session.hpp"
 
 using namespace BWAPI;
@@ -211,7 +212,8 @@ class UraniumModule : public AIModule {
     check_0018_ = urb::env("URANIUM_BRIDGE_CHECK_0018") == "1";
     if (check_0018_ && !g_vis.ok()) urb::log("0018 check: BWAPI without patch 0018");
     if (Broodwar->isReplay()) {
-      replay_ = std::make_unique<urb::ReplayBuild>(g_vis);
+      if (urb::env("URANIUM_REPLAY_SESSION") == "1") shadow_ = std::make_unique<urb::ReplaySession>(g_vis);
+      else replay_ = std::make_unique<urb::ReplayBuild>(g_vis);
       return;
     }
     g_me = Broodwar->self();
@@ -223,46 +225,13 @@ class UraniumModule : public AIModule {
     Broodwar->setFrameSkip(0);
     max_frames_ = (uint32_t)urb::env_u64("URANIUM_MAX_FRAMES", 86400);
 
-    int w = Broodwar->mapWidth(), h = Broodwar->mapHeight();
-    tiles_ = (size_t)w * h;
-    urb::StaticInfo info;
-    info.walkable.resize((size_t)w * 4 * h * 4);
-    info.buildable.resize(tiles_);
-    info.ground_height.resize(tiles_);
-    for (int y = 0; y < h * 4; ++y)
-      for (int x = 0; x < w * 4; ++x) info.walkable[(size_t)y * w * 4 + x] = Broodwar->isWalkable(x, y);
-    for (int y = 0; y < h; ++y)
-      for (int x = 0; x < w; ++x) {
-        info.buildable[(size_t)y * w + x] = Broodwar->isBuildable(x, y, false);
-        info.ground_height[(size_t)y * w + x] = (uint8_t)Broodwar->getGroundHeight(x, y);
-      }
-    for (TilePosition t : Broodwar->getStartLocations()) {
-      info.starts.push_back((uint16_t)t.x);
-      info.starts.push_back((uint16_t)t.y);
-    }
-    for (Player p : Broodwar->getPlayers()) {
-      if (p->isNeutral()) continue;
-      UrPlayerRec o{};
-      o.id = (uint8_t)p->getID();
-      o.race = (uint8_t)p->getRace().getID();
-      o.is_self = p == g_me;
-      o.is_enemy = g_me->isEnemy(p);
-      TilePosition s = p->getStartLocation();
-      bool known = s.isValid() && s != TilePositions::None && s != TilePositions::Unknown;
-      o.start_x = known ? s.x : UR_NONE;
-      o.start_y = known ? s.y : UR_NONE;
-      std::strncpy(o.name, p->getName().c_str(), sizeof o.name - 1);
-      info.players.push_back(o);
-    }
-    info.map_name = Broodwar->mapName();
-    info.map_path = Broodwar->mapPathName();
-    info.width = (uint16_t)w;
-    info.height = (uint16_t)h;
-    info.self_id = (uint8_t)g_me->getID();
+    tiles_ = (size_t)Broodwar->mapWidth() * Broodwar->mapHeight();
+    urb::StaticInfo info = urb::static_info(g_me);
     if (!session_.start(info)) fail_ = true;
   }
 
   void onFrame() override {
+    if (shadow_) return shadow_->on_frame();
     if (replay_) return replay_->on_frame();
     if (fail_ || done_) {
       if (!left_) { Broodwar->leaveGame(); left_ = true; }
@@ -295,12 +264,13 @@ class UraniumModule : public AIModule {
   }
 
   void onPlayerLeft(Player p) override {
-    if (replay_ || p != g_enemy) return;
+    if (replay_ || shadow_ || p != g_enemy) return;
     for (Unit u : enemy_buildings_)
       if (u->exists()) { enemy_left_ = true; break; }
   }
 
   void onEnd(bool isWinner) override {
+    if (shadow_) return shadow_->on_end();
     if (replay_) return replay_->on_end();
     int32_t winner = UR_NONE;
     uint8_t reason = UR_END_ELIMINATION;
@@ -331,6 +301,7 @@ class UraniumModule : public AIModule {
   void onUnitDiscover(Unit u) override { event(UR_EV_DISCOVER, u); }
   void onUnitEvade(Unit u) override { event(UR_EV_EVADE, u); }
   void onNukeDetect(Position p) override {
+    if (shadow_) return shadow_->on_nuke(p);
     if (replay_) return replay_->on_nuke(p);
     if (p == Positions::Unknown) return;
     obs_.events.push_back(ev(UR_EV_NUKE, UR_NONE, p.x, p.y));
@@ -338,6 +309,7 @@ class UraniumModule : public AIModule {
 
  private:
   void event(uint8_t kind, Unit u) {
+    if (shadow_) return shadow_->on_unit_event(kind, u);
     if (replay_) return replay_->on_unit_event(kind, u);
     if (!g_view.event_visible(kind, u)) return;
     obs_.events.push_back(ev(kind, uid(u), UR_NONE, UR_NONE));
@@ -428,6 +400,7 @@ class UraniumModule : public AIModule {
   uint32_t max_frames_ = 86400;
   size_t tiles_ = 0;
   std::unique_ptr<urb::ReplayBuild> replay_;
+  std::unique_ptr<urb::ReplaySession> shadow_;
 };
 
 }
