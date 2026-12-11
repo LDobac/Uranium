@@ -260,11 +260,17 @@ def coarse_of_tile(tile, side: int, grid: int):
     return (y * grid // side) * grid + x * grid // side
 
 
-def coarse_label(actions: ActionBatch, table: ActionTable, entity_cell, side: int, grid: int):
+def coarse_label(actions: ActionBatch, table: ActionTable, entity_cell, side: int, grid: int, entity_mask=None):
     info = table.info(actions.action.long())
     none = torch.full_like(actions.action.long(), grid * grid)
-    unit_tile = entity_cell.long().gather(1, actions.target_unit.long().clamp(0, entity_cell.shape[1] - 1)[:, None]).squeeze(1)
-    out = torch.where(info["target_unit"], coarse_of_tile(unit_tile, side, grid), none)
+    n = entity_cell.shape[1]
+    tu = actions.target_unit.long()
+    idx = tu.clamp(0, n - 1)[:, None]
+    unit_tile = entity_cell.long().gather(1, idx).squeeze(1)
+    has_unit = (tu >= 0) & (tu < n)
+    if entity_mask is not None:
+        has_unit = has_unit & entity_mask.gather(1, idx).squeeze(1)
+    out = torch.where(info["target_unit"] & has_unit, coarse_of_tile(unit_tile, side, grid), none)
     return torch.where(info["target_loc"], coarse_of_tile(actions.target_loc, side, grid), out)
 
 

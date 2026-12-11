@@ -17,14 +17,14 @@ def prime_state(net, b, steps, seed):
     return s
 
 
-def run_case(net, b, t, k, first, s0, seed=5):
+def run_case(net, b, t, k, first, s0, seed=5, chunk=0):
     g = torch.Generator().manual_seed(seed)
     dx = net.cfg.summary.x
     xs = simnorm(torch.randn(b, t, dx, generator=g), 8)
     xi = simnorm(torch.randn(b, t, k, dx, generator=g), 8)
     with torch.no_grad():
         outs, _, _, bank = net.core.seq_bank(xs, s0, first)
-        im = Imaginer(net.core, bank, outs, first, k)
+        im = Imaginer(net.core, bank, outs, first, k, chunk)
         got = [im.step(xi[:, :, j]) for j in range(k)]
         got = torch.stack(got, 2)
         want = torch.zeros_like(got)
@@ -49,6 +49,8 @@ def test_rollout_memory_writes_match_step_reference_035_ac4():
     first[0, 26] = True
     got, want = run_case(net, b, t, k, first, s0)
     torch.testing.assert_close(got, want, rtol=1e-5, atol=1e-5)
+    chunked, _ = run_case(net, b, t, k, first, s0, chunk=4)
+    torch.testing.assert_close(chunked, got, rtol=1e-5, atol=1e-6)
 
 
 def test_rollout_fresh_state_and_short_games_035_ac4():

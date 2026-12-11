@@ -1,3 +1,6 @@
+import time
+
+import pytest
 import torch
 
 import model_kit as kit
@@ -13,7 +16,7 @@ def setup(seed=0, **wm):
     net = kit.tiny_net(seed, memory={"tokens": 4, "write_every": 4})
     torch.manual_seed(seed + 100)
     cfg = WMConfig(**{**WM_SMALL, **wm})
-    model = WorldModel(net.cfg, net.table, SELF_BINS, priv_bins([3] * 268), net.encoder, cfg)
+    model = WorldModel(net.cfg, net.table, SELF_BINS, priv_bins([3] * 268), cfg).make_ema(net.encoder)
     return net, model
 
 
@@ -280,3 +283,161 @@ def test_bin_layout_two_bin_ce():
     torch.testing.assert_close(ce[:, 0], -(0.75 * lp0[:, 0] + 0.25 * lp0[:, 1]))
     torch.testing.assert_close(ce[:, 1], -torch.log_softmax(logits[:, 3:5], -1)[:, 1])
     torch.testing.assert_close(ce[:, 2], -torch.log_softmax(logits[:, 5:8], -1)[:, 2])
+
+
+def test_detail_drop_rate_matches_setting_035_ac1():
+    net, model = setup()
+    d = segment(net, model, 4, 8, seed=9)
+    hits, total = 0, 0
+    with torch.no_grad():
+        for s in range(40):
+            out = run_loss(net, model, d, generator_seed=s)
+            hits += int(out["drop"].sum())
+            total += out["drop"].numel()
+    sigma = (0.25 / total) ** 0.5
+    assert abs(hits / total - 0.5) < 4 * sigma
+
+
+def test_chunked_recomputed_loss_equals_one_pass_032_r19():
+    net, model = setup(loss_chunk=0)
+    d = segment(net, model, 2, 10, seed=10)
+    grads = []
+    for chunk in (0, 7):
+        model.cfg.loss_chunk = chunk
+        net.zero_grad()
+        model.zero_grad()
+        out = run_loss(net, model, d)
+        (out["wm"] + 0.5 * out["recon"]).backward()
+        grads.append((out["wm"].detach(), out["recon"].detach(), {n: p.grad.clone() for n, p in list(net.named_parameters()) + list(model.named_parameters())
+                                                                if p.grad is not None}))
+    torch.testing.assert_close(grads[0][0], grads[1][0], rtol=1e-5, atol=1e-6)
+    torch.testing.assert_close(grads[0][1], grads[1][1], rtol=1e-5, atol=1e-6)
+    assert grads[0][2].keys() == grads[1][2].keys()
+    for n, g in grads[0][2].items():
+        torch.testing.assert_close(grads[1][2][n], g, rtol=1e-4, atol=1e-6)
+
+
+def test_rollout_wiring_matches_imagine_step_chain_035_r6():
+    net, model = setup(unknown_rate=0.0, detail_drop=0.0)
+    lanes, steps = 2, 9
+    d = segment(net, model, lanes, steps, seed=11)
+    with torch.no_grad():
+        out = run_loss(net, model, d)
+        enc = net.encode(d["obs"].index(d["seg_rows"]))
+        acts = d["acts"]
+        b = torch.zeros(lanes, model.cfg.sample)
+        s = net.zero_state(lanes)
+        for t in range(steps):
+            gr, _, s = net.core_step(enc.x.view(lanes, steps, -1)[:, t], s)
+            rows = torch.arange(lanes) * steps + t
+            enc_t = type(enc)(enc.x[rows], enc.e[rows], enc.s8[rows], [k[rows] for k in enc.skips], enc.c[rows], enc.s_raw[rows])
+            a1 = model.action_full(enc_t, d["labels"].index(rows), acts.cell[:, t], torch.zeros(lanes, dtype=torch.bool))
+            o = model.heads(gr, a1, b, 1)
+            torch.testing.assert_close(o.x, out["x"]["d1"][:, t], rtol=1e-5, atol=1e-6)
+            g_j, _, st = net.core_step(o.x, s)
+            for j in range(2, model.cfg.rollout + 1):
+                o, g_j, st = model.imagine_step(net, st, g_j, acts.kind[:, t + j - 1], acts.cell[:, t + j - 1], b)
+                torch.testing.assert_close(o.x, out["x"][f"r{j}"][:, t], rtol=1e-4, atol=1e-5)
+
+
+def test_target_lengths_checked_035_r7():
+    net, model = setup()
+    d = segment(net, model, 2, 10, seed=12)
+    d["acts"].kind = d["acts"].kind[:, :20]
+    with pytest.raises(ValueError, match="actions.kind"):
+        run_loss(net, model, d)
+    d = segment(net, model, 2, 10, seed=12)
+    d["tgt"].amask = d["tgt"].amask[:, :30]
+    with pytest.raises(ValueError, match="target.amask"):
+        run_loss(net, model, d)
+
+
+def test_ema_made_after_initial_weights_035_r7():
+    net = kit.tiny_net(0, memory={"tokens": 4, "write_every": 4})
+    model = WorldModel(net.cfg, net.table, SELF_BINS, priv_bins([3] * 268), WMConfig(**WM_SMALL))
+    with pytest.raises(RuntimeError):
+        model.ema_targets(kit.obs(net.cfg, 2, 3, 0), 1)
+    with torch.no_grad():
+        for p in net.encoder.parameters():
+            p.add_(0.5)
+    model.make_ema(net.encoder)
+    for pe, p in zip(model.ema.enc.parameters(), net.encoder.parameters()):
+        assert torch.equal(pe, p)
+
+
+FULL_SELF_BINS = [32] * 449 + [32] * 134 + [16] * 1664
+GIB = 1024 ** 3
+
+
+def measure_wm_memory(chunk: int, lanes: int = 4, steps: int = 1024, n: int = 64, rollout: int = 5) -> dict:
+    from uranium.model.config import InputDims, UraniumNetConfig
+    from uranium.model.encoder import Encoded
+    from uranium.model.layers import simnorm
+    from uranium.model.net import UraniumNet
+
+    dev = torch.device("cuda")
+    cfg = UraniumNetConfig()
+    cfg.input = InputDims()
+    cfg.check()
+    torch.manual_seed(0)
+    with dev:
+        net = UraniumNet(cfg, kit.cols())
+        model = WorldModel(cfg, net.table, FULL_SELF_BINS, priv_bins([32] * 268), WMConfig(loss_chunk=chunk, rollout=rollout)).make_ema(net.encoder)
+    rows, tp = lanes * steps, steps + 32
+    g = torch.Generator(device=dev).manual_seed(1)
+    amp = torch.autocast("cuda", torch.bfloat16)
+    with torch.no_grad(), amp:
+        x = simnorm(torch.randn(lanes, steps, cfg.summary.x, device=dev, generator=g), 8)
+        gr, _, _, bank = net.core.seq_bank(x, net.zero_state(lanes, dev))
+    gr = gr.detach().requires_grad_()
+    side = cfg.input.map_size
+
+    def rnd(*shape, dtype=torch.bfloat16):
+        return torch.randn(*shape, device=dev, generator=g, dtype=dtype)
+
+    skips = [rnd(1, 64, side // 2, side // 2).expand(rows, -1, -1, -1), rnd(1, 64, side // 4, side // 4).expand(rows, -1, -1, -1),
+             rnd(1, 128, side // 8, side // 8).expand(rows, -1, -1, -1)]
+    enc = Encoded(simnorm(rnd(rows, cfg.summary.x, dtype=torch.float32), 8).requires_grad_(), rnd(rows, n, cfg.entity.d_model).requires_grad_(),
+                  rnd(rows, 128, side // 16, side // 16), skips, rnd(rows, cfg.scalar.hidden), rnd(rows, 5))
+    a = cfg.input.actions
+
+    def ri(hi, *shape):
+        return torch.randint(0, hi, shape, device=dev, generator=g)
+
+    labels = ActionBatch(ri(a, rows), ri(2, rows), ri(n + 1, rows, 12), ri(n, rows), ri(side * side, rows))
+    s_l, p_l = model.self_layout, model.priv_layout
+
+    def idx(layout):
+        return (torch.rand(lanes, tp, layout.values, device=dev, generator=g) * layout.count.float()).long()
+
+    def bits(*shape):
+        return torch.rand(*shape, device=dev, generator=g) < 0.3
+
+    ones = torch.ones(lanes, tp, dtype=torch.bool, device=dev)
+    tgt = WMTarget(idx(s_l), torch.rand(lanes, tp, s_l.values, device=dev, generator=g), idx(p_l), torch.rand(lanes, tp, p_l.values, device=dev, generator=g),
+                   bits(lanes, tp, 3, 4), bits(lanes, tp, 3), bits(lanes, tp, 3, a), ri(3, lanes, tp), ones, ~ones, ones, ~ones, ~ones)
+    cells = model.act.cells
+    acts = WMActions(ri(a, lanes, tp), ri(cells, lanes, tp), ri(4, lanes, steps, 2, a).float(), ri(4, lanes, steps, 2, cells).float())
+    x_target = simnorm(torch.randn(lanes, tp, cfg.summary.x, device=dev, generator=g), 8)
+    b = rnd(lanes, steps, model.cfg.sample, dtype=torch.float32).requires_grad_()
+    torch.cuda.synchronize()
+    base = torch.cuda.memory_allocated()
+    torch.cuda.reset_peak_memory_stats()
+    t0 = time.perf_counter()
+    with amp:
+        out = wm_loss(model, net, gr, enc, labels, bank, x_target, b, tgt, acts, torch.Generator(device=dev).manual_seed(2))
+    fwd = torch.cuda.max_memory_allocated()
+    (out["wm"] + 0.5 * out["recon"]).backward()
+    torch.cuda.synchronize()
+    return {"chunk": chunk, "rows": rows, "base_gib": base / GIB, "fwd_peak_gib": (fwd - base) / GIB,
+            "peak_gib": (torch.cuda.max_memory_allocated() - base) / GIB, "total_peak_gib": torch.cuda.max_memory_allocated() / GIB,
+            "seconds": time.perf_counter() - t0, "loss": float(out["wm"].detach())}
+
+
+@pytest.mark.gpu
+def test_wm_loss_peak_memory_full_size_032_r19():
+    if not torch.cuda.is_available():
+        pytest.skip("no CUDA or ROCm device")
+    r = measure_wm_memory(512)
+    print(r)
+    assert r["peak_gib"] < 4.0 and r["total_peak_gib"] < 14.0

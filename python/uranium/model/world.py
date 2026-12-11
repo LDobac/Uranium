@@ -1,16 +1,18 @@
 import copy
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
+from functools import partial
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from torch.utils.checkpoint import checkpoint
 
 from uranium.model.batch import ActionBatch, ObsBatch
 from uranium.model.bins import BinLayout
 from uranium.model.config import UraniumNetConfig
 from uranium.model.core import Bank, State
 from uranium.model.encoder import Encoded, Encoder
-from uranium.model.heads import IMAGINE_THRESHOLD, ActionTable, coarse_cells
+from uranium.model.heads import ActionTable, coarse_cells, threshold_mask
 from uranium.model.layers import Mlp, simnorm
 from uranium.model.rollout import Imaginer
 
@@ -31,12 +33,15 @@ class WMConfig:
     recon_hidden: int = 1024
     events: int = 4
     outcomes: int = 3
+    loss_chunk: int = 512
 
     def check(self) -> "WMConfig":
         if self.distances[0] != 1 or sorted(set(self.distances)) != list(self.distances):
             raise ValueError(f"world model distances {self.distances}: must start at 1 and increase (035 §1)")
         if self.rollout < 1:
             raise ValueError("rollout K must be at least 1 (035 §5)")
+        if self.loss_chunk < 0:
+            raise ValueError(f"world model loss_chunk = {self.loss_chunk}: expected >= 0 (0 = no chunking)")
         for name in ("unknown_rate", "detail_drop", "ema_tau"):
             v = getattr(self, name)
             if not 0.0 <= v <= 1.0:
@@ -58,7 +63,7 @@ class WMOut:
     mask: torch.Tensor
 
     def allowed(self) -> torch.Tensor:
-        return torch.sigmoid(self.mask.float()) > IMAGINE_THRESHOLD
+        return threshold_mask(torch.sigmoid(self.mask.float()))
 
     def value(self) -> torch.Tensor:
         p = F.softmax(self.outcome.float(), -1)
@@ -182,8 +187,7 @@ class EmaEncoder(nn.Module):
 
 
 class WorldModel(nn.Module):
-    def __init__(self, net_cfg: UraniumNetConfig, table: ActionTable, self_bins: list[int], priv_bins: list[int],
-                 encoder: Encoder | None = None, cfg: WMConfig | None = None):
+    def __init__(self, net_cfg: UraniumNetConfig, table: ActionTable, self_bins: list[int], priv_bins: list[int], cfg: WMConfig | None = None):
         super().__init__()
         self.cfg = (cfg or WMConfig()).check()
         c = self.cfg
@@ -202,7 +206,11 @@ class WorldModel(nn.Module):
         self.recon_head = Mlp(dx, c.recon_hidden, self.self_layout.width)
         self.table = table
         self.state_width = net_cfg.state_width()
-        self.ema = EmaEncoder(encoder) if encoder is not None else None
+        self.ema = None
+
+    def make_ema(self, encoder: Encoder) -> "WorldModel":
+        self.ema = EmaEncoder(encoder)
+        return self
 
     def action_full(self, enc: Encoded, act: ActionBatch, cell, drop_detail):
         return self.act.full(enc, act, cell, ~drop_detail.bool(), self.table)
@@ -235,29 +243,66 @@ class WorldModel(nn.Module):
         return self.recon_head(x)
 
     def ema_targets(self, obs: ObsBatch, lanes: int):
+        if self.ema is None:
+            raise RuntimeError("EMA target encoder not made: call make_ema after the initial weights are loaded (035 §7)")
         return self.ema(obs).view(lanes, -1, self.widths[0])
-
-
-def masked_mean(v, m):
-    m = m.to(v.dtype)
-    return (v * m).sum() / m.sum().clamp_min(1.0)
 
 
 def bce(logits, target):
     return F.binary_cross_entropy_with_logits(logits.float(), target.float(), reduction="none")
 
 
-def part_losses(wm: WorldModel, out: WMOut, x_t, tg: dict, ok: dict) -> dict:
-    return {
-        "latent": masked_mean((out.x.float() - x_t.float()).pow(2).mean(-1), ok["state"]),
-        "self": masked_mean(wm.self_layout.ce(out.self_logits, tg["self_idx"], tg["self_frac"]).mean(-1), ok["state"]),
-        "priv": masked_mean(wm.priv_layout.ce(out.priv_logits, tg["priv_idx"], tg["priv_frac"]).mean(-1), ok["state"]),
-        "event": masked_mean(bce(out.event, tg["event"]).mean(-1), ok["interval"]),
-        "outcome": masked_mean(F.cross_entropy(out.outcome.float().flatten(0, -2), tg["outcome"].long().flatten().clamp(0, wm.cfg.outcomes - 1),
-                                               reduction="none").view(tg["outcome"].shape), ok["outcome"]),
-        "terminal": masked_mean(bce(out.terminal, tg["terminal"]), ok["terminal"]),
-        "mask": masked_mean(bce(out.mask, tg["amask"]).mean(-1), ok["state"]),
-    }
+TARGET_KEYS = ("self_idx", "self_frac", "priv_idx", "priv_frac", "event", "outcome", "terminal", "amask")
+PART_MASK = ("state", "state", "state", "interval", "outcome", "terminal", "state")
+
+
+def row_parts(wm: WorldModel, out: WMOut, x_t, tg: dict):
+    return torch.stack([
+        (out.x.float() - x_t.float()).pow(2).mean(-1),
+        wm.self_layout.ce(out.self_logits, tg["self_idx"], tg["self_frac"]).mean(-1),
+        wm.priv_layout.ce(out.priv_logits, tg["priv_idx"], tg["priv_frac"]).mean(-1),
+        bce(out.event, tg["event"]).mean(-1),
+        F.cross_entropy(out.outcome.float(), tg["outcome"].long().clamp(0, wm.cfg.outcomes - 1), reduction="none"),
+        bce(out.terminal, tg["terminal"]),
+        bce(out.mask, tg["amask"]).mean(-1),
+    ], 1)
+
+
+def part_weights(ok: dict):
+    m = torch.stack([ok[k] for k in PART_MASK], 1).float()
+    return m / m.sum(0).clamp_min(1.0)
+
+
+def _head_chunk(wm: WorldModel, k: int, gr, a, b, x_t, w, *tg):
+    out = wm.heads(gr, a, b, k)
+    return (row_parts(wm, out, x_t, dict(zip(TARGET_KEYS, tg))) * w).sum(0), out.x
+
+
+def _recon_chunk(wm: WorldModel, x, idx, frac, w):
+    return (wm.self_layout.ce(wm.recon(x), idx, frac).mean(-1) * w).sum()
+
+
+def chunked(fn, chunk: int, rows: int, *args):
+    if chunk <= 0 or chunk >= rows:
+        return [fn(*args)]
+    out = []
+    for r0 in range(0, rows, chunk):
+        part = [t[r0:r0 + chunk] for t in args]
+        out.append(checkpoint(fn, *part, use_reentrant=False))
+    return out
+
+
+def head_loss(wm: WorldModel, k: int, gr, a, b, x_t, tg: dict, ok: dict):
+    rows = gr.shape[0]
+    res = chunked(partial(_head_chunk, wm, k), wm.cfg.loss_chunk, rows, gr, a, b, x_t, part_weights(ok), *[tg[n] for n in TARGET_KEYS])
+    parts = torch.stack([r[0] for r in res]).sum(0)
+    return dict(zip(PARTS, parts.unbind())), torch.cat([r[1] for r in res])
+
+
+def recon_loss(wm: WorldModel, x, idx, frac, ok):
+    m = ok.float()
+    w = m / m.sum().clamp_min(1.0)
+    return torch.stack(chunked(partial(_recon_chunk, wm), wm.cfg.loss_chunk, x.shape[0], x, idx, frac, w)).sum()
 
 
 def shifted(t, k: int, steps: int):
@@ -287,12 +332,24 @@ def target_masks(tgt: WMTarget, steps: int, cfg: WMConfig) -> dict:
     return out
 
 
+def check_lengths(cfg: WMConfig, lanes: int, steps: int, x_target, tgt: WMTarget, acts: WMActions):
+    need = steps + cfg.reach()
+    long = {"x_target": x_target, "actions.kind": acts.kind, "actions.cell": acts.cell}
+    long.update({f"target.{f.name}": getattr(tgt, f.name) for f in fields(tgt)})
+    for name, t in long.items():
+        if t.shape[0] != lanes or t.shape[1] < need:
+            raise ValueError(f"{name} {tuple(t.shape)}: need {lanes} lanes and {steps} + {cfg.reach()} steps (035 §7)")
+    far = len(cfg.distances) - 1
+    for name, t in (("actions.sum_kind", acts.sum_kind), ("actions.sum_cell", acts.sum_cell)):
+        if tuple(t.shape[:3]) != (lanes, steps, far):
+            raise ValueError(f"{name} {tuple(t.shape)}: need ({lanes}, {steps}, {far}, ..) (035 §3.3)")
+
+
 def wm_loss(wm: WorldModel, net, gr, enc: Encoded, labels: ActionBatch, bank: Bank, x_target, b, tgt: WMTarget, acts: WMActions,
             generator=None) -> dict:
     c = wm.cfg
     lanes, steps, _ = gr.shape
-    if x_target.shape[1] < steps + c.reach():
-        raise ValueError(f"targets cover {x_target.shape[1]} steps, need {steps} + {c.reach()} (035 §7)")
+    check_lengths(c, lanes, steps, x_target, tgt, acts)
     dev = gr.device
     rows = lanes * steps
     masks = target_masks(tgt, steps, c)
@@ -301,46 +358,41 @@ def wm_loss(wm: WorldModel, net, gr, enc: Encoded, labels: ActionBatch, bank: Ba
     unknown = (draw[0] < c.unknown_rate) | iron
     drop = draw[1] < c.detail_drop
 
-    def targets(k):
-        return {"self_idx": shifted(tgt.self_idx, k, steps), "self_frac": shifted(tgt.self_frac, k, steps),
-                "priv_idx": shifted(tgt.priv_idx, k, steps), "priv_frac": shifted(tgt.priv_frac, k, steps)}
-
     def flat(d):
         return {k: v.reshape(rows, *v.shape[2:]) for k, v in d.items()}
+
+    def targets(k, j0, di):
+        return flat({"self_idx": shifted(tgt.self_idx, k, steps), "self_frac": shifted(tgt.self_frac, k, steps),
+                     "priv_idx": shifted(tgt.priv_idx, k, steps), "priv_frac": shifted(tgt.priv_frac, k, steps),
+                     "event": shifted(tgt.event[:, :, di], j0, steps), "terminal": shifted(tgt.terminal[:, :, di], j0, steps),
+                     "amask": shifted(tgt.amask[:, :, di], j0, steps), "outcome": shifted(tgt.outcome, 0, steps)})
 
     gr_f = gr.reshape(rows, -1)
     b_f = b.reshape(rows, -1)
     cell0 = acts.cell[:, :steps].reshape(rows)
     a1 = wm.unknown(wm.action_full(enc, labels, cell0, drop.reshape(rows)), unknown.reshape(rows))
-    terms, outs1 = {}, None
+    terms, xs = {}, {}
     for di, k in enumerate(c.distances):
         if k == 1:
             a = a1
         else:
             a = wm.unknown(wm.action_summary(acts.sum_kind[:, :, di - 1].reshape(rows, -1), acts.sum_cell[:, :, di - 1].reshape(rows, -1)),
                            unknown.reshape(rows))
-        out = wm.heads(gr_f, a, b_f, k)
-        if k == 1:
-            outs1 = out
-        tg = targets(k)
-        tg.update(event=tgt.event[:, :steps, di], terminal=tgt.terminal[:, :steps, di], amask=tgt.amask[:, :steps, di], outcome=tgt.outcome[:, :steps])
-        terms[f"d{k}"] = part_losses(wm, out, shifted(x_target, k, steps).reshape(rows, -1), flat(tg), flat(masks[f"d{k}"]))
+        terms[f"d{k}"], x = head_loss(wm, k, gr_f, a, b_f, shifted(x_target, k, steps).reshape(rows, -1), targets(k, 0, di), flat(masks[f"d{k}"]))
+        xs[f"d{k}"] = x.view(lanes, steps, -1)
     if c.rollout > 1:
-        im = Imaginer(net.core, bank, gr, tgt.first[:, :steps], c.rollout - 1)
-        x_prev = outs1.x.view(lanes, steps, -1)
+        im = Imaginer(net.core, bank, gr, tgt.first[:, :steps], c.rollout - 1, max(1, c.loss_chunk // lanes) if c.loss_chunk > 0 else 0)
+        x_prev = xs["d1"]
         for j in range(2, c.rollout + 1):
             g_j = im.step(x_prev.to(gr.dtype))
             live = masks[f"r{j}"]["state"]
             kind = torch.where(live, shifted(acts.kind, j - 1, steps), 0)
             cell = torch.where(live, shifted(acts.cell, j - 1, steps), 0)
             a = wm.unknown(wm.action_coarse(kind, cell), unknown)
-            out = wm.heads(g_j.reshape(rows, -1), a.reshape(rows, -1), b_f, 1)
-            x_prev = out.x.view(lanes, steps, -1)
-            tg = targets(j)
-            tg.update(event=shifted(tgt.event[:, :, 0], j - 1, steps), terminal=shifted(tgt.terminal[:, :, 0], j - 1, steps),
-                      amask=shifted(tgt.amask[:, :, 0], j - 1, steps), outcome=tgt.outcome[:, :steps])
-            terms[f"r{j}"] = part_losses(wm, out, shifted(x_target, j, steps).reshape(rows, -1), flat(tg), flat(masks[f"r{j}"]))
-    recon = masked_mean(wm.self_layout.ce(wm.recon(enc.x), tgt.self_idx[:, :steps].reshape(rows, -1), tgt.self_frac[:, :steps].reshape(rows, -1)).mean(-1),
-                        masks["start"].reshape(rows))
+            terms[f"r{j}"], x = head_loss(wm, 1, g_j.reshape(rows, -1), a.reshape(rows, -1), b_f, shifted(x_target, j, steps).reshape(rows, -1),
+                                          targets(j, j - 1, 0), flat(masks[f"r{j}"]))
+            x_prev = x.view(lanes, steps, -1)
+            xs[f"r{j}"] = x_prev
+    recon = recon_loss(wm, enc.x, tgt.self_idx[:, :steps].reshape(rows, -1), tgt.self_frac[:, :steps].reshape(rows, -1), masks["start"].reshape(rows))
     sums = [sum(p.values()) for p in terms.values()]
-    return {"wm": torch.stack(sums).mean(), "recon": recon, "terms": terms, "unknown": unknown, "drop": drop}
+    return {"wm": torch.stack(sums).mean(), "recon": recon, "terms": terms, "x": xs, "unknown": unknown, "drop": drop}
