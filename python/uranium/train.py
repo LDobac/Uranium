@@ -398,16 +398,21 @@ class Trainer:
                 if cuda:
                     torch.cuda.set_rng_state(dev_rng, self.device)
                 with torch.autocast(self.device.type, dtype=torch.bfloat16, enabled=cuda):
-                    _, _, _, terms = window_loss(m, win, st, drop, self.weights, self.cfg.segment, self.recompute, with_terms=True)
+                    res = window_loss(m, win, st, drop, self.weights, self.cfg.segment, self.recompute, with_terms=True)
+                total, terms = res[0], res[3]
+                del res
                 names = names or list(terms)
                 v = terms[names[k]]
+                del terms
                 vals[names[k]] = float(v.detach())
+                self.opt.zero_grad(set_to_none=True)
                 if v.requires_grad:
-                    gs = torch.autograd.grad(v, trunk, allow_unused=True)
-                    out[names[k]] = math.sqrt(sum(float(g.float().pow(2).sum()) for g in gs if g is not None))
+                    (v + 0.0 * total).backward()
+                    out[names[k]] = math.sqrt(sum(float(p.grad.float().pow(2).sum()) for p in trunk if p.grad is not None))
                 else:
                     out[names[k]] = 0.0
-                del terms, v
+                del v, total
+                self.opt.zero_grad(set_to_none=True)
             k += 1
         return out, vals
 
@@ -432,6 +437,8 @@ class Trainer:
         from uranium.model.core import State
         from uranium.model.stage1 import window_loss
 
+        if self.device.type == "cuda":
+            torch.cuda.reset_peak_memory_stats(self.device)
         t0 = time.perf_counter()
         win = self._window()
         if win is None:
@@ -500,7 +507,8 @@ class Trainer:
         if sizes is not None:
             self.last["update_over_lr"] = sizes
         if self.device.type == "cuda":
-            self.last["max_alloc_gib"] = torch.cuda.max_memory_allocated() / 2**30
+            self.last["max_alloc_gib"] = torch.cuda.max_memory_allocated(self.device) / 2**30
+            self.last["max_reserved_gib"] = torch.cuda.max_memory_reserved(self.device) / 2**30
         return True
 
     def save(self, d: Path) -> None:
@@ -522,7 +530,7 @@ class Trainer:
                 "feature_schema": feat.SCHEMA_VERSION, "action_schema": feat.ACTION_SCHEMA_VERSION, "bins_source": self.bins.source,
                 "precision": "bf16-mixed" if self.device.type == "cuda" else "f32", "recompute": f"segment {self.cfg.segment}" if self.recompute else "none",
                 "optimizer_groups": groups, "drop_gen": rng_json(self.drop_gen.get_state()), "rng": rng_to_json(ckpt.rng_state()),
-                "world_model": model_meta(self.model), "bins_sha256": bins_digest(self.bins)}
+                **model_meta(self.model), "bins_sha256": bins_digest(self.bins)}
         (d / BINS).write_text(json.dumps(self.bins.to_dict()), encoding="utf-8")
         (d / STATE).write_text(json.dumps(meta, sort_keys=True), encoding="utf-8")
 
@@ -648,9 +656,8 @@ def model_meta(model) -> dict:
         return sum(p.numel() for p in m.parameters())
 
     return {"wm_config": asdict(model.wm.cfg), "belief_config": {**asdict(model.belief.cfg), "d": d, "blocks": blocks, "tokens_n": model.belief.n_tok},
-            "self_bins": model.wm.self_layout.width, "priv_bins": model.wm.priv_layout.width,
-            "params": {"net": count(model.net), "world_model": count(model.wm) - count(model.wm.ema), "belief": count(model.belief),
-                       "ema_encoder": count(model.wm.ema)}}
+            "model_sizes": {"self_bins": model.wm.self_layout.width, "priv_bins": model.wm.priv_layout.width, "net": count(model.net),
+                            "world_model": count(model.wm) - count(model.wm.ema), "belief": count(model.belief), "ema_encoder": count(model.wm.ema)}}
 
 
 def save_model(model, path: Path) -> None:

@@ -541,9 +541,9 @@ def test_schema_mismatch_refused_and_weights_safetensors_032_r6_061_r10(data, tm
     names = {n for n, p in a.model.named_parameters() if p.requires_grad and p.grad is not None}
     assert {k.rsplit(".", 1)[0] for k in opt} == names and len(names) > 100 and {k.rsplit(".", 1)[1] for k in opt} == {"step", "exp_avg", "exp_avg_sq"}
     st = json.loads((tmp_path / train.STATE).read_text())
-    wm = st["world_model"]
-    assert wm["wm_config"]["distances"] == [1, 8, 32] and wm["belief_config"]["blocks"] == a.model.belief.cfg.dims()[1]
-    assert wm["self_bins"] == sum(a.bins.self_bins()) and wm["params"]["belief"] == sum(p.numel() for p in a.model.belief.parameters())
+    assert st["wm_config"]["distances"] == [1, 8, 32] and st["belief_config"]["blocks"] == a.model.belief.cfg.dims()[1]
+    sz = st["model_sizes"]
+    assert sz["self_bins"] == sum(a.bins.self_bins()) and sz["belief"] == sum(p.numel() for p in a.model.belief.parameters())
     assert st["bins_sha256"] == train.bins_digest(a.bins) and len(st["bins_sha256"]) == 64
     st["feature_schema"] = st["feature_schema"] + 1
     (tmp_path / train.STATE).write_text(json.dumps(st))
