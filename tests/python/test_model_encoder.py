@@ -175,23 +175,27 @@ def test_encoder_size_candidates_build_and_run_032_r2(over):
     assert len(net.encoder.entity.layers) == over.get("layers", 2)
 
 
-def test_last_action_unknown_uses_learned_values_032_r31_4():
+def test_last_action_unknown_scalar_learned_unit_values_kept_k388():
     net = kit.tiny_net()
     o = kit.obs(net.cfg, 2, 5, seed=7)
     o.last_action_unknown[:] = torch.tensor([True, False])
+    a = net.cfg.input.actions
+    o.scalar[0, -a:] = 0.0
     with torch.no_grad():
         net.encoder.scalar.unknown.fill_(0.5)
         s = net.encoder.scalar.last_action(o)
         e0 = net.encoder.entity.embed(o)
         o2 = kit.obs(net.cfg, 2, 5, seed=7)
-        o2.last_action_unknown[:] = torch.tensor([True, False])
-        o2.entity_cat[0, :, 3] = 7
-        o2.scalar[0, -net.cfg.input.actions:] = 1.0
-        e0b = net.encoder.entity.embed(o2)
-    a = net.cfg.input.actions
+        o2.last_action_unknown[:] = torch.tensor([False, False])
+        o2.scalar[0, -a:] = 0.0
+        e0_flag_off = net.encoder.entity.embed(o2)
+        o2.entity_cat[0, :, 3] = (o2.entity_cat[0, :, 3] + 1) % a
+        e0_changed = net.encoder.entity.embed(o2)
+    assert net.encoder.entity.last_action.num_embeddings == a
     assert torch.equal(s[0, -a:], torch.full((a,), 0.5))
     assert torch.equal(s[1], o.scalar[1])
-    torch.testing.assert_close(e0[0], e0b[0])
+    assert torch.equal(e0, e0_flag_off)
+    assert not torch.allclose(e0_changed[0], e0[0])
 
 
 @pytest.mark.cpp

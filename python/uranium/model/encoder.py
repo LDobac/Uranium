@@ -60,7 +60,7 @@ class EntityEncoder(nn.Module):
         self.unit_type = nn.Embedding(inp.unit_types, c.unit_type_emb)
         self.owner = nn.Embedding(inp.owners, c.owner_emb)
         self.order = nn.Embedding(inp.orders, c.order_emb)
-        self.last_action = nn.Embedding(inp.actions + 1, c.last_action_emb)
+        self.last_action = nn.Embedding(inp.actions, c.last_action_emb)
         self.input = nn.Linear(c.unit_type_emb + c.owner_emb + c.order_emb + c.last_action_emb + inp.entity_cont, d)
         self.gather = nn.Linear(cfg.spatial.stages[-1], d)
         self.layers = nn.ModuleList(EntityLayer(d, c.heads, c.ffn, c.dropout) for _ in range(c.layers))
@@ -68,12 +68,10 @@ class EntityEncoder(nn.Module):
         self.bias_table = nn.Parameter(torch.randn(2 * c.distance_buckets, c.layers * c.heads) * 0.02) if c.distance_bias else None
         self.heads = c.heads
         self.buckets = c.distance_buckets
-        self.unknown = inp.actions
 
     def embed(self, obs: ObsBatch):
         cat = obs.entity_cat
-        la = torch.where(obs.last_action_unknown[:, None], self.unknown, cat[..., 3])
-        x = torch.cat([self.unit_type(cat[..., 0]), self.owner(cat[..., 1]), self.order(cat[..., 2]), self.last_action(la), obs.entity_cont.to(self.input.weight.dtype)], 2)
+        x = torch.cat([self.unit_type(cat[..., 0]), self.owner(cat[..., 1]), self.order(cat[..., 2]), self.last_action(cat[..., 3]), obs.entity_cont.to(self.input.weight.dtype)], 2)
         return self.input(x)
 
     def use_kernel(self, x) -> bool:
