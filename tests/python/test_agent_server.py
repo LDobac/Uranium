@@ -360,6 +360,44 @@ def test_policy_start_error_fails_only_that_session_062_r2():
     assert by[1]["error"] == sv.ERR_KICKED and len(out[(32, 0)]) == 5 and (32, 1) not in out
 
 
+class _ActFails:
+    def __init__(self, fail_slot: int, at: int):
+        self.fail_slot, self.at = fail_slot, at
+        self.n = {}
+
+    def start(self, game):
+        self.n[game.session] = 0
+
+    def act(self, batch):
+        out = []
+        for f in batch:
+            self.n[f.game.session] += 1
+            fail = f.game.slot == self.fail_slot and self.n[f.game.session] == self.at
+            out.append(None if fail else act_msg(8))
+        return out
+
+    def end(self, game, result):
+        return {"policy": "fails", "acts": self.n.pop(game.session)}
+
+
+def test_policy_act_error_ends_only_that_session_062_r2():
+    pol = _ActFails(fail_slot=1, at=3)
+    with sv.Server() as s:
+        addr = s.listen(_addr("shm"))
+        out = {}
+        ts = [threading.Thread(target=_bridge_quiet, args=(addr, 33, i, 5, out)) for i in range(2)]
+        for t in ts:
+            t.start()
+        serve = sv.Serve(s, pol)
+        results = serve.run(games=2)
+        for t in ts:
+            t.join()
+    by = {r.slot: r.record() for r in results}
+    assert by[0]["reason"] == "Elimination" and by[0]["observations"] == 5 and by[0]["acts"] == 5
+    assert by[1]["error"] == sv.ERR_KICKED and by[1]["observations"] == 2 and by[1]["acts"] == 3 and by[1]["policy"] == "fails"
+    assert len(out[(33, 0)]) == 5 and serve.kicked == set() and pol.n == {}
+
+
 def _bridge_quiet(addr, game_id, slot, steps, out):
     try:
         _bridge(addr, game_id, slot, steps, out)

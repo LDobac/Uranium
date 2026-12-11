@@ -11,7 +11,7 @@ import model_kit as mk
 from uranium import feat, proto
 from uranium import transport as tr
 from uranium.agent import server as sv
-from uranium.agent.model import CheckpointError, ModelPolicy, WrongModel, read_weights
+from uranium.agent.model import ACT_MS_WINDOW, CheckpointError, ModelPolicy, WrongModel, autocast, read_weights
 from uranium.agent.policies import PolicySpec, Router
 from uranium.model.core import State
 from uranium.model.net import UraniumNet
@@ -177,13 +177,35 @@ def test_weight_swap_applies_from_next_batch_and_rebuilds_kv_032_r16_032_ac24_3(
     v_new = p.request_load(str(b))
     assert p.version == v_old and v_new != v_old
     p.act(batch([g], 3))
-    assert p.version == v_new and p.checkpoint == str(b) and p.swaps == 1
+    assert p.version == v_new and p.checkpoint == str(b.resolve()) and p.swaps == 1
     with torch.no_grad():
         again = p.net.refresh_state(p.bank)
     for f in fields(State):
         torch.testing.assert_close(getattr(p.bank, f.name), getattr(again, f.name))
     rec = p.end(g, sv.Result(7, 1, True))
     assert rec["policy_versions"] == [[0, v_old], [3, v_new]] and rec["policy_version"] == f"{v_new}:argmax"
+    assert rec["checkpoint"] == str(b.resolve())
+
+
+def test_idle_weight_swap_applies_before_routing_check_032_r16_k246(tmp_path):
+    a = save_ckpt(tmp_path / "run" / "ckpt-1", tiny(1))
+    b = save_ckpt(tmp_path / "run" / "ckpt-2", tiny(2))
+    p = policy(a)
+    v_new = p.request_load(str(b))
+    with pytest.raises(WrongModel):
+        p.start(game(1, PolicySpec(kind="model", name=str(a))))
+    assert p.version == v_new and p.pending is None
+    p.start(game(2, PolicySpec(kind="model", name=str(b))))
+    p.start(game(3, PolicySpec(kind="model", name=v_new)))
+    p.act(batch([game(2), game(3)], 0))
+    rec = p.end(game(2), sv.Result(7, 1, True))
+    assert rec["policy_versions"] == [[0, v_new]] and rec["checkpoint"] == str(b.resolve())
+
+
+def test_input_sizes_beyond_the_encoder_checked_032_r6(tmp_path):
+    for over in ({"privileged": 7}, {"observed_types": 9}):
+        with pytest.raises(CheckpointError, match="032-R6"):
+            policy(save_ckpt(tmp_path / str(len(over)) / next(iter(over)), tiny(input=over)))
 
 
 def test_weight_swap_refuses_other_shapes_032_r16(tmp_path):
@@ -216,6 +238,44 @@ def test_route_for_another_checkpoint_or_sampling_is_rejected_k246_032_r15(tmp_p
     assert p.sessions[2].temp == 1.0
     p.start(game(3, PolicySpec(kind="model")))
     assert p.sessions[3].temp == 0.0
+    p.start(game(4, PolicySpec(kind="model", name=p.version)))
+    p.start(game(5, PolicySpec(kind="model", name=str(tmp_path / "x" / ".." / "c"))))
+    for bad in ("../c", f"{p.version}x", "checkpoints/../c"):
+        with pytest.raises(WrongModel):
+            p.start(game(6, PolicySpec(kind="model", name=bad)))
+
+
+def test_model_batch_error_ends_only_that_batch_032_r14_062_r2(tmp_path, monkeypatch):
+    ck = save_ckpt(tmp_path / "c", tiny())
+    p = policy(ck, batch=2)
+    gs = [game(i) for i in range(4)]
+    for g in gs:
+        p.start(g)
+    real = p.forward
+    calls = []
+
+    def flaky(obs, state, temp):
+        calls.append(obs.rows)
+        if len(calls) == 2:
+            raise RuntimeError("boom")
+        return real(obs, state, temp)
+
+    monkeypatch.setattr(p, "forward", flaky)
+    out = p.act(batch(gs, 0))
+    assert [m is None for m in out] == [False, False, True, True] and p.act_errors == 1
+    assert p.act(batch(gs[:2], 1))[0] is not None
+    recs = [p.end(g, sv.Result(7, 0, True)) for g in gs]
+    assert "act_error" not in recs[0] and recs[2]["act_error"] == "RuntimeError: boom" and recs[3]["act_error"] == recs[2]["act_error"]
+    assert p.sessions == {} and p.act_ms.maxlen == ACT_MS_WINDOW and p.stats()["act_ms"]["window"] == 2
+
+
+def test_graph_switch_from_env_032_r19(tmp_path, monkeypatch):
+    ck = save_ckpt(tmp_path / "c", tiny())
+    monkeypatch.setenv("URANIUM_INFER_GRAPH", "maybe")
+    with pytest.raises(ValueError, match="URANIUM_INFER_GRAPH"):
+        policy(ck)
+    monkeypatch.setenv("URANIUM_INFER_GRAPH", "on")
+    assert policy(ck).graphed is None
 
 
 def test_shared_drive_checkpoint_pulled_through_manifest_061_r11_k246(tmp_path, monkeypatch):
@@ -236,29 +296,44 @@ def test_shared_drive_checkpoint_pulled_through_manifest_061_r11_k246(tmp_path, 
         last = f.read(1)
         f.seek(-1, 2)
         f.write(bytes([last[0] ^ 1]))
-    with pytest.raises(Exception, match="061-R7"):
+    from uranium.storage.manifest import ManifestMismatch
+
+    with pytest.raises(ManifestMismatch, match="061-R7"):
         p.request_load(rel2)
     (shared / "checkpoints" / "r1" / "nomanifest").mkdir()
     with pytest.raises(CheckpointError, match="manifest"):
         p.request_load("checkpoints/r1/nomanifest")
+    with pytest.raises(CheckpointError, match="manifest"):
+        p.request_load(str(shared / "checkpoints" / "r1" / "nomanifest"))
+    w = read_weights(str(shared / rel))
+    assert w.name == rel and w.dir == cache / rel
+    p.start(game(2, PolicySpec(kind="model", name=str(shared / rel))))
+    p.start(game(3, PolicySpec(kind="model", name="checkpoints/./r1/ckpt-8")))
     monkeypatch.setenv("URANIUM_SHARED_LOCAL", "1")
     assert read_weights(rel).dir == shared / rel
 
 
-def test_control_load_swaps_weights_032_r16_020_r11(tmp_path):
+def test_control_load_swaps_weights_032_r16_020_r11_061_r11(tmp_path, monkeypatch):
     from uranium.agent.control import Client, Control
 
-    a = save_ckpt(tmp_path / "a", tiny(1))
-    b = save_ckpt(tmp_path / "b", tiny(2))
-    p = policy(a)
+    shared = tmp_path / "shared"
+    monkeypatch.setenv("URANIUM_SHARED_DIR", str(shared))
+    monkeypatch.setenv("URANIUM_CACHE_DIR", str(tmp_path / "cache"))
+    monkeypatch.setenv("URANIUM_SHARED_LOCAL", "0")
+    a = save_ckpt(shared / "checkpoints" / "a", tiny(1), manifest=True)
+    save_ckpt(shared / "checkpoints" / "b", tiny(2), manifest=True)
+    p = policy("checkpoints/a")
     router = Router({"model": p})
     ctl = Control(router, "127.0.0.1:0")
     try:
         with Client(ctl.addr) as c:
             assert c.model()["version"] == p.version and c.model()["batches"] == 0
-            v = c.load(str(b))
+            v = c.load("checkpoints/b")
             assert c.call({"op": "load"})["ok"] is False
-            assert c.call({"op": "load", "checkpoint": str(tmp_path / "missing")})["ok"] is False
+            assert c.call({"op": "load", "checkpoint": "checkpoints/missing"})["ok"] is False
+            for bad in (str(a), "checkpoints/../checkpoints/b", "../outside"):
+                r = c.call({"op": "load", "checkpoint": bad})
+                assert r["ok"] is False and "061-R11" in r["error"]
     finally:
         ctl.close()
     assert p.pending is not None and p.pending.version == v
@@ -336,15 +411,48 @@ def test_device_matches_cpu_032_ac1_k29(tmp_path, monkeypatch):
 
 
 @pytest.mark.gpu
+def test_device_from_env_graph_switch_032_r19(tmp_path, monkeypatch):
+    gpu_or_skip()
+    ck = save_ckpt(tmp_path / "c", tiny(7))
+    for mode, on in (("off", False), ("on", True)):
+        monkeypatch.setenv("URANIUM_INFER_GRAPH", mode)
+        assert (ModelPolicy(str(ck), "cuda", "f32").graphed is not None) is on
+
+
+def _kl(lc, ld):
+    pc = lc.float().exp()
+    return torch.where(pc > 0, pc * (lc.float() - ld.float()), torch.zeros_like(pc)).sum(-1)
+
+
+@pytest.mark.gpu
 def test_cuda_bf16_within_ac1_limits_032_ac1_032_r8(tmp_path):
     gpu_or_skip()
     if torch.version.hip:
         pytest.skip("bf16 is the CUDA host precision (032-R8)")
     ck = save_ckpt(tmp_path / "c", tiny(8))
-    cpu = run_steps(policy(ck), 1, n=4)
+    cpu = run_steps(policy(ck), 4, n=16)
     for graph in (False, True):
-        dev = run_steps(ModelPolicy(str(ck), "cuda", "bf16", sample="argmax", graph=graph), 1, n=4)
-        assert float((dev[0][1] - cpu[0][1]).abs().max()) <= 0.15
+        dev = run_steps(ModelPolicy(str(ck), "cuda", "bf16", sample="argmax", graph=graph), 4, n=16)
+        assert max(float((d[1] - c[1]).abs().max()) for c, d in zip(cpu, dev)) <= 0.15
+        same = sum(int((d[2] == c[2]).all(1).sum()) for c, d in zip(cpu, dev))
+        assert same >= 0.95 * sum(len(c[2]) for c in cpu)
+    net = mk.tiny_net(8)
+    o = mk.obs(net.cfg, 64, 24, seed=3)
+    with torch.no_grad():
+        lab = mk.labels_from(net.act(o, net.zero_state(64), 0.0).chosen)
+        ref = net.forward_seq(o, lab, net.zero_state(64), 1).heads
+        dev = torch.device("cuda")
+        net_d = mk.tiny_net(8).to(dev)
+        with autocast(dev, "bf16"):
+            got = net_d.forward_seq(o.to(dev), lab.to(dev), net_d.zero_state(64, dev), 1).heads
+    used = ref["used"]
+    for j, k in enumerate(("action", "queued", "target_unit", "target_loc")):
+        kl = _kl(ref["dists"][k], got["dists"][k].cpu())
+        w = used[:, (0, 1, 3, 4)[j]]
+        assert float((kl * w).sum() / w.sum().clamp_min(1)) <= 1e-3, k
+    act = ref["dists"]["selected_active"].float()
+    kl = _kl(ref["dists"]["selected"], got["dists"]["selected"].cpu())
+    assert float((kl * act).sum() / act.sum().clamp_min(1)) <= 1e-3
 
 
 @pytest.mark.gpu
@@ -379,3 +487,26 @@ def test_graph_stochastic_draws_differ_per_replay_d18(tmp_path):
         for g in list(p.sessions):
             p.end(game(g), sv.Result(7, 0, True))
     assert len(seen) > 1 and p.graphed.captures == 1
+
+
+@pytest.mark.gpu
+def test_graph_failure_falls_back_to_eager_for_that_key_032_r19(tmp_path, monkeypatch):
+    gpu_or_skip()
+    ck = save_ckpt(tmp_path / "a", tiny(12))
+    eager = ModelPolicy(str(ck), "cuda", "f32", sample="argmax", graph=False)
+    graph = ModelPolicy(str(ck), "cuda", "f32", sample="argmax", graph=True)
+
+    def broken(*a):
+        raise RuntimeError("capture refused")
+
+    monkeypatch.setattr(graph.graphed, "_capture", broken)
+    gs = [game(i) for i in range(3)]
+    for p in (eager, graph):
+        for g in gs:
+            p.start(g)
+    for step in range(3):
+        fr = batch(gs, step)
+        assert eager.act(fr) == graph.act(fr)
+        torch.testing.assert_close(graph.last["head_logp"], eager.last["head_logp"], rtol=1e-5, atol=1e-5)
+    assert set(graph.graphed.eager_keys) == {(0.0, 4, 64)} and graph.graphed.graphs == {} and graph.act_errors == 0
+    assert graph.stats()["graph_eager"] == {"(0.0, 4, 64)": "RuntimeError: capture refused"}

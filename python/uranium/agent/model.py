@@ -1,10 +1,13 @@
 import hashlib
 import json
 import os
+import sys
 import threading
 import time
+import traceback
+from collections import deque
 from dataclasses import dataclass, field, fields
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 
 import numpy as np
 import torch
@@ -29,6 +32,8 @@ GRAPH_MODES = ("off", "on")
 GRAPH_KEY = "URANIUM_INFER_GRAPH"
 GRAPH_MAX_KEY = "URANIUM_INFER_GRAPH_MAX_BATCH"
 ENTITY_PAD = 64
+ACT_MS_WINDOW = 10_000
+STICKY_TEXT = ("illegal memory access", "Sticky error")
 HEADS = ("action", "queued", "selected", "target_unit", "target_loc")
 
 
@@ -50,27 +55,58 @@ class Weights:
     state: dict
 
 
-def checkpoint_dir(ckpt: str) -> Path:
-    p = Path(ckpt)
-    if p.is_absolute():
-        if (p / "manifest.json").is_file():
-            from uranium.storage.manifest import verify_dir
+def relative_name(ckpt: str) -> str:
+    text = str(ckpt).replace("\\", "/")
+    if PurePosixPath(text).is_absolute() or PureWindowsPath(text).drive:
+        raise CheckpointError(f"{ckpt!r}: give the checkpoint relative to the shared drive root (061-R11)")
+    parts = [x for x in PurePosixPath(text).parts if x != "."]
+    if not parts or ".." in parts:
+        raise CheckpointError(f"{ckpt!r}: a checkpoint path under the shared drive root, without '..' (061-R11)")
+    return "/".join(parts)
 
-            verify_dir(p)
-        return p
+
+def _storage():
+    if not os.environ.get("URANIUM_SHARED_DIR"):
+        return None
     from uranium.storage.config import StorageConfig
+
+    return StorageConfig.from_env()
+
+
+def canonical_name(ckpt: str, shared: Path | None) -> str:
+    text = str(ckpt)
+    if not (PurePosixPath(text.replace("\\", "/")).is_absolute() or PureWindowsPath(text).drive):
+        return relative_name(text)
+    p = Path(text).resolve()
+    if shared is not None:
+        try:
+            return relative_name(p.relative_to(Path(shared).resolve()).as_posix())
+        except ValueError:
+            pass
+    return str(p)
+
+
+def checkpoint_dir(ckpt: str) -> tuple[Path, str]:
     from uranium.storage.manifest import pull_tree, verify_dir
 
-    cfg = StorageConfig.from_env()
-    src = cfg.shared / p
+    cfg = _storage()
+    name = canonical_name(ckpt, cfg.shared if cfg is not None else None)
+    if Path(name).is_absolute():
+        d = Path(name)
+        if (d / "manifest.json").is_file():
+            verify_dir(d)
+        return d, name
+    if cfg is None:
+        raise CheckpointError(f"{name}: a shared drive checkpoint needs URANIUM_SHARED_DIR (061-R11)")
+    src = cfg.shared / name
     if not (src / "manifest.json").is_file():
         raise CheckpointError(f"{src}: no manifest.json; checkpoints on the shared drive are read through their manifest (061-R7, 061-R11)")
     if cfg.shared_local:
         verify_dir(src)
-        return src
-    dst = cfg.cache / p
+        return src, name
+    dst = cfg.cache / name
     pull_tree(src, dst)
-    return dst
+    return dst, name
 
 
 def _sha256(path: Path) -> str:
@@ -84,11 +120,11 @@ def _sha256(path: Path) -> str:
 def read_weights(ckpt: str, locate=checkpoint_dir) -> Weights:
     from safetensors.torch import load_file
 
-    d = locate(ckpt)
+    d, name = locate(ckpt)
     meta = None
-    for name in META_FILES:
-        if (d / name).is_file():
-            meta = json.loads((d / name).read_text(encoding="utf-8"))
+    for mf in META_FILES:
+        if (d / mf).is_file():
+            meta = json.loads((d / mf).read_text(encoding="utf-8"))
             break
     if meta is None or "net_config" not in meta:
         raise CheckpointError(f"{d}: no {' or '.join(META_FILES)} with net_config; model sizes come from the checkpoint (032-R28 ④)")
@@ -102,7 +138,7 @@ def read_weights(ckpt: str, locate=checkpoint_dir) -> Weights:
     if any(k.startswith(NET_PREFIX) for k in sd):
         sd = {k[len(NET_PREFIX):]: v for k, v in sd.items() if k.startswith(NET_PREFIX)}
     sha = _sha256(model)
-    return Weights(ckpt, d, f"{d.name}@{sha[:12]}", sha, UraniumNetConfig.from_dict(meta["net_config"]), sd)
+    return Weights(name, d, f"{d.name}@{sha[:12]}", sha, UraniumNetConfig.from_dict(meta["net_config"]), sd)
 
 
 def entity_width(n: int, cap: int) -> int:
@@ -142,6 +178,7 @@ class GraphedAct:
         self.graphs: dict = {}
         self.pool = torch.cuda.graph_pool_handle()
         self.captures = 0
+        self.eager_keys: dict = {}
 
     def eager(self, obs: ObsBatch, state: State, temp: float) -> Step:
         with autocast(self.device, self.precision):
@@ -167,21 +204,39 @@ class GraphedAct:
         self.captures += 1
         return g
 
+    def _fall_back(self, key: tuple, e: BaseException) -> None:
+        from uranium.device import _chain
+
+        if any(t in str(x) for x in _chain(e) for t in STICKY_TEXT):
+            raise e
+        g = self.graphs.pop(key, None)
+        if g is not None:
+            g["graph"].reset()
+        self.eager_keys[key] = f"{type(e).__name__}: {e}"
+        print(f"[agent] WARNING: graph {key} failed, eager from now on for this key ({type(e).__name__}: {e})", file=sys.stderr, flush=True)
+
     def __call__(self, obs: ObsBatch, state: State, temp: float) -> Step:
         b = obs.rows
         if self.max_batch and b > self.max_batch:
             return self.eager(obs, state, temp)
         bp = 1 << (b - 1).bit_length()
+        key = (float(temp), bp, obs.entity_mask.shape[1])
+        if key in self.eager_keys:
+            return self.eager(obs, state, temp)
+        full_obs, full_state = obs, state
         if bp != b:
             idx = torch.cat([torch.arange(b, device=self.device), torch.zeros(bp - b, dtype=torch.long, device=self.device)])
             obs, state = obs.index(idx), state.index(idx)
-        key = (float(temp), bp, obs.entity_mask.shape[1])
-        g = self.graphs.get(key)
-        if g is None:
-            g = self.graphs[key] = self._capture(obs, state, temp)
-        obs_copy_(g["obs"], obs)
-        state_copy_(g["state"], state)
-        g["graph"].replay()
+        try:
+            g = self.graphs.get(key)
+            if g is None:
+                g = self.graphs[key] = self._capture(obs, state, temp)
+            obs_copy_(g["obs"], obs)
+            state_copy_(g["state"], state)
+            g["graph"].replay()
+        except Exception as e:
+            self._fall_back(key, e)
+            return self.eager(full_obs, full_state, temp)
         out: Step = g["out"]
         if bp == b:
             return out
@@ -195,15 +250,21 @@ class Session:
     sampling: str
     temp: float
     versions: list
+    checkpoint: str
     observations: int = 0
     decisions: int = 0
     feature_errors: int = 0
+    error: str | None = None
     rejected: dict = field(default_factory=dict)
-    act_ms: list = field(default_factory=list)
+    act_ms: deque = field(default_factory=lambda: deque(maxlen=ACT_MS_WINDOW))
 
 
-def _pct(xs: list, q: float) -> float | None:
+def _pct(xs, q: float) -> float | None:
     return float(np.percentile(np.asarray(xs), q)) if xs else None
+
+
+def _ms(xs) -> dict:
+    return {"p50": _pct(xs, 50), "p95": _pct(xs, 95), "max": max(xs) if xs else None, "window": len(xs)}
 
 
 class ModelPolicy:
@@ -242,14 +303,16 @@ class ModelPolicy:
         self.swaps = 0
         self.batches = 0
         self.rows = 0
-        self.act_ms: list[float] = []
+        self.act_ms: deque = deque(maxlen=ACT_MS_WINDOW)
+        self.act_errors = 0
         self.last: dict | None = None
 
     def _check_dims(self, cfg: UraniumNetConfig) -> None:
         inp, d = cfg.input, self.dims
         want = {"scalar": (inp.scalar, d["scalar"]), "actions": (inp.actions, d["actions"]), "entity_cont": (inp.entity_cont, d["entity_cont"]),
                 "spatial": (inp.spatial_channels, d["spatial"]), "caps": (inp.caps, d["caps"]), "loc_classes": (inp.loc_classes, d["loc_classes"]),
-                "map": (inp.map_size, feat.MAP)}
+                "map": (inp.map_size, feat.MAP), "cells": (inp.map_size * inp.map_size, d["cells"]),
+                "privileged": (inp.privileged, d["privileged"]), "observed_types": (inp.observed_types, d["observed_types"])}
         bad = {k: v for k, v in want.items() if v[0] != v[1]}
         if bad:
             raise CheckpointError(f"checkpoint input sizes differ from the feature extractor (model, features): {bad} (032-R6)")
@@ -285,10 +348,20 @@ class ModelPolicy:
         self.bank = State(*(torch.cat([getattr(self.bank, f.name), getattr(more, f.name)]) for f in fields(State)))
         self.free += list(range(cap, 2 * cap))
 
+    def serves(self, name: str) -> bool:
+        if name == self.version:
+            return True
+        try:
+            cfg = _storage()
+            return canonical_name(name, cfg.shared if cfg is not None else None) == self.checkpoint
+        except (CheckpointError, RuntimeError, OSError):
+            return False
+
     def start(self, game: Game) -> None:
+        self._apply_pending()
         spec = game.spec
-        if spec is not None and spec.name and spec.name != self.checkpoint:
-            raise WrongModel(f"route asks for checkpoint {spec.name!r}, this server serves {self.checkpoint!r} (K246)")
+        if spec is not None and spec.name and not self.serves(spec.name):
+            raise WrongModel(f"route asks for checkpoint {spec.name!r}, this server serves {self.checkpoint!r} ({self.version}) (K246)")
         sampling = (spec.sampling if spec is not None else "") or self.sample
         if sampling not in SAMPLES:
             raise WrongModel(f"sampling {sampling!r}: expected one of {tuple(SAMPLES)} (032-R15)")
@@ -306,7 +379,7 @@ class ModelPolicy:
         mask[slot] = True
         with torch.no_grad():
             self.bank = self.net.reset_rows(self.bank, mask)
-        self.sessions[game.session] = Session(slot, fe, sampling, SAMPLES[sampling], [[0, self.version]])
+        self.sessions[game.session] = Session(slot, fe, sampling, SAMPLES[sampling], [[0, self.version]], self.checkpoint)
 
     def end(self, game: Game, result: Result) -> dict:
         s = self.sessions.pop(game.session, None)
@@ -314,12 +387,14 @@ class ModelPolicy:
             return {}
         s.fe.close()
         self.free.append(s.slot)
-        return {"policy": "model", "policy_version": f"{s.versions[-1][1]}:{s.sampling}", "checkpoint": self.checkpoint,
-                "sampling": s.sampling, "policy_versions": s.versions, "decisions": s.decisions, "feature_errors": s.feature_errors,
-                "exec_rejected": dict(sorted(s.rejected.items())), "kernels": self.kernels,
-                "act_ms": {"p50": _pct(s.act_ms, 50), "p95": _pct(s.act_ms, 95), "max": max(s.act_ms) if s.act_ms else None}}
+        out = {"policy": "model", "policy_version": f"{s.versions[-1][1]}:{s.sampling}", "checkpoint": s.checkpoint,
+               "sampling": s.sampling, "policy_versions": s.versions, "decisions": s.decisions, "feature_errors": s.feature_errors,
+               "exec_rejected": dict(sorted(s.rejected.items())), "kernels": self.kernels, "act_ms": _ms(s.act_ms)}
+        if s.error is not None:
+            out["act_error"] = s.error
+        return out
 
-    def act(self, batch: list[Frame]) -> list[bytes]:
+    def act(self, batch: list[Frame]) -> list[bytes | None]:
         self._apply_pending()
         out: list[bytes | None] = [None] * len(batch)
         groups: dict[float, list[int]] = {}
@@ -328,9 +403,25 @@ class ModelPolicy:
         for temp, idx in groups.items():
             for c in range(0, len(idx), self.fb.batch):
                 part = idx[c:c + self.fb.batch]
-                for i, m in zip(part, self._run([batch[i] for i in part], temp), strict=True):
+                try:
+                    msgs = self._run([batch[i] for i in part], temp)
+                except Exception as e:
+                    self._failed([batch[i] for i in part], e)
+                    continue
+                for i, m in zip(part, msgs, strict=True):
                     out[i] = m
         return out
+
+    def _failed(self, frames: list[Frame], e: BaseException) -> None:
+        from uranium.device import is_device_fatal
+
+        if is_device_fatal(e):
+            raise e
+        self.act_errors += 1
+        why = f"{type(e).__name__}: {e}"
+        print(f"[agent] ERROR: model batch of {len(frames)} failed, those sessions end ({why})\n{traceback.format_exc()}", file=sys.stderr, flush=True)
+        for f in frames:
+            self.sessions[f.game.session].error = why
 
     def _obs(self, t: dict, meta: dict, ok: np.ndarray, ns: np.ndarray, width: int) -> ObsBatch:
         dev = self.device
@@ -402,6 +493,7 @@ class ModelPolicy:
             s.act_ms.append(ms)
             if s.versions[-1][1] != self.version:
                 s.versions.append([s.observations - 1, self.version])
+                s.checkpoint = self.checkpoint
             if status != "ok":
                 s.rejected[status] = s.rejected.get(status, 0) + 1
             elif cmd is not None:
@@ -411,7 +503,8 @@ class ModelPolicy:
     def stats(self) -> dict:
         return {"batches": self.batches, "rows": self.rows, "swaps": self.swaps, "version": self.version,
                 "graphs": 0 if self.graphed is None else len(self.graphed.graphs),
-                "act_ms": {"p50": _pct(self.act_ms, 50), "p95": _pct(self.act_ms, 95), "max": max(self.act_ms) if self.act_ms else None}}
+                "graph_eager": {} if self.graphed is None else {str(k): v for k, v in self.graphed.eager_keys.items()},
+                "act_errors": self.act_errors, "act_ms": _ms(self.act_ms)}
 
 
 def command_msg(cmd: dict) -> bytes:

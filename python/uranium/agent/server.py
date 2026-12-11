@@ -232,7 +232,7 @@ class Result:
 class Policy(Protocol):
     def start(self, game: Game) -> None: ...
 
-    def act(self, batch: list[Frame]) -> list[bytes]: ...
+    def act(self, batch: list[Frame]) -> list[bytes | None]: ...
 
     def end(self, game: Game, result: Result) -> dict | None: ...
 
@@ -250,6 +250,7 @@ class Serve:
     counts: dict = field(default_factory=dict)
     hashes: dict = field(default_factory=dict)
     failed: dict = field(default_factory=dict)
+    kicked: set = field(default_factory=set)
     hidden: dict = field(default_factory=dict)
     revealed: dict = field(default_factory=dict)
 
@@ -279,6 +280,7 @@ class Serve:
                    h.hexdigest() if h is not None else "", g.player_index if g is not None else None, started=g is not None,
                    info=g.info if g is not None else None, enemy_race=self.revealed.pop(s, None))
         self.hidden.pop(s, None)
+        self.kicked.discard(s)
         failed = self.failed.pop(s, None)
         if g is not None and failed is None:
             r.extra = self.policy.end(g, r) or {}
@@ -300,7 +302,7 @@ class Serve:
             if kind == EV_START:
                 self._start(e)
             elif kind == EV_FRAME:
-                if s in ending or s in self.failed or s not in self.games:
+                if s in ending or s in self.failed or s in self.kicked or s not in self.games:
                     continue
                 priv = self.server.msg(s, MSG_PRIV) if e["has_priv"] else None
                 msg = self.server.msg(s, MSG_FRAME)
@@ -315,6 +317,10 @@ class Serve:
         if frames:
             acts = self.policy.act(frames)
             for f, a in zip(frames, acts, strict=True):
+                if a is None:
+                    self.kicked.add(f.game.session)
+                    self.server.kick(f.game.session)
+                    continue
                 self.counts[f.game.session] += 1
                 try:
                     self.server.reply(f.game.session, a)
