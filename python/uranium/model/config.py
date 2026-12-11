@@ -99,12 +99,37 @@ class CriticConfig:
     layers: int = 2
 
 
+@dataclass
+class WorldConfig:
+    hidden: int = 1024
+    recon_hidden: int = 1024
+
+
+BELIEF_SIZES = {"S": (512, 2), "M": (512, 4), "L": (1024, 4)}
+TOKENS_GROUP, TOKENS_VALUE = "group", "value"
+COND_CROSS, COND_PREPEND, COND_CROSS5 = "cross", "prepend", "cross5"
+COND_PIECES = 5
+
+
+@dataclass
+class BeliefNetConfig:
+    size: str = "M"
+    tokens: str = TOKENS_GROUP
+    cond: str = COND_CROSS
+
+
 NET_TABLES = {
     "entity": EntityConfig, "spatial": SpatialConfig, "scalar": ScalarConfig, "summary": SummaryConfig,
     "core": CoreConfig, "memory": MemoryConfig, "heads": HeadsConfig, "critic": CriticConfig,
+    "world": WorldConfig, "belief": BeliefNetConfig,
 }
 NET_NOT_SIZE = ("entity.dropout",)
 FIXED_LISTS = {"spatial.stages": 4}
+NET_CHOICES = {
+    "belief.size": tuple(BELIEF_SIZES),
+    "belief.tokens": (TOKENS_GROUP, TOKENS_VALUE),
+    "belief.cond": (COND_CROSS, COND_PREPEND, COND_CROSS5),
+}
 
 
 @dataclass
@@ -118,6 +143,8 @@ class UraniumNetConfig:
     memory: MemoryConfig = field(default_factory=MemoryConfig)
     heads: HeadsConfig = field(default_factory=HeadsConfig)
     critic: CriticConfig = field(default_factory=CriticConfig)
+    world: WorldConfig = field(default_factory=WorldConfig)
+    belief: BeliefNetConfig = field(default_factory=BeliefNetConfig)
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -156,10 +183,20 @@ class UraniumNetConfig:
                 raise ValueError(f"[net] spatial.stages = {self.spatial.stages}: channels must divide into GroupNorm groups of 16 (032-R22 ②)")
         if self.spatial.stem_channels % 16:
             raise ValueError(f"[net] spatial.stem_channels = {self.spatial.stem_channels}: not a multiple of 16 (032-R22 ②)")
+        for name, allowed in NET_CHOICES.items():
+            sec, k = name.split(".")
+            if getattr(getattr(self, sec), k) not in allowed:
+                raise ValueError(f"[net] {name} = {getattr(getattr(self, sec), k)!r}: expected one of {list(allowed)} (032-R28 ②)")
+        if self.belief.cond == COND_CROSS5 and self.core.hidden != (COND_PIECES - 1) * self.memory.d_model:
+            raise ValueError(f"[net] belief.cond = {COND_CROSS5!r}: needs core.hidden = {COND_PIECES - 1} x memory.d_model (g {COND_PIECES - 1} pieces + r, 036 §2)")
         return self
 
 
 def _net_value(name: str, want, v):
+    if name in NET_CHOICES:
+        if type(v) is not str or v not in NET_CHOICES[name]:
+            raise ValueError(f"[net] {name} = {v!r}: expected one of {list(NET_CHOICES[name])} (032-R28 ②)")
+        return v
     if want in (float, "float"):
         if type(v) is not float or not math.isfinite(v) or not 0.0 <= v < 1.0:
             raise ValueError(f"[net] {name} = {v!r}: expected a float in [0, 1) (032-R28 ②)")

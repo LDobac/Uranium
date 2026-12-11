@@ -22,7 +22,6 @@ PARTS = ("latent", "self", "priv", "event", "outcome", "terminal", "mask")
 
 @dataclass
 class WMConfig:
-    hidden: int = 1024
     action: int = 512
     sample: int = 512
     distances: list = field(default_factory=lambda: [1, 8, 32])
@@ -30,7 +29,6 @@ class WMConfig:
     unknown_rate: float = 0.1
     detail_drop: float = 0.5
     ema_tau: float = 0.05
-    recon_hidden: int = 1024
     events: int = 4
     outcomes: int = 3
     loss_chunk: int = 512
@@ -200,10 +198,10 @@ class WorldModel(nn.Module):
         acts = net_cfg.input.actions
         self.widths = [dx, self.self_layout.width, self.priv_layout.width, c.events, c.outcomes, 1, acts]
         d_in = net_cfg.state_width() + c.action + c.sample
-        self.heads_k = nn.ModuleList(WMHead(d_in, c.hidden, self.widths) for _ in c.distances)
+        self.heads_k = nn.ModuleList(WMHead(d_in, net_cfg.world.hidden, self.widths) for _ in c.distances)
         self.act = ActionEmbed(net_cfg, c.action)
         self.unknown_action = nn.Parameter(torch.randn(c.action) * 0.02)
-        self.recon_head = Mlp(dx, c.recon_hidden, self.self_layout.width)
+        self.recon_head = Mlp(dx, net_cfg.world.recon_hidden, self.self_layout.width)
         self.table = table
         self.state_width = net_cfg.state_width()
         self.ema = None
@@ -345,6 +343,12 @@ def check_lengths(cfg: WMConfig, lanes: int, steps: int, x_target, tgt: WMTarget
             raise ValueError(f"{name} {tuple(t.shape)}: need ({lanes}, {steps}, {far}, ..) (035 §3.3)")
 
 
+def combine_terms(terms: dict, cfg: WMConfig):
+    sums = {k: sum(p.values()) for k, p in terms.items()}
+    near = torch.stack([sums["d1"]] + [sums[f"r{j}"] for j in range(2, cfg.rollout + 1)]).mean()
+    return torch.stack([near] + [sums[f"d{k}"] for k in cfg.distances[1:]]).mean()
+
+
 def wm_loss(wm: WorldModel, net, gr, enc: Encoded, labels: ActionBatch, bank: Bank, x_target, b, tgt: WMTarget, acts: WMActions,
             generator=None) -> dict:
     c = wm.cfg
@@ -394,5 +398,4 @@ def wm_loss(wm: WorldModel, net, gr, enc: Encoded, labels: ActionBatch, bank: Ba
             x_prev = x.view(lanes, steps, -1)
             xs[f"r{j}"] = x_prev
     recon = recon_loss(wm, enc.x, tgt.self_idx[:, :steps].reshape(rows, -1), tgt.self_frac[:, :steps].reshape(rows, -1), masks["start"].reshape(rows))
-    sums = [sum(p.values()) for p in terms.values()]
-    return {"wm": torch.stack(sums).mean(), "recon": recon, "terms": terms, "x": xs, "unknown": unknown, "drop": drop}
+    return {"wm": combine_terms(terms, c), "recon": recon, "terms": terms, "x": xs, "unknown": unknown, "drop": drop}

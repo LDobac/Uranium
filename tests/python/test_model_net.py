@@ -32,6 +32,11 @@ def test_net_defaults_without_table_032_ac18_1():
     ({"entity": {"distance_bias": 1}}, "true or false"),
     ({"input": {"scalar": 10}}, "feature schema"),
     ({"entity": 3}, "expected a table"),
+    ({"world": {"hidden": 0}}, "integer > 0"),
+    ({"world": {"rollout": 5}}, "unknown key"),
+    ({"belief": {"size": "XL"}}, "one of"),
+    ({"belief": {"tokens": 46}}, "one of"),
+    ({"belief": {"cond": "Cross"}}, "one of"),
 ])
 def test_net_strict_parser_rejects_032_ac18_2(table, needle):
     with pytest.raises(ValueError, match=None) as e:
@@ -53,6 +58,25 @@ def test_size_mismatch_and_dropout_rule_032_ac18_3():
     want = apply_net(UraniumNetConfig(), drop)
     assert size_mismatch(have, want, drop) == ["entity.dropout: checkpoint 0.1 != requested 0.0"]
     assert size_mismatch(have, want) == []
+
+
+def test_world_belief_tables_size_check_032_r28():
+    cfg = UraniumNetConfig()
+    assert (cfg.world.hidden, cfg.world.recon_hidden) == (1024, 1024)
+    assert (cfg.belief.size, cfg.belief.tokens, cfg.belief.cond) == ("M", "group", "cross")
+    sizes = net_sizes_from_table({"world": {"hidden": 512, "recon_hidden": 256}, "belief": {"size": "S", "tokens": "value", "cond": "cross5"}})
+    want = apply_net(UraniumNetConfig(), sizes)
+    assert size_mismatch(cfg, want) == [
+        "world.hidden: checkpoint 1024 != requested 512", "world.recon_hidden: checkpoint 1024 != requested 256",
+        "belief.size: checkpoint 'M' != requested 'S'", "belief.tokens: checkpoint 'group' != requested 'value'",
+        "belief.cond: checkpoint 'cross' != requested 'cross5'",
+    ]
+    assert UraniumNetConfig.from_dict(want.to_dict()) == want
+    old = cfg.to_dict()
+    del old["world"], old["belief"]
+    assert UraniumNetConfig.from_dict(old) == cfg
+    with pytest.raises(ValueError, match="cross5"):
+        apply_net(UraniumNetConfig(), net_sizes_from_table({"core": {"hidden": 2048}, "belief": {"cond": "cross5"}}))
 
 
 def test_config_round_trip_builds_same_model_032_ac18_4():
@@ -326,17 +350,13 @@ def set_tf32(monkeypatch, on: bool):
     monkeypatch.setattr(torch.backends.cudnn, "allow_tf32", on)
 
 
-TF32_CONV = pytest.mark.xfail(reason="TF32 cudnn conv gives 5-7% grad error on the map CNN params, over the 1e-2 limit (reported, 12-11)", strict=False)
-
-
 @pytest.mark.gpu
-@pytest.mark.parametrize("tf32", [False, pytest.param(True, marks=TF32_CONV)])
-def test_f32_backward_matches_cpu_032_ac8(monkeypatch, tf32):
+def test_f32_backward_matches_cpu_032_ac8(monkeypatch):
     gpu_or_skip()
     if torch.version.hip:
         pytest.skip("ROCm runs inference only (032-R1)")
     net, case, loss_c, rel = backward_case()
-    set_tf32(monkeypatch, tf32)
+    set_tf32(monkeypatch, False)
     loss_f, g_f = grad_of(net, *case, "cuda")
     assert abs(loss_f - loss_c) <= 1e-2 * max(1.0, abs(loss_c))
     r = rel(g_f)

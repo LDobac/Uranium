@@ -6,11 +6,10 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from uranium.model.bins import BinLayout, belief_kinds
+from uranium.model.config import (
+    BELIEF_SIZES, COND_CROSS, COND_CROSS5, COND_PIECES, NET_CHOICES, TOKENS_GROUP, TOKENS_VALUE, UraniumNetConfig,
+)
 from uranium.model.layers import FeedForward, Mlp
-
-BELIEF_SIZES = {"S": (512, 2), "M": (512, 4), "L": (1024, 4)}
-TOKENS_GROUP, TOKENS_VALUE = "group", "value"
-COND_CROSS, COND_PREPEND = "cross", "prepend"
 
 
 @dataclass
@@ -36,11 +35,30 @@ class BeliefConfig:
         d, _ = self.dims()
         if self.tokens not in (TOKENS_GROUP, TOKENS_VALUE):
             raise ValueError(f"belief tokens {self.tokens!r}: expected {TOKENS_GROUP!r} or {TOKENS_VALUE!r} (036 §2)")
-        if self.cond not in (COND_CROSS, COND_PREPEND):
-            raise ValueError(f"belief cond {self.cond!r}: expected {COND_CROSS!r} or {COND_PREPEND!r} (036 §2)")
+        if self.cond not in NET_CHOICES["belief.cond"]:
+            raise ValueError(f"belief cond {self.cond!r}: expected one of {list(NET_CHOICES['belief.cond'])} (036 §2)")
         if d % self.heads:
             raise ValueError(f"belief width {d} does not divide into {self.heads} heads")
         return self
+
+    @classmethod
+    def from_net(cls, net_cfg: UraniumNetConfig, **kw) -> "BeliefConfig":
+        b = net_cfg.belief
+        return cls(size=b.size, tokens=b.tokens, cond=b.cond, **kw)
+
+
+class PieceCond(nn.Module):
+    def __init__(self, width: int, pieces: int, d: int):
+        super().__init__()
+        if width % pieces:
+            raise ValueError(f"belief condition width {width} does not split into {pieces} pieces (036 §2)")
+        self.pieces, self.piece = pieces, width // pieces
+        self.weight = nn.Parameter(torch.randn(pieces, self.piece, d) / math.sqrt(self.piece))
+        self.bias = nn.Parameter(torch.zeros(pieces, d))
+
+    def forward(self, gr):
+        x = gr.reshape(*gr.shape[:-1], self.pieces, self.piece)
+        return torch.einsum("...pi,pid->...pd", x, self.weight.to(x.dtype)) + self.bias.to(x.dtype)
 
 
 @dataclass
@@ -148,8 +166,8 @@ class Belief(nn.Module):
         self.value_emb = nn.Parameter(torch.randn(lay.width, d) * 0.02)
         self.pos = nn.Parameter(torch.randn(self.n_tok, d) * 0.02)
         self.bos = nn.Parameter(torch.randn(d) * 0.02)
-        self.cond = nn.Linear(gr_width, d)
-        cross = cfg.cond == COND_CROSS
+        self.cond = PieceCond(gr_width, COND_PIECES, d) if cfg.cond == COND_CROSS5 else nn.Linear(gr_width, d)
+        cross = cfg.cond in (COND_CROSS, COND_CROSS5)
         self.blocks = nn.ModuleList(DecoderBlock(d, cfg.heads, cross) for _ in range(blocks))
         self.ln = nn.LayerNorm(d)
         self.out_w = nn.Parameter(torch.randn(d, lay.width) / math.sqrt(d))
@@ -159,6 +177,8 @@ class Belief(nn.Module):
 
     def start(self, gr):
         c = self.cond(gr)
+        if self.cfg.cond == COND_CROSS5:
+            return self.bos.to(c.dtype).expand(c.shape[0], -1), c
         if self.cfg.cond == COND_CROSS:
             return self.bos.to(c.dtype).expand_as(c), c[:, None]
         return c, None

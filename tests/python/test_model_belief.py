@@ -8,7 +8,7 @@ from uranium.model.bins import BELIEF_VALUES, KIND_COUNT, KIND_EVENT, KIND_RESOU
 
 KINDS = [KIND_RESOURCE, KIND_RESOURCE, KIND_TECH, KIND_TECH, KIND_TECH, KIND_COUNT, KIND_COUNT, KIND_COUNT, KIND_COUNT, KIND_EVENT, KIND_EVENT]
 BINS = [5, 3, 2, 2, 2, 4, 6, 3, 4, 2, 2]
-GR = 24
+GR = 20
 
 
 def small(tokens="group", cond="cross", seed=0, kinds=KINDS, bins=BINS, d=32, blocks=2):
@@ -37,7 +37,7 @@ def test_real_layout_has_46_group_tokens_036_r3():
     assert len(belief_bins([5] * 268)) == BELIEF_VALUES
 
 
-@pytest.mark.parametrize("tokens,cond", [("group", "cross"), ("group", "prepend"), ("value", "cross"), ("value", "prepend")])
+@pytest.mark.parametrize("tokens,cond", [("group", "cross"), ("group", "prepend"), ("group", "cross5"), ("value", "cross"), ("value", "prepend")])
 def test_autoregressive_causal_036_ac1(tokens, cond):
     model = small(tokens, cond).eval()
     gr = torch.randn(3, GR)
@@ -78,7 +78,7 @@ def test_sum_nll_equals_per_value_ce_036_ac1(tokens):
         torch.testing.assert_close(model.loss(gr, y), want.sum() / (4 * len(BINS)))
 
 
-@pytest.mark.parametrize("tokens,cond", [("group", "cross"), ("value", "prepend")])
+@pytest.mark.parametrize("tokens,cond", [("group", "cross"), ("value", "prepend"), ("group", "cross5")])
 def test_cached_sampling_matches_teacher_forced_argmax_036_r5(tokens, cond):
     model = small(tokens, cond, seed=3).eval()
     gr = torch.randn(5, GR)
@@ -148,3 +148,31 @@ def test_nll_grad_reaches_condition_036_r4():
     gr = torch.randn(3, GR, requires_grad=True)
     model.loss(gr, target(model, 3, 4)).backward()
     assert float(gr.grad.abs().sum()) > 0
+
+
+def test_cross5_condition_is_five_piece_tokens_036_r3():
+    model = small("group", "cross5", seed=4).eval()
+    gr = torch.randn(3, GR)
+    _, ckv = model.start(gr)
+    assert ckv.shape == (3, 5, 32)
+    piece = GR // 5
+    for p in range(5):
+        want = gr[:, p * piece:(p + 1) * piece] @ model.cond.weight[p] + model.cond.bias[p]
+        torch.testing.assert_close(ckv[:, p], want)
+    gr2 = gr.clone()
+    gr2[:, 2 * piece:3 * piece] += 1.0
+    _, ckv2 = model.start(gr2)
+    changed = [not torch.allclose(ckv[:, p], ckv2[:, p]) for p in range(5)]
+    assert changed == [False, False, True, False, False]
+    y = target(model, 3, 5)
+    model.train()
+    model.loss(gr.requires_grad_(), y).backward()
+    assert float(model.blocks[0].cq.weight.grad.abs().sum()) > 0
+
+
+def test_belief_config_from_net_table_036_r3():
+    from uranium.model.config import UraniumNetConfig, apply_net, net_sizes_from_table
+
+    cfg = apply_net(UraniumNetConfig(), net_sizes_from_table({"belief": {"size": "L", "tokens": "value", "cond": "cross5"}}))
+    b = BeliefConfig.from_net(cfg)
+    assert (b.size, b.tokens, b.cond, b.dims()) == ("L", "value", "cross5", (1024, 4))

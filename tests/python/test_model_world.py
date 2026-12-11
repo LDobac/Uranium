@@ -9,11 +9,12 @@ from uranium.model.bins import BinLayout, priv_bins
 from uranium.model.world import LOSS, WIN, WMActions, WMConfig, WMTarget, WorldModel, target_masks, wm_loss
 
 SELF_BINS = [64, 2, 4, 16, 16, 7, 2, 64]
-WM_SMALL = dict(hidden=32, action=16, sample=16, recon_hidden=16)
+WM_SMALL = dict(action=16, sample=16)
+NET_SMALL = dict(memory={"tokens": 4, "write_every": 4}, world={"hidden": 32, "recon_hidden": 16})
 
 
 def setup(seed=0, **wm):
-    net = kit.tiny_net(seed, memory={"tokens": 4, "write_every": 4})
+    net = kit.tiny_net(seed, **NET_SMALL)
     torch.manual_seed(seed + 100)
     cfg = WMConfig(**{**WM_SMALL, **wm})
     model = WorldModel(net.cfg, net.table, SELF_BINS, priv_bins([3] * 268), cfg).make_ema(net.encoder)
@@ -340,6 +341,31 @@ def test_rollout_wiring_matches_imagine_step_chain_035_r6():
                 torch.testing.assert_close(o.x, out["x"][f"r{j}"][:, t], rtol=1e-4, atol=1e-5)
 
 
+def test_loss_weights_distance_groups_one_to_one_035_k447():
+    net, model = setup()
+    d = segment(net, model, 2, 10, seed=12)
+    with torch.no_grad():
+        out = run_loss(net, model, d)
+    t = {k: sum(p.values()) for k, p in out["terms"].items()}
+    near = (t["d1"] + t["r2"] + t["r3"] + t["r4"] + t["r5"]) / 5
+    torch.testing.assert_close(out["wm"], (near + t["d8"] + t["d32"]) / 3)
+
+
+def test_unknown_rows_keep_unknown_through_rollout_035_k448():
+    net, model = setup(unknown_rate=1.0, detail_drop=0.0)
+    d = segment(net, model, 2, 9, seed=13)
+    with torch.no_grad():
+        base = run_loss(net, model, d)
+        acts = d["acts"]
+        g = torch.Generator().manual_seed(5)
+        acts.kind = torch.randint(0, net.cfg.input.actions, acts.kind.shape, generator=g)
+        acts.cell = torch.randint(0, model.act.cells, acts.cell.shape, generator=g)
+        after = run_loss(net, model, d)
+    assert bool(base["unknown"].all())
+    for j in range(2, model.cfg.rollout + 1):
+        torch.testing.assert_close(base["x"][f"r{j}"], after["x"][f"r{j}"])
+
+
 def test_target_lengths_checked_035_r7():
     net, model = setup()
     d = segment(net, model, 2, 10, seed=12)
@@ -353,7 +379,7 @@ def test_target_lengths_checked_035_r7():
 
 
 def test_ema_made_after_initial_weights_035_r7():
-    net = kit.tiny_net(0, memory={"tokens": 4, "write_every": 4})
+    net = kit.tiny_net(0, **NET_SMALL)
     model = WorldModel(net.cfg, net.table, SELF_BINS, priv_bins([3] * 268), WMConfig(**WM_SMALL))
     with pytest.raises(RuntimeError):
         model.ema_targets(kit.obs(net.cfg, 2, 3, 0), 1)
