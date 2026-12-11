@@ -99,3 +99,10 @@ def test_bin_table_matches_cpp_rules():
     b, w = tb.bin(np.array([[100.0, 2.0], [0.0, 9.0], [5000.0, 4.0]], np.float32))
     assert b.tolist() == [[63, 2], [0, 4], [63, 4]]
     assert w[0, 0] == 0.0 and w[1, 0] == 0.0
+
+
+def test_committed_table_matches_layout_035_r2():
+    t = bs.load_table()
+    assert t["priv"]["kind"] == bs.priv_kinds() and t["self"]["kind"] == bs.self_kinds(DIMS)
+    assert all(b == 64 for k, b in zip(t["priv"]["kind"], t["priv"]["n_bins"]) if k in bs.LOG_KINDS)
+    assert all(b == p + 2 for k, b, p in zip(t["self"]["kind"], t["self"]["n_bins"], t["self"]["p999"]) if k == "count")
