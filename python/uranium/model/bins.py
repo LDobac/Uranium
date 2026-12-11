@@ -95,17 +95,25 @@ class BinLayout(nn.Module):
         self.register_buffer("col_value", torch.tensor(col_value, dtype=torch.long), persistent=False)
         tops = pad_buckets(self.bins, FUSED_BUCKETS)
         home = [min(t for t in tops if t >= b) for b in self.bins]
-        self.fused_shapes, fcols, fmask, fpos = [], [], [], [0] * self.values
-        for top in tops:
+        self.fused_shapes, fperm, fcols = [], [], []
+        for i, top in enumerate(tops):
             vals = [v for v, t in enumerate(home) if t == top]
-            for v in vals:
-                fpos[v] = len(fcols)
-                fcols += [off[v] + j if j < self.bins[v] else 0 for j in range(top)]
-                fmask += [0.0 if j < self.bins[v] else float("-inf") for j in range(top)]
+            fperm += vals
+            fcols += [off[v] + (j if j < self.bins[v] else 0) for v in vals for j in range(top)]
             self.fused_shapes.append((len(vals), top))
+            self.register_buffer(f"fpad{i}", torch.tensor([[float("-inf") if j >= self.bins[v] else 0.0 for j in range(top)] for v in vals]),
+                                 persistent=False)
+        finv = [0] * len(fperm)
+        for i, v in enumerate(fperm):
+            finv[v] = i
         self.register_buffer("fcols", torch.tensor(fcols, dtype=torch.long), persistent=False)
-        self.register_buffer("fmask", torch.tensor(fmask, dtype=torch.float32), persistent=False)
-        self.register_buffer("fpos", torch.tensor(fpos, dtype=torch.long), persistent=False)
+        self.register_buffer("finv", torch.tensor(finv, dtype=torch.long), persistent=False)
+        self.register_buffer("fperm", torch.tensor(fperm, dtype=torch.long), persistent=False)
+        self.register_buffer("ftop", torch.tensor([self.bins[v] - 1 for v in fperm], dtype=torch.long), persistent=False)
+
+    def fused_parts(self):
+        for i, s in enumerate(self.fused_shapes):
+            yield s, getattr(self, f"fpad{i}")
 
     def parts(self):
         for i, b in enumerate(self.groups):
@@ -123,15 +131,15 @@ class BinLayout(nn.Module):
         return self.ce_groups(logits, idx, frac)
 
     def ce_fused(self, logits, idx, frac):
-        g = logits.float().index_select(-1, self.fcols) + self.fmask
-        sizes = [n * b for n, b in self.fused_shapes]
-        lp = torch.cat([F.log_softmax(p.unflatten(-1, s), -1).flatten(-2) for p, s in zip(g.split(sizes, -1), self.fused_shapes)], -1)
-        top = self.count - 1
-        i = idx.long().clamp(min=0).clamp(max=top)
-        f = frac.float()
-        lo = lp.gather(-1, self.fpos + i)
-        hi = lp.gather(-1, self.fpos + (i + 1).clamp(max=top))
-        return -((1.0 - f) * lo + f * hi)
+        counts = [n for n, _ in self.fused_shapes]
+        pieces = logits.index_select(-1, self.fcols).split([n * b for n, b in self.fused_shapes], -1)
+        i = idx.index_select(-1, self.fperm).long().clamp(min=0).clamp(max=self.ftop)
+        ij = torch.stack([i, (i + 1).clamp(max=self.ftop)], -1)
+        lp = [F.log_softmax(torch.add(g.unflatten(-1, shape), pad), -1).gather(-1, k)
+              for g, k, (shape, pad) in zip(pieces, ij.split(counts, -2), self.fused_parts())]
+        f = frac.index_select(-1, self.fperm).float()
+        ce = -(torch.stack([1.0 - f, f], -1) * torch.cat(lp, -2)).sum(-1)
+        return ce.index_select(-1, self.finv)
 
     def ce_groups(self, logits, idx, frac):
         out = []

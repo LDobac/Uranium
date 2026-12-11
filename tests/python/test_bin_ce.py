@@ -25,7 +25,7 @@ def pair(lay, lead, dtype, seed):
 def run(fn, logits, idx, frac):
     x = logits.detach().clone().requires_grad_(True)
     out = fn(x, idx, frac)
-    w = torch.linspace(0.5, 1.5, out.numel()).view_as(out)
+    w = torch.linspace(0.5, 1.5, out.numel(), device=out.device).view_as(out)
     (out * w).sum().backward()
     return out.detach(), x.grad
 
@@ -78,15 +78,61 @@ def brute(bins, most):
 
 
 @pytest.mark.parametrize("bins,most", [([2, 3, 4, 16, 16, 16, 64, 389], 3), ([2, 2, 5, 9, 9, 9, 10, 40, 41], 4), ([7, 7], 8), ([2, 3, 5, 8, 13, 21], 8)])
-def test_pad_buckets_optimal(bins, most):
+def test_pad_buckets_optimal_032_r19(bins, most):
     tops = pad_buckets(bins, most)
     assert tops == sorted(set(tops)) and tops[-1] == max(bins) and len(tops) <= most
     assert sum(min(t for t in tops if t >= b) for b in bins) == brute(bins, most)
 
 
-def test_fused_layout_covers_every_column_once():
+def test_fused_layout_covers_every_column_once_032_r19():
     lay = BinLayout(table_layouts()["self"])
     assert len(lay.fused_shapes) <= FUSED_BUCKETS
-    real = lay.fcols[torch.isfinite(lay.fmask)]
-    assert sorted(real.tolist()) == list(range(lay.width))
-    assert int(sum(n for n, _ in lay.fused_shapes)) == lay.values
+    real = []
+    counts = [n for n, _ in lay.fused_shapes]
+    for c, v, top, ((n, b), pad) in zip(lay.fcols.split([n * b for n, b in lay.fused_shapes]), lay.fperm.split(counts), lay.ftop.split(counts),
+                                        lay.fused_parts()):
+        c, pad = c.view(n, b), torch.isinf(pad)
+        real += c[~pad].tolist()
+        assert (c[pad] == c[:, :1].expand(n, b)[pad]).all()
+        assert (c[:, 0] == lay.offset[v]).all()
+        assert ((~pad).sum(-1) == top + 1).all()
+    vals = lay.fperm.tolist()
+    assert sorted(real) == list(range(lay.width))
+    assert sorted(vals) == list(range(lay.values))
+
+
+def test_fused_ce_nan_inf_like_groups_032_r19():
+    lay = BinLayout([3, 2, 16, 5, 16, 2, 64])
+    logits, idx, frac = pair(lay, (4,), torch.float32, 4)
+    off = lay.offset.tolist()
+    logits[0, off[0] + 1] = float("nan")
+    logits[1, off[2] + 3] = float("inf")
+    logits[2, off[4]] = float("-inf")
+    logits[3, off[6] + 2] = float("-inf")
+    idx[3, 6] = 5
+    ref, gref = run(lay.ce_groups, logits, idx, frac)
+    out, gout = run(lay.ce_fused, logits, idx, frac)
+    assert torch.isnan(ref).any() and torch.isfinite(ref[3]).all()
+    torch.testing.assert_close(out, ref, rtol=1e-5, atol=1e-5, equal_nan=True)
+    torch.testing.assert_close(gout, gref, rtol=1e-5, atol=1e-7, equal_nan=True)
+    assert torch.isfinite(out[0, 1:]).all() and torch.isfinite(gout[0, off[1]:]).all()
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("name", ["self", "priv"])
+def test_fused_ce_matches_groups_on_device_032_r19(name, dtype):
+    if not torch.cuda.is_available():
+        pytest.skip("no CUDA or ROCm device")
+    dev = torch.device("cuda")
+    lay = BinLayout(table_layouts()[name]).to(dev)
+    logits, idx, frac = (t.to(dev) for t in pair(lay, (64,), dtype, 5))
+    ref, gref = run(lay.ce_groups, logits, idx, frac)
+    out, gout = run(lay.ce_fused, logits, idx, frac)
+    cpu = BinLayout(table_layouts()[name])
+    cref, cgref = run(cpu.ce_groups, logits.cpu(), idx.cpu(), frac.cpu())
+    torch.testing.assert_close(out, ref, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(gout.float(), gref.float(), rtol=1e-5, atol=1e-6)
+    torch.testing.assert_close(out.cpu(), cref, rtol=1e-5, atol=1e-4)
+    tol = dict(rtol=1e-4, atol=1e-6) if dtype == torch.float32 else dict(rtol=1.6e-2, atol=1e-5)
+    torch.testing.assert_close(gout.float().cpu(), cgref.float(), **tol)
