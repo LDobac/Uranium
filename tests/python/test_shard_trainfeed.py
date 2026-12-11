@@ -504,3 +504,13 @@ def test_source_table_file_k453(tmp_path):
     bad.write_text("[sources]\na = 0\nb = 2\n")
     with pytest.raises(ValueError, match="gaps"):
         trainfeed.load_sources(bad)
+
+
+def test_time_limit_masks_world_result_and_critic_k452_k457():
+    m = trainfeed.loss_mask
+    base = {"src": "botgen", "bc_excluded": None}
+    assert trainfeed.LOSS_RESULT == trainfeed.LOSS_CRITIC == trainfeed.LOSS_OUTCOME
+    t = m(dict(base, end_reason="time_limit"))
+    assert t & trainfeed.LOSS_WORLD and not t & trainfeed.LOSS_CRITIC and not t & trainfeed.LOSS_RESULT
+    for end in ("natural", "surrender"):
+        assert m(dict(base, end_reason=end)) & trainfeed.LOSS_CRITIC
