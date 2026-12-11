@@ -42,6 +42,14 @@ def main(argv: list[str] | None = None) -> int:
         from uranium.runner import evalworker
 
         return evalworker.status_main(args[1:])
+    if args[:1] == ["train"]:
+        from uranium import train
+
+        return train.main(args[1:])
+    if args[:1] == ["train-compare"]:
+        from uranium import train
+
+        return train.compare_main(args[1:])
     if args[:1] == ["calibrate"]:
         from uranium.runner import calibrate
 
@@ -81,6 +89,8 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("eval-worker", help="play an evaluation job's games while holding its lease (020-R15)", add_help=False)
     sub.add_parser("eval-status", help="evaluation job progress, merged records and summaries per stage (020-R15)", add_help=False)
     sub.add_parser("calibrate", help="measure concurrent games for hostd (020-R10)", add_help=False)
+    sub.add_parser("train", help="stage 1 world model + belief training (035, 036, 041-R2)", add_help=False)
+    sub.add_parser("train-compare", help="compare 30-update loss curves of two training runs (032-R19)", add_help=False)
     a = p.parse_args(args)
     return a.fn(a)
 

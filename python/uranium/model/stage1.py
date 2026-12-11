@@ -1,0 +1,115 @@
+from collections.abc import Callable
+from dataclasses import dataclass
+from functools import partial
+
+import torch
+import torch.nn as nn
+from torch.utils.checkpoint import checkpoint
+
+from uranium.model.batch import ActionBatch, ObsBatch
+from uranium.model.belief import Belief, BeliefConfig, BeliefTarget
+from uranium.model.config import UraniumNetConfig
+from uranium.model.core import State
+from uranium.model.net import UraniumNet
+from uranium.model.world import PARTS, WMActions, WMConfig, WMTarget, WorldModel, loss_counts, wm_loss
+
+SEGMENT = 16
+
+
+@dataclass
+class LossWeights:
+    belief: float = 1.0
+    recon: float = 0.5
+
+
+class Stage1(nn.Module):
+    def __init__(self, net: UraniumNet, wm: WorldModel, belief: Belief):
+        super().__init__()
+        self.net = net
+        self.wm = wm
+        self.belief = belief
+
+    @classmethod
+    def build(cls, cfg: UraniumNetConfig, action_cols: dict, self_bins: list[int], priv_bins: list[int], belief_bins: list[int], nrep,
+              wm_cfg: WMConfig | None = None, belief_kw: dict | None = None) -> "Stage1":
+        net = UraniumNet(cfg, action_cols)
+        wm = WorldModel(cfg, net.table, self_bins, priv_bins, wm_cfg).make_ema(net.encoder)
+        bel = Belief(BeliefConfig.from_net(cfg, **(belief_kw or {})), cfg.state_width(), belief_bins, nrep)
+        return cls(net, wm, bel)
+
+    def trained(self):
+        return [p for n, p in self.named_parameters() if p.requires_grad]
+
+
+@dataclass
+class Window:
+    lanes: int
+    steps: int
+    obs_of: Callable
+    labels_of: Callable
+    first: torch.Tensor
+    unknown: torch.Tensor
+    tgt: WMTarget
+    acts: WMActions
+    belief: BeliefTarget
+
+
+def sub_target(t: WMTarget, a: int, b: int) -> WMTarget:
+    return WMTarget(*(getattr(t, f)[:, a:b] for f in t.__dataclass_fields__))
+
+
+def sub_acts(t: WMActions, a: int, b: int, r: int) -> WMActions:
+    return WMActions(t.kind[:, a:b + r], t.cell[:, a:b + r], t.sum_kind[:, a:b], t.sum_cell[:, a:b])
+
+
+@torch.no_grad()
+def ema_targets(wm: WorldModel, win: Window, length: int, seg: int):
+    out = []
+    for s0 in range(0, length, seg):
+        s1 = min(length, s0 + seg)
+        out.append(wm.ema(win.obs_of(s0, s1)).view(win.lanes, s1 - s0, -1))
+    return torch.cat(out, 1)
+
+
+def _segment(model: Stage1, win: Window, x_target, counts: dict, bel_count, drop, s0: int, seg: int, w: LossWeights, g, h, n):
+    net, wm, bel = model.net, model.wm, model.belief
+    lanes, s1, r = win.lanes, s0 + seg, wm.cfg.reach()
+    rows = lanes * seg
+    obs: ObsBatch = win.obs_of(s0, s1)
+    enc = net.encode(obs)
+    x = enc.x.view(lanes, seg, -1)
+    st = State(g, h, h.new_empty(0), h.new_empty(0), n)
+    gr, _, out, bank = net.core.seq_bank(x, st, win.first[:, s0:s1], detach=False)
+    y = BeliefTarget(win.belief.idx[:, s0:s1].reshape(rows, -1), win.belief.frac[:, s0:s1].reshape(rows, -1), win.belief.mask[:, s0:s1].reshape(rows))
+    b = bel.condition(gr.reshape(rows, -1), y, 0.0).view(lanes, seg, -1)
+    labels: ActionBatch = win.labels_of(s0, s1)
+    o = wm_loss(wm, net, gr, enc, labels, bank, x_target[:, s0:s1 + r], b, sub_target(win.tgt, s0, s1 + r), sub_acts(win.acts, s0, s1, r),
+                win.unknown[:, s0:s1], drop=drop[:, s0:s1], counts=counts)
+    m = y.mask.float()[:, None]
+    bel_loss = (bel.value_nll(gr.reshape(rows, -1), y) * m).sum() / bel_count.clamp_min(1.0)
+    loss = o["wm"] + w.belief * bel_loss + w.recon * o["recon"]
+    parts = {"wm": o["wm"].detach().float(), "belief": bel_loss.detach().float(), "recon": o["recon"].detach().float()}
+    for k, p in o["terms"].items():
+        for name in PARTS:
+            parts[f"{k}.{name}"] = p[name].detach().float()
+    return loss, parts, out.g, out.h, out.n
+
+
+def window_loss(model: Stage1, win: Window, state: State, drop, weights: LossWeights, seg: int = SEGMENT, recompute: bool = True):
+    wm = model.wm
+    t = win.steps
+    if t % seg or seg % model.net.core.every:
+        raise ValueError(f"segment {seg} must divide T {t} and be a multiple of the memory write period {model.net.core.every} (041-R17)")
+    r = wm.cfg.reach()
+    x_target = ema_targets(wm, win, t + r, seg)
+    counts = loss_counts(win.tgt, t, wm.cfg)
+    bel_count = win.belief.mask[:, :t].float().sum() * win.belief.idx.shape[-1]
+    g, h, n = state.g, state.h, state.n
+    total, parts = None, {}
+    for s0 in range(0, t, seg):
+        fn = partial(_segment, model, win, x_target, counts, bel_count, drop, s0, seg, weights)
+        loss, p, g, h, n = checkpoint(fn, g, h, n, use_reentrant=False) if recompute else fn(g, h, n)
+        total = loss if total is None else total + loss
+        for k, v in p.items():
+            parts[k] = parts.get(k, 0.0) + v
+    return total, parts, State(g, h, h.new_empty(0), h.new_empty(0), n)

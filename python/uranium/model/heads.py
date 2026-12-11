@@ -14,6 +14,14 @@ HEAD_NAMES = ("action", "queued", "selected", "target_unit", "target_loc")
 TARGET_NONE, TARGET_UNIT, TARGET_LOC = 0, 1, 2
 TARGET_KINDS = {"none": TARGET_NONE, "unit": TARGET_UNIT, "loc": TARGET_LOC}
 TABLE_COLUMNS = ("uses_select", "max_select", "select_cap", "uses_queued", "target_kind", "target_cap", "loc_class", "self_target")
+CAP_NAMES = ("can_move", "can_attack", "is_worker", "can_be_loaded", "is_transport_loaded", "can_stim", "can_siege", "can_unsiege", "can_cloak",
+             "can_decloak", "can_lay_mine", "can_cast_lockdown", "can_cast_nuke", "can_heal", "can_cast_restoration", "can_cast_flare",
+             "can_cast_matrix", "can_cast_emp", "can_cast_irradiate", "can_cast_yamato", "can_lift", "can_land_noncc", "can_land_cc", "can_rally",
+             "addon_capable_cc", "addon_capable_factory", "addon_capable_starport", "addon_capable_scifac", "can_cancel_construction",
+             "can_cancel_train", "can_cancel_research", "can_cancel_upgrade", "can_cancel_addon", "attackable_enemy", "any_unit", "own_unit",
+             "target_resource", "repairable", "lockdownable", "healable", "restorable", "flarable", "irradiatable", "matrixable",
+             "yamato_target", "loadable_transport", "can_right_click_unit", "loaded_unit", "can_stop", "can_unload_pos")
+LOC_CLASS_NAMES = ("any", "walkable", "buildable_4x3", "buildable_3x2", "buildable_2x2", "cc_slot", "refinery_slot", "landable_4x3")
 
 
 def action_columns(rows: list[dict], caps, locs) -> dict:
@@ -32,6 +40,12 @@ def action_columns(rows: list[dict], caps, locs) -> dict:
         "loc_class": [loc[r["loc_class"]] if r["loc_class"] else 0 for r in rows],
         "self_target": [int(r.get("self_target", False)) for r in rows],
     }
+
+
+def table_columns() -> dict:
+    from uranium import tables
+
+    return action_columns(tables.rows("actions"), CAP_NAMES, LOC_CLASS_NAMES)
 
 
 class ActionTable(nn.Module):
