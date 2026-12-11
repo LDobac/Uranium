@@ -615,6 +615,7 @@ def test_teacher_drop_whole_step_048_r7(tmp_path):
     assert sh.teacher_drop_steps([], 4, 6).tolist() == [0, 0, 0, 0]
     assert sh.teacher_drop_steps([4, 6, 7, 12, 13, 40], 4, 6).tolist() == [1, 1, 1, 0]
     assert sh.teacher_drop_steps([7, 9, 30], 3, 8).tolist() == [1, 1, 0]
+    assert sh.teacher_drop_steps([0, 1], 2, 6).tolist() == [1, 0]
     a = _perspective(1, 20)[0]
     with sh.BundleFolder(tmp_path) as f:
         f.append(replace(a, teacher=_teacher(a, (19, 43))))
@@ -623,3 +624,7 @@ def test_teacher_drop_whole_step_048_r7(tmp_path):
     drop = r.teacher_drop(r.entries[0], 20, 6)
     assert np.flatnonzero(drop).tolist() == [3, 7]
     assert r.teacher_drop(r.entries[1], 20, 6) is None
+
+
+def test_format_tag_names_index_version_048():
+    assert sh.FORMAT_TAG == f"048-v{sh.INDEX_VERSION}" == "048-v2"

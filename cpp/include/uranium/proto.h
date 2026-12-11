@@ -6,7 +6,7 @@
 extern "C" {
 #endif
 
-#define UR_PROTOCOL_VERSION 6u
+#define UR_PROTOCOL_VERSION 7u
 #define UR_MSG_MAGIC 0x4D52555Au
 #define UR_GAME_VERSION_LEN 32
 #define UR_MAP_NAME_LEN 64

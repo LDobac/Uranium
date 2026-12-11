@@ -65,7 +65,7 @@ def test_final_build_list_and_ladder_winner_043_r8_040_r20_040_r28_048_r13(tmp_p
     model, teacher, branch = (tmp_path / name for name in ("model.tsv", "teacher.tsv", "branch.tsv"))
     model.write_text(f"self\tr/b.rep\t{sha}\t0\nself\tr/a.rep\t{sha}\t0\n", encoding="utf-8")
     teacher.write_text(f"botgen\tr/t.rep\t{sha}\t0\t14400\t\tterran_tp\t\t\tteacher_v1_below_022_ac3\n", encoding="utf-8")
-    branch.write_text(f"branch\tr/f.rep\t{sha}\t0\t14400\t\t\tplan.toml\t{'b' * 64}\tworld_only\t600\n", encoding="utf-8")
+    branch.write_text(f"branch\tr/f.rep\t{sha}\t0\t14400\t\t\tplan.toml\t{'b' * 64}\tworld_only\t600\t3\n", encoding="utf-8")
     sources = (model, teacher, branch)
     hosts = (("first", 2, 2), ("second", 2, 1))
     _write_automation_lists(root, [*digests, hashlib.sha256(excluded).hexdigest()], [automation.account_key(b"b")])
@@ -76,14 +76,14 @@ def test_final_build_list_and_ladder_winner_043_r8_040_r20_040_r28_048_r13(tmp_p
     assert report["excluded"]["scr_ladder"] == {"parse_error": 1}
     before = {p.name: p.read_bytes() for p in out.iterdir()}
     actual = before["all.tsv"].decode("utf-8").splitlines()
-    assert all(len(line.split("\t")) == 11 for line in actual)
+    assert [len(line.split("\t")) for line in actual] == [12 if line.startswith("branch\t") else 11 for line in actual]
     rows = list(map(build.Row.parse, actual))
     keys = [(r.src, r.rel, r.player_id) for r in rows]
     assert keys == sorted(keys)
     assert [r.player_id for r in rows if r.sha256 == digests[0]] == [5, 7]
     assert [r.recorded_winner_id for r in rows if r.sha256 == digests[0]] == [5, 5]
     assert all(r.recorded_winner_id is None for r in rows if r.sha256 != digests[0])
-    assert rows[0].bc_excluded == "teacher_v1_below_022_ac3" and rows[1].branch_frame == 600
+    assert rows[0].bc_excluded == "teacher_v1_below_022_ac3" and (rows[1].branch_frame, rows[1].record_delay) == (600, 3)
     assert report["excluded"]["community"] == {"automation_account": 1}
     assert report["ladder"]["emitted_rows"]["matched"] == 2
     assignments = before["parts.tsv"].decode("utf-8").splitlines()[1:]

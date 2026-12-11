@@ -21,7 +21,7 @@ from uranium import cpp, fsutil, maps, proto, t0, tables
 from uranium import replay as rp
 from uranium.replay import cmd as rcmd
 from uranium.replay import header as rheader
-from uranium.replay.select import Tracker, own_of
+from uranium.replay.select import MAX_SELECT, Tracker, own_of
 
 from . import TEACHER_REPEAT, ShardError
 from .build import PlayConfig, cmd_blob, file_tag, slot_of, tree_tag
@@ -167,10 +167,11 @@ def act_to_replay(act_msg: bytes, units: np.ndarray, me: int) -> list[tuple[tupl
         kind = int(c["kind"])
         if kind == proto.CMD_UNIT:
             off, n = int(c["units_offset"]), int(c["n_units"])
-            mine = [own(int(i)) for i in pool[off:off + n]]
+            mine = [own(int(i)) for i in dict.fromkeys(int(i) for i in pool[off:off + n])]
             mine = [u for u in mine if u is not None]
             mobile = [u for u in mine if int(u["type"]) not in ids["buildings"]]
-            groups = ([mobile] if mobile else []) + [[u] for u in mine if int(u["type"]) in ids["buildings"]]
+            groups = [mobile[i:i + MAX_SELECT] for i in range(0, len(mobile), MAX_SELECT)]
+            groups += [[u] for u in mine if int(u["type"]) in ids["buildings"]]
             for g in groups:
                 cmd = unit_order(c, bool(c["queued"]), g[0], by_id)
                 if cmd is not None:
@@ -429,23 +430,32 @@ class Output:
 
     def done(self) -> dict[str, dict]:
         p = self.out / DONE
+        if not p.exists():
+            return {}
+        data = p.read_bytes()
+        cut = data.rfind(b"\n") + 1
+        if cut != len(data):
+            with open(p, "r+b") as fh:
+                fh.truncate(cut)
+                fh.flush()
+                os.fsync(fh.fileno())
         out = {}
-        if p.exists():
-            for line in p.read_text(encoding="utf-8").splitlines():
-                if line.strip():
-                    try:
-                        d = json.loads(line)
-                    except json.JSONDecodeError:
-                        continue
-                    out[d["key"]] = d
+        for n, line in enumerate(data[:cut].decode("utf-8").splitlines(), 1):
+            try:
+                d = json.loads(line)
+            except json.JSONDecodeError as e:
+                raise ShardError(f"{p}:{n}: complete line is not JSON ({e})") from None
+            out[d["key"]] = d
         return out
+
+    def settle(self) -> None:
+        done = self.done()
+        fsutil.write_durable(self.out / DONE, "".join(json.dumps(done[k], sort_keys=True) + "\n" for k in sorted(done)).encode("utf-8"))
 
     def clean(self, done: dict) -> None:
         for d in self.games.iterdir():
             if d.name not in done or not (d / "teacher.zst").is_file():
                 shutil.rmtree(d, ignore_errors=True)
-        for p in self.out.glob(f"{DONE}.tmp*"):
-            p.unlink()
 
     def write(self, row: Row, res: dict) -> None:
         rec = {"key": row.key, "status": res["status"]}
@@ -486,10 +496,11 @@ def run(rows: list[Row], root: Path, out: Path, work: Path, cfg: PlayConfig, job
         todo = todo[:limit]
     counts: dict[str, int] = {}
     lock = threading.Lock()
+    stop = threading.Event()
     it = iter(todo)
 
     def worker(i: int) -> None:
-        while True:
+        while not stop.is_set():
             with lock:
                 row = next(it, None)
             if row is None:
@@ -508,8 +519,9 @@ def run(rows: list[Row], root: Path, out: Path, work: Path, cfg: PlayConfig, job
     def guarded(i: int) -> None:
         try:
             worker(i)
-        except Exception as e:
+        except BaseException as e:
             errors.append(e)
+            stop.set()
 
     ths = [threading.Thread(target=guarded, args=(i,)) for i in range(max(1, jobs))]
     for t in ths:
@@ -518,6 +530,7 @@ def run(rows: list[Row], root: Path, out: Path, work: Path, cfg: PlayConfig, job
         t.join()
     if errors:
         raise errors[0]
+    o.settle()
     return {"done_before": len(done), "processed": counts, "left": len([r for r in rows if r.key not in o.done()])}
 
 

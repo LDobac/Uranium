@@ -130,7 +130,7 @@ bool exec_units(const UrCmdRec& c_in, const int32_t* pool, int32_t index, std::v
   if ((c.target_unit != UR_NONE || needs_unit(c.order)) && !t) return Broodwar->setLastError(Errors::Unit_Does_Not_Exist);
   if ((needs_unit_or_pos(c.order) && !t && c.x == UR_NONE) || (needs_pos(c.order) && c.x == UR_NONE))
     return Broodwar->setLastError(Errors::Invalid_Parameter);
-  std::vector<std::pair<UnitCommand, Unitset>> groups;
+  std::vector<std::pair<UnitCommand, std::vector<Unit>>> groups;
   Error first = Errors::None;
   bool accepted = false;
   auto reject = [&](int32_t id, Unit u, const UnitCommand& cmd, Error e) {
@@ -146,12 +146,12 @@ bool exec_units(const UrCmdRec& c_in, const int32_t* pool, int32_t index, std::v
     }
     UnitCommand cmd = ghost ? ghost_cmd : unit_command(u, c, t);
     if (u->canIssueCommandGrouped(cmd)) {
-      auto g = std::find_if(groups.begin(), groups.end(), [&](const std::pair<UnitCommand, Unitset>& x) { return x.first == cmd; });
+      auto g = std::find_if(groups.begin(), groups.end(), [&](const std::pair<UnitCommand, std::vector<Unit>>& x) { return x.first == cmd; });
       if (g == groups.end()) {
-        groups.emplace_back(cmd, Unitset());
+        groups.emplace_back(cmd, std::vector<Unit>());
         g = groups.end() - 1;
       }
-      g->second.insert(u);
+      if (std::find(g->second.begin(), g->second.end(), u) == g->second.end()) g->second.push_back(u);
       accepted = true;
       continue;
     }
@@ -159,10 +159,13 @@ bool exec_units(const UrCmdRec& c_in, const int32_t* pool, int32_t index, std::v
     if (u->issueCommand(cmd)) accepted = true;
     else reject(id, u, cmd, Broodwar->getLastError());
   }
-  for (auto& g : groups) {
-    g.first.unit = *g.second.begin();
-    Broodwar->issueCommand(g.second, g.first);
-  }
+  for (auto& g : groups)
+    for (size_t at = 0; at < g.second.size(); at += urb::kSelectMax) {
+      Unitset chunk;
+      for (size_t k = at; k < std::min(at + urb::kSelectMax, g.second.size()); ++k) chunk.insert(g.second[k]);
+      g.first.unit = g.second[at];
+      Broodwar->issueCommand(chunk, g.first);
+    }
   return Broodwar->setLastError(accepted ? Errors::None : first == Errors::None ? Errors::Unit_Does_Not_Exist : first);
 }
 

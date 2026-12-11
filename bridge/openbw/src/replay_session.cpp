@@ -103,9 +103,14 @@ void ReplaySession::on_frame() {
         return;
     }
     uint32_t r = (uint32_t)Broodwar->getFrameCount();
-    if (max_frames_ && r >= max_frames_) {
+    if (time_up_) {
         Broodwar->leaveGame();
         on_end();
+        return;
+    }
+    if (max_frames_ && (int64_t)r - shift_ + (int64_t)kLiveObsLag >= (int64_t)max_frames_) {
+        time_up_ = true;
+        last_frame_ = r;
         return;
     }
     last_frame_ = r;
@@ -161,12 +166,13 @@ void ReplaySession::on_end() {
         Player me = view_.me, enemy = view_.enemy;
         if (enemy->isDefeated() && !me->isDefeated()) winner = me->getID();
         else if (me->isDefeated() && !enemy->isDefeated()) winner = enemy->getID();
+        int64_t live = (int64_t)end_frame - shift_;
+        uint32_t sent = live > 0 ? (uint32_t)live : 0;
         if (failed_) {
-            session_.end(winner, UR_END_ELIMINATION, end_frame, nullptr);
+            session_.end(winner, UR_END_ELIMINATION, sent, nullptr);
         } else {
-            int64_t live = (int64_t)end_frame - shift_;
-            observe(live > 0 ? (uint32_t)live : 0);
-            session_.end(winner, UR_END_ELIMINATION, end_frame, &obs_);
+            observe(sent);
+            session_.end(winner, UR_END_ELIMINATION, sent, &obs_);
             obs_.events.clear();
         }
     }

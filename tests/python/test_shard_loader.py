@@ -242,6 +242,29 @@ def test_branch_first_step_040_r5():
             ld.branch_first_step({"branch_frame": bad}, 6)
 
 
+def test_branch_first_step_record_delay_048_r13():
+    from uranium import proto
+    from uranium.shard import relabel
+    assert ld.record_delay_of(None) == ld.record_delay_of(6) == 2
+    assert ld.record_delay_of(proto.PROTOCOL_VERSION) == relabel.RECORD_DELAY == 3
+    with pytest.raises(sh.ShardError):
+        ld.record_delay_of(5)
+    for s in (6, 12):
+        for f_t in range(3450, 3450 + 2 * s):
+            for d in (2, 3):
+                k = ld.branch_first_step({"branch_frame": f_t, "record_delay": d}, s)
+                assert k == ld.command_step(f_t + d, s)
+                assert all(ld.command_step(f, s) < k for f in range(1, s * k + 1))
+                assert s * k <= f_t + d - 1
+            assert ld.branch_first_step({"branch_frame": f_t, "record_delay": None}, s) == ld.branch_first_step({"branch_frame": f_t}, s)
+    assert ld.branch_first_step({"branch_frame": 3452, "record_delay": 3}, 6) == 575
+    assert ld.branch_first_step({"branch_frame": 3452}, 6) == 575
+    assert ld.branch_first_step({"branch_frame": 3454, "record_delay": 3}, 6) == 576
+    for bad in (1, 4, "3", 3.0):
+        with pytest.raises(sh.ShardError):
+            ld.branch_first_step({"branch_frame": 3451, "record_delay": bad}, 6)
+
+
 def _write_last(folder, games):
     f = sh.BundleFolder(folder)
     want = {}

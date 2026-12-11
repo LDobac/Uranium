@@ -33,6 +33,7 @@ private:
     std::string out_dir_;
     int64_t shift_ = 0;
     uint32_t max_frames_ = 0;
+    bool time_up_ = false;
     uint32_t last_frame_ = 0;
     uint32_t observations_ = 0;
     bool started_ = false;

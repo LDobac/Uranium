@@ -12,11 +12,12 @@ from test_shard_model_games import _replay
 PLAN = '[[matchup]]\np0 = { kind = "model" }\np1 = { kind = "t0" }\n'
 
 
-def _stage(root, folder, plan, name, games, reps, head):
+def _stage(root, folder, plan, name, games, reps, head, protocol=None):
     plan.parent.mkdir(parents=True, exist_ok=True)
     plan.write_text(f'name = "{name}"\n{head}{PLAN}', encoding="utf-8")
     (folder / "replays").mkdir(parents=True)
-    (folder / "games.jsonl").write_text("".join(json.dumps({"game_id": g, "outcome": o}) + "\n" for g, o in games.items()),
+    extra = {} if protocol is None else {"protocol_version": protocol}
+    (folder / "games.jsonl").write_text("".join(json.dumps({"game_id": g, "outcome": o, **extra}) + "\n" for g, o in games.items()),
                                         encoding="utf-8")
     for g, data in reps.items():
         (folder / "replays" / f"g{g}.rep").write_bytes(data)
@@ -35,7 +36,7 @@ def _share(tmp_path, monkeypatch):
     b1 = _stage(root, j1 / "bx", j1 / "plans/bx.toml", "bx", {1: "Finished", 2: "Finished"}, {1: _replay(2), 2: _replay(3)},
                 'max_frames = 11568\nbranches = "branches_plan.jsonl"\n')
     b2 = _stage(root, j2 / "by", j2 / "plans/by.toml", "by", {1: "Finished", 2: "Aborted"}, {1: _replay(4)},
-                'max_frames = 43248\nbranches = "branches_plan.jsonl"\n')
+                'max_frames = 43248\nbranches = "branches_plan.jsonl"\n', protocol=7)
     probe = _stage(root, pj / "up", pj / "plans/01.toml", "up", {1: "Finished", 2: "Timeout", 3: "Aborted"},
                    {1: _replay(5), 2: _replay(6)}, "")
     point = {"point": "trunks/tr/g1#p1", "trunk": {"replay": trunk}, "f_t": 3451}
@@ -66,10 +67,11 @@ def test_branch_probe_list_040_r5_r21_r27_048_r13_051_r10(tmp_path, monkeypatch)
     assert (fresh / "branch.tsv").read_bytes() == text
     rows = {r.rel: r for r in map(Row.parse, text.decode().splitlines())}
     assert set(rows) == {trunk, *b1, *b2, *probe}
-    assert all(len(x.split("\t")) == 11 for x in text.decode().splitlines())
+    assert {r: len(x.split("\t")) for r, x in zip(rows, text.decode().splitlines())} == {r: 12 if r in (*b1, *b2) else 11 for r in rows}
     assert all(r.src == "branch" and r.bc_excluded == "old_model_world_only" and r.player_id == 1 and r.teacher == "" for r in rows.values())
     for r in [*b1, *b2]:
         assert rows[r].trunk == sha[trunk] and rows[r].branch_frame == 3451
+    assert [rows[r].record_delay for r in [*b1, *b2]] == [2, 2, 3]
     assert (rows[trunk].trunk, rows[trunk].branch_frame, rows[trunk].time_limit) == (sha[trunk], None, 11568)
     assert rows[b2[0]].time_limit == 43248
     for r in probe:
@@ -113,6 +115,7 @@ def test_row_branch_frame_column_048():
     r = Row.parse("\t".join(["branch", "a.rep", "ab", "1", "11568", "", "", "p.toml", "c" * 64, "old_model_world_only", "3451"]))
     assert (r.trunk, r.bc_excluded, r.branch_frame) == ("c" * 64, "old_model_world_only", 3451)
     assert Row.parse("\t".join(["botgen", "a.rep", "ab", "0"])).branch_frame is None
+    assert Row.parse("\t".join(["branch", "a.rep", "ab", "1", "", "", "", "p.toml", "c" * 64, "", "3451", "3"])).record_delay == 3
 
 
 def test_branch_frame_only_on_branch_sources_048_r13():
@@ -121,5 +124,8 @@ def test_branch_frame_only_on_branch_sources_048_r13():
     for src, f in (("botgen", 3451), ("branch", 1)):
         with pytest.raises(ShardError, match="branch decision frame"):
             build_perspective(b"", src, 0, None, None, None, False, trunk="c" * 64, branch_frame=f)
+    for f, d in ((None, 3), (3451, 4)):
+        with pytest.raises(ShardError, match="record delay"):
+            build_perspective(b"", "branch", 0, None, None, None, False, trunk="c" * 64, branch_frame=f, record_delay=d)
     with pytest.raises(ShardError, match="trunk game"):
         build_perspective(b"x", "branch", 0, None, None, None, False, trunk=hashlib.sha256(b"x").hexdigest(), branch_frame=3451)

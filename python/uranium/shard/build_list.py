@@ -118,8 +118,8 @@ def read_rows(path):
     with path.open(encoding="utf-8") as f:
         for n, line in enumerate(f, 1):
             columns = line.rstrip("\r\n").split("\t")
-            if not 4 <= len(columns) <= 11:
-                raise ShardError(f"{path.name}:{n}: expected 4–11 build columns")
+            if not 4 <= len(columns) <= 12:
+                raise ShardError(f"{path.name}:{n}: expected 4–12 build columns")
             row = build.Row.parse(line)
             rel = PurePosixPath(row.rel)
             if (not row.src or not is_sha_hex(row.sha256.lower()) or not rel.parts or rel.is_absolute()
@@ -240,7 +240,7 @@ def make_list(root, sources, out, parts, hosts, jobs, dry_run=False):
         return report
 
     manifest = "".join(
-        "\t".join("" if value is None else str(value) for value in astuple(rows[key])) + "\n"
+        "\t".join("" if value is None else str(value) for value in astuple(rows[key])[:None if rows[key].record_delay is not None else -1]) + "\n"
         for key in sorted(rows)
     )
     assignments = part_table(len(rows), parts, hosts)

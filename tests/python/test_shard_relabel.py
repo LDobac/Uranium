@@ -1,6 +1,7 @@
 import hashlib
 import json
 import struct
+import time
 
 import numpy as np
 import pytest
@@ -57,6 +58,20 @@ def test_unit_commands_become_replay_select_and_order_041_r22():
     assert out[0][1] == (rcmd.TARGETED_ORDER, struct.pack("<HHHH", 640, 320, 0, R.NO_TYPE) + bytes([_order("Move"), 0]))
     assert out[2][1] == (rcmd.TARGETED_ORDER, struct.pack("<HHHH", 400, 300, 20, R.NO_TYPE) + bytes([_order("Attack1"), 0]))
     assert len(out) == 3
+
+
+def test_unit_command_split_by_12_in_pool_order_011_r20():
+    rows = [(100 + i, ME, "Terran_Marine", 50 + i, 60) for i in range(26)] + [(12, ME, "Terran_Barracks", 300, 200)]
+    units = _units(rows)
+    pool = [125, 124] + [100 + i for i in range(24)] + [101, 12]
+    a = _act([{"kind": proto.CMD_UNIT, "order": proto.ORD_MOVE, "x": 640, "y": 320, "units": pool}])
+    out = R.act_to_replay(a, units, ME)
+    sels = [list(struct.unpack(f"<{s[1][0]}H", s[1][1:])) for s, _ in out]
+    assert sels == [[125, 124] + list(range(100, 110)), list(range(110, 122)), [122, 123], [12]]
+    assert len({c for _, c in out[:3]}) == 1
+    tr, _, _ = R.teacher_commands([R.Decision(1, a, units)], ME, 3, record_delay=3)
+    assert [len(r.selected) for r in tr.raws] == [12, 12, 2, 1]
+    assert sorted(i for r in tr.raws for i in r.selected) == sorted(set(pool))
 
 
 def test_build_train_research_rally_cancel_041_r22():
@@ -122,12 +137,13 @@ def _rows(tmp_path, n):
     return rows
 
 
-def _fake(kill_at=None, calls=None):
+def _fake(kill_at=None, calls=None, delay=0.0):
     def f(data, row, cfg, work, *a, **k):
         if calls is not None:
             calls.append(row.key)
         if kill_at is not None and row.key == kill_at:
             raise Killed
+        time.sleep(delay)
         if data.endswith(b"3"):
             return {"status": "filtered", "why": "random enemy"}
         return {"status": "written", "blob": b"blob-" + data, "meta": {"rep_sha256": row.sha, "n": len(data)}}
@@ -137,8 +153,7 @@ def _fake(kill_at=None, calls=None):
 
 def _snapshot(out):
     files = {p.relative_to(out).as_posix(): p.read_bytes() for p in (out / "games").rglob("*") if p.is_file()}
-    done = sorted((out / R.DONE).read_text().splitlines())
-    return files, done
+    return files, (out / R.DONE).read_bytes()
 
 
 def test_resume_per_game_after_kill_048_r15_041_r40(tmp_path, monkeypatch):
@@ -147,7 +162,7 @@ def test_resume_per_game_after_kill_048_r15_041_r40(tmp_path, monkeypatch):
     full = tmp_path / "full"
     R.run(rows, tmp_path / "in", full, tmp_path / "w1", None)
     want = _snapshot(full)
-    assert len(want[1]) == 5 and len(want[0]) == 8
+    assert len(want[1].splitlines()) == 5 and len(want[0]) == 8
     out = tmp_path / "resumed"
     monkeypatch.setattr(R, "relabel_game", _fake(kill_at=rows[2].key))
     with pytest.raises(Killed):
@@ -155,13 +170,27 @@ def test_resume_per_game_after_kill_048_r15_041_r40(tmp_path, monkeypatch):
     (out / "games" / (rows[4].key + ".part")).mkdir()
     (out / "games" / rows[3].key).mkdir()
     (out / "games" / rows[3].key / "teacher.zst").write_bytes(b"half")
+    with open(out / R.DONE, "ab") as fh:
+        fh.write(b'{"key": "' + rows[2].key.encode())
     calls = []
     monkeypatch.setattr(R, "relabel_game", _fake(calls=calls))
     r = R.run(rows, tmp_path / "in", out, tmp_path / "w2", None)
     assert calls == [rows[2].key, rows[3].key, rows[4].key]
     assert r["done_before"] == 2 and r["left"] == 0
     assert _snapshot(out) == want
-    assert [json.loads(x)["status"] for x in want[1]].count("filtered") == 1
+    assert [json.loads(x)["status"] for x in want[1].splitlines()].count("filtered") == 1
+    many = tmp_path / "many"
+    R.run(rows, tmp_path / "in", many, tmp_path / "w3", None, jobs=3)
+    assert _snapshot(many) == want
+
+
+def test_worker_error_stops_all_workers_048_r15(tmp_path, monkeypatch):
+    rows = _rows(tmp_path, 8)
+    calls = []
+    monkeypatch.setattr(R, "relabel_game", _fake(kill_at=rows[0].key, calls=calls, delay=0.2))
+    with pytest.raises(Killed):
+        R.run(rows, tmp_path / "in", tmp_path / "o", tmp_path / "w", None, jobs=2)
+    assert len(calls) <= 3
 
 
 def test_sha_mismatch_refused_040_r17(tmp_path, monkeypatch):

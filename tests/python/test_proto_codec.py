@@ -1,3 +1,6 @@
+import re
+from pathlib import Path
+
 import numpy as np
 import pytest
 
@@ -139,3 +142,10 @@ def test_view_rules_hidden_and_vision_011_r5():
                  "other owner remaining_research", "other owner nuke_armed", "other owner loaded_in", "other owner undetected_hidden",
                  "other owner off_vision"):
         assert any(g.startswith(want) for g in got), want
+
+
+def test_python_constants_equal_proto_h_010():
+    text = (Path(__file__).resolve().parents[2] / "cpp" / "include" / "uranium" / "proto.h").read_text(encoding="utf-8")
+    defs = dict(re.findall(r"^#define UR_((?:EV|CMD|ORD|CANCEL)_[A-Z_]+|PROTOCOL_VERSION) (\d+)u$", text, re.M))
+    assert len(defs) == 1 + 8 + 9 + 21 + 6
+    assert {k: getattr(proto, k) for k in defs} == {k: int(v) for k, v in defs.items()}

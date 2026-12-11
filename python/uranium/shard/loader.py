@@ -46,7 +46,16 @@ TEACHER_BC_CUTOFF = {"terran_react": 11520, "terran_tp": 14400}
 DAGGER_BC_CUTOFF = 14400
 
 
-BRANCH_FIRST_COMMAND_LAG = 2
+LEGACY_RECORD_DELAY = 2
+RECORD_DELAY_OF_PROTOCOL = {6: 2, 7: 3}
+
+
+def record_delay_of(protocol_version: int | None) -> int:
+    if protocol_version is None:
+        return LEGACY_RECORD_DELAY
+    if protocol_version not in RECORD_DELAY_OF_PROTOCOL:
+        raise ShardError(f"bridge protocol version {protocol_version}: no live command record delay known (048-R13)")
+    return RECORD_DELAY_OF_PROTOCOL[protocol_version]
 
 
 def command_step(frame: int, step_frames: int = STEP_FRAMES) -> int:
@@ -59,7 +68,12 @@ def branch_first_step(meta: dict, step_frames: int = STEP_FRAMES) -> int:
         return 0
     if type(f) is not int or f < 2:
         raise ShardError(f"{meta.get('rep_sha256')}: branch_frame in meta must be an integer live frame >= 2 or null (040-R5, 048-R13)")
-    return command_step(f + BRANCH_FIRST_COMMAND_LAG, step_frames)
+    d = meta.get("record_delay")
+    if d is None:
+        d = LEGACY_RECORD_DELAY
+    if d not in RECORD_DELAY_OF_PROTOCOL.values() or type(d) is not int:
+        raise ShardError(f"{meta.get('rep_sha256')}: record_delay in meta must be one of {sorted(set(RECORD_DELAY_OF_PROTOCOL.values()))} or null (048-R13)")
+    return command_step(f + d, step_frames)
 
 
 def bc_cutoff_frame(meta: dict) -> int:

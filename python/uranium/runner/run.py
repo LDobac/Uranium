@@ -12,6 +12,7 @@ import time
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
+from uranium import proto
 from uranium.fsutil import write_durable
 from uranium.hostd import control
 from uranium.hostd.control import Message
@@ -197,7 +198,8 @@ def game_record(job: Job, host: str, outcome: str, detail: str | None, wall_s: i
     p1 = job.spec.players[1]
     p1_kind = f"oss:{p1.bot}" if p1.kind == "oss" else ("model" if job.models[1] is not None else "t0")
     rec = {"game_id": job.spec.game_id, "hostd_id": hostd_id(job.spec.game_id, job.attempt), "matchup": job.matchup, "seed": job.spec.seed,
-           "host": host, "map": job.spec.map, "races": [p.race for p in job.spec.players], "p1_kind": p1_kind, "opponent": opponent_id(job, oss_ids)}
+           "host": host, "map": job.spec.map, "races": [p.race for p in job.spec.players], "p1_kind": p1_kind, "opponent": opponent_id(job, oss_ids),
+           "protocol_version": proto.PROTOCOL_VERSION}
     if job.t0_builds[1] != "standard":
         rec["t0_build"] = job.t0_builds[1]
     rec.update({"outcome": outcome, "detail": detail, "wall_s": wall_s})

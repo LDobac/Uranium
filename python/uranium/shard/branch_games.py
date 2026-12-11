@@ -16,6 +16,7 @@ from .automation import current
 from .hashlist import HASHES, is_sha_hex, read_hash_list, write_hash_list
 from .model_games import _deduplicate, _model_slot, _raise_walk_error, _scan_file, _scan_meta, _game_id
 from .build import map_excluded
+from .loader import record_delay_of
 from .teacher import DECISIONS, SUMMARY, TeacherListError, last_lines, run_files, scan_files, summarize, write_atomic
 
 BRANCH_JOBS = ("eval/branch-b1-20261118", "eval/branch-b2-20261118", "eval/branch-b3-20261119", "eval/branch-b3h-20261119")
@@ -139,7 +140,7 @@ def _decide(root: Path, st: Stage, files: list[tuple[str, int, int]], scans: dic
                         sha256=scan["sha256"], player_id=models[0]["id"], time_limit=limit, teacher="",
                         plan=st.plan.relative_to(root).as_posix(), bc_excluded=BC_EXCLUDED)
             if st.kind == BRANCH:
-                item.update(trunk_rel=br["trunk_rel"], branch_frame=br["branch_frame"])
+                item.update(trunk_rel=br["trunk_rel"], branch_frame=br["branch_frame"], record_delay=record_delay_of(line.get("protocol_version")))
             else:
                 item["trunk_rel"] = rel
     for gid in sorted(set(lines) - seen):
@@ -163,8 +164,11 @@ def _trunks(items: list[dict], scans: dict) -> None:
 
 def manifest_line(x: dict) -> str:
     tl = "" if x["time_limit"] is None else str(x["time_limit"])
-    return "\t".join([x["src"], x["rel"], x["sha256"], str(x["player_id"]), tl, "", x["teacher"], x["plan"],
-                      x.get("trunk", ""), x["bc_excluded"], str(x.get("branch_frame", ""))]) + "\n"
+    cols = [x["src"], x["rel"], x["sha256"], str(x["player_id"]), tl, "", x["teacher"], x["plan"],
+            x.get("trunk", ""), x["bc_excluded"], str(x.get("branch_frame", ""))]
+    if "record_delay" in x:
+        cols.append(str(x["record_delay"]))
+    return "\t".join(cols) + "\n"
 
 
 def trunk_lists(items: list[dict], listed: frozenset[str]) -> tuple[list[str], list[str], list[str]]:

@@ -979,3 +979,4 @@
 - 02:08 — C++ T0 재레이블 도구(브리지 재생 세션 + 그림자 T0) 시험 통과, 새 브리지 정렬 상수 실측: 라이브 관측 L = 재생 L − 1, 명령 기록 L + 2, 그림자 판단 라이브와 6,128/6,128 일치 ([근거](report/experiment/2026_12_12_02_08_relabel_alignment.md))
 - 02:31 — 사용자 결정 반영: 라이브 브리지 1프레임 늦게 관측(값 L = 재생 L 관측 바이트 일치), 정렬 상수 다시 잼(관측 차 0, 명령 기록 L + 3), shard 7번째 파일 teacher.zst(색인 형식 2), 반복 버림 step 전체 가중 0 → spec 010·011·021·022·041·048 개정 ([근거](report/experiment/2026_12_12_02_08_relabel_alignment.md))
 - 02:52 — 새 모델 추론 어댑터 지연(171M 무작위 초기화): B16·N256 1 step p95 CUDA bf16 graph 10.5 ms(eager 36.8)·ROCm f32 graph 52.2 ms(eager 53.9) ([근거](report/bench/2026_12_12_02_52_infer_latency.md))
+- 03:39 — 재레이블 리뷰 반영(무리 명령 12기 나눔, 프로토콜 7, 분기 판 기록 지연 판마다 2·3 — 사용자 결정 K479) 뒤 022-AC3 재확인: botgen 6판 일치 98.3~100% 전부 통과 ([근거](report/experiment/2026_12_12_02_08_relabel_alignment.md) 결과 3)

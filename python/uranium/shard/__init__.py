@@ -28,7 +28,7 @@ DATA_FILES = (*DATA_FILES_V1, TEACHER)
 INDEX_MAGIC = b"URIX"
 INDEX_VERSION = 2
 INDEX_VERSIONS = (1, 2)
-FORMAT_TAG = "048-v1"
+FORMAT_TAG = f"048-v{INDEX_VERSION}"
 
 
 class ShardError(RuntimeError):
@@ -73,7 +73,7 @@ def teacher_drop_steps(repeat_frames, n_steps: int, step_frames: int) -> np.ndar
     s = step.check(step_frames)
     out = np.zeros(n_steps, np.uint8)
     f = np.asarray(repeat_frames, np.int64)
-    k = (f[f >= 1] - 1) // s
+    k = np.maximum(f - 1, 0) // s
     out[k[k < n_steps]] = 1
     return out
 
