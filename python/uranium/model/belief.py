@@ -262,7 +262,8 @@ class Belief(nn.Module):
             if temp <= 0:
                 pick = lg.argmax(-1)
             else:
-                u = torch.empty(lg.shape, dtype=torch.float32, device=lg.device).uniform_(1e-6, 1.0 - 1e-6, generator=generator)
+                ud = lg.device if generator is None else generator.device
+                u = torch.empty(lg.shape, dtype=torch.float32, device=ud).uniform_(1e-6, 1.0 - 1e-6, generator=generator).to(lg.device)
                 pick = (F.log_softmax(lg, -1) / temp - torch.log(-torch.log(u))).argmax(-1)
             out[:, a:b] = pick
             if t + 1 < self.n_tok:

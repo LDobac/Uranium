@@ -1,0 +1,264 @@
+"""Gate metric tools (050-R11, 036 §6, gate metrics plan): run a checkpoint pass, then report, compare, half-round, branch and tables."""
+
+import argparse
+import json
+import re
+import sys
+from pathlib import Path
+
+import numpy as np
+
+from uranium.diag.gate import stats as gs
+
+DATA = ("half_round", "test", "val", "train")
+KEEP = ("all", "human", "bot")
+
+
+def _items(a):
+    from uranium import train
+    from uranium.shard import loader as ld
+    from uranium.shard import split
+    from uranium.storage.config import StorageConfig
+
+    def root():
+        return a.data_root or StorageConfig.from_env().shared
+
+    folders = [Path(p) for p in a.folders] if a.folders else train.data_folders(train.DataCfg(**({"root": a.shard_root} if a.shard_root else {})), root())
+    items = ld.catalog(folders)
+    if a.list:
+        keep = {x.strip() for x in Path(a.list).read_text(encoding="utf-8").splitlines() if x.strip()}
+        return [it for it in items if it.key[0] in keep or split.unit_of(it.meta) in keep], f"list:{Path(a.list).name}"
+    return split.select(items, split.load_rules(root()))[a.data], a.data
+
+
+def _cfg_json(path):
+    return json.loads(Path(path).read_text(encoding="utf-8")) if path else None
+
+
+def cmd_run(a) -> int:
+    from uranium.diag.gate import load as gl
+    from uranium.diag.gate import measure as gm
+    from uranium.diag.gate import starts as gst
+    from uranium.model.world import WMConfig
+
+    wm = _cfg_json(a.wm_config)
+    loaded = gl.load(a.ckpt, a.device, WMConfig(**wm) if wm else None, _cfg_json(a.belief_config))
+    items, tag = _items(a)
+    pre_of = None
+    if not a.no_maps:
+        from uranium import train
+        pre_of = train.map_pre_of()
+    cfg = gm.GateCfg(lanes=a.lanes, steps=a.steps, segment=a.segment, save_every=a.save_every, seed=a.seed)
+    starts = gst.read(a.starts) if a.starts else []
+    feed_opt = None
+    if a.extra_sources:
+        from uranium.shard import trainfeed
+
+        feed_opt = {"sources": trainfeed.SOURCE_TABLE + tuple(a.extra_sources)}
+    p = gm.GatePass(loaded, items, a.device, a.out, cfg, starts=starts, pre_of=pre_of, feed_opt=feed_opt, data_tag=tag)
+    p.resume()
+    from uranium.storage import stop
+
+    stop.install_stop_handler("gate")
+    try:
+        done = p.run(a.max_windows, stop.stop_requested)
+    finally:
+        p.close()
+    print(json.dumps({"out": str(a.out), "done": done, "windows": p.windows, "units": p.n_units}))
+    return 0
+
+
+def _keep(name):
+    from uranium.diag.gate import report as gr
+
+    return {"all": None, "human": gr.human, "bot": lambda u: not gr.human(u)}[name]
+
+
+def _dump(d, out):
+    from uranium.diag.gate import report as gr
+
+    s = json.dumps(gr.strip(d), ensure_ascii=False, indent=1, allow_nan=True)
+    if out:
+        Path(out).write_text(s + "\n", encoding="utf-8")
+    else:
+        sys.stdout.write(s + "\n")
+
+
+def _baseline(a, run):
+    if not a.pool:
+        return None
+    from uranium.diag.gate import marginal
+    from uranium.diag.gate import report as gr
+
+    return marginal.baseline(run, gr.Run(a.pool), a.window_s, seed=a.seed)
+
+
+def cmd_report(a) -> int:
+    from uranium.diag.gate import report as gr
+
+    run = gr.Run(a.run)
+    _dump(gr.report(run, _keep(a.keep), None, _baseline(a, run), a.boot, a.seed), a.out)
+    return 0
+
+
+def cmd_compare(a) -> int:
+    from uranium.diag.gate import report as gr
+
+    cur, ref = gr.Run(a.cur), gr.Run(a.ref)
+    _dump(gr.compare_full(cur, ref, _keep(a.keep), None, _baseline(a, cur), a.boot, a.seed), a.out)
+    return 0
+
+
+def cmd_half_round(a) -> int:
+    from uranium.diag.gate import report as gr
+
+    _dump(gr.half_round(gr.Run(a.prev), gr.Run(a.cur), a.boot, a.seed), a.out)
+    return 0
+
+
+def cmd_self_ratio(a) -> int:
+    from uranium.diag.gate import report as gr
+
+    _dump(gr.self_game_ratio(gr.Run(a.self_run), gr.Run(a.corpus), a.boot, a.seed), a.out)
+    return 0
+
+
+def cmd_branch(a) -> int:
+    from uranium.diag.gate import branch as gb
+    from uranium.diag.gate import report as gr
+
+    _dump(gb.branch_report(gr.Run(a.run), a.job, a.manifest, a.boot, a.seed, event_sign=a.event_sign), a.out)
+    return 0
+
+
+def _ref(spec: str):
+    from uranium.diag.gate import tables as gt
+
+    name, _, v = spec.partition("=")
+    if re.fullmatch(r"\d+/\d+", v):
+        w, n = v.split("/")
+        return name, (int(w), int(n))
+    return name, gt.read_games(Path(v))
+
+
+def cmd_tables(a) -> int:
+    from uranium.diag.gate import tables as gt
+
+    out = []
+    if a.games:
+        refs = dict(_ref(s) for s in a.ref or [])
+        out.append(gt.md_table_a(gt.table_a(gt.read_games(a.games), refs)))
+    if a.compare:
+        cmp = json.loads(Path(a.compare).read_text(encoding="utf-8"))
+        br = json.loads(Path(a.branch).read_text(encoding="utf-8")) if a.branch else None
+        out.append(gt.md_table_b(gt.table_b(cmp, br)))
+    if a.table_c:
+        out.append(gt.md_table_c(json.loads(Path(a.table_c).read_text(encoding="utf-8"))))
+    if a.table_d:
+        out.append(gt.md_table_d(json.loads(Path(a.table_d).read_text(encoding="utf-8"))))
+    text = "\n".join(out)
+    if a.out:
+        Path(a.out).write_text(text, encoding="utf-8")
+    else:
+        sys.stdout.write(text)
+    return 0
+
+
+def cmd_starts(a) -> int:
+    from uranium.diag.gate import starts as gst
+    from uranium.step import STEP_FRAMES
+
+    items, _ = _items(a)
+    s = gst.interval_starts(items, a.every, STEP_FRAMES, a.first, a.tail)
+    if a.count is not None:
+        s = gst.cap(s, a.count, a.seed)
+    gst.write(a.out, s)
+    print(json.dumps({"starts": len(s), "units": len(items)}))
+    return 0
+
+
+def _data_args(p):
+    p.add_argument("--data", choices=DATA, default="test")
+    p.add_argument("--list", type=Path, help="keep only games whose sha256 or split unit is in this file")
+    p.add_argument("--data-root", type=Path)
+    p.add_argument("--shard-root", help="shard root under the shared folder (DataCfg.root)")
+    p.add_argument("--folders", nargs="*", help="shard part folders, instead of the shared shard root")
+
+
+def _boot_args(p):
+    p.add_argument("--boot", type=int, default=gs.BOOT)
+    p.add_argument("--seed", type=int, default=gs.BOOT_SEED)
+    p.add_argument("--out", type=Path)
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(prog="python -m uranium.diag.gate", description=__doc__)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    p = sub.add_parser("run", help="checkpoint pass over a data share, resumable")
+    p.add_argument("--ckpt", type=Path, required=True)
+    p.add_argument("--out", type=Path, required=True)
+    p.add_argument("--device", default="cpu")
+    p.add_argument("--wm-config", type=Path, help="JSON of WMConfig fields when the checkpoint differs from the default")
+    p.add_argument("--belief-config", type=Path, help="JSON of belief keyword sizes when the checkpoint differs from the default")
+    p.add_argument("--starts", type=Path, help="JSONL start points (rep, persp, step, group)")
+    p.add_argument("--lanes", type=int, default=4)
+    p.add_argument("--steps", type=int, default=1024)
+    p.add_argument("--segment", type=int, default=16)
+    p.add_argument("--save-every", type=int, default=8)
+    p.add_argument("--seed", type=int, default=1)
+    p.add_argument("--max-windows", type=int)
+    p.add_argument("--no-maps", action="store_true")
+    p.add_argument("--extra-sources", nargs="*", help="source names added to the feed source table (test data)")
+    _data_args(p)
+    p.set_defaults(fn=cmd_run)
+    for name, fn, args in (("report", cmd_report, ("run",)), ("compare", cmd_compare, ("cur", "ref"))):
+        p = sub.add_parser(name)
+        for x in args:
+            p.add_argument(f"--{x}", type=Path, required=True)
+        p.add_argument("--keep", choices=KEEP, default="all")
+        p.add_argument("--pool", type=Path, help="finished pass over the training share used as the ±window baseline (①-9)")
+        p.add_argument("--window-s", type=float, default=60.0)
+        _boot_args(p)
+        p.set_defaults(fn=fn)
+    p = sub.add_parser("half-round")
+    p.add_argument("--prev", type=Path, required=True)
+    p.add_argument("--cur", type=Path, required=True)
+    _boot_args(p)
+    p.set_defaults(fn=cmd_half_round)
+    p = sub.add_parser("self-ratio")
+    p.add_argument("--self-run", type=Path, required=True)
+    p.add_argument("--corpus", type=Path, required=True)
+    _boot_args(p)
+    p.set_defaults(fn=cmd_self_ratio)
+    p = sub.add_parser("branch")
+    p.add_argument("--run", type=Path, required=True)
+    p.add_argument("--job", type=Path, required=True)
+    p.add_argument("--manifest", type=Path, required=True)
+    p.add_argument("--event-sign", type=float, default=1.0)
+    _boot_args(p)
+    p.set_defaults(fn=cmd_branch)
+    p = sub.add_parser("tables")
+    p.add_argument("--games", type=Path, help="normalized game records JSONL (table A)")
+    p.add_argument("--ref", nargs="*", help="name=FILE.jsonl or name=W/N")
+    p.add_argument("--compare", type=Path, help="compare JSON (table B)")
+    p.add_argument("--branch", type=Path, help="branch JSON (table B ①-4·①-5)")
+    p.add_argument("--table-c", type=Path)
+    p.add_argument("--table-d", type=Path)
+    p.add_argument("--out", type=Path)
+    p.set_defaults(fn=cmd_tables)
+    p = sub.add_parser("starts", help="fixed-interval start points")
+    p.add_argument("--every", type=int, required=True)
+    p.add_argument("--first", type=int, required=True)
+    p.add_argument("--tail", type=int, required=True)
+    p.add_argument("--count", type=int)
+    p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--out", type=Path, required=True)
+    _data_args(p)
+    p.set_defaults(fn=cmd_starts)
+    a = ap.parse_args(argv)
+    np.seterr(all="ignore")
+    return a.fn(a)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

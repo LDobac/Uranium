@@ -1,0 +1,700 @@
+import hashlib
+import json
+import os
+import time
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+
+import numpy as np
+
+from uranium.shard import loader as ld
+from uranium.shard import trainfeed as tf
+from uranium.shard import wmtargets as wt
+
+VERSION = 1
+STATE = "gate.json"
+LANES = "lanes.pt"
+ACC = "acc.npz"
+PARTS = ("rows", "starts", "branch")
+TERMS = ("priv", "self", "event", "outcome")
+J = 32
+S1_STEPS = (1, 8, 16, 32)
+CONDS = ("sample", "truth")
+GROUPS = ("trigger", "interval")
+SAMPLES = 33
+M_BIG, M_SMALL, ROLL = 32, 4, 4
+HEAD_K = (8, 32)
+ENGAGE, ARRIVE = 0, 1
+
+
+@dataclass
+class GateCfg:
+    lanes: int = 4
+    steps: int = 1024
+    segment: int = 16
+    save_every: int = 8
+    seed: int = 1
+    label_threads: int = 4
+    game_workers: int = 4
+    buffers: int = 3
+
+
+@dataclass
+class Start:
+    unit: int
+    step: int
+    group: int
+
+
+@dataclass
+class Buffers:
+    rows: dict = field(default_factory=dict)
+    starts: dict = field(default_factory=dict)
+    branch: dict = field(default_factory=dict)
+
+    def add(self, name: str, rec: dict) -> None:
+        d = getattr(self, name)
+        for k, v in rec.items():
+            d.setdefault(k, []).append(np.asarray(v))
+
+    def take(self, name: str) -> dict | None:
+        d = getattr(self, name)
+        if not d:
+            return None
+        out = {k: np.concatenate(v) for k, v in d.items()}
+        setattr(self, name, {})
+        return out
+
+
+def items_fingerprint(items: list) -> str:
+    h = hashlib.sha256()
+    for it in items:
+        h.update(f"{it.key[0]}:{it.key[1]}:{it.entry.n_steps};".encode())
+    return h.hexdigest()
+
+
+def start_seed(seed: int, key: tuple, step: int) -> int:
+    d = hashlib.sha256(f"{seed}:{key[0]}:{key[1]}:{step}".encode()).digest()
+    return int.from_bytes(d[:8], "little") & ((1 << 63) - 1)
+
+
+def start_class(regions: dict) -> str:
+    w, h = int(regions["map_w"]) * 16, int(regions["map_h"]) * 16
+    if not (regions["has_main"][0] and regions["has_main"][1]):
+        return "unknown"
+    sx = [int(regions["main_x"][k]) >= w for k in (0, 1)]
+    sy = [int(regions["main_y"][k]) >= h for k in (0, 1)]
+    dx, dy = sx[0] != sx[1], sy[0] != sy[1]
+    return "diagonal" if dx and dy else "adjacent" if dx or dy else "same"
+
+
+def _atomic(path: Path, write) -> None:
+    tmp = path.with_name(path.name + ".tmp")
+    write(tmp)
+    os.replace(tmp, path)
+
+
+def _save_npz(path: Path, arrays: dict) -> None:
+    def w(p):
+        with open(p, "wb") as f:
+            np.savez(f, **arrays)
+
+    _atomic(path, w)
+
+
+def load_parts(out: Path, name: str, parts: int) -> dict:
+    got: dict = {}
+    for i in range(parts):
+        p = Path(out) / name / f"{name}_{i:05d}.npz"
+        if not p.exists():
+            continue
+        with np.load(p) as z:
+            for k in z.files:
+                got.setdefault(k, []).append(z[k])
+    return {k: np.concatenate(v) for k, v in got.items()}
+
+
+class GatePass:
+    def __init__(self, loaded, items: list, device, out: Path, cfg: GateCfg | None = None, starts: list | None = None, pre_of=None,
+                 feed_opt: dict | None = None, data_tag: str = ""):
+        import torch
+
+        self.cfg = cfg or GateCfg()
+        self.loaded = loaded
+        self.model = loaded.model
+        self.bins = loaded.bins
+        self.device = torch.device(device)
+        self.out = Path(out)
+        self.items = sorted(items, key=lambda it: it.key)
+        self.unit_of_key = {it.key: i for i, it in enumerate(self.items)}
+        self.feed_opt = dict(feed_opt or {})
+        self.pre_of = pre_of
+        self.data_tag = data_tag
+        m = self.model
+        self.reach = m.wm.cfg.reach()
+        if self.reach < J:
+            raise ValueError(f"world model reach {self.reach} < open-loop depth {J}")
+        if self.cfg.segment % m.net.core.every or self.cfg.steps % self.cfg.segment:
+            raise ValueError(f"segment {self.cfg.segment} must divide T {self.cfg.steps} and be a multiple of the memory write period {m.net.core.every}")
+        self.ctx = wt.context()
+        self.cache = wt.GameCache(self.ctx, pre_of, workers=self.cfg.game_workers)
+        self.feed = None
+        self.held = None
+        self.ended = False
+        self.pos_before = None
+        self.lanes_of = None
+        self.buf = None
+        self.starts = self._start_keys(starts or [])
+        self.branch = self._branch_keys()
+        self.n_units = len(self.items)
+        self.unit_class: dict = {}
+        self.windows = 0
+        self.parts = 0
+        self.done = False
+        self.acc = self._zero_acc()
+        self.bufs = Buffers()
+        self.state = self._zero_state()
+        self.carry = (np.zeros((self.cfg.lanes, 4), bool), np.zeros(self.cfg.lanes, np.int64) - 1)
+        self.started_at = time.time()
+
+    def _start_keys(self, starts: list) -> dict:
+        out = {}
+        for s in starts:
+            u = self.unit_of_key.get((s["rep"], int(s["persp"])))
+            if u is None:
+                continue
+            out[(u, int(s["step"]))] = GROUPS.index(s["group"])
+        return out
+
+    def _branch_keys(self) -> dict:
+        out = {}
+        for u, it in enumerate(self.items):
+            if it.meta.get("branch_frame") is not None:
+                out[(u, ld.branch_first_step(it.meta, self._step_frames()))] = 1
+        return out
+
+    def _step_frames(self) -> int:
+        from uranium.step import STEP_FRAMES
+
+        return int(self.feed_opt.get("step_frames", STEP_FRAMES))
+
+    def _zero_acc(self) -> dict:
+        u, nk = len(self.items), len(self.model.wm.cfg.distances)
+        dx = self.model.wm.widths[0]
+        return {"exp_sum": np.zeros((u, nk, len(TERMS))), "exp_cnt": np.zeros((u, nk, len(TERMS))), "bel_sum": np.zeros(u), "bel_cnt": np.zeros(u),
+                "rec_sum": np.zeros(u), "rec_cnt": np.zeros(u), "s1_sum": np.zeros((3, len(S1_STEPS), dx)), "s1_sq": np.zeros((3, len(S1_STEPS), dx)),
+                "s1_n": np.zeros((3, len(S1_STEPS))), "s1_ent": np.zeros((3, len(S1_STEPS)))}
+
+    def _zero_state(self):
+        z = self.model.net.zero_state(self.cfg.lanes, self.device)
+        return (z.g.float(), z.h.float(), z.n)
+
+    def _opt(self) -> tf.Options:
+        o = tf.Options(compact=True, enemy=False, privileged=False, cutoff_of=None, race_mask=0.0, augment=False, unknown_ratio=0.0,
+                       pinned=self.device.type == "cuda", buffers=self.cfg.buffers)
+        for k, v in self.feed_opt.items():
+            setattr(o, k, v)
+        return o
+
+    def _open(self, pos: list | None) -> None:
+        import torch
+
+        self.feed = tf.TrainFeed.fixed(self.items, self.cfg.lanes, self.cfg.steps, pre_of=self.pre_of, opt=self._opt(), pos=pos)
+        self.lanes_of = ld.lanes_of([it.steps(self.feed.step_frames) for it in self.feed.items], self.cfg.lanes)
+        if self.buf is None or self.buf.numel() < self.feed.layout.bytes:
+            self.buf = torch.empty(self.feed.layout.bytes, dtype=torch.uint8, device=self.device)
+
+    def _main(self):
+        from uranium.train import Data
+
+        if self.feed is None:
+            self._open(None)
+        if self.held is not None:
+            c, self.held = self.held, None
+            return Data(c, self.device, self.buf)
+        if self.ended:
+            return None
+        c = self.feed.next()
+        if c is None:
+            self.ended = True
+            return None
+        return Data(c, self.device, self.buf)
+
+    def _lookahead(self):
+        from uranium.train import Data
+
+        self.pos_before = self.feed.position()
+        if self.ended:
+            return None
+        c = self.feed.next()
+        if c is None:
+            self.ended = True
+            return None
+        self.held = c
+        return Data(c, self.device, prefix=self.reach)
+
+    def _window(self):
+        from uranium.train import make_window
+
+        main = self._main()
+        if main is None:
+            return None
+        la = self._lookahead()
+        r = self.reach
+        extra = la.rows[:, :r] if la is not None else np.zeros((main.lanes, r), tf.ROW)
+        rows = np.concatenate([main.rows, extra], 1)
+        if ((rows["flags"] & tf.ROW_VALID != 0) & (rows["sym"] != 0)).any():
+            raise RuntimeError("gate measurement feed must not augment (sym != 0)")
+        items = self.feed.items
+        ahead = self.held.rows if self.held is not None else main.rows
+        nxt = wt.upcoming(items, self.lanes_of, ahead, 1)
+        if self.held is not None:
+            lok = (ahead["flags"] & tf.ROW_VALID) != 0
+            nxt = [items[int(i)] for i in np.unique(ahead["item"][lok])] + nxt
+        self.cache.want(nxt)
+        raw = wt.window_targets(self.cache, self.bins, items, rows, threads=self.cfg.label_threads)
+        ok = (rows["flags"] & tf.ROW_VALID) != 0
+        for i in np.unique(rows["item"][ok]):
+            it = items[int(i)]
+            if it.key not in self.unit_class:
+                self.unit_class[it.key] = start_class(self.cache.get(it).regions())
+        self.cache.keep({items[int(i)].key for i in np.unique(rows["item"][ok])} | {it.key for it in nxt})
+        return make_window(main, la, raw, rows, r, self.device), rows, raw
+
+    def run(self, max_windows: int | None = None, stop=None) -> bool:
+        done_here = 0
+        while not self.done:
+            if max_windows is not None and done_here >= max_windows:
+                self.save()
+                return False
+            if stop is not None and stop():
+                self.save()
+                return False
+            got = self._window()
+            if got is None:
+                self.done = True
+                self.save()
+                break
+            self.measure(*got)
+            self.windows += 1
+            done_here += 1
+            if self.windows % self.cfg.save_every == 0:
+                self.save()
+        return True
+
+    def _units(self, rows: np.ndarray) -> np.ndarray:
+        return rows["item"].astype(np.int64)
+
+    def measure(self, win, rows: np.ndarray, raw: dict) -> None:
+        import torch
+
+        from uranium.model.core import State
+        from uranium.model.world import target_masks
+
+        m = self.model
+        net, wm = m.net, m.wm
+        L, T, seg = self.cfg.lanes, self.cfg.steps, self.cfg.segment
+        g, h, n = self.state
+        st = State(g, h, h.new_empty(0), h.new_empty(0), n)
+        masks = target_masks(win.tgt, T, wm.cfg)
+        valid_np = ((rows["flags"] & tf.ROW_VALID) != 0) & ((rows["flags"] & tf.ROW_TRAIN) != 0)
+        units = self._units(rows)
+        first_np = (rows["flags"] & tf.ROW_START) != 0
+        game_np = np.cumsum(first_np, 1)
+        ev1 = raw["event"][:, :T, 0].astype(bool)
+        prev = np.concatenate([self.carry[0][:, None], ev1[:, :-1]], 1)
+        prev_unit = np.concatenate([self.carry[1][:, None], units[:, :T - 1]], 1)
+        pers = prev & ~first_np[:, :T, None] & (prev_unit == units[:, :T])[..., None]
+        last_ok = (rows["flags"][:, T - 1] & tf.ROW_VALID) != 0
+        self.carry = (np.where(last_ok[:, None], ev1[:, T - 1], False), np.where(last_ok, units[:, T - 1], -1))
+        with torch.no_grad():
+            for s0 in range(0, T, seg):
+                s1 = s0 + seg
+                obs = win.obs_of(s0, s1)
+                enc = net.encode(obs)
+                x = enc.x.view(L, seg, -1)
+                base = net.core.refresh(st)
+                gr, _, st, _ = net.core.seq_bank(x, st, win.first[:, s0:s1])
+                ctx = {"s0": s0, "s1": s1, "enc": enc, "gr": gr, "base": base, "x": x, "masks": masks, "units": units, "valid": valid_np,
+                       "game": game_np, "pers": pers, "rows": rows, "raw": raw}
+                self._rows(win, ctx)
+                self._specials(win, ctx)
+        self.state = (st.g.float(), st.h.float(), st.n)
+
+    def _rows(self, win, c) -> None:
+        import torch
+        import torch.nn.functional as F
+
+        from uranium.model.belief import BeliefTarget
+        from uranium.model.world import bce
+
+        m = self.model
+        wm, bel = m.wm, m.belief
+        L, seg = self.cfg.lanes, self.cfg.segment
+        s0, s1 = c["s0"], c["s1"]
+        R = L * seg
+        gr_f = c["gr"].reshape(R, -1)
+        tg = win.tgt
+        y = BeliefTarget(win.belief.idx[:, s0:s1].reshape(R, -1), win.belief.frac[:, s0:s1].reshape(R, -1), win.belief.mask[:, s0:s1].reshape(R))
+        b_f = bel.condition(gr_f, y, 0.0)
+        labels = win.labels_of(s0, s1)
+        iron = tg.iron.bool()[:, s0:s1]
+        unknown = (win.unknown[:, s0:s1].bool() | iron).reshape(R)
+        a1 = wm.unknown(wm.action_full(c["enc"], labels, win.acts.cell[:, s0:s1].reshape(R), torch.zeros(R, dtype=torch.bool, device=gr_f.device)),
+                        unknown)
+        a_unk = wm.unknown_action.to(gr_f.dtype).expand(R, -1)
+        units = c["units"][:, s0:s1].reshape(R)
+        masks = c["masks"]
+        exp_v = torch.zeros(R, len(wm.cfg.distances), len(TERMS), dtype=torch.float64, device=gr_f.device)
+        exp_m = torch.zeros_like(exp_v)
+        ev_score = torch.zeros(R, 2, len(wm.cfg.distances), 4, dtype=torch.float32, device=gr_f.device)
+        ev_mask = torch.zeros(R, len(wm.cfg.distances), dtype=torch.bool, device=gr_f.device)
+        vals = torch.zeros(R, len(wm.cfg.distances), dtype=torch.float32, device=gr_f.device)
+        for di, k in enumerate(wm.cfg.distances):
+            if k == 1:
+                a = a1
+            else:
+                a = wm.unknown(wm.action_summary(win.acts.sum_kind[:, s0:s1, di - 1].reshape(R, -1), win.acts.sum_cell[:, s0:s1, di - 1].reshape(R, -1)),
+                               unknown)
+            o = wm.heads(gr_f, a, b_f, k)
+            ou = wm.heads(gr_f, a_unk, b_f, k)
+            mk = {p: v[:, s0:s1].reshape(R) for p, v in masks[f"d{k}"].items()}
+            pi = tg.priv_idx[:, s0 + k:s1 + k].reshape(R, -1)
+            pf = tg.priv_frac[:, s0 + k:s1 + k].reshape(R, -1)
+            si = tg.self_idx[:, s0 + k:s1 + k].reshape(R, -1)
+            sf = tg.self_frac[:, s0 + k:s1 + k].reshape(R, -1)
+            ev = tg.event[:, s0:s1, di].reshape(R, -1)
+            oc = tg.outcome[:, s0:s1].reshape(R).long().clamp(0, wm.cfg.outcomes - 1)
+            terms = (wm.priv_layout.ce(o.priv_logits, pi, pf).mean(-1), wm.self_layout.ce(o.self_logits, si, sf).mean(-1), bce(o.event, ev).mean(-1),
+                     F.cross_entropy(o.outcome.float(), oc, reduction="none"))
+            tm = (mk["state"], mk["state"], mk["interval"], mk["outcome"])
+            for ti, (v, mm) in enumerate(zip(terms, tm)):
+                exp_v[:, di, ti] = torch.where(mm, v.double(), 0.0)
+                exp_m[:, di, ti] = mm.double()
+            ev_score[:, 0, di] = torch.sigmoid(o.event.float())
+            ev_score[:, 1, di] = torch.sigmoid(ou.event.float())
+            ev_mask[:, di] = mk["interval"]
+            vals[:, di] = o.value()
+        rec = wm.self_layout.ce(wm.recon(c["enc"].x), tg.self_idx[:, s0:s1].reshape(R, -1), tg.self_frac[:, s0:s1].reshape(R, -1)).mean(-1)
+        rec_m = masks["start"][:, s0:s1].reshape(R)
+        bnll = bel.value_nll(gr_f, y).sum(-1)
+        bm = y.mask.bool()
+        a = self.acc
+        np.add.at(a["exp_sum"], units, exp_v.cpu().numpy())
+        np.add.at(a["exp_cnt"], units, exp_m.cpu().numpy())
+        np.add.at(a["bel_sum"], units, torch.where(bm, bnll.double(), 0.0).cpu().numpy())
+        np.add.at(a["bel_cnt"], units, bm.double().cpu().numpy())
+        np.add.at(a["rec_sum"], units, torch.where(rec_m, rec.double(), 0.0).cpu().numpy())
+        np.add.at(a["rec_cnt"], units, rec_m.double().cpu().numpy())
+        keep = rec_m.cpu().numpy()
+        if keep.any():
+            ev_lab = tg.event[:, s0:s1].reshape(R, len(wm.cfg.distances), -1).cpu().numpy()
+            outc = tg.outcome[:, s0:s1].reshape(R).cpu().numpy().astype(np.int16)
+            ook = tg.outcome_ok[:, s0:s1].reshape(R).cpu().numpy()
+            pers = c["pers"][:, s0:s1].reshape(R, -1)
+            self.bufs.add("rows", {"unit": units[keep].astype(np.int32), "step": c["rows"]["step"][:, s0:s1].reshape(R)[keep].astype(np.uint32),
+                                   "ev_score": ev_score.cpu().numpy()[keep].astype(np.float16), "ev_label": ev_lab[keep].astype(bool),
+                                   "ev_mask": ev_mask.cpu().numpy()[keep], "ev_pers": pers[keep].astype(bool),
+                                   "outcome": np.where(ook, outc, -1)[keep].astype(np.int8), "value": vals.cpu().numpy()[keep].astype(np.float16)})
+
+    def _special_rows(self, c, keys: dict):
+        L, seg = self.cfg.lanes, self.cfg.segment
+        s0, s1 = c["s0"], c["s1"]
+        out = []
+        if not keys:
+            return out
+        units, steps = c["units"], c["rows"]["step"]
+        for lane in range(L):
+            for t in range(s0, s1):
+                if not (c["rows"]["flags"][lane, t] & tf.ROW_VALID):
+                    continue
+                g = keys.get((int(units[lane, t]), int(steps[lane, t])))
+                if g is not None:
+                    out.append((lane, t, g))
+        return out
+
+    def _specials(self, win, c) -> None:
+        sp = self._special_rows(c, self.starts)
+        br = self._special_rows(c, self.branch)
+        if br:
+            self._branch_rows(win, c, br)
+        if sp:
+            self._open_loop(win, c, sp)
+
+    def _row_of(self, c, lane: int, t: int) -> int:
+        return lane * self.cfg.segment + (t - c["s0"])
+
+    def _enc_rows(self, enc, rows):
+        from uranium.model.encoder import Encoded
+
+        return Encoded(enc.x[rows], enc.e[rows], enc.s8[rows], [s[rows] for s in enc.skips], enc.c[rows], enc.s_raw[rows])
+
+    def _truth_b(self, win, gr, lanes, ts):
+        from uranium.model.belief import BeliefTarget
+
+        y = BeliefTarget(win.belief.idx[lanes, ts], win.belief.frac[lanes, ts], win.belief.mask[lanes, ts])
+        return self.model.belief.condition(gr, y, 0.0)
+
+    def _branch_rows(self, win, c, rows_list) -> None:
+        import torch
+
+        m = self.model
+        wm = m.wm
+        dev = c["gr"].device
+        lanes = torch.tensor([r[0] for r in rows_list], device=dev)
+        ts = torch.tensor([r[1] for r in rows_list], device=dev)
+        gr = c["gr"][lanes, ts - c["s0"]]
+        b = self._truth_b(win, gr, lanes, ts)
+        unknown = win.unknown.bool()[lanes, ts] | win.tgt.iron.bool()[lanes, ts]
+        rec = {"unit": [], "step": [], "value": [], "event": []}
+        vals, evs = [], []
+        for di, k in enumerate(wm.cfg.distances):
+            if k == 1:
+                rr = torch.tensor([self._row_of(c, r[0], r[1]) for r in rows_list], device=dev)
+                labels = win.labels_of(c["s0"], c["s1"]).index(rr)
+                a = wm.unknown(wm.action_full(self._enc_rows(c["enc"], rr), labels, win.acts.cell[lanes, ts], torch.zeros_like(unknown)), unknown)
+            else:
+                a = wm.unknown(wm.action_summary(win.acts.sum_kind[lanes, ts, di - 1], win.acts.sum_cell[lanes, ts, di - 1]), unknown)
+            o = wm.heads(gr, a, b, k)
+            p = torch.sigmoid(o.event.float())
+            vals.append(o.value().float())
+            evs.append(p[:, ARRIVE] + p[:, ENGAGE])
+        rec["unit"] = np.array([int(c["units"][r[0], r[1]]) for r in rows_list], np.int32)
+        rec["step"] = np.array([int(c["rows"]["step"][r[0], r[1]]) for r in rows_list], np.uint32)
+        rec["value"] = torch.stack(vals, 1).cpu().numpy().astype(np.float32)
+        rec["event"] = torch.stack(evs, 1).cpu().numpy().astype(np.float32)
+        self.bufs.add("branch", rec)
+
+    def _state_at(self, c, lanes, ts):
+        import torch
+
+        from uranium.model.core import State
+
+        core = self.model.net.core
+        base = c["base"]
+        cur = base.index(lanes)
+        x = c["x"]
+        s0 = c["s0"]
+        hi = int(ts.max())
+        gr = None
+        for i in range(s0, hi + 1):
+            fi = self._first[lanes, i]
+            out, _, nxt = core.step(x[lanes, i - s0], cur, fi)
+            live = ts >= i
+            merged = []
+            for name in ("g", "h", "k", "v", "n"):
+                a, b = getattr(cur, name), getattr(nxt, name)
+                mm = live.view(-1, *([1] * (a.dim() - 1)))
+                merged.append(torch.where(mm, b.to(a.dtype), a))
+            cur = State(*merged)
+            gr = out if gr is None else torch.where((ts >= i)[:, None], out.to(gr.dtype), gr)
+        return cur, gr
+
+    def _open_loop(self, win, c, starts) -> None:
+        import torch
+
+        m = self.model
+        net, wm, bel = m.net, m.wm, m.belief
+        dev = c["gr"].device
+        s0, seg = c["s0"], self.cfg.segment
+        n = len(starts)
+        lanes = torch.tensor([s[0] for s in starts], device=dev)
+        ts = torch.tensor([s[1] for s in starts], device=dev)
+        self._first = win.first.bool()
+        state, gr_t = self._state_at(c, lanes, ts)
+        gr_seq = c["gr"][lanes, ts - s0]
+        y_t = (win.belief.idx[lanes, ts], win.belief.frac[lanes, ts])
+        z = []
+        for i, s in enumerate(starts):
+            u = int(c["units"][s[0], s[1]])
+            key = self.items[u].key
+            gen = torch.Generator().manual_seed(start_seed(self.cfg.seed, key, int(c["rows"]["step"][s[0], s[1]])))
+            z.append(bel.sample(gr_t[i:i + 1], SAMPLES, 1.0, gen)[0])
+        z = torch.stack(z)
+        b_samp = bel.vector(bel.normalize_bins(z[:, :ROLL].reshape(n * ROLL, -1))).view(n, ROLL, -1)
+        b_true = self._truth_b(win, gr_t, lanes, ts)
+        b_rows = torch.cat([b_samp, b_true[:, None].to(b_samp.dtype)], 1).reshape(n * (ROLL + 1), -1)
+        rep = torch.arange(n, device=dev).repeat_interleave(ROLL + 1)
+        st = state.index(rep)
+        gr = gr_t[rep]
+        unknown = (win.unknown.bool()[lanes, ts] | win.tgt.iron.bool()[lanes, ts])[rep]
+        rr = torch.tensor([self._row_of(c, s[0], s[1]) for s in starts], device=dev)
+        labels = win.labels_of(s0, c["s1"]).index(rr)
+        a1 = wm.unknown(wm.action_full(self._enc_rows(c["enc"], rr), labels, win.acts.cell[lanes, ts], torch.zeros(n, dtype=torch.bool, device=dev)),
+                        unknown[::ROLL + 1])[rep]
+        tg = win.tgt
+        L = self.cfg.lanes
+        game = torch.as_tensor(c["game"], device=dev)
+        valid = torch.as_tensor(c["valid"], device=dev)
+        ema = self._ema_span(win, s0, c["s1"] + self.reach)
+        x_true = ema[lanes]
+
+        def yb(idx, frac, li, ti):
+            return idx[li, ti].float() + frac[li, ti].float()
+
+        y_self0 = yb(tg.self_idx, tg.self_frac, lanes, ts)
+        y_priv0 = yb(tg.priv_idx, tg.priv_frac, lanes, ts)
+        x0 = x_true[torch.arange(n, device=dev), ts - s0]
+        zp = z[:, :ROLL, :y_priv0.shape[1]].float()
+        rec = {k: np.zeros((n,) + shp, np.float32) for k, shp in (("e_self", (2, J)), ("e_priv", (2, J)), ("lat", (2, J)), ("pers_self", (J,)),
+                                                                  ("pers_priv", (J,)), ("pers_priv_sample", (J,)), ("lat_den", (J,)),
+                                                                  ("k_self", (2, 2)), ("k_priv", (2, 2)), ("k_lat", (2, 2)))}
+        ok = np.zeros((n, J), bool)
+        ok_k = np.zeros((n, 2), bool)
+
+        def err(out, j_idx):
+            tt = ts + j_idx
+            ys = yb(tg.self_idx, tg.self_frac, lanes, tt)
+            yp = yb(tg.priv_idx, tg.priv_frac, lanes, tt)
+            es = (wm.self_layout.expected(out.self_logits) - ys[rep]).abs().mean(-1).view(n, ROLL + 1)
+            ep = (wm.priv_layout.expected(out.priv_logits) - yp[rep]).abs().mean(-1).view(n, ROLL + 1)
+            xt = x_true[torch.arange(n, device=dev), tt - s0]
+            el = (out.x.float() - xt[rep].float()).pow(2).sum(-1).view(n, ROLL + 1)
+            live = valid[lanes, tt] & (game[lanes, tt] == game[lanes, ts])
+            pair = lambda e: torch.stack([e[:, :ROLL].mean(1), e[:, ROLL]], 1)
+            return pair(es), pair(ep), pair(el), ys, yp, xt, live
+
+        out = wm.heads(gr, a1, b_rows, 1)
+        x_hat = out.x
+        for j in range(1, J + 1):
+            if j > 1:
+                gr, _, st = net.core_step(x_hat.to(gr.dtype), st)
+                kind = win.acts.kind[lanes, ts + j - 1][rep]
+                cell = win.acts.cell[lanes, ts + j - 1][rep]
+                out = wm.heads(gr, wm.unknown(wm.action_coarse(kind, cell), unknown), b_rows, 1)
+                x_hat = out.x
+            es, ep, el, ys, yp, xt, live = err(out, j)
+            rec["e_self"][:, :, j - 1] = es.cpu().numpy()
+            rec["e_priv"][:, :, j - 1] = ep.cpu().numpy()
+            rec["lat"][:, :, j - 1] = el.cpu().numpy()
+            rec["pers_self"][:, j - 1] = (y_self0 - ys).abs().mean(-1).cpu().numpy()
+            rec["pers_priv"][:, j - 1] = (y_priv0 - yp).abs().mean(-1).cpu().numpy()
+            rec["pers_priv_sample"][:, j - 1] = (zp - yp[:, None]).abs().mean(-1).mean(1).cpu().numpy()
+            rec["lat_den"][:, j - 1] = (x0.float() - xt.float()).pow(2).sum(-1).cpu().numpy()
+            ok[:, j - 1] = live.cpu().numpy()
+            if j in S1_STEPS:
+                self._s1(S1_STEPS.index(j), x_hat.view(n, ROLL + 1, -1), xt, live)
+        for ki, k in enumerate(HEAD_K):
+            di = wm.cfg.distances.index(k)
+            a = wm.unknown(wm.action_summary(win.acts.sum_kind[lanes, ts, di - 1], win.acts.sum_cell[lanes, ts, di - 1])[rep], unknown)
+            o = wm.heads(gr_t[rep], a, b_rows, k)
+            es, ep, el, _, _, _, live = err(o, k)
+            rec["k_self"][:, :, ki] = es.cpu().numpy()
+            rec["k_priv"][:, :, ki] = ep.cpu().numpy()
+            rec["k_lat"][:, :, ki] = el.cpu().numpy()
+            ok_k[:, ki] = live.cpu().numpy()
+        u_np = np.array([int(c["units"][s[0], s[1]]) for s in starts], np.int32)
+        rec.update({"unit": u_np, "step": np.array([int(c["rows"]["step"][s[0], s[1]]) for s in starts], np.uint32),
+                    "frame": np.array([int(c["rows"]["frame"][s[0], s[1]]) for s in starts], np.uint32),
+                    "group": np.array([s[2] for s in starts], np.int8), "ok": ok, "ok_k": ok_k,
+                    "iron": (win.tgt.iron.bool()[lanes, ts]).cpu().numpy(), "z": z.cpu().numpy().astype(np.uint16),
+                    "y_idx": y_t[0].cpu().numpy().astype(np.uint16), "y_frac": y_t[1].float().cpu().numpy(),
+                    "self_idx": tg.self_idx[lanes, ts].cpu().numpy().astype(np.uint16), "self_frac": tg.self_frac[lanes, ts].float().cpu().numpy(),
+                    "gr_gap": (gr_t.float() - gr_seq.float()).abs().amax(-1).cpu().numpy()})
+        self.bufs.add("starts", rec)
+
+    def _ema_span(self, win, a: int, b: int):
+        import torch
+
+        T = self.cfg.steps
+        L = self.cfg.lanes
+        parts = []
+        if a < T:
+            e = min(b, T)
+            parts.append(self.model.wm.ema(win.obs_of(a, e)).view(L, e - a, -1))
+        if b > T:
+            e0 = max(a, T)
+            parts.append(self.model.wm.ema(win.obs_of(e0, b)).view(L, b - e0, -1))
+        return torch.cat(parts, 1)
+
+    def _s1(self, si: int, x_hat, x_true, live) -> None:
+        import torch
+
+        sim = self.model.wm.simnorm
+        live_f = live.float()
+
+        def ent(x):
+            p = x.float().view(*x.shape[:-1], -1, sim).clamp_min(1e-12)
+            return -(p * p.log()).sum(-1).mean(-1)
+
+        a = self.acc
+        for ci, xx in enumerate((x_hat[:, :ROLL].reshape(-1, x_hat.shape[-1]), x_hat[:, ROLL], x_true)):
+            w = live_f.repeat_interleave(ROLL) if ci == 0 else live_f
+            xx = xx.float()
+            a["s1_sum"][ci, si] += (xx * w[:, None]).sum(0).double().cpu().numpy()
+            a["s1_sq"][ci, si] += (xx.pow(2) * w[:, None]).sum(0).double().cpu().numpy()
+            a["s1_n"][ci, si] += float(w.sum())
+            a["s1_ent"][ci, si] += float((ent(xx) * w).sum())
+
+    def units_info(self) -> list[dict]:
+        out = []
+        for it in self.items:
+            m = it.meta
+            out.append({"rep": it.key[0], "persp": int(it.key[1]), "player_id": m.get("perspective_player_id"), "src": str(m.get("src", "")), "trunk": m.get("trunk"), "race": m.get("race"),
+                        "enemy_race": m.get("enemy_race"), "map": m.get("map_family"), "branch_frame": m.get("branch_frame"),
+                        "start_class": self.unit_class.get(it.key)})
+        return out
+
+    def save(self) -> None:
+        import torch
+
+        self.out.mkdir(parents=True, exist_ok=True)
+        wrote = False
+        for name in PARTS:
+            d = self.bufs.take(name)
+            (self.out / name).mkdir(exist_ok=True)
+            if d is not None:
+                _save_npz(self.out / name / f"{name}_{self.parts:05d}.npz", d)
+                wrote = True
+        if wrote:
+            self.parts += 1
+        _save_npz(self.out / ACC, self.acc)
+        g, h, n = self.state
+        blob = {"g": g.cpu(), "h": h.cpu(), "n": n.cpu(), "carry_ev": torch.from_numpy(self.carry[0].copy()), "carry_unit": torch.from_numpy(self.carry[1].copy())}
+        _atomic(self.out / LANES, lambda p: torch.save(blob, p))
+        fs = self.feed.state() if self.feed is not None else None
+        if fs is not None and self.pos_before is not None:
+            fs["pos"] = list(self.pos_before)
+        meta = {"version": VERSION, "checkpoint": str(self.loaded.path), "checkpoint_sha256": self.loaded.sha256, "data": self.data_tag,
+                "items": items_fingerprint(self.items), "n_units": self.n_units, "windows": self.windows, "parts": self.parts, "done": self.done,
+                "ended": self.ended and self.held is None, "feed": fs, "cfg": asdict(self.cfg), "starts": len(self.starts),
+                "device": str(self.device), "precision": "f32", "distances": [int(k) for k in self.model.wm.cfg.distances], "units": self.units_info(), "unit_class": [[k[0], int(k[1]), v] for k, v in self.unit_class.items()],
+                "wall_s": time.time() - self.started_at}
+        _atomic(self.out / STATE, lambda p: p.write_text(json.dumps(meta), encoding="utf-8"))
+
+    def resume(self) -> bool:
+        import torch
+
+        p = self.out / STATE
+        if not p.exists():
+            return False
+        meta = json.loads(p.read_text(encoding="utf-8"))
+        if meta["version"] != VERSION:
+            raise RuntimeError(f"{p}: version {meta['version']}")
+        if meta["checkpoint_sha256"] != self.loaded.sha256 or meta["items"] != items_fingerprint(self.items) or meta["cfg"] != asdict(self.cfg):
+            raise RuntimeError(f"{p}: checkpoint, data or settings differ from the saved run, resume refused")
+        if meta["starts"] != len(self.starts):
+            raise RuntimeError(f"{p}: start list differs from the saved run, resume refused")
+        self.windows, self.parts, self.done = int(meta["windows"]), int(meta["parts"]), bool(meta["done"])
+        for name in PARTS:
+            for f in sorted((self.out / name).glob(f"{name}_*.npz")) if (self.out / name).exists() else ():
+                if int(f.stem.split("_")[-1]) >= self.parts:
+                    f.unlink()
+        with np.load(self.out / ACC) as z:
+            self.acc = {k: z[k].copy() for k in z.files}
+        blob = torch.load(self.out / LANES, map_location="cpu", weights_only=False)
+        self.state = (blob["g"].to(self.device), blob["h"].to(self.device), blob["n"].to(self.device))
+        self.carry = (blob["carry_ev"].numpy().copy(), blob["carry_unit"].numpy().copy())
+        self.unit_class = {(r[0], int(r[1])): r[2] for r in meta["unit_class"]}
+        if not self.done and meta["feed"] is not None:
+            self._open(list(meta["feed"]["pos"]))
+            self.ended = bool(meta.get("ended", False))
+        return True
+
+    def close(self) -> None:
+        self.held = None
+        if self.feed is not None:
+            self.feed.close()
+            self.feed = None
+        self.cache.close()
+        self.ctx.close()

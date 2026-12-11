@@ -1,0 +1,335 @@
+import json
+from pathlib import Path
+
+import numpy as np
+
+from uranium.diag.gate import measure as gm
+from uranium.diag.gate import stats as gs
+from uranium.shard.build import HUMAN_SOURCES
+from uranium.wmlabel import EVENTS
+
+SPLIT_J = (1, 8, 16, 32)
+ROW_CHUNK = 4
+
+
+class Run:
+    def __init__(self, out: Path):
+        self.out = Path(out)
+        self.meta = json.loads((self.out / gm.STATE).read_text(encoding="utf-8"))
+        if not self.meta.get("done"):
+            raise RuntimeError(f"{self.out}: run not finished (resume it first)")
+        with np.load(self.out / gm.ACC) as z:
+            self.acc = {k: z[k] for k in z.files}
+        self.units = self.meta["units"]
+        self._parts: dict = {}
+
+    def part(self, name: str) -> dict:
+        if name not in self._parts:
+            self._parts[name] = gm.load_parts(self.out, name, int(self.meta["parts"]))
+        return self._parts[name]
+
+    def keys(self) -> list[tuple[str, int]]:
+        return [(u["rep"], int(u["persp"])) for u in self.units]
+
+
+def unit_mask(run: Run, keep=None) -> np.ndarray:
+    if keep is None:
+        return np.ones(len(run.units), bool)
+    return np.array([bool(keep(u)) for u in run.units])
+
+
+def human(u: dict) -> bool:
+    return u["src"] in HUMAN_SOURCES
+
+
+def _ratio(num, den):
+    with np.errstate(invalid="ignore", divide="ignore"):
+        return np.where(den > 0, num / np.where(den > 0, den, 1), np.nan)
+
+
+def explicit_loss(sums, cnts):
+    per = _ratio(sums, cnts)
+    per = np.where(cnts > 0, per, 0.0)
+    return per.sum(-1).mean(-1)
+
+
+def unit_stats(run: Run, w: np.ndarray, mask: np.ndarray) -> dict:
+    a = run.acc
+    W = w * mask[None]
+    one = mask.astype(np.float64)
+
+    def tot(x, weights):
+        return np.tensordot(weights, x, axes=([weights.ndim - 1], [0]))
+
+    out = {}
+    es, ec = a["exp_sum"], a["exp_cnt"]
+    out["①-7"] = _summ(explicit_loss(tot(es, one), tot(ec, one)), explicit_loss(tot(es, W), tot(ec, W)))
+    out["①-7"]["reps"] = explicit_loss(tot(es, W), tot(ec, W))
+    terms = {}
+    for ki in range(es.shape[1]):
+        for ti, name in enumerate(gm.TERMS):
+            p = _ratio(tot(es[:, ki, ti], one), tot(ec[:, ki, ti], one))
+            terms[f"d{ki}.{name}"] = {"value": float(p), "count": float(tot(ec[:, ki, ti], one))}
+    out["①-7"]["terms"] = terms
+    for mid, s, c in (("①-8", "bel_sum", "bel_cnt"), ("①-10", "rec_sum", "rec_cnt")):
+        reps = _ratio(tot(a[s], W), tot(a[c], W))
+        out[mid] = _summ(_ratio(tot(a[s], one), tot(a[c], one)), reps)
+        out[mid]["reps"] = reps
+        out[mid]["steps"] = float(tot(a[c], one))
+    return out
+
+
+def _summ(point, reps) -> dict:
+    out = gs.summarize(point, reps)
+    out["reps"] = np.asarray(reps, np.float64)
+    return out
+
+
+def paired_tree(a, b):
+    if isinstance(a, dict) and isinstance(b, dict):
+        if "reps" in a and "reps" in b and "value" in a:
+            return gs.paired(a["value"], a["reps"], b["value"], b["reps"])
+        out = {}
+        for k in a:
+            if k in b:
+                d = paired_tree(a[k], b[k])
+                if d is not None and d != {}:
+                    out[k] = d
+        return out
+    return None
+
+
+def per_unit(unit, x, n_units: int) -> np.ndarray:
+    x = np.asarray(x, np.float64)
+    out = np.zeros((n_units,) + x.shape[1:])
+    np.add.at(out, unit, x)
+    return out
+
+
+def _row_boot(fn, unit_of_row, w, *arrays):
+    point = fn(None, *arrays)[0]
+    reps = []
+    wf = w.astype(np.float32)
+    for i in range(0, w.shape[0], ROW_CHUNK):
+        reps.append(fn(wf[i:i + ROW_CHUNK][:, unit_of_row], *arrays))
+    return point, np.concatenate(reps) if reps else np.zeros(0)
+
+
+def _sorted(score, desc: bool, *arrays):
+    order = np.argsort(-score if desc else score, kind="stable")
+    return (score[order],) + tuple(a[order] for a in arrays)
+
+
+def rare_events(run: Run, w: np.ndarray, mask: np.ndarray, distances) -> dict:
+    r = run.part("rows")
+    out = {}
+    if not r:
+        return out
+    keep_u = mask[r["unit"]]
+    for di, k in enumerate(distances):
+        sel = keep_u & r["ev_mask"][:, di]
+        unit = r["unit"][sel]
+        for ei, ev in enumerate(EVENTS):
+            y = r["ev_label"][sel, di, ei]
+            row = {"positive_rate": float(y.mean()) if len(y) else float("nan"), "rows": int(len(y))}
+            for ii, inp in enumerate(("actual", "unknown")):
+                s = r["ev_score"][sel, ii, di, ei].astype(np.float64)
+                ss, yy, uu = _sorted(s, True, y, unit)
+                p, reps = _row_boot(lambda ww, y_, s_: gs.average_precision(y_, s_, ww, presorted=True), uu, w, yy, ss)
+                row[f"pr_auc.{inp}"] = _summ(p, reps)
+                p, reps = _row_boot(lambda ww, yy, ss: gs.recall_at(yy, ss, 0.5, ww), unit, w, y, s)
+                row[f"recall.{inp}"] = _summ(p, reps)
+            ps = r["ev_pers"][sel, ei].astype(np.float64)
+            row["persistence.pr_auc"] = float(gs.average_precision(y, ps)[0])
+            row["persistence.recall"] = float(gs.recall_at(y, ps, 0.5)[0])
+            out[f"k{k}.{ev}"] = row
+    return out
+
+
+def outcome_by_start(run: Run, w: np.ndarray, mask: np.ndarray, distances) -> dict:
+    r = run.part("rows")
+    out = {}
+    if not r:
+        return out
+    cls = np.array([u.get("start_class") or "unknown" for u in run.units])
+    for c in ("adjacent", "diagonal"):
+        sel = mask[r["unit"]] & (cls[r["unit"]] == c) & np.isin(r["outcome"], (0, 1))
+        y = r["outcome"][sel] == 0
+        unit = r["unit"][sel]
+        row = {"rows": int(sel.sum()), "units": int(len(np.unique(unit)))}
+        for di, k in enumerate(distances):
+            s = r["value"][sel, di].astype(np.float64)
+            ss, yy, uu = _sorted(s, False, y, unit)
+            p, reps = _row_boot(lambda ww, y_, s_: gs.auc(y_, s_, ww, presorted=True), uu, w, yy, ss)
+            row[f"auc.k{k}"] = _summ(p, reps)
+        out[c] = row
+    return out
+
+
+def _start_sel(st: dict, mask: np.ndarray, group: int, iron: bool):
+    return mask[st["unit"]] & (st["group"] == group) & (st["iron"] == iron)
+
+
+def open_loop(run: Run, w: np.ndarray, mask: np.ndarray) -> dict:
+    st = run.part("starts")
+    out = {}
+    if not st:
+        return out
+    for iron in (False, True):
+        for gi, gname in enumerate(gm.GROUPS):
+            sel = _start_sel(st, mask, gi, iron)
+            if not sel.any():
+                continue
+            unit = st["unit"][sel]
+            ok = st["ok"][sel].astype(np.float64)
+
+            def tot(x, weights):
+                return weights @ per_unit(unit, x, weights.shape[1])
+
+            def ratio_of(num, den):
+                n = num * ok
+                d = den * ok
+                pt = _ratio(n.sum(0), d.sum(0))
+                reps = _ratio(tot(n, w), tot(d, w))
+                return pt, reps
+
+            res = {"starts": int(sel.sum()), "units": int(len(np.unique(unit)))}
+            for ci, cname in enumerate(gm.CONDS):
+                for js in SPLIT_J:
+                    j = js - 1
+                    for nm, num, den in (("self", st["e_self"][sel, ci], st["pers_self"][sel]), ("priv", st["e_priv"][sel, ci], st["pers_priv"][sel]),
+                                         ("priv_vs_sample_copy", st["e_priv"][sel, ci], st["pers_priv_sample"][sel]),
+                                         ("latent", st["lat"][sel, ci], st["lat_den"][sel])):
+                        pt, reps = ratio_of(num[:, j:j + 1], den[:, j:j + 1])
+                        key = f"①-2.j{js}.{cname}" if nm == "latent" else f"①-1.{nm}.j{js}.{cname}"
+                        res[key] = _summ(pt[0], reps[:, 0])
+                for ki, k in enumerate(gm.HEAD_K):
+                    okk = st["ok_k"][sel, ki].astype(np.float64)[:, None]
+                    for nm, num, den in (("self", st["k_self"][sel, ci, ki], st["pers_self"][sel, k - 1]),
+                                         ("priv", st["k_priv"][sel, ci, ki], st["pers_priv"][sel, k - 1]),
+                                         ("latent", st["k_lat"][sel, ci, ki], st["lat_den"][sel, k - 1])):
+                        n = num[:, None] * okk
+                        d = den[:, None] * okk
+                        res[f"①-3.{nm}.k{k}.{cname}"] = _summ(_ratio(n.sum(), d.sum()), _ratio(tot(n, w), tot(d, w))[:, 0])
+            out[f"{gname}{'.iron' if iron else ''}"] = res
+    return out
+
+
+def monitor_s1(run: Run) -> dict:
+    a = run.acc
+    out = {}
+    n = a["s1_n"]
+    for ci, name in enumerate(("imagined.sample", "imagined.truth", "real")):
+        for si, j in enumerate(gm.S1_STEPS):
+            if n[ci, si] <= 0:
+                continue
+            mean = a["s1_sum"][ci, si] / n[ci, si]
+            var = np.clip(a["s1_sq"][ci, si] / n[ci, si] - mean ** 2, 0.0, None)
+            out[f"{name}.j{j}"] = {"entropy": float(a["s1_ent"][ci, si] / n[ci, si]), "dim_std": float(np.sqrt(var).mean()), "n": float(n[ci, si])}
+    return out
+
+
+def belief_quality(run: Run, w: np.ndarray, mask: np.ndarray, value_mask=None, baseline=None) -> dict:
+    st = run.part("starts")
+    out = {}
+    if not st:
+        return out
+    sel = mask[st["unit"]]
+    if not sel.any():
+        return out
+    z = st["z"][sel].astype(np.float64)
+    y = st["y_idx"][sel].astype(np.float64) + st["y_frac"][sel].astype(np.float64)
+    unit = st["unit"][sel]
+    nv = y.shape[1]
+    nev = len(EVENTS)
+    vm = np.ones_like(y, bool) if value_mask is None else value_mask[sel]
+    U = w.shape[1]
+
+    def boot(num, den):
+        return _summ(_ratio(num.sum(), den.sum()), _ratio(w @ per_unit(unit, num, U), w @ per_unit(unit, den, U)))
+    sources = {"model": z}
+    if baseline is not None:
+        sources["baseline"] = baseline[sel].astype(np.float64)
+    for sname, zz in sources.items():
+        for m in (gm.M_BIG, gm.M_SMALL):
+            zs = zz[:, :m]
+            extra = zz[:, gm.SAMPLES - 1]
+            cov, exp = gs.range_cover(zs, y, extra)
+            cells = {"calib": (cov.astype(np.float64) - exp.astype(np.float64)), "cover": cov.astype(np.float64), "expect": exp.astype(np.float64)}
+            res = {}
+            for nm, v in cells.items():
+                num = (v * vm).sum(1)
+                den = vm.sum(1).astype(np.float64)
+                res[nm] = boot(num, den)
+            crps = gs.crps_bins(zs[:, :, :nv - nev], y[:, :nv - nev])
+            pm = vm[:, :nv - nev]
+            num, den = (crps * pm).sum(1), pm.sum(1).astype(np.float64)
+            res["crps"] = boot(num, den)
+            br = gs.brier(zs[:, :, nv - nev:], y[:, nv - nev:])
+            em = vm[:, nv - nev:]
+            num, den = (br * em).sum(1), em.sum(1).astype(np.float64)
+            res["brier"] = boot(num, den)
+            if m == gm.M_BIG:
+                sd = zs.std(1)
+                gap = np.abs(zs.mean(1) - y)
+                res["①-S2"] = {"value": float(_ratio((sd * vm).sum(), vm.sum())) / float(_ratio((gap * vm).sum(), vm.sum()))}
+            res["starts"] = int(sel.sum())
+            out[f"{sname}.m{m}"] = res
+    return out
+
+
+def report(run: Run, keep=None, value_mask=None, baseline=None, n_boot: int = gs.BOOT, seed: int = gs.BOOT_SEED) -> dict:
+    from uranium.wmlabel import DISTANCES
+
+    w = gs.boot_weights(len(run.units), n_boot, seed)
+    mask = unit_mask(run, keep)
+    out = {"run": str(run.out), "checkpoint_sha256": run.meta["checkpoint_sha256"], "data": run.meta["data"], "units": int(mask.sum()),
+           "boot": n_boot, "boot_seed": seed}
+    out.update(unit_stats(run, w, mask))
+    out["①-6"] = rare_events(run, w, mask, DISTANCES)
+    out["①-1·①-2·①-3"] = open_loop(run, w, mask)
+    out["①-9"] = belief_quality(run, w, mask, value_mask, baseline)
+    out["①-S1"] = monitor_s1(run)
+    out["①-S3"] = outcome_by_start(run, w, mask, DISTANCES)
+    return out
+
+
+def strip(d):
+    if isinstance(d, dict):
+        return {k: strip(v) for k, v in d.items() if k != "reps"}
+    if isinstance(d, (np.floating, np.integer)):
+        return d.item()
+    if isinstance(d, np.ndarray):
+        return d.tolist()
+    return d
+
+
+def compare(a: Run, b: Run, keep=None, n_boot: int = gs.BOOT, seed: int = gs.BOOT_SEED) -> dict:
+    if a.keys() != b.keys():
+        raise ValueError("paired comparison needs the same units in the same order (same data set)")
+    w = gs.boot_weights(len(a.units), n_boot, seed)
+    mask = unit_mask(a, keep)
+    ua, ub = unit_stats(a, w, mask), unit_stats(b, w, mask)
+    return {mid: gs.paired(ua[mid]["value"], ua[mid]["reps"], ub[mid]["value"], ub[mid]["reps"]) for mid in ("①-7", "①-8", "①-10")}
+
+
+def compare_full(a: Run, b: Run, keep=None, value_mask=None, baseline=None, n_boot: int = gs.BOOT, seed: int = gs.BOOT_SEED) -> dict:
+    if a.keys() != b.keys():
+        raise ValueError("paired comparison needs the same units in the same order (same data set)")
+    ra = report(a, keep, value_mask, baseline, n_boot, seed)
+    rb = report(b, keep, value_mask, baseline, n_boot, seed)
+    return {"cur": strip(ra), "ref": strip(rb), "diff": paired_tree(ra, rb)}
+
+
+def half_round(prev: Run, cur: Run, n_boot: int = gs.BOOT, seed: int = gs.BOOT_SEED) -> dict:
+    d = compare(cur, prev, None, n_boot, seed)
+    stop = all(d[m]["within_noise"] for m in ("①-7", "①-8"))
+    return {"①-7": d["①-7"], "①-8": d["①-8"], "stop_candidate": bool(stop)}
+
+
+def self_game_ratio(self_run: Run, corpus: Run, n_boot: int = gs.BOOT, seed: int = gs.BOOT_SEED) -> dict:
+    wa = gs.boot_weights(len(self_run.units), n_boot, seed)
+    wb = gs.boot_weights(len(corpus.units), n_boot, seed + 1)
+    a = unit_stats(self_run, wa, unit_mask(self_run))["①-7"]
+    b = unit_stats(corpus, wb, unit_mask(corpus))["①-7"]
+    return {"②-3": _summ(a["value"] / b["value"], np.asarray(a["reps"]) / np.asarray(b["reps"])), "self": strip(a), "corpus": strip(b)}
