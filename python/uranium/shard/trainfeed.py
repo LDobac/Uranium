@@ -198,7 +198,7 @@ def counts_dict(rec) -> dict:
 
 
 def label_tally() -> dict:
-    return {"games": 0, "record": {}, "teacher": {}, "rows": 0, "bc_rows": 0, "bc_deferred": 0, "bc_reason": {}}
+    return {"games": 0, "record": {}, "teacher": {}, "rows": 0, "bc_rows": 0, "bc_deferred": 0, "bc_obs_outside": 0, "bc_reason": {}}
 
 
 def add_counts(acc: dict, c: dict) -> None:
@@ -238,11 +238,21 @@ def tally_rows(by_source: dict, feed, rows: np.ndarray, bc_label: np.ndarray, so
                 add_counts(t["teacher"], tea)
 
 
+def tally_obs_outside(by_source: dict, rows: np.ndarray, valid: np.ndarray, sources: tuple) -> None:
+    _, hit = bc_obs_cols(rows, 0)
+    m = valid & (rows["bc_weight"] > 0) & ~hit
+    if not m.any():
+        return
+    for s, n in zip(*np.unique(rows["source"][m], return_counts=True)):
+        t = by_source.setdefault(sources[int(s)], label_tally())
+        t["bc_obs_outside"] = t.get("bc_obs_outside", 0) + int(n)
+
+
 def tally_total(by_source: dict) -> dict:
     out = label_tally()
     for t in by_source.values():
-        for k in ("games", "rows", "bc_rows", "bc_deferred"):
-            out[k] += t[k]
+        for k in ("games", "rows", "bc_rows", "bc_deferred", "bc_obs_outside"):
+            out[k] += t.get(k, 0)
         add_counts(out["record"], t["record"])
         add_counts(out["teacher"], t["teacher"])
         add_counts(out["bc_reason"], t["bc_reason"])

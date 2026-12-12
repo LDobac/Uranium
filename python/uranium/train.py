@@ -866,7 +866,7 @@ def label_logger(tag: str, log: Path | None):
     return on_save
 
 
-CURVE_KEYS = ("loss", "wm", "belief", "recon")
+CURVE_KEYS = ("loss", "wm", "belief", "recon", "bc", "imagine", "critic")
 
 
 def read_curve(path: Path) -> list[dict]:
@@ -883,8 +883,10 @@ def compare_curves(base: list[dict], cand: list[dict], noise: list[dict] | None 
     n = min(updates, len(base), len(cand), len(noise) if noise is not None else updates)
     if n < updates:
         raise ValueError(f"curves have {n} updates, need {updates} (032-R19 ⑤)")
-    out = {"updates": n}
-    for k in CURVE_KEYS:
+    rows = base[:n] + cand[:n] + (noise[:n] if noise is not None else [])
+    keys = [k for k in CURVE_KEYS if all(r.get(k) is not None for r in rows)]
+    out = {"updates": n, "keys": keys}
+    for k in keys:
         d = [abs(cand[i][k] - base[i][k]) for i in range(n)]
         row = {"max_diff": max(d), "mean_diff": sum(d) / n}
         if noise is not None:
@@ -894,7 +896,7 @@ def compare_curves(base: list[dict], cand: list[dict], noise: list[dict] | None 
             row["within"] = row["mean_diff"] <= row["noise_mean"]
         out[k] = row
     if noise is not None:
-        out["within"] = all(out[k]["within"] for k in CURVE_KEYS)
+        out["within"] = all(out[k]["within"] for k in keys)
     return out
 
 

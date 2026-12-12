@@ -83,7 +83,7 @@ def test_stage2_smoke_losses_finite_041_r1_r7_r33(data):
         tr.close()
 
 
-def _window_loss(tr, win, weights):
+def _window_loss(tr, win, weights, recompute=True):
     from uranium.model.core import State
     from uranium.model.stage1 import window_loss
 
@@ -92,7 +92,7 @@ def _window_loss(tr, win, weights):
     m.zero_grad(set_to_none=True)
     g, h, n = tr._zero_state()
     drop = torch.zeros(tr.cfg.lanes, tr.cfg.steps, dtype=torch.bool)
-    loss, parts, _ = window_loss(m, win, State(g, h, h.new_empty(0), h.new_empty(0), n), drop, weights, tr.cfg.segment, True)
+    loss, parts, _ = window_loss(m, win, State(g, h, h.new_empty(0), h.new_empty(0), n), drop, weights, tr.cfg.segment, recompute)
     return loss, parts
 
 
@@ -142,7 +142,7 @@ def test_head_imagine_critic_weights_and_trunk_grad_041_ac12(data):
         bc = sum(HEAD_WEIGHTS[h] * float(parts[f"bc.{h}"]) for h in HEAD_NAMES)
         assert float(parts["bc"]) == pytest.approx(bc, rel=1e-6)
         assert float(parts["imagine"]) == pytest.approx(float(parts["imagine.type"]) + float(parts["imagine.loc"]), rel=1e-6)
-        assert float(loss) == pytest.approx(float(parts["bc"]) + float(parts["imagine"]) + 0.5 * float(parts["critic"]), rel=1e-5)
+        assert float(loss.detach()) == pytest.approx(float(parts["bc"]) + float(parts["imagine"]) + 0.5 * float(parts["critic"]), rel=1e-5)
     finally:
         tr.close()
 
@@ -212,7 +212,7 @@ def test_critic_rows_only_known_results_in_window_041_r7(data):
         tr.close()
 
 
-def test_bc_rows_use_label_obs_step_041_r1_048_r7():
+def test_bc_rows_use_label_obs_step_041_r1_048_r12():
     from uranium.model.stage2 import bc_rows
 
     rows = np.zeros((1, 6), trainfeed.ROW)
@@ -475,3 +475,189 @@ def test_half_epoch_names_stage1_041_r14():
     assert t.half_updates() == 3
     assert [(s, v) for s, v in enumerate(got) if v] == [(3, "stage1-half1-ckpt-3"), (6, "stage1-half2-ckpt-6"), (9, "stage1-half3-ckpt-9"),
                                                         (12, "stage1-half4-ckpt-12")]
+
+
+def _grads(m) -> dict:
+    return {k: p.grad.detach().clone() for k, p in m.named_parameters() if p.grad is not None}
+
+
+def test_stage2_loss_segment_recompute_on_off_same_041_r1_041_r17(data):
+    tr = make(data)
+    try:
+        win = tr._window()
+        a, pa = _window_loss(tr, win, tr.weights, True)
+        a.backward()
+        ga = _grads(tr.model)
+        b, pb = _window_loss(tr, win, tr.weights, False)
+        b.backward()
+        gb = _grads(tr.model)
+    finally:
+        tr.close()
+    assert float(a.detach()) == pytest.approx(float(b.detach()), rel=1e-6)
+    for k in ("bc", "imagine", "critic"):
+        assert float(pa[k]) == pytest.approx(float(pb[k]), rel=1e-6)
+    assert ga.keys() == gb.keys() and len(ga) > 0
+    assert all(torch.allclose(ga[k], gb[k], rtol=1e-5, atol=1e-7) for k in ga)
+
+
+def test_stage2_loss_segment_16_vs_32_same_deferred_boundary_048_r12(data):
+    t16, t32 = make(data, segment=16), make(data, segment=32)
+    straddle = 0
+    windows = 0
+    try:
+        while True:
+            w16, w32 = t16._window(), t32._window()
+            if w16 is None or w32 is None:
+                assert w16 is None and w32 is None
+                break
+            windows += 1
+            sw = t16.last_sw
+            steps = sw.steps
+            straddle += int(((sw.bc_row % steps) // 16 != (sw.bc_src % steps) // 16).sum())
+            a, pa = _window_loss(t16, w16, t16.weights)
+            b, pb = _window_loss(t32, w32, t32.weights)
+            for k in ("bc", "imagine", "critic"):
+                assert float(pa[k]) == pytest.approx(float(pb[k]), rel=1e-4, abs=1e-6), (windows, k)
+    finally:
+        t16.close()
+        t32.close()
+    assert windows >= 3 and straddle > 0
+
+
+def test_lr_scale_restored_from_checkpoint_041_r40(data, tmp_path):
+    from uranium import train
+
+    tr = make(data)
+    d = tmp_path / "c"
+    d.mkdir()
+    try:
+        assert tr.train()
+        tr.save(d)
+    finally:
+        tr.close()
+    p = d / train.STATE
+    meta = json.loads(p.read_text(encoding="utf-8"))
+    meta["lr_scale"] = 0.37
+    p.write_text(json.dumps(meta, sort_keys=True), encoding="utf-8")
+    tr = make(data)
+    try:
+        tr.load(d)
+        assert tr.lr_scale == pytest.approx(0.37)
+        assert tr.train()
+        assert tr.last["lr"] == pytest.approx(0.37 * train.lr_at(tr.cfg, 1, tr.decay))
+    finally:
+        tr.close()
+
+
+def test_target_from_recorded_refused_and_schedule_checked_041_r4(data, tmp_path):
+    from uranium import train
+
+    tr = make(data)
+    d_all, d_t = tmp_path / "all", tmp_path / "target"
+    d_all.mkdir()
+    d_t.mkdir()
+    try:
+        assert run_out(tr) is False
+        n_all = tr.step
+        tr.save(d_all)
+        fp = tr.fp
+    finally:
+        tr.close()
+    tr = make(data)
+    try:
+        tr.load(d_all)
+        tr.to_target(d_all)
+        assert tr.target_from == {"dir": "all", "step": n_all, "fingerprint": fp}
+        tr.check_target_schedule(0)
+        tr.check_target_schedule(n_all + 3)
+        with pytest.raises(ValueError, match="total"):
+            tr.check_target_schedule(n_all)
+        assert tr.train()
+        tr.save(d_t)
+    finally:
+        tr.close()
+    meta = json.loads((d_t / train.STATE).read_text(encoding="utf-8"))
+    assert meta["target_from"] == {"dir": "all", "step": n_all, "fingerprint": fp} and meta["phase_start"] == n_all
+    for ds, ok in ((n_all, False), (n_all + 1, True), (-1, True)):
+        t = make(data, decay_start=ds)
+        try:
+            t.load(d_all)
+            t.to_target(d_all)
+            if ok:
+                t.check_target_schedule(0)
+            else:
+                with pytest.raises(ValueError, match="decay_start"):
+                    t.check_target_schedule(0)
+        finally:
+            t.close()
+    tr = make(data)
+    try:
+        tr.load(d_t)
+        assert tr.target_from["step"] == n_all and tr.phase == "target"
+        with pytest.raises(RuntimeError, match="already in the target map phase"):
+            tr.to_target(d_t)
+    finally:
+        tr.close()
+
+
+def test_deferred_labels_with_obs_in_previous_window_counted_048_r10():
+    from uranium.shard import trainfeed as tf
+
+    rows = np.zeros((2, 3), tf.ROW)
+    rows["flags"] = tf.ROW_VALID | tf.ROW_TRAIN
+    rows["step"] = [[10, 11, 12], [0, 1, 2]]
+    rows["bc_obs_step"] = [[9, 11, 11], [0, 0, 2]]
+    rows["bc_weight"] = [[1.0, 1.0, 1.0], [1.0, 1.0, 0.0]]
+    rows["source"] = [[0, 0, 0], [1, 1, 1]]
+    valid = np.ones((2, 3), bool)
+    by = {}
+    tf.tally_obs_outside(by, rows, valid, ("a", "b"))
+    assert by["a"]["bc_obs_outside"] == 1 and "b" not in by
+    valid[0, 0] = False
+    by2 = {}
+    tf.tally_obs_outside(by2, rows, valid, ("a", "b"))
+    assert by2 == {}
+    assert tf.tally_total(by)["bc_obs_outside"] == 1 and tf.tally_total({"x": {k: v for k, v in tf.label_tally().items() if k != "bc_obs_outside"}})[
+        "bc_obs_outside"] == 0
+
+
+def test_obs_outside_count_closes_the_bc_row_balance_048_r10(data, monkeypatch):
+    from uranium import train2
+    from uranium.shard import trainfeed as tf
+
+    seen = []
+    real = train2.Stage2Trainer._finish_window
+
+    def spy(self, win, main, raw):
+        out = real(self, win, main, raw)
+        rows = main.rows
+        valid = ((rows["flags"] & tf.ROW_VALID) != 0) & ((rows["flags"] & tf.ROW_TRAIN) != 0)
+        seen.append((int((valid & (rows["bc_weight"] > 0)).sum()), int(self.last_sw.bc_row.numel())))
+        return out
+
+    monkeypatch.setattr(train2.Stage2Trainer, "_finish_window", spy)
+    tr = make(data)
+    try:
+        run_out(tr)
+        total = tf.tally_total(tr.counters["labels"])
+    finally:
+        tr.close()
+    assert seen and sum(a for a, _ in seen) == sum(b for _, b in seen) + total["bc_obs_outside"]
+
+
+def test_curve_compare_uses_stage2_terms_032_r19():
+    from uranium import train
+
+    def curve(off, stage2=True):
+        out = []
+        for i in range(30):
+            r = {"loss": 10 - 0.1 * i, "wm": 6.0, "belief": 3.0, "recon": 1.0}
+            if stage2:
+                r.update({"bc": 4 - 0.01 * i + off, "imagine": 2.0, "critic": 0.5})
+            out.append(r)
+        return out
+
+    res = train.compare_curves(curve(0.0), curve(0.3), curve(0.01))
+    assert res["keys"] == list(train.CURVE_KEYS) and res["bc"]["max_diff"] == pytest.approx(0.3) and res["within"] is False
+    res1 = train.compare_curves(curve(0.0, False), curve(0.0, False))
+    assert res1["keys"] == ["loss", "wm", "belief", "recon"]

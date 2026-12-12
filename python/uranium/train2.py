@@ -113,6 +113,7 @@ class Stage2Trainer(train.Trainer):
         self.all_items = list(items)
         self.phase = PHASE_ALL
         self.init_from: dict | None = None
+        self.target_from: dict | None = None
         self.last_sw = None
         self.weights.world = float(s2.world)
         self.s2w = Stage2Weights(dict(s2.heads), dict(s2.imagine), float(s2.critic))
@@ -121,6 +122,7 @@ class Stage2Trainer(train.Trainer):
     def _finish_window(self, win, main: train.Data, raw: dict):
         rows = main.rows
         valid = ((rows["flags"] & tf.ROW_VALID) != 0) & ((rows["flags"] & tf.ROW_TRAIN) != 0)
+        tf.tally_obs_outside(self.counters.setdefault("labels", {}), rows, valid, self.feed.sources)
         sw = make_stage2_window(main.bc_actions(0, main.steps), rows, valid, raw["result"][:, :main.steps], main.priv, self.s2w, self.device)
         win.extra = bind(sw)
         self.last_sw = sw
@@ -133,7 +135,7 @@ class Stage2Trainer(train.Trainer):
 
     def extra_meta(self) -> dict:
         return {"stage": STAGE, "phase": self.phase, "stage2": asdict(self.s2), "sources": self.sources, "init_from": self.init_from,
-                "lr_scale": self.lr_scale, "phase_start": self.phase_start}
+                "lr_scale": self.lr_scale, "phase_start": self.phase_start, "target_from": self.target_from}
 
     def extra_load(self, meta: dict) -> None:
         if meta.get("stage") != STAGE:
@@ -143,6 +145,7 @@ class Stage2Trainer(train.Trainer):
             self._enter_target()
         self.lr_scale = float(meta["lr_scale"])
         self.phase_start = int(meta["phase_start"])
+        self.target_from = meta["target_from"]
 
     def init_weights(self, d: Path) -> None:
         d = Path(d)
@@ -162,17 +165,26 @@ class Stage2Trainer(train.Trainer):
         self.lr_scale = float(self.s2.target_lr_scale)
         self.epochs_cap = int(self.s2.target_epochs)
 
-    def to_target(self) -> None:
+    def to_target(self, src: Path | None = None) -> None:
         if self.phase == PHASE_TARGET:
-            return
+            raise RuntimeError("the checkpoint is already in the target map phase: --target-from takes the all-map phase end (041-R4)")
         self.start()
         self.known_invalid.update(self.feed.known_invalid())
         self._enter_target()
         self.phase_start = self.step
+        self.target_from = None if src is None else {"dir": Path(src).name, "step": self.step, "fingerprint": self.fp}
         self.epoch = 0
         self.held = None
         self.pos_before = None
         self._open(None)
+
+    def check_target_schedule(self, total: int) -> None:
+        s = self.phase_start
+        if self.cfg.decay_start >= 0 and self.cfg.decay_start <= s:
+            raise ValueError(f"[train] decay_start {self.cfg.decay_start} is an absolute update at or before the target map phase start {s}: "
+                             f"lr would start decayed; set it past {s} or -1 (041-R4)")
+        if 0 < total <= s:
+            raise ValueError(f"total {total} is an absolute update at or before the target map phase start {s}: set it past {s} or 0 (041-R4)")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -225,8 +237,14 @@ def main(argv: list[str] | None = None) -> int:
     if a.init is not None:
         tr.init_weights(a.init)
     else:
-        tr.load(a.target_from)
-        tr.to_target()
+        try:
+            tr.load(a.target_from)
+            tr.to_target(a.target_from)
+            tr.check_target_schedule(total)
+        except (RuntimeError, ValueError) as e:
+            elog(f"[train2] {a.target_from}: {e}")
+            tr.close()
+            return 2
     inner = tr.train
 
     def logged() -> bool:
