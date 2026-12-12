@@ -129,7 +129,8 @@ cp -n <shared>/datasets/replays/build/maps/*.toml <URANIUM_MAPS_DIR>/     # Wind
 | `URANIUM_RL_COMPILE` | RL 학습기 forward·KL 참조 forward torch.compile(값은 `URANIUM_COMPILE`과 같음, Triton 필요). graph 모드(`reduce-overhead`)는 바깥 LSTM 모델의 실게임 RL에서 추론 서버를 오래 멈출 수 있어 권장하지 않음 | `off` | `off` |
 | `URANIUM_TRAIN_COMPILE` | 1단계 학습(`train`) torch.compile: 코어 구간 16 step 한 그래프·imagine step·세계 모델 머리, 구간마다 Linear bf16 변환 공유. `off` = 기준 구현. T 1,024·레인 4 30 update(공급 호스트·`fused`와 함께) 54.2 → 27.4 s, 최대 할당 13.60 → 10.32 GiB([train_speed_opt1](../report/bench/2026_12_12_22_15_train_speed_opt1.md)). 첫 update 컴파일 약 +50~100 s(실측 첫 update 78.7 s). 값 `off`·`default`·`max-autotune-no-cudagraphs`(CUDA 그래프 모드는 구간 재계산과 충돌해 시작 거부). 1단계 학습 창 손실 구간 안에서만(RL 학습기·추론 제외) | 학습 `default`(`train` 진입점, 환경변수 없을 때, K485) | 학습 안 함 |
 | `URANIUM_TRAIN_COMPILE_PARTS` | 위 compile 부분 고르기(`core,imagine,head` 중) | 셋 다 | - |
-| `URANIUM_FEED_HOST` | 1단계 학습 공급기 고정 버퍼를 update 끝까지 쥐고 구간 칸만 GPU로 복사(GPU 공급 버퍼 1.49 GiB 없앰, 관측·손실 비트 동일) | 학습 `on`(`train` 진입점, 환경변수 없을 때, K485) | 학습 안 함 |
+| `URANIUM_FEED_HOST` | 1단계 학습·gate pass 공급기 고정 버퍼를 update(창) 끝까지 쥐고 구간 칸만 GPU로 복사(GPU 공급 버퍼 없앰: 학습 1.49 GiB, 관측·손실 비트 동일) | 학습·gate `on`(`train`·`diag.gate run` 진입점, 환경변수 없을 때, K485) | gate `on`(`diag.gate run`, 환경변수 없을 때) |
+| `URANIUM_GATE_FAST` | gate pass(`diag.gate run`) 같은 수식 빠른 경로: 모름 행동 세계 모델 머리는 사건 열만 계산, 인코더는 구간 행을 엔티티 수 순으로 32행 묶음마다 그 묶음 최대 엔티티 수로 채워 계산(패딩 토큰 1.6배 → 줄임). `off` = 기준 구현. bc250 레인 8·T 256 64판 7.2 → 6.2 s/창(2,048 step)([gate_speed](../report/bench/2026_12_13_07_18_gate_speed.md)) | `on`(`diag.gate run`, 환경변수 없을 때) | `on`(같음) |
 | `URANIUM_RL_CHANNELS_LAST` | RL 학습기·KL 참조 모델만 channels-last + stem 채움(추론 서버 모델은 그대로) | `off` | `off` |
 | `URANIUM_ADAM`, `URANIUM_COMPILE_DYNAMIC`, `URANIUM_COMPILE_RNG` | 기본값 유지(`COMPILE_DYNAMIC=on`은 재컴파일 못 없앰) | - | - |
 

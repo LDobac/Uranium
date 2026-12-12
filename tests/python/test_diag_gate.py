@@ -973,9 +973,29 @@ def _sorted_part(d):
 COUNT_KEYS = ("exp_cnt", "exp_all_cnt", "bel_cnt", "rec_cnt", "bc_cnt", "s1_n")
 
 
+def _live_starts(d):
+    from uranium.diag.gate import measure as gm
+
+    if not d:
+        return d
+    ok, ok_k = d["ok"], d["ok_k"]
+    out = dict(d)
+    for k in ("e_self", "e_priv", "lat"):
+        out[k] = np.where(ok[:, None, :], d[k], 0)
+    for k in ("pers_self", "pers_priv", "pers_priv_sample", "lat_den"):
+        out[k] = np.where(ok, d[k], 0)
+    for k in ("k_self", "k_priv", "k_lat"):
+        out[k] = np.where(ok_k[:, None, :], d[k], 0)
+    live = ok[:, [j - 1 for j in gm.S1_STEPS]]
+    for k in ("fut_self", "fut_priv"):
+        out[k] = np.where(live[:, :, None], d[k], 0)
+    return out
+
+
 def _assert_same_run(a_dir, b_dir, rtol=1e-4, atol=1e-5):
     ma, a, pa = _read(a_dir)
     mb, b, pb = _read(b_dir)
+    pa["starts"], pb["starts"] = _live_starts(pa["starts"]), _live_starts(pb["starts"])
     assert ma["done"] and mb["done"] and ma["units"] == mb["units"]
     assert set(a) == set(b)
     for k in a:
@@ -1085,3 +1105,41 @@ def test_gate_gpu_switches_same_032_r19_060_r1(tiny, monkeypatch):
     _assert_same_run(ref, fast, rtol=1e-4, atol=1e-5)
     impl = json.loads((fast / "gate.json").read_text(encoding="utf-8"))["impl"]
     assert "URANIUM_FEED_HOST=on" in impl and "URANIUM_GATE_FAST=on" in impl
+
+
+def test_gate_fast_resume_same_032_r19(tiny, monkeypatch):
+    from uranium.device import GATE_FAST
+    from uranium.diag.gate import measure as gm
+
+    monkeypatch.setenv(GATE_FAST, "on")
+    monkeypatch.setattr(gm, "ENC_ROWS", 8)
+    cfg = gm.GateCfg(lanes=3, steps=32, segment=16, save_every=2, label_threads=2, game_workers=2, probe_rows=PROBE_ROWS)
+
+    def gate(out):
+        return gm.GatePass(tiny["loaded"], tiny["items"], "cpu", out, cfg, starts=tiny["starts"], feed_opt={"sources": tiny["sources"]})
+
+    ref = tiny["base"] / "fast_ref"
+    p = gate(ref)
+    try:
+        assert p.run()
+    finally:
+        p.close()
+    out = tiny["base"] / "fast_cut"
+    p = gate(out)
+    try:
+        assert not p.run(max_windows=3)
+    finally:
+        p.close()
+    p = gate(out)
+    try:
+        assert p.resume()
+        assert p.run()
+    finally:
+        p.close()
+    _, a, pa = _read(ref)
+    _, b, pb = _read(out)
+    for k in a:
+        np.testing.assert_array_equal(a[k], b[k], err_msg=k)
+    for n in pa:
+        for k in pa[n]:
+            np.testing.assert_array_equal(pa[n][k], pb[n][k], err_msg=f"{n}.{k}")
