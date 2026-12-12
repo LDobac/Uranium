@@ -711,6 +711,16 @@ def _channel_index(name, dev):
     return t
 
 
+def _count_table(dev):
+    import torch
+
+    key = ("count_table", str(dev))
+    t = _CHANNELS.get(key)
+    if t is None:
+        t = _CHANNELS[key] = torch.as_tensor(map_spec()["count_table"], device=dev)
+    return t
+
+
 def expand_spatial(map_bits, map_count, map_age, static, static_slot):
     import torch
 
@@ -726,7 +736,7 @@ def expand_spatial(map_bits, map_count, map_age, static, static_slot):
         st = planes[idx].to(torch.float32)
         out[..., ch("static_channels"), :, :] = torch.where(valid[..., None, None, None], st, torch.zeros((), device=dev))
     out[..., ch("bit_channels"), :, :] = unpack_bits(map_bits).to(torch.float32)
-    table = torch.as_tensor(sp["count_table"], device=dev)
+    table = _count_table(dev)
     out[..., ch("count_channels"), :, :] = table[map_count.to(torch.int64)]
     out[..., sp["age_channel"], :, :] = map_age
     return out

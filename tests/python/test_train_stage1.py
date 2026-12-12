@@ -76,7 +76,11 @@ def test_smoke_trains_and_losses_finite_035_036_041_r2(data):
         tr.close()
 
 
-def test_resume_in_process_is_bit_equal_032_ac25_035_ac9_041_r40(data, tmp_path):
+@pytest.mark.parametrize("graph", ["off", "manual"])
+def test_resume_in_process_is_bit_equal_032_ac25_035_ac9_041_r40(data, tmp_path, monkeypatch, graph):
+    from uranium.model import stage1
+
+    monkeypatch.setenv(stage1.TRAIN_GRAPH, graph)
     tr = make(data)
     try:
         want = run(tr, 5)
@@ -1046,3 +1050,63 @@ def test_train_main_passes_subset_to_fingerprint_k203(tmp_path, monkeypatch):
         train.main(["--run", "x", "--config", str(cfg), "--backend", "cpu", "--provisional", "--data-root", str(tmp_path)])
     assert seen["units"] == frozenset(units)
     assert seen["subset"] == train.subset_digest(frozenset(units)) != ""
+
+
+@pytest.mark.parametrize("chunk", [512, 8])
+def test_manual_recompute_matches_checkpoint_cpu_032_r19(data, monkeypatch, chunk):
+    import dataclasses
+
+    from uranium.model import stage1
+
+    losses, grads = {}, {}
+    for mode in ("off", "manual"):
+        monkeypatch.setenv(stage1.TRAIN_GRAPH, mode)
+        tr = make(data)
+        tr.model.wm.cfg = dataclasses.replace(tr.model.wm.cfg, loss_chunk=chunk)
+        step = tr.opt.step
+
+        def keep(*a, mode=mode, tr=tr, step=step, **k):
+            grads.setdefault(mode, {n: p.grad.clone() for n, p in tr.model.named_parameters() if p.grad is not None})
+            return step(*a, **k)
+
+        tr.opt.step = keep
+        try:
+            losses[mode] = run(tr, 3)[0]
+        finally:
+            tr.close()
+    assert losses["manual"] == losses["off"]
+    assert grads["manual"].keys() == grads["off"].keys() and len(grads["off"]) > 0
+    for k, v in grads["off"].items():
+        assert float((grads["manual"][k] - v).abs().max()) <= 1e-6 * max(float(v.abs().max()), 1e-12), k
+
+
+@pytest.mark.parametrize("unit", ["32", "512"])
+def test_entity_padding_matches_unpadded_cpu_032_r19(data, monkeypatch, unit):
+    from uranium import train
+    from uranium.model.world import WMConfig
+
+    sizes = {**TINY, "entity": {**TINY["entity"], "dropout": 0.0}}
+    cfg = train.TrainCfg(lanes=2, steps=32, segment=16, warmup=2, epochs=3, seed=5, game_workers=2, label_threads=2)
+    losses, grads = {}, {}
+    for mode in ("off", unit):
+        monkeypatch.setenv(train.PAD_ENTITIES, mode)
+        torch.set_num_threads(1)
+        tr = train.Trainer(cfg, ld.catalog([data]), "cpu", net_sizes=sizes, wm_cfg=WMConfig(action=16, sample=16), belief_kw=BELIEF,
+                           feed_opt={"sources": SOURCES}, provisional=True)
+        step = tr.opt.step
+
+        def keep(*a, mode=mode, tr=tr, step=step, **k):
+            grads.setdefault(mode, {n: p.grad.clone() for n, p in tr.model.named_parameters() if p.grad is not None})
+            return step(*a, **k)
+
+        tr.opt.step = keep
+        try:
+            losses[mode] = run(tr, 2)[0]
+        finally:
+            tr.close()
+    for a, b in zip(losses[unit], losses["off"]):
+        assert abs(a - b) <= 1e-6 * abs(b)
+    assert grads[unit].keys() == grads["off"].keys()
+    floor = 1e-3 * max(float(v.abs().max()) for v in grads["off"].values())
+    for k, v in grads["off"].items():
+        assert float((grads[unit][k] - v).abs().max()) <= 1e-5 * max(float(v.abs().max()), floor), k

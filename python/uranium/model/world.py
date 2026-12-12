@@ -5,7 +5,6 @@ from functools import partial
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from torch.utils.checkpoint import checkpoint
 
 from uranium.device import train_compiled
 from uranium.model.batch import ActionBatch, ObsBatch
@@ -15,7 +14,7 @@ from uranium.model.core import Bank, State
 from uranium.model.encoder import Encoded, Encoder
 from uranium.model.heads import ActionTable, coarse_cells, threshold_mask
 from uranium.model.layers import Mlp, simnorm
-from uranium.model.rollout import Imaginer
+from uranium.model.rollout import Imaginer, chunk_call
 
 WIN, LOSS, DRAW = 0, 1, 2
 PARTS = ("latent", "self", "priv", "event", "outcome", "terminal", "mask")
@@ -297,7 +296,7 @@ def chunked(fn, chunk: int, rows: int, *args):
     out = []
     for r0 in range(0, rows, chunk):
         part = [t[r0:r0 + chunk] for t in args]
-        out.append(checkpoint(fn, *part, use_reentrant=False))
+        out.append(chunk_call(fn, *part))
     return out
 
 

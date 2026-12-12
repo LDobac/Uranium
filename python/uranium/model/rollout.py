@@ -1,3 +1,5 @@
+import contextlib
+import contextvars
 import math
 from functools import partial
 
@@ -8,6 +10,21 @@ from torch.utils.checkpoint import checkpoint
 from uranium.device import train_compiled
 from uranium.kernels import MASKED
 from uranium.model.core import Bank, Core, split_heads
+
+_PLAIN = contextvars.ContextVar("uranium_plain_chunks", default=False)
+
+
+@contextlib.contextmanager
+def plain_chunks():
+    token = _PLAIN.set(True)
+    try:
+        yield
+    finally:
+        _PLAIN.reset(token)
+
+
+def chunk_call(fn, *args):
+    return fn(*args) if _PLAIN.get() else checkpoint(fn, *args, use_reentrant=False)
 
 
 def step_counts(n0, first, t: int):
@@ -135,7 +152,7 @@ class Imaginer:
         if self.chunk <= 0 or self.chunk >= t:
             outs = [fn(*rows, *shared)]
         else:
-            outs = [checkpoint(fn, *[r[:, t0:t0 + self.chunk] for r in rows], *shared, use_reentrant=False) for t0 in range(0, t, self.chunk)]
+            outs = [chunk_call(fn, *[r[:, t0:t0 + self.chunk] for r in rows], *shared) for t0 in range(0, t, self.chunk)]
         gr, g, ek, ev = (torch.cat(z, 1) for z in zip(*outs))
         write = self.n % core.every == core.every - 1
         self.e_widx = torch.where(write, self.n // core.every, self.e_widx)

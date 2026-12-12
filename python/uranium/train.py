@@ -14,6 +14,7 @@ from pathlib import Path
 import numpy as np
 
 from uranium import ckpt, feat, wmlabel
+from uranium.env import env_choice
 from uranium.shard import loader as ld
 from uranium.shard import trainfeed as tf
 from uranium.shard import wmtargets as wt
@@ -32,6 +33,8 @@ LOG_EVERY = 1
 ALLOC_CONF = "PYTORCH_CUDA_ALLOC_CONF"
 ALLOC_DEFAULT = "expandable_segments:True"
 FEED_HOST = "URANIUM_FEED_HOST"
+PAD_ENTITIES = "URANIUM_TRAIN_PAD_ENTITIES"
+PAD_UNITS = ("off", "16", "32", "64", "128", "512")
 CUDA_TRAIN_DEFAULTS = {"URANIUM_TRAIN_COMPILE": "default", FEED_HOST: "on"}
 
 
@@ -205,7 +208,7 @@ class Data:
     def obs(self, a: int, b: int):
         from uranium.model.batch import ObsBatch
 
-        n = max(1, int(self.rows["n_self"][:, a:b].max()))
+        n = pad_entities(max(1, int(self.rows["n_self"][:, a:b].max())))
         lead = self.lanes * (b - a)
         keys = ("entity_cat", "entity_cont", "entity_mask", "entity_cell", "entity_pos", "scalar", "scalar_cat", "type_mask", "unit_cap", "is_building")
         d = self.view([f"self.{k}" for k in keys], a, b)
@@ -236,6 +239,14 @@ class Data:
             same = self.bc_label.tobytes() == self.label.tobytes()
             self._bc_labels = self.labels if same else label_tensors(self.bc_label, self.device)
         return _action_batch(self._bc_labels, self.lanes * (b - a), a, b)
+
+
+def pad_entities(n: int) -> int:
+    v = env_choice(PAD_ENTITIES, PAD_UNITS, "off")
+    if v == "off":
+        return n
+    u = int(v)
+    return min(feat.N_MAX, -(-n // u) * u)
 
 
 def label_tensors(lab: np.ndarray, device) -> dict:
@@ -579,7 +590,7 @@ class Trainer:
         import torch
 
         from uranium.model.core import State
-        from uranium.model.stage1 import window_loss
+        from uranium.model.stage1 import train_graph, window_forward, window_loss
 
         if self.device.type == "cuda":
             torch.cuda.reset_peak_memory_stats(self.device)
@@ -598,15 +609,22 @@ class Trainer:
         gt, gv = self._grad_terms(win, st, drop) if check else (None, None)
         sizes = None
         amp = torch.autocast(self.device.type, dtype=torch.bfloat16, enabled=self.device.type == "cuda")
+        backward = None
         with amp:
-            loss, parts, out = window_loss(m, win, st, drop, self.weights, self.cfg.segment, self.recompute)
+            if self.recompute and train_graph() != "off":
+                loss, parts, out, backward = window_forward(m, win, st, drop, self.weights, self.cfg.segment)
+            else:
+                loss, parts, out = window_loss(m, win, st, drop, self.weights, self.cfg.segment, self.recompute)
         vals = {k: float(v) for k, v in parts.items()}
         finite = math.isfinite(float(loss.detach())) and all(math.isfinite(v) for v in vals.values())
         lr = self.lr_now()
         norm = float("nan")
         if finite:
             self.opt.zero_grad(set_to_none=True)
-            loss.backward()
+            if backward is None:
+                loss.backward()
+            else:
+                backward()
             norm = float(torch.nn.utils.clip_grad_norm_(self.params, self.cfg.grad_clip))
             if not math.isfinite(norm):
                 for p in self.params:

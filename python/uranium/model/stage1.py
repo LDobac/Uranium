@@ -8,14 +8,18 @@ import torch.nn as nn
 from torch.utils.checkpoint import checkpoint
 
 from uranium.device import train_parts, train_scope
+from uranium.env import env_choice
 from uranium.model.batch import ActionBatch, ObsBatch
 from uranium.model.belief import Belief, BeliefConfig, BeliefTarget
 from uranium.model.config import UraniumNetConfig
 from uranium.model.core import State
 from uranium.model.net import UraniumNet
+from uranium.model.rollout import plain_chunks
 from uranium.model.world import PARTS, WMActions, WMConfig, WMTarget, WorldModel, loss_counts, wm_loss
 
 SEGMENT = 16
+TRAIN_GRAPH = "URANIUM_TRAIN_GRAPH"
+TRAIN_GRAPH_MODES = ("off", "manual")
 
 
 @dataclass
@@ -173,3 +177,77 @@ def window_loss(model: Stage1, win: Window, state: State, drop, weights: LossWei
             terms[k] = v if k not in terms else terms[k] + v
     out = State(g, h, h.new_empty(0), h.new_empty(0), n)
     return (total, parts, out, terms) if with_terms else (total, parts, out)
+
+
+def train_graph() -> str:
+    return env_choice(TRAIN_GRAPH, TRAIN_GRAPH_MODES, "off")
+
+
+def _pack_nothing(t):
+    return None
+
+
+def _unpack_nothing(x):
+    raise RuntimeError("window_forward keeps no activations: run the backward from window_forward's backward function")
+
+
+def _amp_state(dev: torch.device) -> list:
+    kinds = ["cpu"] if dev.type == "cpu" else ["cpu", dev.type]
+    return [(k, torch.is_autocast_enabled(k), torch.get_autocast_dtype(k)) for k in kinds]
+
+
+def _autocast(amp: list):
+    stack = contextlib.ExitStack()
+    for k, on, dtype in amp:
+        stack.enter_context(torch.autocast(k, dtype=dtype, enabled=on))
+    return stack
+
+
+def window_forward(model: Stage1, win: Window, state: State, drop, weights: LossWeights, seg: int = SEGMENT):
+    wm = model.wm
+    t = win.steps
+    if t % seg or seg % model.net.core.every:
+        raise ValueError(f"segment {seg} must divide T {t} and be a multiple of the memory write period {model.net.core.every} (041-R17)")
+    r = wm.cfg.reach()
+    x_target = ema_targets(wm, win, t + r, seg)
+    counts = loss_counts(win.tgt, t, wm.cfg)
+    bel_count = win.belief.mask[:, :t].float().sum() * win.belief.idx.shape[-1]
+    dev = state.g.device
+    cuda = dev.type == "cuda"
+    amp = _amp_state(dev)
+    fn = partial(_segment, model, win, x_target, counts, bel_count, drop)
+    g, h, n = state.g, state.h, state.n
+    total, parts, saved = None, {}, []
+    for s0 in range(0, t, seg):
+        saved.append((s0, g, h, n, torch.get_rng_state(), torch.cuda.get_rng_state(dev) if cuda else None))
+        with torch.enable_grad(), plain_chunks(), torch.autograd.graph.saved_tensors_hooks(_pack_nothing, _unpack_nothing):
+            loss, p, _, g, h, n = fn(s0, seg, weights, g, h, n)
+        loss, g, h, n = loss.detach(), g.detach(), h.detach(), n.detach()
+        total = loss if total is None else total + loss
+        for k, v in p.items():
+            parts[k] = parts.get(k, 0.0) + v
+    out = State(g, h, h.new_empty(0), h.new_empty(0), n)
+    return total, parts, out, partial(window_backward, fn, seg, weights, saved, amp, dev)
+
+
+def window_backward(fn, seg: int, weights: LossWeights, saved: list, amp: list, dev: torch.device) -> None:
+    cuda = dev.type == "cuda"
+    dg = dh = None
+    with torch.random.fork_rng(devices=[dev] if cuda else []):
+        for i in range(len(saved) - 1, -1, -1):
+            s0, g, h, n, cpu_rng, dev_rng = saved[i]
+            torch.set_rng_state(cpu_rng)
+            if cuda:
+                torch.cuda.set_rng_state(dev_rng, dev)
+            if i:
+                g, h = g.detach().requires_grad_(), h.detach().requires_grad_()
+            with torch.enable_grad(), plain_chunks(), _autocast(amp):
+                loss, _, _, go, ho, _ = fn(s0, seg, weights, g, h, n)
+            outs, grads = ([loss], [None]) if loss.requires_grad else ([], [])
+            for o, d in ((go, dg), (ho, dh)):
+                if d is not None and o.requires_grad:
+                    outs.append(o)
+                    grads.append(d)
+            if outs:
+                torch.autograd.backward(outs, grads)
+            dg, dh = (g.grad, h.grad) if i else (None, None)
