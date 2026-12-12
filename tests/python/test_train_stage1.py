@@ -145,6 +145,46 @@ def test_segment_recompute_equals_whole_window_032_r19(data):
         tr.close()
 
 
+def test_segment_runs_inside_train_scope_and_shared_casts_with_recompute_032_r19_r8(data, monkeypatch):
+    import contextlib
+
+    from uranium import device as dv
+    from uranium.model import stage1
+    from uranium.model.core import State
+
+    inside, seen = [], []
+
+    @contextlib.contextmanager
+    def casts(model, g):
+        inside.append(g)
+        try:
+            yield
+        finally:
+            inside.pop()
+
+    body = stage1._segment_body
+
+    def spy(*a):
+        seen.append((dv.in_train_scope(), len(inside), torch.is_grad_enabled()))
+        return body(*a)
+
+    monkeypatch.setattr(stage1, "shared_casts", casts)
+    monkeypatch.setattr(stage1, "_segment_body", spy)
+    assert not stage1.shared_casts_on(torch.zeros(1))
+    tr = make(data)
+    try:
+        win = tr._window()
+        drop = torch.zeros(2, 32, dtype=torch.bool)
+        for recompute, calls in ((True, 4), (False, 2)):
+            seen.clear()
+            g, h, n = tr._zero_state()
+            loss, _, _ = stage1.window_loss(tr.model, win, State(g, h, h.new_empty(0), h.new_empty(0), n), drop, tr.weights, 16, recompute)
+            loss.backward()
+            assert seen == [(True, 1, True)] * calls and not dv.in_train_scope() and not inside
+    finally:
+        tr.close()
+
+
 def test_window_targets_shapes_and_masks_035_r9(data):
     from uranium import wmlabel
 
@@ -824,3 +864,25 @@ def test_trainer_start_checks_requested_kernel_060_r1_ac8(data, monkeypatch):
     monkeypatch.setattr(kernels, "on_gpu", lambda dev: True)
     with pytest.raises(kernels.KernelError):
         start()
+
+
+def test_train_switch_meta_records_applied_values_060_r1_k485(data, monkeypatch):
+    from uranium import device as dv
+    from uranium import kernels
+
+    monkeypatch.setenv(dv.TRAIN_COMPILE, "default")
+    monkeypatch.setenv(dv.FEED_HOST, "on")
+    monkeypatch.delenv(dv.TRAIN_COMPILE_PARTS, raising=False)
+    monkeypatch.delenv(kernels.ENTITY_ATTN, raising=False)
+    want = [f"{dv.TRAIN_COMPILE}=off", f"{kernels.REQUESTED}{dv.TRAIN_COMPILE}=default", f"{dv.FEED_HOST}=off",
+            f"{kernels.REQUESTED}{dv.FEED_HOST}=on", f"{kernels.ENTITY_ATTN}=torch"]
+    tr = make(data)
+    try:
+        assert tr.kernels == want and not tr.host
+        assert kernels.meta(tr.model.net, tr.device) == want
+    finally:
+        tr.close()
+    for mode in ("reduce-overhead", "max-autotune"):
+        monkeypatch.setenv(dv.TRAIN_COMPILE, mode)
+        with pytest.raises(ValueError, match=dv.TRAIN_COMPILE):
+            make(data)

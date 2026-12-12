@@ -7,7 +7,7 @@ import torch
 import torch.nn as nn
 from torch.utils.checkpoint import checkpoint
 
-from uranium.device import train_parts
+from uranium.device import train_parts, train_scope
 from uranium.model.batch import ActionBatch, ObsBatch
 from uranium.model.belief import Belief, BeliefConfig, BeliefTarget
 from uranium.model.config import UraniumNetConfig
@@ -92,13 +92,16 @@ def bf16_linears(*modules):
             m._parameters[k] = p
 
 
+def shared_casts_on(g) -> bool:
+    return g.is_cuda and torch.is_autocast_enabled("cuda") and torch.get_autocast_dtype("cuda") == torch.bfloat16 and bool(train_parts())
+
+
 def shared_casts(model: Stage1, g):
-    on = g.is_cuda and torch.is_autocast_enabled("cuda") and torch.get_autocast_dtype("cuda") == torch.bfloat16 and bool(train_parts())
-    return bf16_linears(model.net.core, model.wm.heads_k) if on else contextlib.nullcontext()
+    return bf16_linears(model.net.core, model.wm.heads_k) if shared_casts_on(g) else contextlib.nullcontext()
 
 
 def _segment(model: Stage1, win: Window, x_target, counts: dict, bel_count, drop, s0: int, seg: int, w: LossWeights, g, h, n):
-    with shared_casts(model, g):
+    with train_scope(), shared_casts(model, g):
         return _segment_body(model, win, x_target, counts, bel_count, drop, s0, seg, w, g, h, n)
 
 

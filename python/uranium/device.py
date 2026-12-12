@@ -84,12 +84,29 @@ def compiled(fn, key: str = "URANIUM_COMPILE"):
 
 TRAIN_COMPILE = "URANIUM_TRAIN_COMPILE"
 TRAIN_COMPILE_PARTS = "URANIUM_TRAIN_COMPILE_PARTS"
+TRAIN_COMPILE_MODES = ("off", "default", "max-autotune-no-cudagraphs")
 TRAIN_PARTS = ("core", "imagine", "head")
+FEED_HOST = "URANIUM_FEED_HOST"
 _train_fns: dict = {}
+_train_scope = 0
+
+
+@contextlib.contextmanager
+def train_scope():
+    global _train_scope
+    _train_scope += 1
+    try:
+        yield
+    finally:
+        _train_scope -= 1
+
+
+def in_train_scope() -> bool:
+    return _train_scope > 0
 
 
 def train_parts() -> tuple:
-    if env_choice(TRAIN_COMPILE, COMPILE_MODES, "off") == "off":
+    if env_choice(TRAIN_COMPILE, TRAIN_COMPILE_MODES, "off") == "off":
         return ()
     raw = os.environ.get(TRAIN_COMPILE_PARTS, "") or ",".join(TRAIN_PARTS)
     parts = tuple(p for p in raw.split(",") if p)
@@ -100,12 +117,25 @@ def train_parts() -> tuple:
 
 
 def train_compiled(part: str, fn):
-    if part not in train_parts():
+    if not _train_scope or part not in train_parts():
         return None
     key = (part, os.environ.get(TRAIN_COMPILE), os.environ.get("URANIUM_COMPILE_DYNAMIC"))
     if key not in _train_fns:
         _train_fns[key] = compiled(fn, TRAIN_COMPILE)
     return _train_fns[key]
+
+
+def feed_host(device: torch.device) -> bool:
+    return device.type == "cuda" and env_choice(FEED_HOST, ("off", "on"), "off") == "on"
+
+
+def train_applied(device: torch.device, train: bool) -> dict:
+    import importlib.util
+
+    parts = train_parts() if train else ()
+    on = bool(parts) and device.type == "cuda" and importlib.util.find_spec("triton") is not None
+    return {TRAIN_COMPILE: env_choice(TRAIN_COMPILE, TRAIN_COMPILE_MODES, "off") if on else "off",
+            TRAIN_COMPILE_PARTS: ",".join(parts) if on else "off", FEED_HOST: "on" if train and feed_host(device) else "off"}
 
 
 ADAM_IMPLS = ("default", "foreach", "fused", "single")

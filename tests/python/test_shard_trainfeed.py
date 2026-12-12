@@ -748,6 +748,25 @@ def test_train_data_bc_actions_are_teacher_labels_048_r7(tmp_path):
     assert a.target_loc.tolist() != b.target_loc.tolist()
 
 
+def test_train_data_bc_actions_same_with_host_feed_048_r7_041_r16(tmp_path):
+    torch = pytest.importorskip("torch")
+    from uranium.train import Data
+
+    _write_game(tmp_path / "f", 1, teacher_col=teacher_blob(teacher_raws()))
+    _write_game(tmp_path / "f", 2)
+    items = ld.catalog([tmp_path / "f"])
+    res = []
+    for host in (False, True):
+        with TrainFeed.fixed(items, 2, 8, opt=_opt(6, compact=True)) as tf:
+            d = Data(tf.next(), torch.device("cpu"), host=host)
+            res.append((d.actions(0, 8), d.bc_actions(0, 8), d.bc_actions(2, 6)))
+            d.release()
+    for x, y in zip(*res):
+        for k in x.__dataclass_fields__:
+            assert torch.equal(getattr(x, k), getattr(y, k)), k
+    assert res[0][0].target_loc.tolist() != res[0][1].target_loc.tolist()
+
+
 def _bc_weights(items, opt) -> dict:
     out = {}
     with TrainFeed.fixed(items, len(items), 8, opt=opt) as tf:

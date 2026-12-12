@@ -132,15 +132,20 @@ def check(net, device) -> str:
     return "fused"
 
 
-def meta(net, device) -> list[str]:
-    from uranium.device import impl_settings
+def meta(net, device, train: bool = False) -> list[str]:
+    from uranium.device import impl_settings, train_applied
 
-    used = check(net, device)
-    want = os.environ.get(ENTITY_ATTN, "")
-    entry = f"{ENTITY_ATTN}={used}"
-    out = [entry if s.startswith(f"{ENTITY_ATTN}=") else s for s in impl_settings()]
-    if entry not in out:
-        out.append(entry)
-    if want and want != used:
-        out.append(f"{REQUESTED}{ENTITY_ATTN}={want}")
+    applied = {ENTITY_ATTN: check(net, device), **train_applied(device, train)}
+    out = []
+    for s in impl_settings():
+        k, want = s.split("=", 1)
+        if k not in applied:
+            out.append(s)
+            continue
+        out.append(f"{k}={applied[k]}")
+        if want != applied[k]:
+            out.append(f"{REQUESTED}{k}={want}")
+    for k, v in applied.items():
+        if v != "off" and not any(s.startswith(f"{k}=") for s in out):
+            out.append(f"{k}={v}")
     return out

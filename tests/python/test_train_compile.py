@@ -12,9 +12,15 @@ def test_train_compile_off_by_default_and_parts_checked_032_r19(monkeypatch):
     monkeypatch.delenv(dv.TRAIN_COMPILE, raising=False)
     monkeypatch.delenv(dv.TRAIN_COMPILE_PARTS, raising=False)
     assert dv.train_parts() == ()
-    assert dv.train_compiled("core", lambda: 0) is None
+    with dv.train_scope():
+        assert dv.train_compiled("core", lambda: 0) is None
     monkeypatch.setenv(dv.TRAIN_COMPILE, "default")
     assert dv.train_parts() == dv.TRAIN_PARTS
+    for mode in ("reduce-overhead", "max-autotune"):
+        monkeypatch.setenv(dv.TRAIN_COMPILE, mode)
+        with pytest.raises(ValueError, match="expected one of"):
+            dv.train_parts()
+    monkeypatch.setenv(dv.TRAIN_COMPILE, "default")
     monkeypatch.setenv(dv.TRAIN_COMPILE_PARTS, "core,head")
     assert dv.train_parts() == ("core", "head")
     monkeypatch.setenv(dv.TRAIN_COMPILE_PARTS, "core,bogus")
@@ -29,8 +35,23 @@ def test_cpu_never_takes_compiled_core_path_032_r19(monkeypatch):
     called = []
     monkeypatch.setattr(dv, "compiled", lambda fn, key: called.append(key) or fn)
     x = torch.randn(2, 9, net.cfg.summary.x)
-    net.core.seq_bank(x, net.zero_state(2), torch.zeros(2, 9, dtype=torch.bool), detach=False)
+    with dv.train_scope():
+        net.core.seq_bank(x, net.zero_state(2), torch.zeros(2, 9, dtype=torch.bool), detach=False)
     assert called == []
+
+
+def test_train_compile_only_inside_stage1_train_scope_032_r19(monkeypatch):
+    monkeypatch.setenv(dv.TRAIN_COMPILE, "default")
+    monkeypatch.delenv(dv.TRAIN_COMPILE_PARTS, raising=False)
+    monkeypatch.setattr(dv, "_train_fns", {})
+    monkeypatch.setattr(dv, "compiled", lambda fn, key: ("compiled", fn))
+    fn = object()
+    assert dv.train_compiled("core", fn) is None and not dv.in_train_scope()
+    with dv.train_scope():
+        with dv.train_scope():
+            assert dv.train_compiled("core", fn) == ("compiled", fn)
+        assert dv.in_train_scope()
+    assert dv.train_compiled("imagine", fn) is None and not dv.in_train_scope()
 
 
 def _flat_state(f):
@@ -112,7 +133,7 @@ def _wm_run(net, model, d, dev, mode, parts, amp, monkeypatch, attn="torch"):
     tgt, acts, labels = _cuda(d["tgt"]), _cuda(d["acts"]), _cuda(d["labels"])
     drop = (torch.rand(lanes, steps, generator=torch.Generator().manual_seed(3)) < 0.5).to(dev)
     shared = bf16_linears(net.core, model.heads_k) if amp and mode != "off" else contextlib.nullcontext()
-    with torch.autocast("cuda", dtype=torch.bfloat16, enabled=amp), shared:
+    with dv.train_scope(), torch.autocast("cuda", dtype=torch.bfloat16, enabled=amp), shared:
         enc = net.encode(sub)
         gr, _, _, bank = net.core.seq_bank(enc.x.view(lanes, steps, -1), net.zero_state(lanes, dev), tgt.first[:, :steps], detach=False)
         x_target = model.ema_targets(obs, lanes)
@@ -234,6 +255,8 @@ def test_feed_host_slices_equal_device_buffer_041_r16(monkeypatch, tmp_path_fact
                 win = tr._window()
                 obs = [win.obs_of(a, a + 16) for a in (0, 16, 32)]
                 outs.append([{k: getattr(o, k).cpu() for k in o.__dataclass_fields__} for o in obs])
+                bc = [win.bc_labels_of(a, a + 16) for a in (0, 16)]
+                outs.append([{k: getattr(o, k).cpu() for k in o.__dataclass_fields__} for o in bc])
                 m = tr.model
                 m.eval()
                 drop = torch.zeros(2, 32, dtype=torch.bool, device="cuda")
@@ -253,3 +276,104 @@ def test_feed_host_slices_equal_device_buffer_041_r16(monkeypatch, tmp_path_fact
         for x, y in zip(a, b):
             for k in x:
                 assert torch.equal(x[k], y[k]), k
+
+
+@pytest.mark.gpu
+def test_shared_casts_condition_and_applied_meta_on_cuda_032_r19_060_r1(monkeypatch):
+    if not torch.cuda.is_available() or torch.version.hip:
+        pytest.skip("CUDA training host check")
+    import importlib.util
+
+    from uranium import kernels
+    from uranium.model.stage1 import shared_casts_on
+
+    g = torch.zeros(1, device="cuda")
+    monkeypatch.setenv(dv.TRAIN_COMPILE, "default")
+    monkeypatch.delenv(dv.TRAIN_COMPILE_PARTS, raising=False)
+    monkeypatch.setenv(dv.FEED_HOST, "on")
+    with torch.autocast("cuda", dtype=torch.bfloat16):
+        assert shared_casts_on(g) and not shared_casts_on(g.cpu())
+    with torch.autocast("cuda", dtype=torch.float16):
+        assert not shared_casts_on(g)
+    assert not shared_casts_on(g)
+    monkeypatch.setenv(dv.TRAIN_COMPILE, "off")
+    with torch.autocast("cuda", dtype=torch.bfloat16):
+        assert not shared_casts_on(g)
+    monkeypatch.setenv(dv.TRAIN_COMPILE, "default")
+    monkeypatch.setenv(kernels.ENTITY_ATTN, "torch")
+    net = kit.tiny_net(seed=3).cuda()
+    on = importlib.util.find_spec("triton") is not None
+    got = kernels.meta(net, torch.device("cuda"), train=True)
+    if on:
+        assert got == [f"{kernels.ENTITY_ATTN}=torch", f"{dv.TRAIN_COMPILE}=default", f"{dv.FEED_HOST}=on",
+                       f"{dv.TRAIN_COMPILE_PARTS}={','.join(dv.TRAIN_PARTS)}"]
+    agent = kernels.meta(net, torch.device("cuda"))
+    assert f"{dv.TRAIN_COMPILE}=off" in agent and f"{kernels.REQUESTED}{dv.TRAIN_COMPILE}=default" in agent
+    assert f"{dv.FEED_HOST}=off" in agent and not any(s.startswith(dv.TRAIN_COMPILE_PARTS) for s in agent)
+
+
+@pytest.mark.gpu
+@pytest.mark.cpp
+def test_feed_host_and_compile_resume_on_cuda_041_r40_032_r19(monkeypatch, tmp_path_factory):
+    if not torch.cuda.is_available() or torch.version.hip:
+        pytest.skip("CUDA training host check")
+    import importlib.util
+
+    if importlib.util.find_spec("triton") is None:
+        pytest.skip("torch.compile needs Triton")
+    from test_shard_feed import _write_game
+    from test_train_stage1 import BELIEF, SOURCES, TINY
+    from uranium import train
+    from uranium.model import stage1
+    from uranium.model.world import WMConfig
+    from uranium.shard import loader as ld
+
+    d = tmp_path_factory.mktemp("resume") / "data"
+    for g in range(1, 9):
+        _write_game(d, g, crowd=True)
+    monkeypatch.setenv(train.FEED_HOST, "on")
+    monkeypatch.setenv(dv.TRAIN_COMPILE, "default")
+    monkeypatch.delenv(dv.TRAIN_COMPILE_PARTS, raising=False)
+    torch.backends.cuda.matmul.allow_tf32 = False
+    torch.backends.cudnn.allow_tf32 = False
+    seen = []
+    body = stage1._segment_body
+
+    def spy(model, *a):
+        seen.append((dv.in_train_scope(), model.net.core.inp.weight.dtype))
+        return body(model, *a)
+
+    monkeypatch.setattr(stage1, "_segment_body", spy)
+
+    def make():
+        cfg = train.TrainCfg(lanes=2, steps=32, segment=16, warmup=2, epochs=3, seed=5, game_workers=2, label_threads=2)
+        return train.Trainer(cfg, ld.catalog([d]), "cuda", net_sizes=TINY, wm_cfg=WMConfig(action=16, sample=16), belief_kw=BELIEF,
+                             feed_opt={"sources": SOURCES}, provisional=True)
+
+    def run(tr, n):
+        while tr.step < n:
+            assert tr.train()
+        return list(tr.counters["loss"])
+
+    tr = make()
+    try:
+        assert tr.host and f"{dv.TRAIN_COMPILE}=default" in tr.kernels
+        want = run(tr, 4)
+    finally:
+        tr.close()
+    assert seen and all(s == (True, torch.bfloat16) for s in seen)
+    a = make()
+    try:
+        run(a, 2)
+        ck = tmp_path_factory.mktemp("ck")
+        a.save(ck)
+    finally:
+        a.close()
+    b = make()
+    try:
+        b.load(ck)
+        assert b.step == 2
+        got = run(b, 4)
+    finally:
+        b.close()
+    assert got == want and len(got) == 4

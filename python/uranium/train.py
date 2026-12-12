@@ -14,7 +14,6 @@ from pathlib import Path
 import numpy as np
 
 from uranium import ckpt, feat, wmlabel
-from uranium.env import env_choice
 from uranium.shard import loader as ld
 from uranium.shard import trainfeed as tf
 from uranium.shard import wmtargets as wt
@@ -126,6 +125,7 @@ class Data:
             t = {"static": h["static"].to(device, non_blocking=True), "static_slot": h["static_slot"].to(device, non_blocking=True)}
             self.rows = chunk.rows.copy()
             self.label = chunk.label.copy()
+            self.bc_label = chunk.bc_label.copy()
         elif prefix is None:
             t = chunk.to(device, out=buf)
             self.rows = chunk.rows.copy()
@@ -282,6 +282,7 @@ class Trainer:
                  provisional: bool = False):
         import torch
 
+        from uranium.device import feed_host
         from uranium.model.config import new_net_config
         from uranium.model.heads import table_columns
         from uranium.model.stage1 import LossWeights, Stage1
@@ -308,8 +309,8 @@ class Trainer:
         from uranium import kernels
 
         try:
-            self.kernels = kernels.meta(self.model.net, self.device)
-        except kernels.KernelError:
+            self.kernels = kernels.meta(self.model.net, self.device, train=True)
+        except (kernels.KernelError, ValueError):
             self.ctx.close()
             raise
         self.weights = LossWeights(cfg.belief, cfg.recon)
@@ -336,7 +337,7 @@ class Trainer:
         self.feed = None
         self.held: tf.Chunk | None = None
         self.buf = None
-        self.host = self.device.type == "cuda" and env_choice(FEED_HOST, ("off", "on"), "off") == "on"
+        self.host = feed_host(self.device)
         self.hosted: list = []
         self.n_map = self.ctx.dims["self_map"]
         self.map_bins = self.bins.map_table(self.n_map)
