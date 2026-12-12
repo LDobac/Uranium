@@ -245,6 +245,7 @@ class Trainer:
         net_cfg = new_net_config(self.net_sizes, inp)
         cols = table_columns()
         torch.manual_seed(cfg.seed)
+        self.belief_kw = dict(belief_kw or {})
         self.model = Stage1.build(net_cfg, cols, self.bins.self_bins(), self.bins.priv_bins(), self.bins.belief_bins(), self.bins.belief_nrep(),
                                   wm_cfg or WMConfig(), belief_kw).to(self.device)
         self.weights = LossWeights(cfg.belief, cfg.recon)
@@ -533,7 +534,7 @@ class Trainer:
                 "feature_schema": feat.SCHEMA_VERSION, "action_schema": feat.ACTION_SCHEMA_VERSION, "bins_source": self.bins.source,
                 "precision": "bf16-mixed" if self.device.type == "cuda" else "f32", "recompute": f"segment {self.cfg.segment}" if self.recompute else "none",
                 "optimizer_groups": groups, "drop_gen": rng_json(self.drop_gen.get_state()), "rng": rng_to_json(ckpt.rng_state()),
-                **model_meta(self.model), "bins_sha256": bins_digest(self.bins)}
+                **model_meta(self.model, self.belief_kw), "bins_sha256": bins_digest(self.bins)}
         (d / BINS).write_text(json.dumps(self.bins.to_dict()), encoding="utf-8")
         (d / STATE).write_text(json.dumps(meta, sort_keys=True), encoding="utf-8")
 
@@ -549,7 +550,7 @@ class Trainer:
             raise RuntimeError(f"{d / STATE}: feature/action schema {have}, this code has {(feat.SCHEMA_VERSION, feat.ACTION_SCHEMA_VERSION)} (032-R6)")
         if meta["fingerprint"] != self.fp:
             raise RuntimeError(f"{d / STATE}: config or bin table differs from the checkpoint (041-R40): resume refused")
-        cur = json.loads(json.dumps(model_meta(self.model), sort_keys=True))
+        cur = json.loads(json.dumps(model_meta(self.model, self.belief_kw), sort_keys=True))
         for k in ("wm_config", "belief_config"):
             if meta.get(k) != cur[k]:
                 raise RuntimeError(f"{d / STATE}: {k} differs from this model (041-R40): resume refused")
@@ -661,15 +662,16 @@ def alloc_default(environ=None) -> str:
     return environ.setdefault(ALLOC_CONF, ALLOC_DEFAULT)
 
 
-def model_meta(model) -> dict:
+def model_meta(model, belief_kw: dict | None = None) -> dict:
     d, blocks = model.belief.cfg.dims()
 
     def count(m) -> int:
         return sum(p.numel() for p in m.parameters())
 
-    return {"wm_config": asdict(model.wm.cfg), "belief_config": {**asdict(model.belief.cfg), "d": d, "blocks": blocks, "tokens_n": model.belief.n_tok},
+    return {"wm_config": asdict(model.wm.cfg), "belief_config": dict(belief_kw or {}),
             "model_sizes": {"self_bins": model.wm.self_layout.width, "priv_bins": model.wm.priv_layout.width, "net": count(model.net),
-                            "world_model": count(model.wm) - count(model.wm.ema), "belief": count(model.belief), "ema_encoder": count(model.wm.ema)}}
+                            "world_model": count(model.wm) - count(model.wm.ema), "belief": count(model.belief), "ema_encoder": count(model.wm.ema),
+                            "belief_shape": {"d": d, "blocks": blocks, "tokens_n": model.belief.n_tok}}}
 
 
 def save_model(model, path: Path) -> None:

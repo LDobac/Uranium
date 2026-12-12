@@ -524,6 +524,7 @@ def test_schema_mismatch_refused_and_weights_safetensors_032_r6_061_r10(data, tm
     import json
 
     from uranium import train
+    from uranium.model.belief import BeliefConfig
 
     a = make(data)
     try:
@@ -541,13 +542,19 @@ def test_schema_mismatch_refused_and_weights_safetensors_032_r6_061_r10(data, tm
     names = {n for n, p in a.model.named_parameters() if p.requires_grad and p.grad is not None}
     assert {k.rsplit(".", 1)[0] for k in opt} == names and len(names) > 100 and {k.rsplit(".", 1)[1] for k in opt} == {"step", "exp_avg", "exp_avg_sq"}
     st = json.loads((tmp_path / train.STATE).read_text())
-    assert st["wm_config"]["distances"] == [1, 8, 32] and st["belief_config"]["blocks"] == a.model.belief.cfg.dims()[1]
+    assert st["wm_config"]["distances"] == [1, 8, 32] and st["belief_config"] == BELIEF
+    assert st["model_sizes"]["belief_shape"] == {"d": 32, "blocks": 1, "tokens_n": a.model.belief.n_tok}
+    from uranium.diag.gate.load import model_settings
+
+    wm_cfg, bel = model_settings(st, None, None, tmp_path)
+    assert wm_cfg == a.model.wm.cfg and bel == BELIEF and BeliefConfig.from_net(a.model.net.cfg, **bel) == a.model.belief.cfg
     sz = st["model_sizes"]
     assert sz["self_bins"] == sum(a.bins.self_bins()) and sz["belief"] == sum(p.numel() for p in a.model.belief.parameters())
     assert st["bins_sha256"] == train.bins_digest(a.bins) and len(st["bins_sha256"]) == 64
     assert st["version"] == train.VERSION == 2
     bad = [({"feature_schema": st["feature_schema"] + 1}, "032-R6"), ({"version": 1}, "version 1"),
-           ({"wm_config": {**st["wm_config"], "distances": [1, 8]}}, "wm_config"), ({"belief_config": {**st["belief_config"], "blocks": 99}}, "belief_config")]
+           ({"wm_config": {**st["wm_config"], "distances": [1, 8]}}, "wm_config"), ({"belief_config": {**st["belief_config"], "blocks": 99}}, "belief_config"),
+           ({"belief_config": {**st["belief_config"], "tokens_n": 46}}, "belief_config")]
     b = make(data)
     try:
         for change, msg in bad:
@@ -560,7 +567,7 @@ def test_schema_mismatch_refused_and_weights_safetensors_032_r6_061_r10(data, tm
         b.close()
 
 
-def test_alloc_conf_default_only_when_unset_on_cuda(monkeypatch, tmp_path):
+def test_alloc_conf_default_only_when_unset_on_cuda_user_2026_12_12(monkeypatch, tmp_path):
     from uranium import train
 
     env = {}
