@@ -1,0 +1,766 @@
+"""DAgger round game generation (041-R22 ①, 041-R40, 020-R23): `python -m uranium dagger-round plan|play|merge|status|monitor`.
+
+plan: round R plan from config/plans/dagger_round.toml (seed_base 41,000,000 + 1,000 x R, model checkpoint), seed check (050-R19), split into parts.
+play: runs parts on this inference host (own hostd + inference server), one part at a time under a shared drive lock (061-R5), per-game resume (020-R23).
+merge: part records into the round folder (games.jsonl, results.jsonl, replays, summary.md, DONE when every game has a final record).
+monitor: inference host memory samples (MemAvailable, GPU, inference server RSS), warning under 4 GiB (041-R22 ①).
+"""
+
+import argparse
+import copy
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import sys
+import threading
+import time
+import tomllib
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from uranium.fsutil import write_durable
+from uranium.runner import report, run, seeds
+from uranium.runner.plan import HostEntry, Plan, PlanError, hosts_file, load_hosts, load_plan, parse_plan
+
+ROOT = Path(__file__).resolve().parents[3]
+TEMPLATE = ROOT / "config" / "plans" / "dagger_round.toml"
+SEED_ORIGIN = 41_000_000
+SEED_STRIDE = 1_000
+ROUNDS = 5
+DEFAULT_PARTS = 2
+WARN_MB = 4096
+SAMPLE_S = 2.0
+WARN_EVERY_S = 60.0
+INFER_READY_S = 900.0
+INFO = "round.json"
+LOST_EXIT = 3
+
+
+class RoundError(RuntimeError):
+    pass
+
+
+def log(msg: str) -> None:
+    print(msg, file=sys.stderr, flush=True)
+
+
+def seed_base(r: int) -> int:
+    return SEED_ORIGIN + SEED_STRIDE * r
+
+
+def round_dict(template: dict, r: int, checkpoint: str) -> dict:
+    d = copy.deepcopy(template)
+    d["name"] = f"dagger-r{r}"
+    d["seed_base"] = seed_base(r)
+    for m in d.get("matchup", []):
+        for side in ("p0", "p1"):
+            if isinstance(m.get(side), dict) and m[side].get("kind") == "model":
+                m[side]["checkpoint"] = checkpoint
+    return d
+
+
+def check_round(d: dict, plan: Plan, r: int, ranges: list) -> list[str]:
+    errors = []
+    if not 1 <= r <= ROUNDS:
+        errors.append(f"round {r} outside 1..{ROUNDS} (041-R22 ⑤)")
+    if "seeds" in d or plan.same_seed:
+        errors.append("round template must not set seeds or same_seed (seed_base per round)")
+    if plan.games() >= SEED_STRIDE:
+        errors.append(f"{plan.games()} games do not fit the seed block of {SEED_STRIDE} per round")
+    for i, m in enumerate(plan.matchups):
+        if m.p0.kind != "model" or m.p0.sample != "stochastic":
+            errors.append(f"matchup {i}: p0 must be the model with sample = \"stochastic\" (041-R38, D18)")
+        if m.p1.kind == "model":
+            errors.append(f"matchup {i}: p1 must not be a model")
+        if m.map not in ("fighting_spirit", "circuit_breaker") or m.p1_random_ratio:
+            errors.append(f"matchup {i}: needs one fixed map and no p1_random_ratio to split into parts")
+    if not plan.concede:
+        errors.append("round plans concede collapsed games (020-R18, K285)")
+    if not plan.save_replay:
+        errors.append("round plans keep replays for the relabel (041-R22 ②)")
+    if plan.host_games is None:
+        errors.append("round plans fix host_games (041-R22 ①)")
+    errors += seeds.check_seeds(plan.all_seeds(), "dagger", ranges)
+    return errors
+
+
+def matchup_of(plan: Plan) -> list[int]:
+    out = []
+    for i, m in enumerate(plan.matchups):
+        out += [i] * m.games
+    return out
+
+
+def split(d: dict, plan: Plan, parts: int) -> list[tuple[dict, list[int]]]:
+    if parts < 1:
+        raise RoundError("parts must be at least 1")
+    out = []
+    for k in range(1, parts + 1):
+        ms, nums, n = [], [], 0
+        for md, m in zip(d["matchup"], plan.matchups):
+            mine = [n + g + 1 for g in range(m.games) if (n + g) % parts == k - 1]
+            n += m.games
+            if mine:
+                ms.append({**md, "games": len(mine)})
+                nums += mine
+        part = {key: v for key, v in d.items() if key not in ("matchup", "seed_base", "name")}
+        part = {"name": f"{d['name']}-p{k}", **part, "seeds": [plan.seed_of(x) for x in nums], "matchup": ms}
+        out.append((part, nums))
+    return out
+
+
+def _value(v) -> str:
+    if isinstance(v, bool):
+        return "true" if v else "false"
+    if isinstance(v, int):
+        return str(v)
+    if isinstance(v, float):
+        return repr(v)
+    if isinstance(v, str):
+        return json.dumps(v, ensure_ascii=False)
+    if isinstance(v, list):
+        return "[" + ", ".join(_value(x) for x in v) + "]"
+    if isinstance(v, dict):
+        return "{ " + ", ".join(f"{k} = {_value(x)}" for k, x in v.items()) + " }"
+    raise RoundError(f"no TOML form for {type(v).__name__}")
+
+
+def plan_toml(d: dict) -> str:
+    lines = [f"{k} = {_value(v)}" for k, v in d.items() if k != "matchup"]
+    for m in d["matchup"]:
+        lines += ["", "[[matchup]]"] + [f"{k} = {_value(v)}" for k, v in m.items()]
+    return "\n".join(lines) + "\n"
+
+
+def sha256(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def part_dir(rd: Path, k: int) -> Path:
+    return rd / "parts" / f"p{k}"
+
+
+def lock_name(r: int, k: int) -> str:
+    return f"dagger-r{r}-p{k}"
+
+
+@dataclass
+class Round:
+    dir: Path
+    round: int
+    checkpoint: str
+    parts: list[list[int]]
+    plan: Plan
+
+    def part_plan(self, k: int) -> Path:
+        return part_dir(self.dir, k) / "plan.toml"
+
+
+def build(template_text: str, r: int, checkpoint: str, parts: int, ranges: list | None, check: bool = True) -> tuple[bytes, list[tuple[bytes, list[int]]], Plan]:
+    try:
+        template = tomllib.loads(template_text)
+    except tomllib.TOMLDecodeError as e:
+        raise RoundError(f"round template: {e}") from None
+    d = round_dict(template, r, checkpoint)
+    text = plan_toml(d)
+    plan = parse_plan(tomllib.loads(text))
+    if check:
+        errors = check_round(d, plan, r, ranges)
+        if errors:
+            raise RoundError("round plan refused: " + "; ".join(errors))
+    out = []
+    for pd, nums in split(d, plan, parts):
+        ptext = plan_toml(pd)
+        pplan = parse_plan(tomllib.loads(ptext))
+        if pplan.all_seeds() != [plan.seed_of(n) for n in nums]:
+            raise RoundError(f"part {pd['name']}: seeds do not follow the round plan")
+        out.append((ptext.encode("utf-8"), nums))
+    every = sorted(n for _, nums in out for n in nums)
+    if every != list(range(1, plan.games() + 1)):
+        raise RoundError("parts do not cover every round game exactly once")
+    return text.encode("utf-8"), out, plan
+
+
+def prepare(rd: Path, r: int, checkpoint: str, parts: int, template: Path = TEMPLATE, ranges: list | None = None, check: bool = True) -> Round:
+    if check and ranges is None:
+        ranges = seeds.load_ranges(seeds.DEFAULT_TABLE)
+    text, part_plans, plan = build(Path(template).read_text(encoding="utf-8"), r, checkpoint, parts, ranges, check)
+    info_path = rd / INFO
+    info = {"round": r, "checkpoint": checkpoint, "seed_base": seed_base(r), "games": plan.games(), "plan_sha256": sha256(text),
+            "parts": [{"part": k, "plan_sha256": sha256(pt), "games": nums} for k, (pt, nums) in enumerate(part_plans, 1)]}
+    if info_path.exists():
+        held = json.loads(info_path.read_text(encoding="utf-8"))
+        if held != info:
+            raise RoundError(f"{rd} holds round {held.get('round')} with checkpoint {held.get('checkpoint')!r} and {len(held.get('parts', []))} parts; "
+                             f"asked round {r} with {checkpoint!r} and {parts} parts (use another --dir)")
+        return load(rd)
+    rd.mkdir(parents=True, exist_ok=True)
+    write_durable(rd / "plan.toml", text)
+    for k, (pt, _) in enumerate(part_plans, 1):
+        part_dir(rd, k).mkdir(parents=True, exist_ok=True)
+        kept = part_dir(rd, k) / "plan.toml"
+        if kept.exists() and kept.read_bytes() != pt:
+            raise RoundError(f"{kept} holds another part plan")
+        write_durable(kept, pt)
+    write_durable(info_path, (json.dumps(info, indent=1) + "\n").encode("utf-8"))
+    return load(rd)
+
+
+def load(rd: Path) -> Round:
+    path = rd / INFO
+    if not path.exists():
+        raise RoundError(f"{rd} has no {INFO}: run `dagger-round plan` first")
+    info = json.loads(path.read_text(encoding="utf-8"))
+    plan_bytes = (rd / "plan.toml").read_bytes()
+    if sha256(plan_bytes) != info["plan_sha256"]:
+        raise RoundError(f"{rd / 'plan.toml'} changed since the round was planned")
+    for p in info["parts"]:
+        pp = part_dir(rd, p["part"]) / "plan.toml"
+        if sha256(pp.read_bytes()) != p["plan_sha256"]:
+            raise RoundError(f"{pp} changed since the round was planned")
+    return Round(rd, info["round"], info["checkpoint"], [p["games"] for p in info["parts"]], load_plan(rd / "plan.toml"))
+
+
+def meminfo_available_mb(text: str) -> int | None:
+    for line in text.splitlines():
+        if line.startswith("MemAvailable:"):
+            parts = line.split()
+            if len(parts) >= 2 and parts[1].isdigit():
+                return int(parts[1]) // 1024
+    return None
+
+
+def status_rss_mb(text: str) -> int | None:
+    for line in text.splitlines():
+        if line.startswith("VmRSS:"):
+            parts = line.split()
+            if len(parts) >= 2 and parts[1].isdigit():
+                return int(parts[1]) // 1024
+    return None
+
+
+def _read(path: Path) -> str | None:
+    try:
+        return path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+
+
+def drm_device() -> Path | None:
+    base = Path("/sys/class/drm")
+    if not base.is_dir():
+        return None
+    for d in sorted(base.glob("card[0-9]*/device")):
+        if (d / "mem_info_vram_total").exists():
+            return d
+    return None
+
+
+def _drm_mb(d: Path | None, name: str) -> int | None:
+    if d is None:
+        return None
+    v = _read(d / name)
+    return int(v.strip()) // 1048576 if v and v.strip().isdigit() else None
+
+
+def windows_available_mb() -> int | None:
+    import ctypes
+
+    class Status(ctypes.Structure):
+        _fields_ = [("dwLength", ctypes.c_ulong), ("dwMemoryLoad", ctypes.c_ulong), ("ullTotalPhys", ctypes.c_ulonglong),
+                    ("ullAvailPhys", ctypes.c_ulonglong), ("ullTotalPageFile", ctypes.c_ulonglong), ("ullAvailPageFile", ctypes.c_ulonglong),
+                    ("ullTotalVirtual", ctypes.c_ulonglong), ("ullAvailVirtual", ctypes.c_ulonglong), ("ullAvailExtendedVirtual", ctypes.c_ulonglong)]
+
+    s = Status()
+    s.dwLength = ctypes.sizeof(Status)
+    if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(s)):
+        return None
+    return int(s.ullAvailPhys // 1048576)
+
+
+def nvidia_free_mb() -> int | None:
+    exe = shutil.which("nvidia-smi")
+    if exe is None:
+        return None
+    try:
+        r = subprocess.run([exe, "--query-gpu=memory.free", "--format=csv,noheader,nounits"], capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    vals = [int(x) for x in r.stdout.split() if x.strip().isdigit()]
+    return min(vals) if r.returncode == 0 and vals else None
+
+
+@dataclass
+class Sample:
+    ts: float
+    mem_avail_mb: int | None
+    gpu_free_mb: int | None = None
+    vram_used_mb: int | None = None
+    gtt_used_mb: int | None = None
+    rss_mb: int | None = None
+
+    def low(self, warn_mb: int) -> bool:
+        return any(v is not None and v < warn_mb for v in (self.mem_avail_mb, self.gpu_free_mb))
+
+
+def take_sample(pid: int | None, drm: Path | None, nvidia: bool) -> Sample:
+    if sys.platform == "win32":
+        avail, rss = windows_available_mb(), None
+    else:
+        text = _read(Path("/proc/meminfo"))
+        avail = meminfo_available_mb(text) if text else None
+        st = _read(Path(f"/proc/{pid}/status")) if pid else None
+        rss = status_rss_mb(st) if st else None
+    vram_total = _drm_mb(drm, "mem_info_vram_total")
+    vram_used = _drm_mb(drm, "mem_info_vram_used")
+    gpu_free = nvidia_free_mb() if nvidia else None
+    return Sample(time.time(), avail, gpu_free, vram_used if vram_total is not None else None, _drm_mb(drm, "mem_info_gtt_used"), rss)
+
+
+COLUMNS = ("ts", "part", "mem_avail_mb", "gpu_free_mb", "vram_used_mb", "gtt_used_mb", "infer_rss_mb", "low")
+
+
+def sample_line(s: Sample, part: str, warn_mb: int) -> str:
+    cell = lambda v: "-" if v is None else str(v)
+    return "\t".join([f"{s.ts:.0f}", part, cell(s.mem_avail_mb), cell(s.gpu_free_mb), cell(s.vram_used_mb), cell(s.gtt_used_mb), cell(s.rss_mb),
+                      "1" if s.low(warn_mb) else "0"]) + "\n"
+
+
+class Monitor:
+    def __init__(self, path: Path, every: float = SAMPLE_S, warn_mb: int = WARN_MB, sampler=None):
+        self.path, self.every, self.warn_mb = Path(path), every, warn_mb
+        self.part, self.pid = "-", None
+        self.sampler = sampler or (lambda: take_sample(self.pid, drm_device(), shutil.which("nvidia-smi") is not None))
+        self.samples = self.low = 0
+        self.min_avail: int | None = None
+        self.min_gpu: int | None = None
+        self.last_warn = -WARN_EVERY_S
+        self.stop = threading.Event()
+        self.thread: threading.Thread | None = None
+
+    def tick(self) -> Sample:
+        s = self.sampler()
+        self.samples += 1
+        if s.mem_avail_mb is not None:
+            self.min_avail = s.mem_avail_mb if self.min_avail is None else min(self.min_avail, s.mem_avail_mb)
+        if s.gpu_free_mb is not None:
+            self.min_gpu = s.gpu_free_mb if self.min_gpu is None else min(self.min_gpu, s.gpu_free_mb)
+        if s.low(self.warn_mb):
+            self.low += 1
+            now = time.monotonic()
+            if now - self.last_warn >= WARN_EVERY_S:
+                self.last_warn = now
+                log(f"[dagger] WARNING: inference host memory low: MemAvailable {s.mem_avail_mb} MiB, GPU free {s.gpu_free_mb} MiB, "
+                    f"under {self.warn_mb} MiB; lower host_games for the next part or round (041-R22 ①, K488)")
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        new = not self.path.exists() or self.path.stat().st_size == 0
+        with open(self.path, "a", encoding="utf-8") as f:
+            if new:
+                f.write("\t".join(COLUMNS) + "\n")
+            f.write(sample_line(s, self.part, self.warn_mb))
+        return s
+
+    def _loop(self) -> None:
+        while not self.stop.is_set():
+            try:
+                self.tick()
+            except OSError as e:
+                log(f"[dagger] memory sample not written: {e}")
+            self.stop.wait(self.every)
+
+    def start(self) -> "Monitor":
+        self.thread = threading.Thread(target=self._loop, daemon=True)
+        self.thread.start()
+        return self
+
+    def close(self) -> None:
+        self.stop.set()
+        if self.thread is not None:
+            self.thread.join(10)
+
+    def line(self) -> str:
+        return f"[dagger] memory: {self.samples} samples, MemAvailable min {self.min_avail} MiB, GPU free min {self.min_gpu} MiB, {self.low} under {self.warn_mb} MiB"
+
+
+def memory_table(rd: Path, warn_mb: int = WARN_MB) -> list[str]:
+    files = sorted((rd / "memory").glob("*.tsv")) if (rd / "memory").is_dir() else []
+    if not files:
+        return []
+    out = ["", f"## inference host memory (041-R22 ①: under {warn_mb} MiB lowers host_games)", "",
+           "| host | samples | MemAvailable min MiB | GPU free min MiB | inference server RSS max MiB | samples under limit |", "|---|---|---|---|---|---|"]
+    for f in files:
+        rows = [ln.split("\t") for ln in f.read_text(encoding="utf-8", errors="replace").splitlines()[1:]]
+        rows = [r for r in rows if len(r) == len(COLUMNS)]
+        col = lambda i: [int(r[i]) for r in rows if r[i].isdigit()]
+        mn = lambda v: str(min(v)) if v else "-"
+        mx = lambda v: str(max(v)) if v else "-"
+        out.append(f"| {f.stem} | {len(rows)} | {mn(col(2))} | {mn(col(3))} | {mx(col(6))} | {sum(r[7] == '1' for r in rows)} |")
+    return out
+
+
+def merge(rd: Path) -> dict:
+    rnd = load(rd)
+    plan = rnd.plan
+    owner = matchup_of(plan)
+    games: dict[int, dict] = {}
+    sessions: list[dict] = []
+    copies: list[tuple[Path, Path]] = []
+    for k, nums in enumerate(rnd.parts, 1):
+        pd = part_dir(rd, k)
+        for pg, r in sorted(run.latest(run.read_records(pd / "games.jsonl")).items()):
+            if not 1 <= pg <= len(nums):
+                raise RoundError(f"part {k}: game {pg} outside its {len(nums)} games")
+            n = nums[pg - 1]
+            if r.get("seed") != plan.seed_of(n):
+                raise RoundError(f"part {k} game {pg}: seed {r.get('seed')} is not round game {n} seed {plan.seed_of(n)}")
+            attempt = int(r.get("hostd_id", pg)) // run.ATTEMPT_STRIDE
+            games[n] = {**r, "game_id": n, "hostd_id": run.hostd_id(n, attempt), "matchup": owner[n - 1], "part": k, "part_game_id": pg,
+                        "part_hostd_id": r.get("hostd_id")}
+            if run.is_final(r) and r.get("outcome") == "Finished" and (pd / "replays" / f"g{pg}.rep").exists():
+                copies.append((pd / "replays" / f"g{pg}.rep", rd / "replays" / f"g{n}.rep"))
+        for s in report.lines(pd / "results.jsonl"):
+            hid = s.get("game_id")
+            if not isinstance(hid, int):
+                continue
+            attempt, pg = divmod(hid, run.ATTEMPT_STRIDE)
+            if 1 <= pg <= len(nums):
+                sessions.append({**s, "game_id": run.hostd_id(nums[pg - 1], attempt), "part": k, "part_hostd_id": hid})
+    for src, dst in copies:
+        data = src.read_bytes()
+        if not (dst.exists() and dst.read_bytes() == data):
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            write_durable(dst, data)
+    enc = lambda rows: "".join(json.dumps(x, ensure_ascii=False, separators=(",", ":")) + "\n" for x in rows).encode("utf-8")
+    write_durable(rd / "games.jsonl", enc(games[n] for n in sorted(games)))
+    write_durable(rd / "results.jsonl", enc(sessions))
+    md = report.write(rd, plan)
+    final = sorted(n for n, r in games.items() if run.is_final(r))
+    want = list(range(1, plan.games() + 1))
+    seeds_ok = sorted(games[n]["seed"] for n in final) == sorted(plan.all_seeds())
+    done = final == want and seeds_ok
+    parts_done = [k for k in range(1, len(rnd.parts) + 1) if (part_dir(rd, k) / "DONE").exists()]
+    tail = ["", f"- round {rnd.round}: {len(final)} of {plan.games()} games final, parts done {parts_done} of {len(rnd.parts)}, "
+            f"checkpoint `{rnd.checkpoint}`, seeds {plan.seed_of(1)}..{plan.seed_of(plan.games())}"]
+    write_durable(rd / "summary.md", (md + "\n".join(tail + memory_table(rd)) + "\n").encode("utf-8"))
+    if done:
+        write_durable(rd / "DONE", b"")
+    return {"round": rnd.round, "games": plan.games(), "final": len(final), "missing": len(want) - len(final), "seeds_ok": seeds_ok,
+            "parts_done": parts_done, "done": done}
+
+
+def pid_alive(pid: int) -> bool:
+    if pid == os.getpid():
+        return True
+    if sys.platform == "win32":
+        import ctypes
+
+        h = ctypes.windll.kernel32.OpenProcess(0x1000, False, pid)
+        if not h:
+            return False
+        code = ctypes.c_ulong()
+        ok = ctypes.windll.kernel32.GetExitCodeProcess(h, ctypes.byref(code))
+        ctypes.windll.kernel32.CloseHandle(h)
+        return bool(ok) and code.value == 259
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def acquire(cfg, name: str, take_over: bool, wait: bool, poll: float = 30.0):
+    from uranium.storage.lock import NO_TAKE_OVER, Lease, LockBusy, TakeOver, peek_lock
+
+    held = peek_lock(cfg, name)
+    if held is not None and held.host == cfg.host and held.pid != os.getpid() and pid_alive(held.pid):
+        raise LockBusy(f"{name} is played by pid {held.pid} on this host")
+    if take_over:
+        return Lease(cfg, name, TakeOver.force())
+    try:
+        return Lease(cfg, name, NO_TAKE_OVER)
+    except LockBusy:
+        if not wait:
+            raise
+    seen = peek_lock(cfg, name)
+    log(f"[dagger] {name} is locked by {seen.host if seen else '?'}; watching its heartbeat for {cfg.stale_after:.0f} s (061-R5)")
+    end = time.monotonic() + cfg.stale_after
+    while time.monotonic() < end:
+        time.sleep(min(poll, max(0.0, end - time.monotonic())))
+        now = peek_lock(cfg, name)
+        if now is None:
+            return Lease(cfg, name, NO_TAKE_OVER)
+        if now != seen:
+            raise LockBusy(f"{name}: {now.host} (pid {now.pid}) is alive")
+    return Lease(cfg, name, TakeOver.if_unchanged(seen))
+
+
+class Heartbeat:
+    def __init__(self, lease, every: float, on_lost):
+        self.lease, self.every, self.on_lost = lease, every, on_lost
+        self.stop = threading.Event()
+        self.thread = threading.Thread(target=self._loop, daemon=True)
+        self.thread.start()
+
+    def _loop(self) -> None:
+        from uranium.storage.lock import Lost, Unreachable
+
+        while not self.stop.wait(self.every):
+            st = self.lease.heartbeat()
+            if isinstance(st, Lost):
+                log(f"[dagger] lock {self.lease.id} taken by {st.holder.host} (pid {st.holder.pid}); stopping without more records (061-R5)")
+                self.on_lost()
+                return
+            if isinstance(st, Unreachable):
+                log(f"[dagger] lock {self.lease.id} heartbeat not written: {st.error}")
+
+    def close(self) -> None:
+        self.stop.set()
+        self.thread.join(10)
+
+
+class InferServer:
+    def __init__(self, checkpoint: str, listen: str, control: str, backend: str, capacity: int, log_path: Path, ready_s: float = INFER_READY_S):
+        from uranium.worker.supervise import PARENT_KEY
+
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        self.log = open(log_path, "ab")
+        cmd = [sys.executable, "-m", "uranium", "agent", "--listen", listen, "--control", control, "--checkpoint", checkpoint, "--backend", backend,
+               "--sample", "stochastic", "--require-route", "--capacity", str(capacity)]
+        env = {**os.environ, PARENT_KEY: str(os.getpid())}
+        kw = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if sys.platform == "win32" else {"start_new_session": True}
+        self.proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=self.log, stdin=subprocess.DEVNULL, env=env, **kw)
+        self.addr, self.control = listen, None
+        self.ready = threading.Event()
+        self.reader = threading.Thread(target=self._read, daemon=True)
+        self.reader.start()
+        end = time.monotonic() + ready_s
+        while not self.ready.wait(0.5):
+            if self.proc.poll() is not None or time.monotonic() > end:
+                self.close()
+                raise RoundError(f"inference server did not start (exit {self.proc.returncode}); log {log_path}")
+        log(f"[dagger] inference server pid {self.proc.pid}: bridges {self.addr}, control {self.control}, checkpoint {checkpoint}")
+
+    def _read(self) -> None:
+        for line in self.proc.stdout:
+            self.log.write(line)
+            self.log.flush()
+            if not self.ready.is_set():
+                try:
+                    v = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(v, dict) and isinstance(v.get("listen"), str):
+                    self.addr = v["listen"]
+                if isinstance(v, dict) and isinstance(v.get("control"), str):
+                    self.control = v["control"]
+                    self.ready.set()
+
+    def close(self) -> None:
+        if self.proc.poll() is None:
+            self.proc.terminate()
+            try:
+                self.proc.wait(30)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+                self.proc.wait(30)
+        self.reader.join(10)
+        self.log.close()
+
+
+@dataclass
+class PlayOpts:
+    hosts: list[HostEntry]
+    agent: dict | None = None
+    infer: dict = field(default_factory=dict)
+    take_over: bool = False
+    wait: bool = True
+    every: float = SAMPLE_S
+    warn_mb: int = WARN_MB
+    install_signals: bool = True
+
+
+def play(cfg, rnd: Round, order: list[int], o: PlayOpts) -> int:
+    rd = rnd.dir
+    monitor = Monitor(rd / "memory" / f"{cfg.host}.tsv", o.every, o.warn_mb).start()
+    server: InferServer | None = None
+    stopped = False
+    try:
+        for k in order:
+            pd = part_dir(rd, k)
+            if (pd / "DONE").exists():
+                log(f"[dagger] part {k} done")
+                continue
+            from uranium.storage.lock import LockBusy
+
+            try:
+                lease = acquire(cfg, lock_name(rnd.round, k), o.take_over, o.wait)
+            except LockBusy as e:
+                log(f"[dagger] part {k} skipped: {e}")
+                continue
+            try:
+                if (pd / "DONE").exists():
+                    continue
+                agent = o.agent
+                if agent is None and server is None:
+                    server = InferServer(rnd.checkpoint, o.infer.get("listen", "127.0.0.1:7791"), o.infer.get("control", "127.0.0.1:7792"),
+                                         o.infer.get("backend", "auto"), rnd.plan.host_games or 16,
+                                         rd / "logs" / f"{cfg.host}-infer-{time.strftime('%Y%m%d_%H%M%S')}.log")
+                if agent is None:
+                    agent = {"addr": server.addr, "control": server.control}
+                    monitor.pid = server.proc.pid
+
+                def lost(srv=server):
+                    if srv is not None and srv.proc.poll() is None:
+                        srv.proc.kill()
+                    os._exit(LOST_EXIT)
+
+                beat = Heartbeat(lease, cfg.heartbeat_every, lost)
+                monitor.part = f"p{k}"
+                log(f"[dagger] round {rnd.round} part {k} on {cfg.host}: {len(rnd.parts[k - 1])} games, out {pd}")
+                try:
+                    rc = run.run_plan(rnd.part_plan(k), pd, o.hosts, agent, install_signals=o.install_signals)
+                finally:
+                    beat.close()
+                    monitor.part = "-"
+                if rc == 0:
+                    write_durable(pd / "DONE", b"")
+                    log(f"[dagger] part {k} done")
+            finally:
+                lease.release()
+            if rc != 0:
+                stopped = True
+                break
+    finally:
+        if server is not None:
+            server.close()
+        monitor.close()
+        log(monitor.line())
+    result = merge(rd)
+    log(f"[dagger] round {result['round']}: {result['final']} of {result['games']} games final, parts done {result['parts_done']}, "
+        f"{'DONE' if result['done'] else 'not done'}")
+    return 0 if result["done"] else (130 if stopped else 1)
+
+
+def status(rd: Path, cfg=None) -> str:
+    rnd = load(rd)
+    out = [f"round {rnd.round}, checkpoint {rnd.checkpoint}, {rnd.plan.games()} games, seeds {rnd.plan.seed_of(1)}..{rnd.plan.seed_of(rnd.plan.games())}"]
+    for k, nums in enumerate(rnd.parts, 1):
+        pd = part_dir(rd, k)
+        final = len(run.done_games(run.read_records(pd / "games.jsonl")))
+        holder = ""
+        if cfg is not None:
+            from uranium.storage.lock import peek_lock
+
+            try:
+                h = peek_lock(cfg, lock_name(rnd.round, k))
+                holder = f", lock {h.host} pid {h.pid} heartbeat {h.heartbeat}" if h else ", no lock"
+            except (OSError, ValueError) as e:
+                holder = f", lock unreadable: {e}"
+        out.append(f"part {k}: {final} of {len(nums)} final{', DONE' if (pd / 'DONE').exists() else ''}{holder}")
+    out.append("round DONE" if (rd / "DONE").exists() else "round not merged complete")
+    return "\n".join(out)
+
+
+def round_dir(a, cfg) -> Path:
+    if a.dir is not None:
+        return a.dir
+    if cfg is None:
+        raise RoundError("--dir or URANIUM_SHARED_DIR")
+    return cfg.shared / "dagger" / f"r{a.round}"
+
+
+def storage():
+    from uranium.storage.config import StorageConfig
+
+    return StorageConfig.from_env()
+
+
+def main(argv: list[str]) -> int:
+    p = argparse.ArgumentParser(prog="python -m uranium dagger-round", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    def common(sp, planning: bool):
+        sp.add_argument("--round", type=int, required=True)
+        sp.add_argument("--dir", type=Path, help="round folder (default <URANIUM_SHARED_DIR>/dagger/r<R>)")
+        if planning:
+            sp.add_argument("--checkpoint", required=True, help="previous round checkpoint, URANIUM_SHARED_DIR relative (061)")
+            sp.add_argument("--parts", type=int, default=DEFAULT_PARTS, help="parts, one inference host each at a time")
+            sp.add_argument("--template", type=Path, default=TEMPLATE)
+            sp.add_argument("--ranges", type=Path, default=seeds.DEFAULT_TABLE, help="reserved seed ranges (050-R19)")
+
+    common(sub.add_parser("plan", help="write the round plan and its part plans"), True)
+    sp = sub.add_parser("play", help="play parts on this inference host")
+    common(sp, True)
+    sp.add_argument("--part", type=int, action="append", default=[], help="parts in this order (default all); a part another live host holds is skipped")
+    sp.add_argument("--host", action="append", default=[], help="hostd address (default --hosts or URANIUM_HOSTS_FILE)")
+    sp.add_argument("--hosts", type=Path)
+    sp.add_argument("--take-over", action="store_true", help="take a part another host holds now (061-R5)")
+    sp.add_argument("--no-wait", action="store_true", help="skip a locked part at once instead of watching its heartbeat for 10 min")
+    sp.add_argument("--agent", help="use a running inference server (bridge address) instead of starting one")
+    sp.add_argument("--agent-control", help="its control address")
+    sp.add_argument("--infer-listen", default="127.0.0.1:7791", help="bridge address of the started inference server")
+    sp.add_argument("--infer-control", default="127.0.0.1:7792", help="control address of the started inference server")
+    sp.add_argument("--backend", choices=("auto", "cuda", "rocm", "cpu"), default="auto")
+    sp.add_argument("--every", type=float, default=SAMPLE_S, help="memory sample period, seconds")
+    sp.add_argument("--warn-mb", type=int, default=WARN_MB)
+    common(sub.add_parser("merge", help="merge part records into the round folder"), False)
+    common(sub.add_parser("status", help="part progress and locks"), False)
+    mp = sub.add_parser("monitor", help="sample this host's memory into a TSV")
+    mp.add_argument("--out", type=Path, required=True)
+    mp.add_argument("--pid", type=int, help="inference server pid for its RSS")
+    mp.add_argument("--every", type=float, default=SAMPLE_S)
+    mp.add_argument("--warn-mb", type=int, default=WARN_MB)
+    mp.add_argument("--seconds", type=float, default=None, help="stop after this long (default: until Ctrl+C)")
+    a = p.parse_args(argv)
+    try:
+        if a.cmd == "monitor":
+            m = Monitor(a.out, a.every, a.warn_mb)
+            m.pid = a.pid
+            end = None if a.seconds is None else time.monotonic() + a.seconds
+            try:
+                while end is None or time.monotonic() < end:
+                    m.tick()
+                    time.sleep(a.every)
+            except KeyboardInterrupt:
+                pass
+            log(m.line())
+            return 0
+        cfg = None
+        try:
+            cfg = storage()
+        except RuntimeError:
+            if a.cmd == "play":
+                raise
+        rd = round_dir(a, cfg)
+        if a.cmd == "merge":
+            print(json.dumps(merge(rd)))
+            return 0
+        if a.cmd == "status":
+            print(status(rd, cfg))
+            return 0
+        rnd = prepare(rd, a.round, a.checkpoint, a.parts, a.template, seeds.load_ranges(a.ranges))
+        if a.cmd == "plan":
+            print(f"{rd}: round {rnd.round}, {rnd.plan.games()} games, seeds {rnd.plan.seed_of(1)}..{rnd.plan.seed_of(rnd.plan.games())}, "
+                  f"parts {[len(x) for x in rnd.parts]} (050-R19 dagger ok)")
+            return 0
+        if bool(a.agent) != bool(a.agent_control):
+            raise RoundError("--agent and --agent-control go together")
+        hosts = [HostEntry(h) for h in a.host]
+        if not hosts:
+            f = a.hosts or hosts_file()
+            if f is None:
+                raise RoundError("no hosts: --host, --hosts or URANIUM_HOSTS_FILE (020-R6)")
+            hosts = load_hosts(f)
+        order = a.part or list(range(1, len(rnd.parts) + 1))
+        if any(not 1 <= k <= len(rnd.parts) for k in order):
+            raise RoundError(f"--part outside 1..{len(rnd.parts)}")
+        agent = {"addr": a.agent, "control": a.agent_control} if a.agent else None
+        o = PlayOpts(hosts, agent, {"listen": a.infer_listen, "control": a.infer_control, "backend": a.backend}, a.take_over, not a.no_wait, a.every, a.warn_mb)
+        return play(cfg, rnd, order, o)
+    except (RoundError, PlanError, seeds.SeedRangeError, run.RunError, OSError, RuntimeError, ValueError) as e:
+        print(f"Error: {e}", file=sys.stderr)
+        return 2

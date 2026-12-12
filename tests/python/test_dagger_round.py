@@ -1,0 +1,232 @@
+import json
+import os
+import threading
+import tomllib
+from pathlib import Path
+
+import pytest
+
+from test_runner_run import start_hostd
+from uranium.fsutil import write_durable
+from uranium.runner import dagger as D
+from uranium.runner import plan as P
+from uranium.runner import run, seeds
+from uranium.storage.config import StorageConfig
+from uranium.storage.lock import LockBusy, LockInfo, lock_path
+
+RANGES = seeds.load_ranges(seeds.DEFAULT_TABLE)
+CKPT = "checkpoints/r0/ckpt-7"
+
+OSS = """name = "dagger-round"
+seed_base = 1
+save_replay = true
+concede = true
+host_games = 2
+
+[[matchup]]
+map = "fighting_spirit"
+games = 3
+p0 = { kind = "oss", name = "ub", race = "terran" }
+p1 = { kind = "oss", name = "zz", race = "zerg" }
+
+[[matchup]]
+map = "circuit_breaker"
+games = 4
+p0 = { kind = "oss", name = "ub", race = "terran" }
+p1 = { kind = "oss", name = "pp", race = "protoss" }
+"""
+
+
+def cfg_of(tmp_path: Path, host: str = "hA", stale: float = 600.0) -> StorageConfig:
+    (tmp_path / "share" / "checkpoints").mkdir(parents=True, exist_ok=True)
+    return StorageConfig(tmp_path / "share", tmp_path / "cache", host, heartbeat_every=0.2, stale_after=stale)
+
+
+def oss_round(tmp_path: Path, parts: int = 2) -> D.Round:
+    t = tmp_path / "oss.toml"
+    t.write_text(OSS, encoding="utf-8")
+    return D.prepare(tmp_path / "round", 2, CKPT, parts, t, check=False)
+
+
+def test_041_r22_round_plan_seed_base_checkpoint_and_seed_check():
+    text = D.TEMPLATE.read_text(encoding="utf-8")
+    for r in range(1, D.ROUNDS + 1):
+        body, parts, plan = D.build(text, r, CKPT, 2, RANGES)
+        d = tomllib.loads(body.decode())
+        assert d["seed_base"] == 41_000_000 + 1_000 * r and d["name"] == f"dagger-r{r}"
+        assert plan.games() == 900 and plan.all_seeds() == list(range(41_000_000 + 1_000 * r + 1, 41_000_000 + 1_000 * r + 901))
+        assert {m["p0"]["checkpoint"] for m in d["matchup"]} == {CKPT} and all(m["p0"]["sample"] == "stochastic" for m in d["matchup"])
+        assert plan.concede and plan.save_replay and plan.host_games == 20 and plan.max_frames == 14400
+        tp = sum(m.games for m in plan.matchups if m.p1.race in ("terran", "protoss"))
+        assert tp == 300 and plan.games() - tp == 600
+        assert not seeds.check_seeds(plan.all_seeds(), "dagger", RANGES)
+    for bad in (0, D.ROUNDS + 1):
+        with pytest.raises(D.RoundError, match="outside 1"):
+            D.build(text, bad, CKPT, 2, RANGES)
+    hit = [seeds.SeedRange("eval", 41_001_500, 41_001_600), seeds.SeedRange("ab", 1, 2), seeds.SeedRange("g1", 3, 4)]
+    with pytest.raises(D.RoundError, match="reserved ranges"):
+        D.build(text, 1, CKPT, 2, hit)
+    with pytest.raises(D.RoundError, match="p0 must be the model"):
+        D.build(OSS, 1, CKPT, 2, RANGES)
+
+
+def test_041_r40_parts_cover_every_game_once_with_round_seeds():
+    body, parts, plan = D.build(D.TEMPLATE.read_text(encoding="utf-8"), 3, CKPT, 2, RANGES)
+    owner = D.matchup_of(plan)
+    assert sorted(n for _, nums in parts for n in nums) == list(range(1, 901))
+    for k, (pt, nums) in enumerate(parts, 1):
+        pp = P.parse_plan(tomllib.loads(pt.decode()))
+        assert pp.games() == len(nums) == 450 and pp.host_games == 20 and pp.concede and pp.save_replay
+        assert pp.all_seeds() == [plan.seed_of(n) for n in nums]
+        assert all((n - 1) % 2 == k - 1 for n in nums)
+        flat = [(m.map, m.p1) for m in pp.matchups for _ in range(m.games)]
+        assert flat == [(plan.matchups[owner[n - 1]].map, plan.matchups[owner[n - 1]].p1) for n in nums]
+    three = D.build(D.TEMPLATE.read_text(encoding="utf-8"), 3, CKPT, 3, RANGES)[1]
+    assert [len(n) for _, n in three] == [300, 300, 300]
+
+
+def test_041_r40_prepare_keeps_one_round_setup(tmp_path):
+    rnd = oss_round(tmp_path)
+    again = oss_round(tmp_path)
+    assert again.parts == rnd.parts == [[1, 3, 5, 7], [2, 4, 6]]
+    t = tmp_path / "oss.toml"
+    with pytest.raises(D.RoundError, match="holds round 2"):
+        D.prepare(tmp_path / "round", 2, "checkpoints/other/ckpt-1", 2, t, check=False)
+    with pytest.raises(D.RoundError, match="holds round 2"):
+        D.prepare(tmp_path / "round", 2, CKPT, 3, t, check=False)
+    (D.part_dir(tmp_path / "round", 1) / "plan.toml").write_text("name = \"x\"\n", encoding="utf-8")
+    with pytest.raises(D.RoundError, match="changed"):
+        D.load(tmp_path / "round")
+
+
+def write_lines(path: Path, rows) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+
+
+def test_041_r40_merge_maps_part_games_sessions_and_replays(tmp_path):
+    rnd = oss_round(tmp_path)
+    rd = rnd.dir
+    plan = rnd.plan
+    p1, p2 = D.part_dir(rd, 1), D.part_dir(rd, 2)
+    rec = lambda pg, n, outcome, attempt=0, **kw: {"game_id": pg, "hostd_id": run.hostd_id(pg, attempt), "matchup": 0, "seed": plan.seed_of(n),
+                                                   "map": "FightingSpirit", "outcome": outcome, "detail": kw.get("detail"), "wall_s": 1}
+    write_lines(p1 / "games.jsonl", [rec(1, 1, "Finished"), rec(2, 3, "Stopped"), rec(2, 3, "Finished", 1), rec(3, 5, "Finished"), rec(4, 7, "Timeout")])
+    write_lines(p2 / "games.jsonl", [rec(1, 2, "Finished"), rec(2, 4, "Finished")])
+    for pd, pg in ((p1, 1), (p1, 2), (p1, 3), (p2, 1), (p2, 2)):
+        (pd / "replays").mkdir(exist_ok=True)
+        (pd / "replays" / f"g{pg}.rep").write_bytes(f"{pd.name}-{pg}".encode())
+    write_lines(p1 / "results.jsonl", [{"game_id": run.hostd_id(2, 1), "slot": 0, "player_index": 0, "winner": 0, "end_frame": 900}])
+    write_lines(p2 / "results.jsonl", [{"game_id": run.hostd_id(2, 0), "slot": 0, "player_index": 0, "winner": 1, "end_frame": 900}])
+    (rd / "memory").mkdir()
+    (rd / "memory" / "hA.tsv").write_text("\t".join(D.COLUMNS) + "\n1\tp1\t5000\t-\t40\t3000\t2200\t0\n2\tp1\t3900\t-\t40\t3100\t2300\t1\n",
+                                           encoding="utf-8")
+    r = D.merge(rd)
+    assert r["final"] == 6 and r["missing"] == 1 and not r["done"] and not (rd / "DONE").exists()
+    games = {g["game_id"]: g for g in run.read_records(rd / "games.jsonl")}
+    assert sorted(games) == [1, 2, 3, 4, 5, 7]
+    assert games[3]["hostd_id"] == run.hostd_id(3, 1) and games[3]["part"] == 1 and games[3]["part_game_id"] == 2
+    assert games[7]["matchup"] == 1 and games[1]["matchup"] == 0 and all(g["seed"] == plan.seed_of(n) for n, g in games.items())
+    assert (rd / "replays" / "g3.rep").read_bytes() == b"p1-2" and (rd / "replays" / "g4.rep").read_bytes() == b"p2-2"
+    assert not (rd / "replays" / "g7.rep").exists()
+    sessions = [json.loads(x) for x in (rd / "results.jsonl").read_text().splitlines()]
+    assert sorted(s["game_id"] for s in sessions) == [run.hostd_id(3, 1), run.hostd_id(4, 0)]
+    md = (rd / "summary.md").read_text(encoding="utf-8")
+    assert "| hA | 2 | 3900 | - | 2300 | 1 |" in md and "6 of 7 games final" in md
+    write_lines(p2 / "games.jsonl", [rec(1, 2, "Finished"), rec(2, 4, "Finished"), rec(3, 6, "Finished")])
+    for k in (1, 2):
+        (D.part_dir(rd, k) / "DONE").write_bytes(b"")
+    r = D.merge(rd)
+    assert r["done"] and r["seeds_ok"] and (rd / "DONE").exists()
+    assert D.merge(rd) == r
+    write_lines(p2 / "games.jsonl", [{**rec(1, 2, "Finished"), "seed": 99}])
+    with pytest.raises(D.RoundError, match="seed 99"):
+        D.merge(rd)
+
+
+def play(cfg, rnd, order, addr, **kw):
+    o = D.PlayOpts([P.HostEntry(addr)], agent={}, every=0.05, install_signals=False, **kw)
+    return D.play(cfg, rnd, order, o)
+
+
+def test_041_r40_play_parts_merge_and_resume_on_another_host(tmp_path):
+    srv, addr = start_hostd(tmp_path, 0.05)
+    try:
+        full = oss_round(tmp_path / "full")
+        assert play(cfg_of(tmp_path / "full"), full, [1, 2], addr) == 0
+        want = {g["game_id"]: (g["seed"], g["outcome"]) for g in run.read_records(full.dir / "games.jsonl")}
+        assert sorted(want) == list(range(1, 8)) and (full.dir / "DONE").exists()
+        assert not lock_path(cfg_of(tmp_path / "full"), D.lock_name(2, 1)).exists()
+        assert (full.dir / "memory" / "hA.tsv").read_text().count("\n") >= 2
+
+        cut = oss_round(tmp_path / "cut")
+        cfg_a = cfg_of(tmp_path / "cut", "hA", stale=0.3)
+        assert play(cfg_a, cut, [1], addr) == 1
+        kept = run.read_records(D.part_dir(cut.dir, 1) / "games.jsonl")
+        p2 = D.part_dir(cut.dir, 2)
+        first = [g for g in run.read_records(full.dir / "parts" / "p2" / "games.jsonl") if g["game_id"] == 1]
+        write_lines(p2 / "games.jsonl", first + [{**first[0], "game_id": 2, "seed": cut.plan.seed_of(4), "outcome": "Stopped"}])
+        dead = LockInfo("hB", 1, 1, 1)
+        lock_path(cfg_a, D.lock_name(2, 2)).write_bytes(dead.pretty())
+        assert play(cfg_a, cut, [1, 2], addr, wait=False) == 1
+        assert run.read_records(p2 / "games.jsonl")[:2] == first + [{**first[0], "game_id": 2, "seed": cut.plan.seed_of(4), "outcome": "Stopped"}]
+        assert play(cfg_a, cut, [2, 1], addr) == 0
+        assert run.read_records(D.part_dir(cut.dir, 1) / "games.jsonl") == kept
+        p2_recs = run.read_records(p2 / "games.jsonl")
+        assert p2_recs[0] == first[0] and len([g for g in p2_recs if run.is_final(g)]) == 3
+        got = {g["game_id"]: (g["seed"], g["outcome"]) for g in run.read_records(cut.dir / "games.jsonl")}
+        assert got == want and (cut.dir / "DONE").exists()
+        assert (cut.dir / "summary.md").read_text().split("## inference")[0].split("- round")[0] == \
+            (full.dir / "summary.md").read_text().split("## inference")[0].split("- round")[0]
+    finally:
+        srv.close()
+
+
+def test_041_r40_part_lock_alive_elsewhere_or_on_this_host_is_skipped(tmp_path):
+    cfg = cfg_of(tmp_path, "hA", stale=1.0)
+    name = D.lock_name(2, 1)
+    path = lock_path(cfg, name)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(LockInfo("hB", 1, 1, 1).pretty())
+    stop = threading.Event()
+
+    def beat():
+        n = 2
+        while not stop.wait(0.05):
+            write_durable(path, LockInfo("hB", 1, 1, n).pretty())
+            n += 1
+
+    th = threading.Thread(target=beat, daemon=True)
+    th.start()
+    try:
+        with pytest.raises(LockBusy, match="alive"):
+            D.acquire(cfg, name, take_over=False, wait=True, poll=0.1)
+    finally:
+        stop.set()
+        th.join()
+    with pytest.raises(LockBusy):
+        D.acquire(cfg, name, take_over=False, wait=False)
+    lease = D.acquire(cfg, name, take_over=True, wait=False)
+    assert LockInfo.parse(path.read_bytes()).host == "hA"
+    lease.release()
+    path.write_bytes(LockInfo("hA", os.getppid(), 1, 1).pretty())
+    with pytest.raises(LockBusy, match="this host"):
+        D.acquire(cfg, name, take_over=True, wait=False)
+
+
+def test_041_r22_monitor_samples_and_warns_under_4_gib(tmp_path, capsys):
+    text = "MemTotal:       16000000 kB\nMemAvailable:    5242880 kB\n"
+    assert D.meminfo_available_mb(text) == 5120 and D.meminfo_available_mb("x") is None
+    assert D.status_rss_mb("Name:\tpython\nVmRSS:\t  2097152 kB\n") == 2048
+    vals = iter([D.Sample(1.0, 5000, None, 40, 3000, 2000), D.Sample(2.0, 4000, None, 40, 3500, 2100), D.Sample(3.0, 6000, 3000, None, None, None)])
+    m = D.Monitor(tmp_path / "m" / "h.tsv", warn_mb=4096, sampler=lambda: next(vals))
+    m.part = "p1"
+    for _ in range(3):
+        m.tick()
+    rows = (tmp_path / "m" / "h.tsv").read_text().splitlines()
+    assert rows[0].split("\t") == list(D.COLUMNS) and len(rows) == 4
+    assert rows[2].split("\t")[-1] == "1" and rows[3].split("\t")[-1] == "1" and rows[1].split("\t")[-1] == "0"
+    assert m.min_avail == 4000 and m.min_gpu == 3000 and m.low == 2
+    assert capsys.readouterr().err.count("WARNING") == 1
+    s = D.take_sample(os.getpid(), D.drm_device(), False)
+    assert s.mem_avail_mb is None or s.mem_avail_mb > 0
