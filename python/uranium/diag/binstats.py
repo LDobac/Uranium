@@ -468,6 +468,9 @@ def cmd_sizes(a) -> None:
 
 
 def main(argv=None) -> None:
+    from uranium import env
+
+    env.load()
     ap = argparse.ArgumentParser(prog="python -m uranium.diag.binstats", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
     c = sub.add_parser("collect")
