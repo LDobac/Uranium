@@ -70,9 +70,16 @@ class _StaticWindow:
 
 
 class _Entry:
-    def __init__(self, spec, flat: list):
+    def __init__(self, spec, flat: list, shared: dict):
         self.spec = spec
-        self.flat = [t.detach().clone() for t in flat]
+        self.flat = []
+        for i, t in enumerate(flat):
+            k = (i, tuple(t.shape), t.dtype)
+            if k not in shared:
+                shared[k] = t.detach().clone()
+            self.flat.append(shared[k])
+        with torch.no_grad():
+            torch._foreach_copy_(self.flat, [t.detach() for t in flat])
         self.fwd = None
         self.bwd = None
 
@@ -90,6 +97,7 @@ class SegmentGraphs:
         model.net.core.dense_writes = True
         self.pool = torch.cuda.graph_pool_handle()
         self.entries: dict = {}
+        self.shared: dict = {}
         self.params = None
         self.gbuf: list = []
         self.state = None
@@ -114,7 +122,7 @@ class SegmentGraphs:
         key = _key(spec, flat)
         e = self.entries.get(key)
         if e is None:
-            e = self.entries[key] = _Entry(spec, flat)
+            e = self.entries[key] = _Entry(spec, flat, self.shared)
         else:
             e.load(flat)
         return e
