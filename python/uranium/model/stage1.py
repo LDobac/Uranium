@@ -23,6 +23,7 @@ class LossWeights:
     belief: float = 1.0
     recon: float = 0.5
     world: float = 1.0
+    mix: float = 0.0
 
 
 class Stage1(nn.Module):
@@ -117,7 +118,7 @@ def _segment_body(model: Stage1, win: Window, x_target, counts: dict, bel_count,
     st = State(g, h, h.new_empty(0), h.new_empty(0), n)
     gr, u, out, bank = net.core.seq_bank(x, st, win.first[:, s0:s1], detach=False)
     y = BeliefTarget(win.belief.idx[:, s0:s1].reshape(rows, -1), win.belief.frac[:, s0:s1].reshape(rows, -1), win.belief.mask[:, s0:s1].reshape(rows))
-    b = bel.condition(gr.reshape(rows, -1), y, 0.0).view(lanes, seg, -1)
+    b = bel.condition(gr.reshape(rows, -1), y, w.mix).view(lanes, seg, -1)
     labels: ActionBatch = win.labels_of(s0, s1)
     o = wm_loss(wm, net, gr, enc, labels, bank, x_target[:, s0:s1 + r], b, sub_target(win.tgt, s0, s1 + r), sub_acts(win.acts, s0, s1, r),
                 win.unknown[:, s0:s1], drop=drop[:, s0:s1], counts=counts)

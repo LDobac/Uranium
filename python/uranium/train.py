@@ -298,8 +298,8 @@ class Trainer:
         from uranium.model.stage1 import LossWeights, Stage1
         from uranium.model.world import WMConfig
 
-        if cfg.belief_mix:
-            raise ValueError(f"[train] belief_mix = {cfg.belief_mix}: belief sample mixing (R5, 036 §4, K260) is not implemented yet")
+        if not 0.0 <= cfg.belief_mix <= 1.0:
+            raise ValueError(f"[train] belief_mix = {cfg.belief_mix}: expected a share in [0, 1] (R5, 036 §4)")
         self.cfg = cfg
         self.items = items
         self.device = torch.device(device)
@@ -325,7 +325,7 @@ class Trainer:
         except (kernels.KernelError, ValueError):
             self.ctx.close()
             raise
-        self.weights = LossWeights(cfg.belief, cfg.recon)
+        self.weights = LossWeights(cfg.belief, cfg.recon, mix=cfg.belief_mix)
         self.reach = self.model.wm.cfg.reach()
         if self.model.wm.act.cells != wmlabel.COARSE:
             raise ValueError(f"coarse cells {self.model.wm.act.cells}, the C++ targets use {wmlabel.COARSE} (heads.imagine_grid 8, 035 §3.2)")

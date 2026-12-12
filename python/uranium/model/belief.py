@@ -293,7 +293,8 @@ class Belief(nn.Module):
     def condition(self, gr, y: BeliefTarget, rate: float, generator=None):
         values = self.normalize_target(y)
         if rate > 0:
-            s = self.normalize_bins(self.sample(gr.detach(), 1, 1.0, generator)[:, 0])
+            with torch.no_grad():
+                s = self.normalize_bins(self.sample(gr.detach(), 1, 1.0, generator)[:, 0])
             pick = torch.rand(values.shape[0], generator=generator, device=values.device) < rate
             values = torch.where(pick[:, None], s, values)
         return self.vector(values)

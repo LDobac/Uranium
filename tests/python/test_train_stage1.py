@@ -274,7 +274,7 @@ def test_test_share_never_trained_k234_k321(tmp_path):
         train.train_items([d], root, train.read_subset(train.DataCfg(subset="bad.txt"), root))
 
 
-def test_belief_mix_refused_and_fingerprint_r5_k260():
+def test_belief_mix_range_and_fingerprint_r5_k260():
     import hashlib
     import json
     from dataclasses import asdict
@@ -286,8 +286,62 @@ def test_belief_mix_refused_and_fingerprint_r5_k260():
     old = hashlib.sha256(json.dumps({"train": d, "net": {}, "bins": {}}, sort_keys=True).encode()).hexdigest()
     assert train.fingerprint(c, {}, {}) == old
     assert train.fingerprint(train.TrainCfg(belief_mix=0.5), {}, {}) != old
-    with pytest.raises(ValueError, match="belief_mix"):
-        train.Trainer(train.TrainCfg(belief_mix=0.5), [], "cpu", provisional=True)
+    for bad in (-0.1, 1.5):
+        with pytest.raises(ValueError, match="belief_mix"):
+            train.Trainer(train.TrainCfg(belief_mix=bad), [], "cpu", provisional=True)
+
+
+def test_belief_mix_trains_resumes_and_recomputes_r5_k260(data, tmp_path):
+    from uranium.model.core import State
+    from uranium.model.stage1 import window_loss
+
+    base = make(data)
+    try:
+        assert base.weights.mix == 0.0
+        run(base, 3)
+        wm0 = base.last["wm"]
+    finally:
+        base.close()
+    tr = make(data, belief_mix=0.5)
+    try:
+        assert tr.weights.mix == 0.5
+        want = run(tr, 5)
+        assert all(x is not None and math.isfinite(x) for x in want[0])
+    finally:
+        tr.close()
+    a = make(data, belief_mix=0.5)
+    try:
+        run(a, 3)
+        assert a.last["wm"] != wm0
+        a.save(tmp_path)
+    finally:
+        a.close()
+    b = make(data, belief_mix=0.5)
+    try:
+        torch.rand(5)
+        b.load(tmp_path)
+        assert run(b, 5) == want
+    finally:
+        b.close()
+    tr = make(data, belief_mix=1.0)
+    try:
+        win = tr._window()
+        m = tr.model
+        m.eval()
+        drop = torch.zeros(2, 32, dtype=torch.bool)
+        res = []
+        for recompute in (True, False):
+            m.zero_grad(set_to_none=True)
+            torch.manual_seed(11)
+            g, h, n = tr._zero_state()
+            loss, _, _ = window_loss(m, win, State(g, h, h.new_empty(0), h.new_empty(0), n), drop, tr.weights, 16, recompute)
+            loss.backward()
+            res.append((loss.detach(), {k: p.grad.clone() for k, p in m.named_parameters() if p.grad is not None}))
+        torch.testing.assert_close(res[0][0], res[1][0], rtol=1e-5, atol=1e-6)
+        for k, v in res[1][1].items():
+            torch.testing.assert_close(res[0][1][k], v, rtol=1e-4, atol=1e-6)
+    finally:
+        tr.close()
 
 
 def test_bins_roundtrip_and_belief_reps_036_r6():
