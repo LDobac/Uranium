@@ -981,3 +981,4 @@
 - 02:52 — 새 모델 추론 어댑터 지연(171M 무작위 초기화): B16·N256 1 step p95 CUDA bf16 graph 10.5 ms(eager 36.8)·ROCm f32 graph 52.2 ms(eager 53.9) ([근거](report/bench/2026_12_12_02_52_infer_latency.md))
 - 03:39 — 재레이블 리뷰 반영(무리 명령 12기 나눔, 프로토콜 7, 분기 판 기록 지연 판마다 2·3 — 사용자 결정 K479) 뒤 022-AC3 재확인: botgen 6판 일치 98.3~100% 전부 통과 ([근거](report/experiment/2026_12_12_02_08_relabel_alignment.md) 결과 3)
 - 11:14 — 1단계 학습 T 1,024·레인 4 실측: 기본 할당기는 조각화로 16 GB 넘침 → expandable_segments 기본(사용자 결정), 구간 CE fused 95.0 → 51.3 s/update 기본 채택, 재계산 구간 8은 메모리 −2.4 GiB·update당 +33% 느림, 항별 기울기 최대/최소 13,066배(update 1)·970배(update 100) ([근거](report/bench/2026_12_12_11_14_train_t1024.md))
+- 13:05 — 사용자 결정: 재계산 구간 기본 16 유지, 거친 위치 맵 경계를 넘는 건설은 원본 가장자리 칸·뒤집기 증강 "없음" 확정 → spec 035 §3.2 ([근거](spec/2026_12_11_16_23_035-world-model.md))
