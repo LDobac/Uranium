@@ -851,7 +851,7 @@ def main(argv: list[str] | None = None) -> int:
     def logged() -> bool:
         ok = inner()
         if ok and tr.step % LOG_EVERY == 0:
-            line = json.dumps({k: (round(v, 6) if isinstance(v, float) else v) for k, v in tr.last.items()})
+            line = json.dumps({k: (float(f"{v:.6g}") if isinstance(v, float) else v) for k, v in tr.last.items()})
             elog("[train] " + line)
             if a.log:
                 with open(a.log, "a", encoding="utf-8") as f:
