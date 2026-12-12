@@ -138,6 +138,7 @@ class Row:
     privileged: np.ndarray | None
     bc_label: np.ndarray
     bc_obs_step: int
+    bc_label_obs: feat.Obs
 
 
 @dataclass
@@ -230,9 +231,10 @@ class ViewFeed:
         h = h.copy()
         bh = self.labeler.bc[1].copy()
         bsrc = int(self.labeler.bc_labels[step]["obs_step"]) if self.labeler.bc_labels is not None else src
+        blab = lab if bsrc == src else cur if bsrc == step else _copy(self.fe, self.labeler.bc[0])
         train = step >= self.first_step
         w = 0 if self.excluded or not train else int(bh["weight"])
-        return Row(self.item, step, frame, cur, src, lab, h, train, w, self.excluded, e, p, bh, bsrc)
+        return Row(self.item, step, frame, cur, src, lab, h, train, w, self.excluded, e, p, bh, bsrc, blab)
 
     def _observations(self, start: int, stop: int):
         e = self.item.entry

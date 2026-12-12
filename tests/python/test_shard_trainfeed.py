@@ -21,7 +21,7 @@ def _chunk_obs(arrays: dict, r: int) -> bytes:
     return b"".join(np.ascontiguousarray(arrays[n][r]).tobytes() for n in feat.OBS_ARRAYS)
 
 
-def _reference(items, s, lanes=2, steps=4, **kw):
+def _reference(items, s, lanes=2, steps=4, bc_obs=None, **kw):
     fd = feed.BatchFeed(opt=feed.Options(step_frames=s, enemy=True, privileged=True, **kw))
     out = {}
     with ld.ShardLoader.create(items, 5, lanes, steps, ARENA, depth=1, step_frames=s) as L:
@@ -29,6 +29,8 @@ def _reference(items, s, lanes=2, steps=4, **kw):
             for _, _, r in fd.rows(b):
                 out[(r.item.key, r.step)] = (_obs_bytes(r.obs), r.label.tobytes(), _obs_bytes(r.enemy), r.privileged.tobytes(), r.obs_step,
                                              r.bc_weight, r.train, bool(r.bc_excluded), r.bc_label.tobytes(), r.bc_obs_step)
+                if bc_obs is not None:
+                    bc_obs[(r.item.key, r.step)] = _obs_bytes(r.bc_label_obs)
             b.release()
     fd.close()
     return out
@@ -83,15 +85,19 @@ def test_train_feed_equals_python_rows_048_r10_032_r19(tmp_path, s, threads):
     _write_game(tmp_path / "f", 6, teacher_col=teacher_blob(teacher_raws(sel=(999,))))
     _write_game(tmp_path / "f", 7, sel=(999,), teacher_col=teacher_blob(teacher_raws()))
     items = ld.catalog([tmp_path / "f"])
-    want = _reference(items, s)
+    bc_obs = {}
+    want = _reference(items, s, bc_obs=bc_obs)
     with TrainFeed.create(items, 2, 8, seed=5, opt=_opt(s, prepass_threads=threads)) as tf:
         got, _ = _rows(tf)
     assert len(got) == len(want) == sum(it.steps(s) for it in items)
+    obs_at = {key: vals[0] for key, vals, *_ in got}
     for key, vals, flags, _, frame in got:
         assert vals == want[key], key
         assert frame == 1 + s * key[1]
         assert bool(flags & trainfeed.ROW_START) == (key[1] == 0)
         assert (vals[8] != vals[1]) <= (key[0] in {items[i].key for i in (4, 5, 6)})
+        assert obs_at[(key[0], vals[9])] == bc_obs[key], key
+    assert any(vals[9] != key[1] for key, vals, *_ in got)
     bad = {k[0] for k, v, *_ in got if v[7]}
     assert bad == {items[3].key, items[5].key}
 
@@ -789,3 +795,18 @@ def test_train_and_gate_cut_bc_labels_by_game_kind_040_r21(tmp_path, monkeypatch
         late_kept[c] += late and whole[(key, step)] == 1
     assert late_kept[25] and late_kept[37] and late_kept[49]
     assert any(w for (key, _), w in cut.items() if cutoff[key] == 0)
+
+
+def test_bc_obs_cols_reuse_label_observation_row_048_r12():
+    rows = np.zeros((3, 6), trainfeed.ROW)
+    rows["flags"] = trainfeed.ROW_VALID
+    rows["item"] = [[4] * 6, [4] * 6, [7, 7, 7, 9, 9, 9]]
+    rows["step"] = [[10, 11, 12, 13, 14, 15], [20, 21, 22, 23, 24, 25], [5, 6, 7, 0, 1, 2]]
+    rows["bc_obs_step"] = [[10, 11, 11, 10, 14, 11], [18, 21, 22, 22, 24, 24], [5, 6, 6, 0, 0, 2]]
+    rows["flags"][1, 2] = 0
+    col, hit = trainfeed.bc_obs_cols(rows)
+    assert col.tolist() == [[0, 1, 1, 0, 4, 1], [0, 1, 2, 3, 4, 4], [0, 1, 1, 3, 3, 5]]
+    assert hit.tolist() == [[True] * 6, [False, True, False, False, True, True], [True] * 6]
+    rows["item"][2, 3] = 7
+    col, hit = trainfeed.bc_obs_cols(rows)
+    assert not hit[2, 4] and col[2, 4] == 4

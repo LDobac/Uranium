@@ -630,24 +630,41 @@ def test_policy_bc_nll_agree_half_round_dagger_050_r11(tiny):
     from uranium.diag.gate import report as gr
     from uranium.shard import trainfeed as tf
 
-    gaps, flips, weights = [], [], []
+    gaps, flips, weights, deferred, missing = [], [], [], [], []
 
     class Check(gm.GatePass):
         def _policy(self, win, c):
-            before = {k: self.acc[k].copy() for k in ("bc_sum", "agree_sum", "agree_full_sum")}
+            before = {k: self.acc[k].copy() for k in ("bc_sum", "agree_sum", "agree_full_sum", "bc_deferred", "bc_no_obs")}
             super()._policy(win, c)
             s0, s1 = c["s0"], c["s1"]
-            w = c["rows"]["bc_weight"][:, s0:s1].astype(np.float64) * c["valid"][:, s0:s1]
-            first = torch.from_numpy((c["rows"]["flags"][:, s0:s1] & tf.ROW_START) != 0)
-            out = self.model.net.forward_seq(c["obs"], win.labels_of(s0, s1), c["base"], s1 - s0, first)
-            ref = (-out.heads["joint"]).double().numpy() * w.reshape(-1)
+            rows = c["rows"][:, s0:s1]
+            w = rows["bc_weight"].astype(np.float64) * c["valid"][:, s0:s1]
+            n = s1 - s0
+            idx, d, miss = [], 0.0, 0.0
+            for lane in range(rows.shape[0]):
+                for t in range(n):
+                    r = rows[lane, t]
+                    want = [j for j in range(n) if rows["flags"][lane, j] & tf.ROW_VALID and rows["item"][lane, j] == r["item"]
+                            and rows["step"][lane, j] == r["bc_obs_step"] and j <= t]
+                    d += float(w[lane, t] > 0 and r["bc_obs_step"] != r["step"])
+                    if not want:
+                        miss += w[lane, t]
+                        w[lane, t] = 0.0
+                    idx.append(lane * n + (want[0] if want else t))
+            idx = torch.tensor(idx)
+            first = torch.from_numpy((rows["flags"] & tf.ROW_START) != 0)
+            lab = win.labels_of(s0, s1)
+            out = self.model.net.forward_seq(c["obs"], lab, c["base"], n, first)
+            sp, enc, obs = out.sp[idx], self._enc_rows(out.enc, idx), c["obs"].index(idx)
+            ref = (-self.model.net.heads(sp, enc, obs, lab, 1.0, None)["joint"]).double().numpy() * w.reshape(-1)
             units = c["units"][:, s0:s1].reshape(-1)
             got = self.acc["bc_sum"] - before["bc_sum"]
             exp = np.zeros_like(got)
             np.add.at(exp, units, np.where(np.isfinite(ref), ref, 0.0))
             gaps.append(float(np.abs(got - exp).max()))
-            lab = win.labels_of(s0, s1)
-            g = self.model.net.heads(out.sp, out.enc, c["obs"], None, 0.0, None)["chosen"]
+            deferred.append((float((self.acc["bc_deferred"] - before["bc_deferred"]).sum()), d))
+            missing.append((float((self.acc["bc_no_obs"] - before["bc_no_obs"]).sum()), miss))
+            g = self.model.net.heads(sp, enc, obs, None, 0.0, None)["chosen"]
             kind = self.model.net.table.target_kind[lab.action.long()]
             same = (g["action"] == lab.action.long()).numpy()
             tu = (g["target_unit"] == lab.target_unit.long()).numpy() | (kind != 1).numpy()
@@ -665,7 +682,9 @@ def test_policy_bc_nll_agree_half_round_dagger_050_r11(tiny):
     finally:
         p.close()
     assert gaps and max(gaps) < 1e-6 and max(flips) == 0.0
+    assert all(a == b for a, b in deferred + missing) and sum(b for _, b in deferred) > 0
     run = gr.Run(tiny["base"] / "policy")
+    assert run.acc["bc_deferred"].sum() == sum(b for _, b in deferred) and run.acc["bc_no_obs"].sum() == sum(b for _, b in missing)
     assert run.acc["bc_cnt"].sum() == pytest.approx(sum(weights)) and run.acc["bc_bad"].sum() == 0
     assert (run.acc["agree_full_sum"] <= run.acc["agree_sum"]).all()
     u = gr.unit_stats(run, gs.boot_weights(len(run.units), 20, 0), gr.unit_mask(run))

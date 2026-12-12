@@ -15,7 +15,7 @@ from uranium.shard import loader as ld
 from uranium.shard import trainfeed as tf
 from uranium.shard import wmtargets as wt
 
-VERSION = 5
+VERSION = 6
 STATE = "gate.json"
 LANES = "lanes"
 ACC = "acc"
@@ -249,7 +249,7 @@ class GatePass:
                 "exp_all_cnt": np.zeros((u, nk, len(TERMS))), "bel_sum": np.zeros(u), "bel_cnt": np.zeros(u),
                 "rec_sum": np.zeros(u), "rec_cnt": np.zeros(u), "s1_sum": np.zeros((3, len(S1_STEPS), dx)), "s1_sq": np.zeros((3, len(S1_STEPS), dx)),
                 "s1_n": np.zeros((3, len(S1_STEPS))), "s1_ent": np.zeros((3, len(S1_STEPS))), "bc_sum": np.zeros(u), "bc_cnt": np.zeros(u),
-                "agree_sum": np.zeros(u), "agree_full_sum": np.zeros(u), "bc_bad": np.zeros(u)}
+                "agree_sum": np.zeros(u), "agree_full_sum": np.zeros(u), "bc_bad": np.zeros(u), "bc_deferred": np.zeros(u), "bc_no_obs": np.zeros(u)}
 
     def _zero_state(self):
         z = self.model.net.zero_state(self.cfg.lanes, self.device)
@@ -430,17 +430,31 @@ class GatePass:
                                 "x": c["gr"][lanes, ts].float().cpu().numpy().astype(np.float16)})
 
     def _policy(self, win, c) -> None:
+        import torch
+
         s0, s1 = c["s0"], c["s1"]
-        w = c["rows"]["bc_weight"][:, s0:s1].astype(np.float64) * c["valid"][:, s0:s1]
+        rows = c["rows"][:, s0:s1]
+        w = rows["bc_weight"].astype(np.float64) * c["valid"][:, s0:s1]
+        col, hit = tf.bc_obs_cols(rows)
+        units = c["units"][:, s0:s1].reshape(-1)
+        a = self.acc
+        np.add.at(a["bc_deferred"], units, ((w > 0) & (rows["bc_obs_step"] != rows["step"])).reshape(-1).astype(np.float64))
+        np.add.at(a["bc_no_obs"], units, np.where(hit, 0.0, w).reshape(-1))
+        w = np.where(hit, w, 0.0)
         if not (w > 0).any():
             return
         net = self.model.net
+        L, S = w.shape
         R = w.size
         sp = net.skip(c["gr"].reshape(R, -1), c["u"].reshape(R, -1))
+        enc, obs = c["enc"], c["obs"]
+        if (col != np.arange(S)).any():
+            idx = torch.from_numpy((np.arange(L)[:, None] * S + col).reshape(R)).to(sp.device)
+            sp, enc, obs = sp[idx], self._enc_rows(enc, idx), obs.index(idx)
         labels = (win.bc_labels_of or win.labels_of)(s0, s1)
-        out = net.heads(sp, c["enc"], c["obs"], labels, 1.0, None)
+        out = net.heads(sp, enc, obs, labels, 1.0, None)
         nll = (-out["joint"]).double().cpu().numpy()
-        greedy = net.heads(sp, c["enc"], c["obs"], None, 0.0, None)["chosen"]
+        greedy = net.heads(sp, enc, obs, None, 0.0, None)["chosen"]
         la = labels.action.long()
         info = net.table.info(la)
         same = greedy["action"] == la
@@ -448,8 +462,6 @@ class GatePass:
         agree, agree_full = same.cpu().numpy(), full.cpu().numpy()
         wf = w.reshape(R)
         ok = np.isfinite(nll)
-        units = c["units"][:, s0:s1].reshape(R)
-        a = self.acc
         np.add.at(a["bc_sum"], units, np.where(ok, wf * np.where(ok, nll, 0.0), 0.0))
         np.add.at(a["bc_cnt"], units, np.where(ok, wf, 0.0))
         np.add.at(a["agree_sum"], units, np.where(ok, wf * agree, 0.0))

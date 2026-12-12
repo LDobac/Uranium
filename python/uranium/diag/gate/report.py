@@ -90,6 +90,9 @@ def unit_stats(run: Run, w: np.ndarray, mask: np.ndarray) -> dict:
             out[mid]["reps"] = reps
             out[mid]["steps"] = float(tot(a["bc_cnt"], one))
             out[mid]["non_finite_steps"] = float(tot(a["bc_bad"], one))
+            for k, name in (("bc_deferred", "deferred_steps"), ("bc_no_obs", "no_obs_steps")):
+                if k in a:
+                    out[mid][name] = float(tot(a[k], one))
     return out
 
 

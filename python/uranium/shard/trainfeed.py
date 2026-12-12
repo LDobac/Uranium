@@ -175,6 +175,19 @@ def order(items: list[Item], seed: int, epoch: int) -> list[Item]:
     return sorted(items, key=k)
 
 
+def bc_obs_cols(rows: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    lanes, n = rows.shape
+    t = np.broadcast_to(np.arange(n, dtype=np.int64), (lanes, n))
+    back = rows["step"].astype(np.int64) - rows["bc_obs_step"].astype(np.int64)
+    src = t - back
+    valid = (rows["flags"] & ROW_VALID) != 0
+    inside = valid & (back >= 0) & (src >= 0)
+    col = np.where(inside, src, t)
+    lane = np.arange(lanes)[:, None]
+    hit = inside & valid[lane, col] & (rows["item"][lane, col] == rows["item"]) & (rows["step"][lane, col] == rows["bc_obs_step"])
+    return np.where(hit, col, t), hit
+
+
 def fingerprint(items: list[Item], step_frames: int) -> str:
     h = hashlib.sha256()
     for it in items:
