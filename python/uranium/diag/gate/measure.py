@@ -32,6 +32,8 @@ HEAD_K = (8, 32)
 ROLL_SHAPES = (("e_self", (2, J)), ("e_priv", (2, J)), ("lat", (2, J)), ("pers_self", (J,)), ("pers_priv", (J,)), ("pers_priv_sample", (J,)),
                ("lat_den", (J,)), ("k_self", (2, 2)), ("k_priv", (2, 2)), ("k_lat", (2, 2)))
 ENGAGE, ARRIVE = 0, 1
+ENC_ROWS = 32
+ENTITY_FIELDS = ("entity_cat", "entity_cont", "entity_mask", "entity_cell", "entity_pos", "unit_cap", "is_building")
 
 
 
@@ -183,6 +185,8 @@ class GatePass:
             raise ValueError(f"world model reach {self.reach} < open-loop depth {J}")
         if self.cfg.cond not in CONDS:
             raise ValueError(f"cond {self.cfg.cond!r}: expected one of {list(CONDS)}")
+        if self.cfg.steps < self.reach:
+            raise ValueError(f"T {self.cfg.steps} < world model reach {self.reach}: the next window must hold the reach rows")
         if self.cfg.segment % m.net.core.every or self.cfg.steps % self.cfg.segment:
             raise ValueError(f"segment {self.cfg.segment} must divide T {self.cfg.steps} and be a multiple of the memory write period {m.net.core.every}")
         self.ctx = wt.context()
@@ -196,6 +200,12 @@ class GatePass:
         self.pos_before = None
         self.lanes_of = None
         self.buf = None
+        from uranium import kernels
+        from uranium.device import FEED_HOST, GATE_FAST, feed_host, gate_fast
+
+        self.host = feed_host(self.device)
+        self.impl = kernels.meta(self.model.net, self.device, extra={FEED_HOST: "on" if self.host else "off", GATE_FAST: "on" if gate_fast() else "off"})
+        self.hosted = None
         self.starts = self._start_keys(starts or [])
         self.branch = self._branch_keys()
         self.probe = self._probe_keys()
@@ -278,7 +288,7 @@ class GatePass:
 
         self.feed = tf.TrainFeed.fixed(self.items, self.cfg.lanes, self.cfg.steps, pre_of=self.pre_of, opt=self._opt(), pos=pos)
         self.lanes_of = ld.lanes_of([it.steps(self.feed.step_frames) for it in self.feed.items], self.cfg.lanes)
-        if self.buf is None or self.buf.numel() < self.feed.layout.bytes:
+        if not self.host and (self.buf is None or self.buf.numel() < self.feed.layout.bytes):
             self.buf = torch.empty(self.feed.layout.bytes, dtype=torch.uint8, device=self.device)
 
     def _main(self):
@@ -288,14 +298,27 @@ class GatePass:
             self._open(None)
         if self.held is not None:
             c, self.held = self.held, None
-            return Data(c, self.device, self.buf)
+            return self._data(c)
         if self.ended:
             return None
         c = self.feed.next()
         if c is None:
             self.ended = True
             return None
-        return Data(c, self.device, self.buf)
+        return self._data(c)
+
+    def _data(self, c):
+        from uranium.train import Data
+
+        d = Data(c, self.device, self.buf, host=self.host)
+        if self.host:
+            self.hosted = d
+        return d
+
+    def _release(self) -> None:
+        if self.hosted is not None:
+            self.hosted.release()
+            self.hosted = None
 
     def _lookahead(self):
         from uranium.train import Data
@@ -353,7 +376,10 @@ class GatePass:
                 self.done = True
                 self.save()
                 break
-            self.measure(*got)
+            try:
+                self.measure(*got)
+            finally:
+                self._release()
             self.windows += 1
             done_here += 1
             if self.windows % self.cfg.save_every == 0:
@@ -394,7 +420,7 @@ class GatePass:
             for s0 in range(0, T, seg):
                 s1 = s0 + seg
                 obs = win.obs_of(s0, s1)
-                enc = net.encode(obs)
+                enc = self._encode(obs)
                 x = enc.x.view(L, seg, -1)
                 base = net.core.refresh(st)
                 gr, uu, st, _ = net.core.seq_bank(x, st, win.first[:, s0:s1])
@@ -536,6 +562,7 @@ class GatePass:
         import torch.nn.functional as F
 
         from uranium.model.belief import BeliefTarget
+        from uranium.device import gate_fast
         from uranium.model.world import bce
 
         m = self.model
@@ -573,7 +600,7 @@ class GatePass:
                 a = wm.unknown(wm.action_summary(win.acts.sum_kind[:, s0:s1, di - 1].reshape(R, -1), win.acts.sum_cell[:, s0:s1, di - 1].reshape(R, -1)),
                                unknown)
             o = wm.heads(gr_f, a, b_f, k)
-            ou = wm.heads(gr_f, a_unk, b_f, k)
+            ou_ev = wm.head_event(gr_f, a_unk, b_f, k) if gate_fast() else wm.heads(gr_f, a_unk, b_f, k).event
             mk = {p: v[:, s0:s1].reshape(R) for p, v in masks[f"d{k}"].items()}
             mka = {p: v[:, s0:s1].reshape(R) for p, v in c["masks_all"][f"d{k}"].items()}
             pi = tg.priv_idx[:, s0 + k:s1 + k].reshape(R, -1)
@@ -597,7 +624,7 @@ class GatePass:
                 lat_m[:, di] = mk["state"].double()
             ev_mask_all[:, di] = mka["interval"]
             ev_score[:, 0, di] = torch.sigmoid(o.event.float())
-            ev_score[:, 1, di] = torch.sigmoid(ou.event.float())
+            ev_score[:, 1, di] = torch.sigmoid(ou_ev.float())
             ev_mask[:, di] = mk["interval"]
             vals[:, di] = o.value()
         rec = wm.self_layout.ce(wm.recon(c["enc"].x), tg.self_idx[:, s0:s1].reshape(R, -1), tg.self_frac[:, s0:s1].reshape(R, -1)).mean(-1)
@@ -672,6 +699,43 @@ class GatePass:
         e = tail["enc"]
         enc = Encoded(e.x.to(device), e.e.to(device), e.s8.to(device), [s.to(device) for s in e.skips], e.c.to(device), e.s_raw.to(device))
         return {"rows": tail["rows"].copy(), "gr": tail["gr"].to(device), "u": tail["u"].to(device), "enc": enc, "obs": tail["obs"].to(device)}
+
+    def _encode(self, obs):
+        import torch
+
+        from uranium.device import gate_fast
+        from uranium.model.encoder import Encoded
+
+        net = self.model.net
+        m = obs.entity_mask
+        rows, n = m.shape
+        if not gate_fast() or rows <= ENC_ROWS:
+            return net.encode(obs)
+        last = (m.long() * torch.arange(1, n + 1, device=m.device)).amax(1)
+        order = torch.argsort(last, stable=True)
+        tops = last[order].cpu().numpy()
+        out = None
+        for a in range(0, rows, ENC_ROWS):
+            b = min(rows, a + ENC_ROWS)
+            idx = order[a:b]
+            k = max(1, int(tops[b - 1]))
+            sub = obs.index(idx)
+            sub = replace(sub, **{f: getattr(sub, f)[:, :k] for f in ENTITY_FIELDS})
+            got = net.encode(sub)
+            if out is None:
+                def blank(t):
+                    return t.new_empty((rows,) + tuple(t.shape[1:]))
+
+                out = Encoded(blank(got.x), got.e.new_zeros((rows, n) + tuple(got.e.shape[2:])), blank(got.s8), [blank(s) for s in got.skips],
+                              blank(got.c), blank(got.s_raw))
+            out.x[idx] = got.x
+            out.e[idx, :k] = got.e
+            out.s8[idx] = got.s8
+            for s, g in zip(out.skips, got.skips):
+                s[idx] = g
+            out.c[idx] = got.c
+            out.s_raw[idx] = got.s_raw
+        return out
 
     def _enc_rows(self, enc, rows):
         from uranium.model.encoder import Encoded
@@ -932,7 +996,7 @@ class GatePass:
                 "train_config": self.loaded.meta.get("train"), "train_net": self.loaded.meta.get("net"), "data": self.data_tag,
                 "items": items_fingerprint(self.items), "n_units": self.n_units, "windows": self.windows, "parts": self.parts, "snap": self.snap, "done": self.done,
                 "ended": self.ended and self.held is None, "feed": fs, "cfg": asdict(self.cfg), "starts": len(self.starts), "starts_sha256": starts_hash(self.starts), "probe": len(self.probe), "step_frames": self._step_frames(),
-                "device": str(self.device), "precision": "f32", "distances": [int(k) for k in self.model.wm.cfg.distances], "units": self.units_info(), "unit_class": [[k[0], int(k[1]), v] for k, v in self.unit_class.items()],
+                "device": str(self.device), "precision": "f32", "impl": self.impl, "distances": [int(k) for k in self.model.wm.cfg.distances], "units": self.units_info(), "unit_class": [[k[0], int(k[1]), v] for k, v in self.unit_class.items()],
                 "labels": self.labels, "wall_s": time.time() - self.started_at}
         _atomic(self.out / STATE, lambda p: p.write_text(json.dumps(meta), encoding="utf-8"))
         self._drop_snaps()
@@ -976,6 +1040,7 @@ class GatePass:
         return True
 
     def close(self) -> None:
+        self._release()
         self.held = None
         if self.feed is not None:
             self.feed.close()

@@ -228,6 +228,13 @@ class WorldModel(nn.Module):
         x, s, p, ev, oc, te, m = head(z)
         return WMOut(simnorm(x, self.simnorm), s, p, ev, oc, te.squeeze(-1), m)
 
+    def head_event(self, gr, a, b, k: int):
+        head = self.heads_k[self.cfg.distances.index(k)]
+        z = torch.cat([gr, a.to(gr.dtype), b.to(gr.dtype)], -1)
+        lo = sum(head.widths[:3])
+        hi = lo + head.widths[3]
+        return F.linear(F.relu(head.l2(F.relu(head.l1(z)))), head.out.weight[lo:hi], head.out.bias[lo:hi])
+
     def leaf_value(self, gr, b):
         a = self.unknown_action.to(gr.dtype).expand(*gr.shape[:-1], -1)
         return self.heads(gr, a, b, 1).value()

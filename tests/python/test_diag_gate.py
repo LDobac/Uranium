@@ -961,3 +961,127 @@ def test_compare_metrics_and_mid_from_gate_runs_k258_k497(tiny, cond_runs, ref_r
         (bad / gm.STATE).write_text(json.dumps(m), encoding="utf-8")
         with pytest.raises(ValueError, match=want):
             cmp.main(["mid", "--base", str(cond_runs["latent"]), str(cond_runs["truth"]), "--cell", str(bad), "--boot", "20"])
+
+
+def _sorted_part(d):
+    if not d:
+        return d
+    o = np.lexsort((d["step"], d["unit"]))
+    return {k: v[o] for k, v in d.items()}
+
+
+COUNT_KEYS = ("exp_cnt", "exp_all_cnt", "bel_cnt", "rec_cnt", "bc_cnt", "s1_n")
+
+
+def _assert_same_run(a_dir, b_dir, rtol=1e-4, atol=1e-5):
+    ma, a, pa = _read(a_dir)
+    mb, b, pb = _read(b_dir)
+    assert ma["done"] and mb["done"] and ma["units"] == mb["units"]
+    assert set(a) == set(b)
+    for k in a:
+        if k in COUNT_KEYS:
+            np.testing.assert_array_equal(a[k], b[k], err_msg=k)
+        else:
+            np.testing.assert_allclose(a[k], b[k], rtol=rtol, atol=atol, err_msg=k)
+    for n in pa:
+        x, y = _sorted_part(pa[n]), _sorted_part(pb[n])
+        assert set(x) == set(y), n
+        for k in x:
+            if x[k].dtype.kind in "biu":
+                np.testing.assert_array_equal(x[k], y[k], err_msg=f"{n}.{k}")
+            else:
+                tol = 2e-3 if x[k].dtype == np.float16 else rtol
+                np.testing.assert_allclose(x[k].astype(np.float64), y[k].astype(np.float64), rtol=tol, atol=max(atol, tol), equal_nan=True, err_msg=f"{n}.{k}")
+
+
+def test_head_event_is_event_columns_032_r19(tiny):
+    wm = tiny["loaded"].model.wm
+    g = torch.Generator().manual_seed(3)
+    rows = 7
+    gr = torch.randn(rows, wm.state_width, generator=g)
+    a = torch.randn(rows, wm.cfg.action, generator=g)
+    b = torch.randn(rows, wm.cfg.sample, generator=g)
+    with torch.no_grad():
+        for k in wm.cfg.distances:
+            torch.testing.assert_close(wm.head_event(gr, a, b, k), wm.heads(gr, a, b, k).event, rtol=1e-6, atol=1e-6)
+
+
+def test_gate_fast_same_as_reference_032_r19(tiny, ref_run, monkeypatch):
+    from uranium.device import GATE_FAST
+    from uranium.diag.gate import measure as gm
+
+    monkeypatch.setenv(GATE_FAST, "on")
+    monkeypatch.setattr(gm, "ENC_ROWS", 8)
+    out = tiny["base"] / "fast"
+    p = _pass(tiny, out)
+    try:
+        assert p.run()
+    finally:
+        p.close()
+    assert "URANIUM_GATE_FAST=on" in json.loads((out / "gate.json").read_text(encoding="utf-8"))["impl"]
+    _assert_same_run(ref_run, out, rtol=1e-5, atol=1e-6)
+
+
+def test_gate_lane_regroup_same_032_r19(tiny, ref_run):
+    from uranium.diag.gate import measure as gm
+
+    cfg = gm.GateCfg(lanes=3, steps=64, segment=8, save_every=2, label_threads=2, game_workers=2, probe_rows=PROBE_ROWS)
+    out = tiny["base"] / "regroup"
+    p = gm.GatePass(tiny["loaded"], tiny["items"], "cpu", out, cfg, starts=tiny["starts"], feed_opt={"sources": tiny["sources"]})
+    try:
+        assert p.run()
+    finally:
+        p.close()
+    _assert_same_run(ref_run, out)
+
+
+def test_gate_refuses_window_shorter_than_reach(tiny):
+    from uranium.diag.gate import measure as gm
+
+    cfg = gm.GateCfg(lanes=2, steps=16, segment=8, label_threads=2, game_workers=2)
+    with pytest.raises(ValueError, match="reach"):
+        gm.GatePass(tiny["loaded"], tiny["items"], "cpu", tiny["base"] / "short", cfg, feed_opt={"sources": tiny["sources"]})
+
+
+def test_gate_defaults_gpu_only():
+    from uranium.device import FEED_HOST, GATE_FAST, gate_defaults
+
+    env = {}
+    assert gate_defaults("cpu", env) == {} and env == {}
+    assert gate_defaults("cuda", env) == {FEED_HOST: "on", GATE_FAST: "on"}
+    env = {FEED_HOST: "off"}
+    assert gate_defaults("cuda", env)[FEED_HOST] == "off" and env[GATE_FAST] == "on"
+
+
+@pytest.mark.gpu
+def test_gate_gpu_switches_same_032_r19_060_r1(tiny, monkeypatch):
+    from uranium import kernels
+    from uranium.device import FEED_HOST, GATE_FAST
+    from uranium.diag.gate import load as gl
+    from uranium.diag.gate import measure as gm
+    from uranium.model.world import WMConfig
+    from test_train_stage1 import BELIEF
+
+    if not torch.cuda.is_available():
+        pytest.skip("no GPU")
+    loaded = gl.load(tiny["base"] / "ckpt", "cuda", WMConfig(action=16, sample=16), BELIEF)
+    cfg = gm.GateCfg(lanes=2, steps=32, segment=16, save_every=2, label_threads=2, game_workers=2, probe_rows=PROBE_ROWS)
+
+    def run(name, env):
+        for k, v in env.items():
+            monkeypatch.setenv(k, v)
+        out = tiny["base"] / name
+        p = gm.GatePass(loaded, tiny["items"], "cuda", out, cfg, starts=tiny["starts"], feed_opt={"sources": tiny["sources"]})
+        try:
+            assert p.run()
+        finally:
+            p.close()
+        return out
+
+    ref = run("gpu_ref", {FEED_HOST: "off", GATE_FAST: "off", kernels.ENTITY_ATTN: "torch"})
+    host = run("gpu_host", {FEED_HOST: "on"})
+    _assert_same_run(ref, host, rtol=1e-6, atol=1e-6)
+    fast = run("gpu_fast", {GATE_FAST: "on"})
+    _assert_same_run(ref, fast, rtol=1e-4, atol=1e-5)
+    impl = json.loads((fast / "gate.json").read_text(encoding="utf-8"))["impl"]
+    assert "URANIUM_FEED_HOST=on" in impl and "URANIUM_GATE_FAST=on" in impl

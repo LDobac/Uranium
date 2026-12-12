@@ -49,6 +49,12 @@ def cmd_run(a) -> int:
     from uranium.diag.gate import starts as gst
     from uranium.model.world import WMConfig
 
+    import torch
+
+    from uranium import device as udev
+
+    udev.configure(udev.detect() if torch.device(a.device).type == "cuda" else "cpu")
+    udev.gate_defaults(a.device)
     wm = _cfg_json(a.wm_config)
     loaded = gl.load(a.ckpt, a.device, WMConfig(**wm) if wm else None, _cfg_json(a.belief_config))
     items, tag = _items(a)

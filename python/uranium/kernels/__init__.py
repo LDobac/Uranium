@@ -132,10 +132,10 @@ def check(net, device) -> str:
     return "fused"
 
 
-def meta(net, device, train: bool = False) -> list[str]:
+def meta(net, device, train: bool = False, extra: dict | None = None) -> list[str]:
     from uranium.device import impl_settings, train_applied
 
-    applied = {ENTITY_ATTN: check(net, device), **train_applied(device, train)}
+    applied = {ENTITY_ATTN: check(net, device), **train_applied(device, train), **(extra or {})}
     out = []
     for s in impl_settings():
         k, want = s.split("=", 1)

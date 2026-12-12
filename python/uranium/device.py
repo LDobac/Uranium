@@ -73,7 +73,7 @@ IMPL_SWITCHES = (
     "URANIUM_ENTITY_ATTN", "URANIUM_ADAM", "URANIUM_COMPILE", "URANIUM_COMPILE_DYNAMIC", "URANIUM_COMPILE_RNG", "URANIUM_INFER_GRAPH",
     "URANIUM_INFER_GRAPH_MAX_BATCH", "URANIUM_CHANNELS_LAST", "URANIUM_SPATIAL_BF16", "URANIUM_STEM_PAD",
     "URANIUM_BC_PAD_ENTITIES", "URANIUM_RL_COMPILE", "URANIUM_RL_CHANNELS_LAST", "URANIUM_BIN_CE", "URANIUM_TRAIN_COMPILE",
-    "URANIUM_TRAIN_COMPILE_PARTS", "URANIUM_FEED_HOST",
+    "URANIUM_TRAIN_COMPILE_PARTS", "URANIUM_FEED_HOST", "URANIUM_GATE_FAST",
 )
 
 
@@ -151,6 +151,21 @@ def train_compiled(part: str, fn):
 
 def feed_host(device: torch.device) -> bool:
     return device.type == "cuda" and env_choice(FEED_HOST, ("off", "on"), "off") == "on"
+
+
+GATE_FAST = "URANIUM_GATE_FAST"
+GATE_GPU_DEFAULTS = {FEED_HOST: "on", GATE_FAST: "on"}
+
+
+def gate_fast() -> bool:
+    return env_choice(GATE_FAST, ("off", "on"), "off") == "on"
+
+
+def gate_defaults(device, environ=None) -> dict:
+    environ = os.environ if environ is None else environ
+    if torch.device(device).type != "cuda":
+        return {}
+    return {k: environ.setdefault(k, v) for k, v in GATE_GPU_DEFAULTS.items()}
 
 
 def train_applied(device: torch.device, train: bool) -> dict:
