@@ -264,6 +264,9 @@ def _boot_args(p):
 
 
 def main(argv=None) -> int:
+    from uranium import env
+
+    env.load()
     ap = argparse.ArgumentParser(prog="python -m uranium.diag.gate", description=__doc__)
     sub = ap.add_subparsers(dest="cmd", required=True)
     p = sub.add_parser("run", help="checkpoint pass over a data share, resumable")
