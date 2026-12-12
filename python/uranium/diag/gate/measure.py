@@ -256,7 +256,7 @@ class GatePass:
         return (z.g.float(), z.h.float(), z.n)
 
     def _opt(self) -> tf.Options:
-        o = tf.Options(compact=True, enemy=False, privileged=False, cutoff_of=None, race_mask=0.0, augment=False, unknown_ratio=0.0,
+        o = tf.Options(compact=True, enemy=False, privileged=False, race_mask=0.0, augment=False, unknown_ratio=0.0,
                        pinned=self.device.type == "cuda", buffers=self.cfg.buffers)
         for k, v in self.feed_opt.items():
             setattr(o, k, v)

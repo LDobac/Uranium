@@ -737,3 +737,55 @@ def test_train_data_bc_actions_are_teacher_labels_048_r7(tmp_path):
     assert b.action.tolist() == bc["action"].astype(np.int64).reshape(-1).tolist()
     assert b.target_loc.tolist() == bc["target_loc"].astype(np.int64).reshape(-1).tolist()
     assert a.target_loc.tolist() != b.target_loc.tolist()
+
+
+def _bc_weights(items, opt) -> dict:
+    out = {}
+    with TrainFeed.fixed(items, len(items), 8, opt=opt) as tf:
+        for c in tf:
+            for row in c.rows.reshape(-1):
+                if int(row["flags"]) & trainfeed.ROW_VALID:
+                    out[(tf.items[int(row["item"])].key, int(row["step"]))] = int(row["bc_weight"])
+    return out
+
+
+@pytest.mark.parametrize("who", ["train", "gate"])
+def test_train_and_gate_cut_bc_labels_by_game_kind_040_r21(tmp_path, monkeypatch, who):
+    torch = pytest.importorskip("torch")
+    from types import SimpleNamespace
+
+    from uranium import train
+    from uranium.diag.gate import measure as gm
+
+    monkeypatch.setattr(ld, "TEACHER_BC_CUTOFF", {"terran_react": 25, "terran_tp": 49})
+    monkeypatch.setattr(ld, "DAGGER_BC_CUTOFF", 37)
+    f = tmp_path / "f"
+    _write_game(f, 1, teacher_col=teacher_blob(teacher_raws()), src="dagger", teacher="terran_tp")
+    _write_game(f, 2, src="botgen", teacher="terran_react")
+    _write_game(f, 3, src="botgen", teacher="terran_tp")
+    _write_game(f, 4, src="dagger", teacher="terran_tp", bc_excluded="old_model_world_only")
+    _write_game(f, 5)
+    items = ld.catalog([f])
+    feed_opt = {"sources": SOURCES, "unknown_ratio": 0.0}
+    cpu = torch.device("cpu")
+    if who == "train":
+        cfg = SimpleNamespace(race_mask=0.0, seed=1, augment=False)
+        opt = train.Trainer._opt(SimpleNamespace(cfg=cfg, known_invalid={}, device=cpu, feed_opt=feed_opt))
+    else:
+        opt = gm.GatePass._opt(SimpleNamespace(cfg=gm.GateCfg(), device=cpu, feed_opt=feed_opt))
+    cut = _bc_weights(items, opt)
+    opt.cutoff_of = None
+    whole = _bc_weights(items, opt)
+    assert cut.keys() == whole.keys()
+    table = {("dagger", "terran_tp", None): 37, ("botgen", "terran_react", None): 25, ("botgen", "terran_tp", None): 49,
+             ("dagger", "terran_tp", "old_model_world_only"): 0, ("test", None, None): 0}
+    cutoff = {it.key: table[(it.meta["src"], it.meta.get("teacher") or None, it.meta.get("bc_excluded"))] for it in items}
+    assert sorted(cutoff.values()) == [0, 0, 25, 37, 49]
+    late_kept = {c: 0 for c in cutoff.values()}
+    for (key, step), w in cut.items():
+        c = cutoff[key]
+        late = c > 0 and 1 + 6 * step >= c
+        assert w == (0 if late else whole[(key, step)])
+        late_kept[c] += late and whole[(key, step)] == 1
+    assert late_kept[25] and late_kept[37] and late_kept[49]
+    assert any(w for (key, _), w in cut.items() if cutoff[key] == 0)

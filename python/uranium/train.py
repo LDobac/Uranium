@@ -303,7 +303,7 @@ class Trainer:
         return (z.g.float(), z.h.float(), z.n)
 
     def _opt(self):
-        o = tf.Options(compact=True, enemy=False, privileged=False, cutoff_of=None, race_mask=self.cfg.race_mask, race_seed=self.cfg.seed,
+        o = tf.Options(compact=True, enemy=False, privileged=False, race_mask=self.cfg.race_mask, race_seed=self.cfg.seed,
                        unknown_seed=self.cfg.seed, known_invalid=dict(self.known_invalid), pinned=self.device.type == "cuda", buffers=3,
                        augment=self.cfg.augment, augment_seed=self.cfg.seed)
         for k, v in self.feed_opt.items():
