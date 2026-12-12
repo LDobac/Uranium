@@ -30,9 +30,13 @@ def wait_sessions(count, want: int) -> int:
     return count(True)
 
 
+def began(rec: dict) -> bool:
+    return "start_error" not in rec and rec.get("reason") != "Rejected"
+
+
 def wait_results(fetch, want: int) -> list[dict]:
     end = time.monotonic() + SESSION_WAIT_S
-    while len(fetch(False)) < want and time.monotonic() < end:
+    while sum(map(began, fetch(False))) < want and time.monotonic() < end:
         time.sleep(0.05)
     return fetch(True)
 

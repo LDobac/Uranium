@@ -288,12 +288,12 @@ class Serve:
             r.extra = {"start_error": failed[0]}
             r.started = not failed[1]
         rec = r.record()
-        if self.results is not None:
-            with open(self.results, "a", encoding="utf-8") as fh:
-                fh.write(json.dumps(rec) + "\n")
         keep = getattr(self.policy, "finished", None)
         if keep is not None:
             keep(r.game_id, rec)
+        if self.results is not None:
+            with open(self.results, "a", encoding="utf-8") as fh:
+                fh.write(json.dumps(rec) + "\n")
         self.server.release(s)
         return r
 

@@ -406,16 +406,64 @@ def test_020_r13_missing_session_results_counted_after_wait(monkeypatch):
 
 
 def test_020_r13_resumed_game_uses_only_latest_sessions_per_hid():
-    pl = P.parse_plan({"name": "s", "matchup": [{"map": "fighting_spirit", "games": 2, "p0": {"kind": "t0", "race": "terran"},
+    from uranium.agent.policies import PolicySpec, Router
+
+    pl = P.parse_plan({"name": "s", "matchup": [{"map": "fighting_spirit", "games": 3, "p0": {"kind": "t0", "race": "terran"},
                                                   "p1": {"kind": "t0", "race": "zerg"}}]})
-    s = lambda g, slot, w, idx: {"game_id": g, "slot": slot, "winner": w, "end_frame": 5000, "reason": "Elimination", "player_index": idx}
-    games = [{"game_id": 1, "matchup": 0, "map": "FightingSpirit", "outcome": "Finished"},
-             {"game_id": 2, "matchup": 0, "map": "FightingSpirit", "outcome": "Finished"}]
-    sessions = [s(1, 0, 1, 0), s(1, 1, 1, 1), s(2, 0, 0, 0), s(1, 1, 0, 1), s(1, 0, 0, 0), s(2, 1, 0, 1)]
+    router = Router({"t0": object()})
+
+    def s(g, slot, w):
+        return {"game_id": g, "slot": slot, "winner": w, "end_frame": 5000, "reason": "Elimination", "player_index": slot}
+
+    def attempt(g, *recs):
+        router.route(g, 0, PolicySpec())
+        router.route(g, 1, PolicySpec())
+        time.sleep(0.002)
+        for rec in recs:
+            router.finished(g, rec)
+        return list(recs)
+
+    old1 = attempt(1, s(1, 0, 1), s(1, 1, 1))
+    old3 = attempt(3, s(3, 1, 1))
+    new1 = attempt(1, s(1, 1, 0), s(1, 0, 0))
+    two = attempt(2, s(2, 0, 0), s(2, 1, 0))
+    new3 = attempt(3, s(3, 0, 0), s(3, 1, 0))
+    assert old1[0]["routed_ns"] == old1[1]["routed_ns"] < new1[0]["routed_ns"] == new1[1]["routed_ns"]
+    sessions = old1 + old3 + two[:1] + new1 + new3 + two[1:]
     latest = report.latest_sessions(sessions)
-    assert [x["winner"] for x in latest[1]] == [0, 0] and len(latest[2]) == 2
+    assert latest[1] == new1 and latest[2] == two and latest[3] == new3
+    games = [{"game_id": g, "matchup": 0, "map": "FightingSpirit", "outcome": "Finished"} for g in (1, 2, 3)]
     r, = report.summarize(pl, games, sessions).values()
-    assert (r.p0, r.p1, r.disagree) == (2, 0, 0)
+    assert (r.p0, r.p1, r.disagree) == (3, 0, 0)
+    legacy = [{k: v for k, v in x.items() if k != "routed_ns"} for x in old1 + new1]
+    assert report.latest_sessions(legacy)[1] == legacy
+
+
+def test_020_r13_rejected_sessions_do_not_end_the_wait(monkeypatch):
+    import types
+
+    from uranium.runner import agent as ag
+
+    monkeypatch.setattr(ag, "SESSION_WAIT_S", 0.3)
+    rejected = {"game_id": 9, "slot": 1, "reason": "Rejected", "start_error": "Unrouted: no route"}
+    failed = {"game_id": 9, "slot": 1, "reason": "Disconnected", "start_error": "ValueError: x"}
+    real = {"game_id": 9, "slot": 0, "reason": "Elimination", "winner": 0}
+    assert not ag.began(rejected) and not ag.began(failed) and ag.began(real)
+    held = [rejected, failed]
+    later = threading.Timer(0.1, lambda: held.append(real))
+
+    class Agent:
+        def results(self, game_id, want):
+            return ag.wait_results(lambda pop: list(held), want)
+
+    sh = types.SimpleNamespace(agent=Agent(), results=Sink())
+    later.start()
+    t = time.monotonic()
+    assert run.session_results(sh, 9, 1, 1) == 0
+    assert time.monotonic() - t < 0.3 and sh.results.rows == [rejected, failed, real]
+    held.remove(real)
+    sh.results.rows.clear()
+    assert run.session_results(sh, 9, 1, 1) == 1 and sh.results.rows == [rejected, failed]
 
 
 @pytest.mark.cpp

@@ -102,10 +102,11 @@ def p0_won(sessions: list[dict], v: Verdict, matchup: Matchup | None = None) -> 
 def latest_sessions(sessions: list[dict]) -> dict[int, list[dict]]:
     by_hostd: dict[int, list[dict]] = defaultdict(list)
     for s in sessions:
-        cur = by_hostd[s.get("game_id")]
-        if any(x.get("slot") == s.get("slot") for x in cur):
-            cur.clear()
-        cur.append(s)
+        by_hostd[s.get("game_id")].append(s)
+    for gid, ss in by_hostd.items():
+        tries = [s["routed_ns"] for s in ss if isinstance(s.get("routed_ns"), int)]
+        if tries:
+            by_hostd[gid] = [s for s in ss if s.get("routed_ns") == max(tries)]
     return by_hostd
 
 

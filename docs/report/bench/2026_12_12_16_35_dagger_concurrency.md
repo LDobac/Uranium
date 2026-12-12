@@ -81,7 +81,7 @@
 ## 7. 열린 문제
 - (고침) 모델 판 plan은 원격 추론 서버(`--agent`·`--agent-control`)만 받는데, 판별 승패(session 결과)가 추론 서버 `--results` 파일에만 남았음 → 스케줄러가 판 끝에 제어 포트 `results`로 받아 run 출력 `results.jsonl`에 씀. 스모크(bc250_2, 8판): `summary.md` 8줄 모두 승패 판정(no session 0), run 출력 session 11줄 = 추론 서버 기록 11줄(원자료 `local/work/area2/concurrency/resfix/`).
   - 11줄 = 모델 8 + T0 상대 3(T0 상대도 같은 추론 서버에서 돌아 session 기록이 남음, 공개 봇 상대 5판은 모델 쪽 1줄).
-  - 리뷰 반영: 재개 때 같은 hostd 판 번호의 지난 기록 비움, `results` 없는 옛 추론 서버면 시작 때 멈춤, 못 받은 session 수를 로그·`summary.md`에, 재개로 겹친 session 줄은 판마다 마지막 묶음만, hostd 끊김 판도 기록 회수. 제어 op 문안은 [020-R11](../../spec/2026_10_15_22_24_020-env-orchestration.md)(사용자 확인 대기).
+  - 리뷰 반영: 재개 때 같은 hostd 판 번호의 지난 기록 비움, `results` 없는 옛 추론 서버면 시작 때 멈춤, 못 받은 session 수를 로그·`summary.md`에, 재개로 겹친 session 줄은 판마다 마지막 판 시도(route 시각 `routed_ns`)만, 시작 거부 session은 기다릴 수에서 뺌, hostd 끊김 판도 기록 회수. 제어 op 문안은 [020-R11](../../spec/2026_10_15_22_24_020-env-orchestration.md)(사용자 확인 대기).
 - 실제 학습된 모델로 N=20 한 설정 재확인(②.9.2 첫 판들에서).
 
 ## 8. 진행 기록 (2026-12-12)
@@ -97,3 +97,4 @@
 | 16:2x | `host_games = 20` 고름, 스모크 32판, 리포트·plan 초안 커밋 |
 | 21:47 | 원격 추론 서버 session 결과를 run 출력으로(7절), bc250_2 스모크 8판 |
 | 22:0x | 리뷰 반영(7절), plan 초안 seed 기준 라운드별로(5절) |
+| 22:1x | 재리뷰 반영(판 시도 기준 묶음, 시작 거부 session 제외) |

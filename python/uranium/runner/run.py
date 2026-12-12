@@ -371,9 +371,11 @@ def session_results(sh: Shared, hid: int, gid: int, got: int) -> int:
         recs = None
     if sh.results is None:
         return 0
+    from uranium.runner.agent import began
+
     for r in recs or []:
         sh.results.write(r)
-    missing = max(0, got - len(recs or []))
+    missing = max(0, got - sum(map(began, recs or [])))
     if missing:
         log(f"[run] game {gid}: {missing} of {got} session results missing (020-R13)")
     return missing

@@ -284,8 +284,8 @@ URANIUM_BC_FEED_THREADS=2                # 공급 스레드 (이 호스트는 3�
   - build는 `--time-limit 86400`(작은 값으로 확인할 때는 plan `max_frames`와 같은 값) → 상한에서 끝난 판 `result` 0·`result_source` `none`.
 
 ### DAgger ([041-R22](../spec/2026_10_15_22_24_041-imitation-learning.md), 출처 `dagger`)
-- 라운드 plan 초안 `config/plans/dagger_round.toml`(900판, [리포트](../report/bench/2026_12_12_16_35_dagger_concurrency.md)): 라운드 R은 `seed_base = 41,000,000 + 1,000 × R`(초안 R = 1 → seed 41,001,001~41,001,900, `plan-check --purpose dagger`), `checkpoint` = 직전 라운드 체크포인트. 이 두 값은 라운드 도구(아직 없음)가 라운드마다 바꿔 넣음, 나머지 키는 그대로.
-- 판 생성 plan: `python tools/eval/rush_check_plan.py --dagger --round R [--half] [--checkpoint <ckpt>]` → `config/plans/dagger_r<R>.toml`(기본 모델 `checkpoints/bc-mix-e10/ckpt-1053` stochastic, 10분 상한, 리플레이 저장).
+- 라운드 plan 초안 `config/plans/dagger_round.toml`(900판, [리포트](../report/bench/2026_12_12_16_35_dagger_concurrency.md)): 라운드 R은 `seed_base = 41,000,000 + 1,000 × R`(초안 R = 1 → seed 41,001,001~41,001,900, `plan-check --purpose dagger`), `checkpoint` = 직전 라운드 체크포인트. 이 두 값은 라운드 도구(아직 없음)가 라운드마다 바꿔 넣음, 나머지 키는 그대로. **새 라운드 seed 기준은 이 `seed_base` 방식 하나**.
+- 옛 라운드 판 생성 plan(기록용: Checkpoint 1·모델 2 경로 옛 라운드 방식, `--dagger` 인자는 삭제됨, 아래 600 폭 seed는 새 라운드에 쓰지 않음): `python tools/eval/rush_check_plan.py --dagger --round R [--half] [--checkpoint <ckpt>]` → `config/plans/dagger_r<R>.toml`(기본 모델 `checkpoints/bc-mix-e10/ckpt-1053` stochastic, 10분 상한, 리플레이 저장).
   - 기본 러시 4상대 × 2맵 × 40 + 운영형 5상대 × 2맵 × 28 = 600판, `--half` × 20·× 14 = 300판.
   - seed 판 번호는 라운드마다 600 폭: 라운드 R은 n = (R − 1) × 600 + 1부터(2라운드 `--half` 601..900). 다른 plan(`--out-dir` 안 전부)과 겹침 검사.
 - 기억 기록 `--memory-log`(모델 2 경로 [041-R29](../spec/2026_10_15_22_24_041-imitation-learning.md) ④, [041-R28](../spec/2026_10_15_22_24_041-imitation-learning.md) ①): plan에 `memory_log = true`. 기억에 기록하는 결정마다 (라이브 관측 프레임, action, delay bucket, 선택 유닛 id)를 `memory/g<id>.jsonl`(평가 job은 `<stage>/memory/`, `replays/g<id>.rep` 옆, 다시 둔 판은 덮어씀)에. 끝 줄(결정 수·마지막 프레임·자기 플레이어 id)은 `GameEnd` 때만(오류·끊김이면 없음 → 재레이블 incomplete). 기본 꺼짐, `save_replay` 필요, 판마다 모델 플레이어 하나.

@@ -1,5 +1,6 @@
 import sys
 import threading
+import time
 from collections import OrderedDict
 from dataclasses import dataclass
 from typing import Callable
@@ -212,12 +213,17 @@ class Router:
         self.live: dict[int, int] = {}
         self.started: dict[int, int] = {}
         self.ended: OrderedDict[int, list[dict]] = OrderedDict()
+        self.routed: OrderedDict[int, int] = OrderedDict()
 
     def route(self, game_id: int, index: int, spec: PolicySpec) -> None:
         with self.lock:
             self.table[(game_id, index)] = spec
             self.started.pop(game_id, None)
             self.ended.pop(game_id, None)
+            self.routed[game_id] = time.time_ns()
+            self.routed.move_to_end(game_id)
+            while len(self.routed) > RESULTS_KEEP:
+                self.routed.popitem(last=False)
 
     def start(self, game: Game) -> None:
         with self.lock:
@@ -241,6 +247,9 @@ class Router:
 
     def finished(self, game_id: int, rec: dict) -> None:
         with self.lock:
+            routed = self.routed.get(game_id)
+            if routed is not None:
+                rec["routed_ns"] = routed
             self.ended.setdefault(game_id, []).append(rec)
             self.ended.move_to_end(game_id)
             while len(self.ended) > RESULTS_KEEP:
