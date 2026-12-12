@@ -1,3 +1,4 @@
+import contextlib
 from collections.abc import Callable
 from dataclasses import dataclass
 from functools import partial
@@ -6,6 +7,7 @@ import torch
 import torch.nn as nn
 from torch.utils.checkpoint import checkpoint
 
+from uranium.device import train_compiled, train_parts
 from uranium.model.batch import ActionBatch, ObsBatch
 from uranium.model.belief import Belief, BeliefConfig, BeliefTarget
 from uranium.model.config import UraniumNetConfig
@@ -72,12 +74,49 @@ def ema_targets(wm: WorldModel, win: Window, length: int, seg: int):
     return torch.cat(out, 1)
 
 
+@contextlib.contextmanager
+def bf16_linears(*modules):
+    saved = []
+    try:
+        for mod in modules:
+            for m in mod.modules():
+                if isinstance(m, nn.Linear):
+                    for k in ("weight", "bias"):
+                        p = m._parameters.get(k)
+                        if p is not None:
+                            saved.append((m, k, p))
+                            m._parameters[k] = p.to(torch.bfloat16)
+        yield
+    finally:
+        for m, k, p in reversed(saved):
+            m._parameters[k] = p
+
+
+def shared_casts(model: Stage1, g):
+    on = g.is_cuda and torch.is_autocast_enabled("cuda") and torch.get_autocast_dtype("cuda") == torch.bfloat16 and bool(train_parts())
+    return bf16_linears(model.net.core, model.wm.heads_k) if on else contextlib.nullcontext()
+
+
+def _encode(encoder, obs: ObsBatch):
+    return encoder(obs)
+
+
+def encode(net: UraniumNet, obs: ObsBatch):
+    fn = train_compiled("encoder", _encode) if obs.spatial.is_cuda and torch.is_grad_enabled() else None
+    return net.encode(obs) if fn is None else fn(net.encoder, obs)
+
+
 def _segment(model: Stage1, win: Window, x_target, counts: dict, bel_count, drop, s0: int, seg: int, w: LossWeights, g, h, n):
+    with shared_casts(model, g):
+        return _segment_body(model, win, x_target, counts, bel_count, drop, s0, seg, w, g, h, n)
+
+
+def _segment_body(model: Stage1, win: Window, x_target, counts: dict, bel_count, drop, s0: int, seg: int, w: LossWeights, g, h, n):
     net, wm, bel = model.net, model.wm, model.belief
     lanes, s1, r = win.lanes, s0 + seg, wm.cfg.reach()
     rows = lanes * seg
     obs: ObsBatch = win.obs_of(s0, s1)
-    enc = net.encode(obs)
+    enc = encode(net, obs)
     x = enc.x.view(lanes, seg, -1)
     st = State(g, h, h.new_empty(0), h.new_empty(0), n)
     gr, _, out, bank = net.core.seq_bank(x, st, win.first[:, s0:s1], detach=False)

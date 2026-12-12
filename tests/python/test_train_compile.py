@@ -1,0 +1,166 @@
+import contextlib
+
+import pytest
+import torch
+
+import model_kit as kit
+from uranium import device as dv
+from uranium.model.core import Bank, State, _seq_flat
+
+
+def test_train_compile_off_by_default_and_parts_checked_032_r19(monkeypatch):
+    monkeypatch.delenv(dv.TRAIN_COMPILE, raising=False)
+    monkeypatch.delenv(dv.TRAIN_COMPILE_PARTS, raising=False)
+    assert dv.train_parts() == ()
+    assert dv.train_compiled("core", lambda: 0) is None
+    monkeypatch.setenv(dv.TRAIN_COMPILE, "default")
+    assert dv.train_parts() == dv.TRAIN_DEFAULT_PARTS
+    monkeypatch.setenv(dv.TRAIN_COMPILE_PARTS, "core,head")
+    assert dv.train_parts() == ("core", "head")
+    monkeypatch.setenv(dv.TRAIN_COMPILE_PARTS, "core,bogus")
+    with pytest.raises(ValueError):
+        dv.train_parts()
+    assert dv.TRAIN_COMPILE in dv.IMPL_SWITCHES and dv.TRAIN_COMPILE_PARTS in dv.IMPL_SWITCHES
+
+
+def test_cpu_never_takes_compiled_core_path_032_r19(monkeypatch):
+    monkeypatch.setenv(dv.TRAIN_COMPILE, "default")
+    net = kit.tiny_net(seed=3)
+    called = []
+    monkeypatch.setattr(dv, "compiled", lambda fn, key: called.append(key) or fn)
+    x = torch.randn(2, 9, net.cfg.summary.x)
+    net.core.seq_bank(x, net.zero_state(2), torch.zeros(2, 9, dtype=torch.bool), detach=False)
+    assert called == []
+
+
+def _flat_state(f):
+    return f[0], f[1], State(*f[2:7]), Bank(State(*f[7:12]), *f[12:16])
+
+
+def test_flat_dense_core_equals_sparse_seq_bank_with_grads_032_r19():
+    net = kit.tiny_net(seed=4)
+    core = net.core
+    b, t = 3, 20
+    torch.manual_seed(5)
+    x = torch.randn(b, t, net.cfg.summary.x)
+    first = torch.zeros(b, t, dtype=torch.bool)
+    first[1, 6] = True
+    s0 = net.zero_state(b)
+    s0 = State(torch.randn_like(s0.g), torch.randn_like(s0.h), s0.k, s0.v, torch.tensor([3, 0, 13]))
+    res = []
+    for flat in (False, True):
+        net.zero_grad(set_to_none=True)
+        xi = x.clone().requires_grad_()
+        if flat:
+            outs, us, s, bank = _flat_state(_seq_flat(core, xi, s0.g, s0.h, s0.n, first))
+        else:
+            outs, us, s, bank = core.seq_bank_eager(xi, s0, first, False)
+        loss = outs.pow(2).sum() + us.sum() + s.h.sum() + s.k.pow(2).sum() + bank.k.float().sum() + bank.h.pow(2).sum()
+        loss.backward()
+        grads = {k: p.grad.clone() for k, p in net.named_parameters() if p.grad is not None}
+        res.append((outs.detach(), s, bank, xi.grad.clone(), grads))
+    a, c = res
+    torch.testing.assert_close(c[0], a[0], rtol=1e-5, atol=1e-6)
+    for name in ("g", "h", "k", "v", "n"):
+        torch.testing.assert_close(getattr(c[1], name).detach(), getattr(a[1], name).detach(), rtol=1e-5, atol=1e-6)
+    for name in ("h", "k", "v", "ok"):
+        torch.testing.assert_close(getattr(c[2], name).detach(), getattr(a[2], name).detach(), rtol=1e-5, atol=1e-6)
+    torch.testing.assert_close(c[3], a[3], rtol=1e-4, atol=1e-6)
+    assert c[4].keys() == a[4].keys()
+    for k, v in a[4].items():
+        torch.testing.assert_close(c[4][k], v, rtol=1e-4, atol=1e-4 * float(v.abs().max().clamp_min(1e-3)))
+
+
+def test_shared_bf16_casts_equal_autocast_casts_032_r19_r8():
+    from uranium.model.stage1 import bf16_linears
+
+    net = kit.tiny_net(seed=6)
+    core = net.core
+    b, t = 2, 12
+    torch.manual_seed(8)
+    x = torch.randn(b, t, net.cfg.summary.x)
+    first = torch.zeros(b, t, dtype=torch.bool)
+    s0 = net.zero_state(b)
+    res = []
+    for shared in (False, True):
+        net.zero_grad(set_to_none=True)
+        with torch.autocast("cpu", dtype=torch.bfloat16):
+            with bf16_linears(core) if shared else contextlib.nullcontext():
+                outs, us, s, bank = core.seq_bank_eager(x, s0, first, True)
+                loss = outs.float().pow(2).mean() + bank.k.float().pow(2).mean()
+        loss.backward()
+        res.append((outs.detach(), {k: p.grad.clone() for k, p in core.named_parameters() if p.grad is not None}))
+    assert all(type(p) is torch.nn.Parameter and p.dtype == torch.float32 for p in core.parameters())
+    torch.testing.assert_close(res[1][0], res[0][0], rtol=0, atol=0)
+    assert res[1][1].keys() == res[0][1].keys()
+    for k, v in res[0][1].items():
+        torch.testing.assert_close(res[1][1][k], v, rtol=1e-6, atol=1e-7)
+
+
+def _wm_run(net, model, d, dev, mode, parts, amp, monkeypatch):
+
+
+    from uranium.model.stage1 import bf16_linears
+    from uranium.model.world import wm_loss
+
+    lanes, steps = d["lanes"], d["steps"]
+    monkeypatch.setenv(dv.TRAIN_COMPILE, mode)
+    monkeypatch.setenv(dv.TRAIN_COMPILE_PARTS, parts)
+    net.zero_grad(set_to_none=True)
+    model.zero_grad(set_to_none=True)
+    obs, sub = d["obs"].to(dev), d["obs"].index(d["seg_rows"]).to(dev)
+    tgt, acts, labels = _cuda(d["tgt"]), _cuda(d["acts"]), _cuda(d["labels"])
+    drop = (torch.rand(lanes, steps, generator=torch.Generator().manual_seed(3)) < 0.5).to(dev)
+    shared = bf16_linears(net.core, model.heads_k) if amp and mode != "off" else contextlib.nullcontext()
+    with torch.autocast("cuda", dtype=torch.bfloat16, enabled=amp), shared:
+        enc = net.encode(sub)
+        gr, _, _, bank = net.core.seq_bank(enc.x.view(lanes, steps, -1), net.zero_state(lanes, dev), tgt.first[:, :steps], detach=False)
+        x_target = model.ema_targets(obs, lanes)
+        b = torch.zeros(lanes, steps, model.cfg.sample, device=dev)
+        out = wm_loss(model, net, gr, enc, labels, bank, x_target, b, tgt, acts, d["unknown"].to(dev), drop=drop)
+        loss = out["wm"] + 0.5 * out["recon"]
+    loss.backward()
+    grads = {k: p.grad.clone() for k, p in [*net.named_parameters(), *model.named_parameters()] if p.grad is not None}
+    return loss.detach().float(), gr.detach().float(), grads
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("amp", [False, True])
+@pytest.mark.parametrize("parts", ["core", "imagine", "head", "core,imagine,head"])
+def test_compiled_parts_match_eager_window_loss_032_r19_ac8(monkeypatch, parts, amp):
+    if not torch.cuda.is_available() or torch.version.hip:
+        pytest.skip("CUDA training host check")
+    import importlib.util
+
+    if importlib.util.find_spec("triton") is None:
+        pytest.skip("torch.compile needs Triton")
+    from test_model_world import segment, setup
+
+    torch.backends.cuda.matmul.allow_tf32 = False
+    torch.backends.cudnn.allow_tf32 = False
+    net, model = setup(7)
+    lanes, steps = 2, 16
+    first = torch.zeros(lanes, steps + 32, dtype=torch.bool)
+    first[1, 5] = True
+    d = segment(net, model, lanes=lanes, steps=steps, n=5, seed=7, first=first)
+    net, model = net.cuda(), model.cuda()
+    dev = torch.device("cuda")
+    ref = _wm_run(net, model, d, dev, "off", parts, amp, monkeypatch)
+    got = _wm_run(net, model, d, dev, "default", parts, amp, monkeypatch)
+    assert got[2].keys() == ref[2].keys()
+    if not amp:
+        torch.testing.assert_close(got[0], ref[0], rtol=1e-4, atol=1e-5)
+        torch.testing.assert_close(got[1], ref[1], rtol=1e-4, atol=1e-5)
+        for k, v in ref[2].items():
+            assert float((got[2][k] - v).abs().max() / v.abs().max().clamp_min(1e-6)) < 1e-3, k
+        return
+    assert float((got[0] - ref[0]).abs() / ref[0].abs()) <= 1e-3
+    top = max(float(v.norm()) for v in ref[2].values())
+    rel = [float((got[2][k] - v).norm() / max(float(v.norm()), 1e-3 * top)) for k, v in ref[2].items()]
+    assert sorted(rel)[len(rel) // 2] <= 0.03
+
+
+def _cuda(v):
+    if isinstance(v, torch.Tensor):
+        return v.cuda()
+    return type(v)(*(_cuda(getattr(v, f)) for f in v.__dataclass_fields__))

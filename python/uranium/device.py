@@ -48,7 +48,8 @@ IMPL_SWITCHES = (
     "URANIUM_LOC_ROWS", "URANIUM_LOC_OUT", "URANIUM_H2D", "URANIUM_BIAS_GRAD", "URANIUM_CONV_WGRAD", "URANIUM_LINEAR_WGRAD",
     "URANIUM_ENTITY_ATTN", "URANIUM_ADAM", "URANIUM_COMPILE", "URANIUM_COMPILE_DYNAMIC", "URANIUM_COMPILE_RNG", "URANIUM_INFER_GRAPH",
     "URANIUM_INFER_GRAPH_MAX_BATCH", "URANIUM_CHANNELS_LAST", "URANIUM_SPATIAL_BF16", "URANIUM_STEM_PAD",
-    "URANIUM_BC_PAD_ENTITIES", "URANIUM_RL_COMPILE", "URANIUM_RL_CHANNELS_LAST", "URANIUM_BIN_CE",
+    "URANIUM_BC_PAD_ENTITIES", "URANIUM_RL_COMPILE", "URANIUM_RL_CHANNELS_LAST", "URANIUM_BIN_CE", "URANIUM_TRAIN_COMPILE",
+    "URANIUM_TRAIN_COMPILE_PARTS",
 )
 
 
@@ -79,6 +80,33 @@ def compiled(fn, key: str = "URANIUM_COMPILE"):
     torch._dynamo.config.recompile_limit = max(torch._dynamo.config.recompile_limit, COMPILE_RECOMPILE_LIMIT)
     torch._inductor.config.fallback_random = env_choice("URANIUM_COMPILE_RNG", COMPILE_RNG_MODES, "eager") == "eager"
     return torch.compile(fn, mode=None if mode == "default" else mode, dynamic=dynamic)
+
+
+TRAIN_COMPILE = "URANIUM_TRAIN_COMPILE"
+TRAIN_COMPILE_PARTS = "URANIUM_TRAIN_COMPILE_PARTS"
+TRAIN_PARTS = ("core", "imagine", "head", "encoder")
+TRAIN_DEFAULT_PARTS = ("core", "imagine", "head")
+_train_fns: dict = {}
+
+
+def train_parts() -> tuple:
+    if env_choice(TRAIN_COMPILE, COMPILE_MODES, "off") == "off":
+        return ()
+    raw = os.environ.get(TRAIN_COMPILE_PARTS, "") or ",".join(TRAIN_DEFAULT_PARTS)
+    parts = tuple(p for p in raw.split(",") if p)
+    bad = [p for p in parts if p not in TRAIN_PARTS]
+    if bad:
+        raise ValueError(f"{TRAIN_COMPILE_PARTS}={raw!r}: unknown parts {bad}, expected {TRAIN_PARTS}")
+    return parts
+
+
+def train_compiled(part: str, fn):
+    if part not in train_parts():
+        return None
+    key = (part, os.environ.get(TRAIN_COMPILE), os.environ.get("URANIUM_COMPILE_DYNAMIC"))
+    if key not in _train_fns:
+        _train_fns[key] = compiled(fn, TRAIN_COMPILE)
+    return _train_fns[key]
 
 
 ADAM_IMPLS = ("default", "foreach", "fused", "single")

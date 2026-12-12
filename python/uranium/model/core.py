@@ -5,6 +5,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from uranium.device import train_compiled
 from uranium.kernels import MASKED
 from uranium.model.config import UraniumNetConfig
 from uranium.model.layers import GruCell
@@ -279,13 +280,21 @@ class Core(nn.Module):
         return outs, us, s
 
     def seq_bank(self, x, s0: State, first=None, detach: bool = True):
+        s0 = s0.detach() if detach else s0
+        fn = train_compiled("core", _seq_flat) if x.is_cuda and torch.is_grad_enabled() else None
+        if fn is None:
+            return self.seq_bank_eager(x, s0, first, self.dense_writes)
+        f = fn(self, x, s0.g, s0.h, s0.n, first)
+        return f[0], f[1], State(*f[2:7]), Bank(State(*f[7:12]), *f[12:16])
+
+    def seq_bank_eager(self, x, s0: State, first, dense: bool):
         b, t, _ = x.shape
-        s = self.refresh(s0.detach() if detach else s0)
+        s = self.refresh(s0)
         base = s
         pk, pv = self.pos_kv()
         outs, us, written = [], [], []
         g, n = s.g, s.n
-        sched = None if self.dense_writes else self.write_rows(s.n, first, t)
+        sched = None if dense else self.write_rows(s.n, first, t)
         for t0 in range(0, t, self.every):
             alive = torch.ones_like(n, dtype=torch.bool)
             ext = self.empty_ext(s)
@@ -325,3 +334,9 @@ class Core(nn.Module):
         lv, t, d = self.levels, self.tokens, self.d
         z = torch.zeros(b, lv, t, d, device=device, dtype=hs.h.dtype)
         return self.refresh(State(hs.g.to(device), hs.h.to(device), z, z.clone(), hs.n.to(device)))
+
+
+def _seq_flat(core: Core, x, g, h, n, first):
+    outs, us, s, bank = core.seq_bank_eager(x, State(g, h, h.new_empty(0), h.new_empty(0), n), first, True)
+    b = bank.base
+    return outs, us, s.g, s.h, s.k, s.v, s.n, b.g, b.h, b.k, b.v, b.n, bank.h, bank.k, bank.v, bank.ok

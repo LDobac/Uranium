@@ -5,6 +5,7 @@ import torch
 import torch.nn.functional as F
 from torch.utils.checkpoint import checkpoint
 
+from uranium.device import train_compiled
 from uranium.kernels import MASKED
 from uranium.model.core import Bank, Core, split_heads
 
@@ -130,7 +131,7 @@ class Imaginer:
         t = x.shape[1]
         rows = (x, self.g, self.n, self.wc_real, self.game, self.ek, self.ev, self.e_widx, self.e_ok)
         shared = (self.k, self.v, self.widx, self.gid, self.ok, self.pk, self.pv)
-        fn = partial(_step, core)
+        fn = partial((train_compiled("imagine", _step) if x.is_cuda and torch.is_grad_enabled() else None) or _step, core)
         if self.chunk <= 0 or self.chunk >= t:
             outs = [fn(*rows, *shared)]
         else:

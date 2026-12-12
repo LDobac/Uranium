@@ -7,6 +7,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch.utils.checkpoint import checkpoint
 
+from uranium.device import train_compiled
 from uranium.model.batch import ActionBatch, ObsBatch
 from uranium.model.bins import BinLayout
 from uranium.model.config import UraniumNetConfig
@@ -295,7 +296,8 @@ def chunked(fn, chunk: int, rows: int, *args):
 
 def head_loss(wm: WorldModel, k: int, gr, a, b, x_t, tg: dict, ok: dict, count=None):
     rows = gr.shape[0]
-    res = chunked(partial(_head_chunk, wm, k), wm.cfg.loss_chunk, rows, gr, a, b, x_t, part_weights(ok, count), *[tg[n] for n in TARGET_KEYS])
+    fn = (train_compiled("head", _head_chunk) if gr.is_cuda and torch.is_grad_enabled() else None) or _head_chunk
+    res = chunked(partial(fn, wm, k), wm.cfg.loss_chunk, rows, gr, a, b, x_t, part_weights(ok, count), *[tg[n] for n in TARGET_KEYS])
     parts = torch.stack([r[0] for r in res]).sum(0)
     return dict(zip(PARTS, parts.unbind())), torch.cat([r[1] for r in res])
 
