@@ -3,7 +3,7 @@ import json
 import pytest
 
 from test_train_stage1 import BELIEF, SOURCES, TINY
-from test_train_stage2 import data  # noqa: F401
+from test_train_stage2 import _host_runs, data  # noqa: F401
 from uranium import ckpt
 from uranium.shard import loader as ld
 
@@ -282,3 +282,62 @@ def test_cell_warmup_is_five_percent_of_the_cell_041_r37():
     assert ic.cell_warmup(ic.CompareCfg(), 2000) == (100, 100)
     assert ic.cell_warmup(ic.CompareCfg(), 1) == (1, 1)
     assert ic.cell_warmup(ic.CompareCfg(warmup=50), 2442) == (50, 123)
+
+
+def test_compare_host_feed_same_as_device_buffer_041_r16(data, stage1, tmp_path, monkeypatch):
+    off, on = _host_runs(lambda: make(data), monkeypatch, 3, lambda tr: tr.init_weights(stage1))
+    assert on == off
+    d = tmp_path / "trained"
+    d.mkdir()
+    tr = make(data)
+    try:
+        tr.init_weights(stage1)
+        assert tr.train()
+        tr.save(d)
+    finally:
+        tr.close()
+    off, on = _host_runs(lambda: make(data, "eval"), monkeypatch, 3, lambda tr: tr.init_trained(d))
+    assert on == off and '"eval"' in on[0]
+
+
+class _Built(Exception):
+    pass
+
+
+def _cell_cfg(tmp_path, monkeypatch, toml: str, total=None):
+    from types import SimpleNamespace
+
+    from uranium import device as dv
+    from uranium import imagine_cmp as ic
+    from uranium.storage import stop
+
+    p = tmp_path / "c.toml"
+    p.write_text(toml, encoding="utf-8")
+    monkeypatch.setenv("URANIUM_SHARED_DIR", str(tmp_path / "shared"))
+    monkeypatch.setenv("URANIUM_CACHE_DIR", str(tmp_path / "cache"))
+    monkeypatch.setattr(ic, "_items", lambda *a: [])
+    monkeypatch.setattr(ic.train, "map_pre_of", lambda: None)
+    monkeypatch.setattr(stop, "install_stop_handler", lambda *a: None)
+    monkeypatch.setattr(dv, "configure", lambda backend: None)
+    seen = []
+
+    def built(cfg, *a, **kw):
+        seen.append(cfg)
+        raise _Built
+
+    monkeypatch.setattr(ic, "CompareTrainer", built)
+    a = SimpleNamespace(backend="cpu", config=p, bins=None, provisional=True, total=total, data_root=tmp_path / "shared")
+    with pytest.raises(_Built):
+        ic._run(a, "train")
+    return seen[0]
+
+
+def test_compare_run_applies_cell_warmup_and_warns_041_r37(tmp_path, monkeypatch, capsys):
+    base = '[train]\nlanes = 4\nsteps = 1024\nwarmup = 1000\n[data]\nsources = ["community"]\n'
+    assert _cell_cfg(tmp_path, monkeypatch, base).warmup == 123
+    assert "WARNING" not in capsys.readouterr().err
+    assert _cell_cfg(tmp_path, monkeypatch, base, total=200).warmup == 10
+    assert "WARNING" not in capsys.readouterr().err
+    assert _cell_cfg(tmp_path, monkeypatch, base + "[compare]\nwarmup = 50\n").warmup == 50
+    err = capsys.readouterr().err
+    assert "WARNING: [compare] warmup 50" in err and "123" in err

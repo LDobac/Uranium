@@ -671,10 +671,61 @@ def test_curve_compare_uses_stage2_terms_032_r19():
 def test_target_run_must_differ_from_the_all_map_run_041_r4(tmp_path):
     from uranium import train2
 
-    shared = tmp_path / "shared"
-    for p in (shared / "checkpoints" / "all" / "ckpt-9", shared / "checkpoints" / "all" / "half" / "all-half1-ckpt-9"):
-        p.mkdir(parents=True)
-        with pytest.raises(ValueError, match="own --run"):
-            train2.check_target_run(p, shared, "all")
-        train2.check_target_run(p, shared, "target")
-    train2.check_target_run(shared / "checkpoints" / "all2" / "ckpt-1", shared, "all")
+    for root in (tmp_path / "shared", tmp_path / "cache", tmp_path / "mnt" / "other_mount"):
+        for p in (root / "checkpoints" / "all" / "ckpt-9", root / "checkpoints" / "all" / "half" / "all-half1-ckpt-9"):
+            assert train2.target_run_of(p) == "all"
+            with pytest.raises(ValueError, match="own --run"):
+                train2.check_target_run(p, "all")
+            train2.check_target_run(p, "target")
+        train2.check_target_run(root / "checkpoints" / "all2" / "ckpt-1", "all")
+
+
+class _Reached(Exception):
+    pass
+
+
+def test_train2_main_refuses_target_from_in_the_same_run_041_r4(tmp_path, monkeypatch, capsys):
+    from uranium import device as dv
+    from uranium import train, train2
+
+    p = tmp_path / "c.toml"
+    p.write_text('[data]\nsources = ["community"]\n[stage2]\nworld = 0.25\n', encoding="utf-8")
+    monkeypatch.setenv("URANIUM_SHARED_DIR", str(tmp_path / "shared"))
+    monkeypatch.setenv("URANIUM_CACHE_DIR", str(tmp_path / "cache"))
+
+    def reached(*a, **kw):
+        raise _Reached
+
+    monkeypatch.setattr(train, "data_folders", reached)
+    monkeypatch.setattr(dv, "configure", lambda backend: None)
+    src = tmp_path / "cache" / "checkpoints" / "all" / "ckpt-9"
+    argv = ["--config", str(p), "--target-from", str(src), "--backend", "cpu", "--provisional"]
+    assert train2.main(["--run", "all", *argv]) == 2
+    assert "own --run" in capsys.readouterr().err
+    with pytest.raises(_Reached):
+        train2.main(["--run", "target", *argv])
+
+
+def _host_runs(build, monkeypatch, n: int, start=None):
+    from uranium import device as dv
+
+    out = []
+    for on in (False, True):
+        monkeypatch.setattr(dv, "feed_host", lambda device, on=on: on)
+        tr = build()
+        try:
+            if start is not None:
+                start(tr)
+            assert tr.host == on and tr.hosted == []
+            for _ in range(n):
+                assert tr.train()
+                assert tr.hosted == []
+            out.append((json.dumps(tr.counters, sort_keys=True, default=str), digest(tr)))
+        finally:
+            tr.close()
+    return out
+
+
+def test_stage2_host_feed_same_as_device_buffer_041_r16(data, monkeypatch):
+    off, on = _host_runs(lambda: make(data), monkeypatch, 4)
+    assert on == off

@@ -329,3 +329,34 @@ def test_unpushed_half_epoch_checkpoint_in_cache_kept_after_restart_041_r14(tmp_
     monkeypatch.setattr(Run, "push", orig)
     assert session(c).train(HalfTrainer()) == 0
     assert kept(c) == half_digests(6, 12, 18)
+
+
+def test_cache_checkpoint_outside_the_lineage_not_kept_after_restart_041_r14_061_r11(tmp_path, monkeypatch):
+    import shutil
+
+    old = cfg(tmp_path / "old", "pc-a")
+    t_old = HalfTrainer(seed=8)
+    stop._state = _stop_at(t_old, 6)
+    assert session(old).train(t_old) == 0
+    stop._state = None
+    c = cfg(tmp_path, "pc-a", keep_latest=1)
+    orig = Run.push
+
+    def push(self, step, *a, **kw):
+        if step == 6:
+            return Deferred("share down")
+        return orig(self, step, *a, **kw)
+
+    monkeypatch.setattr(Run, "push", push)
+    t = HalfTrainer()
+    stop._state = _stop_at(t, 10)
+    assert session(c).train(t) == 0
+    stop._state = None
+    stale = c.cache / "checkpoints" / "r" / "ckpt-6"
+    shutil.rmtree(stale)
+    shutil.copytree(old.cache / "checkpoints" / "r" / "ckpt-6", stale)
+    monkeypatch.setattr(Run, "push", orig)
+    assert session(c).train(HalfTrainer()) == 0
+    assert kept(c) == half_digests(12, 18)
+    assert not (c.shared / "checkpoints" / "r" / "ckpt-6").exists()
+    assert final_state(c)["digest"] == uninterrupted(20)

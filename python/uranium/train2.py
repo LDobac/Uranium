@@ -89,9 +89,15 @@ def stage2_fingerprint(base: str, s2: Stage2Cfg, sources: list) -> str:
     return hashlib.sha256(blob).hexdigest()
 
 
-def check_target_run(target_from: Path, shared: Path, run: str) -> None:
-    run_dir = (Path(shared) / "checkpoints" / run).resolve()
-    if Path(target_from).resolve().is_relative_to(run_dir):
+def target_run_of(target_from: Path) -> str:
+    from uranium.storage.run import HALF_DIR
+
+    parent = Path(target_from).absolute().parent
+    return parent.parent.name if parent.name == HALF_DIR else parent.name
+
+
+def check_target_run(target_from: Path, run: str) -> None:
+    if target_run_of(target_from) == run:
         raise ValueError(f"--target-from {target_from} is in run {run}: give the target map phase its own --run (041-R4)")
 
 
@@ -237,7 +243,7 @@ def main(argv: list[str] | None = None) -> int:
     configure(a.backend)
     if a.target_from is not None:
         try:
-            check_target_run(a.target_from, sc.shared, a.run)
+            check_target_run(a.target_from, a.run)
         except ValueError as e:
             elog(f"[train2] {e}")
             return 2
