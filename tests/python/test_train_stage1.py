@@ -545,14 +545,41 @@ def test_schema_mismatch_refused_and_weights_safetensors_032_r6_061_r10(data, tm
     sz = st["model_sizes"]
     assert sz["self_bins"] == sum(a.bins.self_bins()) and sz["belief"] == sum(p.numel() for p in a.model.belief.parameters())
     assert st["bins_sha256"] == train.bins_digest(a.bins) and len(st["bins_sha256"]) == 64
-    st["feature_schema"] = st["feature_schema"] + 1
-    (tmp_path / train.STATE).write_text(json.dumps(st))
+    assert st["version"] == train.VERSION == 2
+    bad = [({"feature_schema": st["feature_schema"] + 1}, "032-R6"), ({"version": 1}, "version 1"),
+           ({"wm_config": {**st["wm_config"], "distances": [1, 8]}}, "wm_config"), ({"belief_config": {**st["belief_config"], "blocks": 99}}, "belief_config")]
     b = make(data)
     try:
-        with pytest.raises(RuntimeError, match="032-R6"):
-            b.load(tmp_path)
+        for change, msg in bad:
+            (tmp_path / train.STATE).write_text(json.dumps({**st, **change}))
+            with pytest.raises(RuntimeError, match=msg):
+                b.load(tmp_path)
+        (tmp_path / train.STATE).write_text(json.dumps(st))
+        b.load(tmp_path)
     finally:
         b.close()
+
+
+def test_alloc_conf_default_only_when_unset_on_cuda(monkeypatch, tmp_path):
+    from uranium import train
+
+    env = {}
+    assert train.alloc_default(env) == "expandable_segments:True" and env == {train.ALLOC_CONF: "expandable_segments:True"}
+    env = {train.ALLOC_CONF: "max_split_size_mb:512"}
+    assert train.alloc_default(env) == "max_split_size_mb:512"
+    missing = str(tmp_path / "none.toml")
+    monkeypatch.setenv(train.ALLOC_CONF, "unset")
+    monkeypatch.delenv(train.ALLOC_CONF)
+    with pytest.raises(FileNotFoundError):
+        train.main(["--run", "x", "--config", missing, "--backend", "cpu"])
+    assert train.ALLOC_CONF not in __import__("os").environ
+    with pytest.raises(FileNotFoundError):
+        train.main(["--run", "x", "--config", missing])
+    assert __import__("os").environ[train.ALLOC_CONF] == "expandable_segments:True"
+    monkeypatch.setenv(train.ALLOC_CONF, "max_split_size_mb:512")
+    with pytest.raises(FileNotFoundError):
+        train.main(["--run", "x", "--config", missing])
+    assert __import__("os").environ[train.ALLOC_CONF] == "max_split_size_mb:512"
 
 
 def test_nonfinite_lane_state_reset_and_logged_o1(data):
@@ -691,13 +718,17 @@ def test_check_report_flags_terms_seeds_and_updates_k254_d13_d14(tmp_path):
                 r["grad_terms"] = {"latent": 0.01, "self": 0.5, "belief": 2.0 if u == 1 else 0.05, "outcome": 0.0}
                 r["update_over_lr"] = {"net.encoder": {"rms_over_lr": 1.0, "update_over_lr": 10.0, "relative": 1e-4, "params": 100},
                                        "net.core": {"rms_over_lr": 0.01, "update_over_lr": 0.1, "relative": 1e-6, "params": 100},
-                                       "wm.heads": {"rms_over_lr": 0.8, "update_over_lr": 8.0, "relative": 1e-4, "params": 100}}
+                                       "wm.heads": {"rms_over_lr": 0.8, "update_over_lr": 8.0, "relative": 1e-4, "params": 100},
+                                       "net.heads": {"rms_over_lr": 0.0, "update_over_lr": 0.0, "relative": 0.0, "params": 100},
+                                       "net.value": {"rms_over_lr": 0.0, "update_over_lr": 0.0, "relative": 0.0, "params": 100}}
             out.append(r)
         return out
 
     a, b = tmp_path / "a.jsonl", tmp_path / "b.jsonl"
-    a.write_text("".join(json.dumps(r) + "\n" for r in rows(0.0)))
-    b.write_text("".join(json.dumps(r) + "\n" for r in rows(0.2)))
+    other = rows(0.2)
+    stale = {**other[1], "loss": 99.0, "wm": 99.0, "belief": 99.0, "recon": 99.0}
+    a.write_text("".join(json.dumps(r) + "\n" for r in rows(0.0) + [{"update": 4, "loss": 1.0, "wm": 1.0, "belief": 1.0, "recon": 0.5}]))
+    b.write_text("".join(json.dumps(r) + "\n" for r in [other[0], stale, other[2], other[1]]))
     assert train.check_main([str(a), "--seed2", str(b), "--out", str(tmp_path / "r.json")]) == 0
     res = json.loads((tmp_path / "r.json").read_text())
     g1, g3 = res["grad_terms"]
@@ -708,6 +739,20 @@ def test_check_report_flags_terms_seeds_and_updates_k254_d13_d14(tmp_path):
     assert u["median_rms_over_lr"] == 0.8 and u["modules"]["net.core"]["over_median"] == pytest.approx(0.0125)
     s = res["seeds"]
     assert s["updates"] == 3 and s["loss"]["mean_diff"] == pytest.approx(0.2) and s["recon"]["max_diff"] == 0.0
+    assert s["loss"]["last"] == [pytest.approx(2.0), pytest.approx(2.2)]
+    assert u["modules"]["net.heads"]["over_median"] == 0.0
+    from types import SimpleNamespace
+
+    p = torch.nn.Parameter(torch.ones(4))
+    fake = SimpleNamespace(params=[p], _module_names=lambda: ["net.core"])
+    before = [p.detach().clone()]
+    with torch.no_grad():
+        p.add_(0.5)
+    sz = train.Trainer._update_sizes(fake, before, 0.0)["net.core"]
+    assert sz["rms_over_lr"] is None and sz["update_over_lr"] is None and sz["relative"] == pytest.approx(0.5)
+    assert train.Trainer._update_sizes(fake, before, 0.5)["net.core"]["rms_over_lr"] == pytest.approx(1.0)
+    zero = {"update": 9, "lr": 0.0, "update_over_lr": {"net.core": sz}}
+    assert train.check_report([zero])["update_over_lr"][0]["modules"]["net.core"]["over_median"] is None
 
 
 def test_formal_bin_table_loads_with_spec_widths_035_r2_k463():

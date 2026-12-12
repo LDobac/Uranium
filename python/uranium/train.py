@@ -4,6 +4,7 @@ import argparse
 import hashlib
 import json
 import math
+import os
 import sys
 import time
 import tomllib
@@ -18,7 +19,7 @@ from uranium.shard import trainfeed as tf
 from uranium.shard import wmtargets as wt
 from uranium.step import STEP_FRAMES
 
-VERSION = 1
+VERSION = 2
 STATE = "train_state.json"
 OPTIM = "optim-adamw.safetensors"
 LANES = "lanes.safetensors"
@@ -26,6 +27,8 @@ MODEL = "model.safetensors"
 BINS = "bins.json"
 EPS, BETAS = 1e-5, (0.9, 0.999)
 LOG_EVERY = 1
+ALLOC_CONF = "PYTORCH_CUDA_ALLOC_CONF"
+ALLOC_DEFAULT = "expandable_segments:True"
 
 
 @dataclass
@@ -428,8 +431,8 @@ class Trainer:
             a[0] += float(d.pow(2).sum())
             a[1] += float(b.float().pow(2).sum())
             a[2] += p.numel()
-        return {k: {"update_over_lr": math.sqrt(a[0]) / lr, "rms_over_lr": math.sqrt(a[0] / a[2]) / lr, "relative": math.sqrt(a[0] / max(a[1], 1e-30)),
-                    "params": a[2]} for k, a in sorted(acc.items())}
+        return {k: {"update_over_lr": math.sqrt(a[0]) / lr if lr > 0 else None, "rms_over_lr": math.sqrt(a[0] / a[2]) / lr if lr > 0 else None,
+                    "relative": math.sqrt(a[0] / max(a[1], 1e-30)), "params": a[2]} for k, a in sorted(acc.items())}
 
     def train(self) -> bool:
         import torch
@@ -546,6 +549,10 @@ class Trainer:
             raise RuntimeError(f"{d / STATE}: feature/action schema {have}, this code has {(feat.SCHEMA_VERSION, feat.ACTION_SCHEMA_VERSION)} (032-R6)")
         if meta["fingerprint"] != self.fp:
             raise RuntimeError(f"{d / STATE}: config or bin table differs from the checkpoint (041-R40): resume refused")
+        cur = json.loads(json.dumps(model_meta(self.model), sort_keys=True))
+        for k in ("wm_config", "belief_config"):
+            if meta.get(k) != cur[k]:
+                raise RuntimeError(f"{d / STATE}: {k} differs from this model (041-R40): resume refused")
         load_model(self.model, d / MODEL)
         load_optimizer(self.opt, self.model, d / OPTIM, meta["optimizer_groups"])
         ln = load_file(str(d / LANES))
@@ -647,6 +654,11 @@ def rng_from_json(s: dict) -> dict:
 
 def bins_digest(bins: wt.Bins) -> str:
     return hashlib.sha256(json.dumps(bins.to_dict(), sort_keys=True).encode()).hexdigest()
+
+
+def alloc_default(environ=None) -> str:
+    environ = os.environ if environ is None else environ
+    return environ.setdefault(ALLOC_CONF, ALLOC_DEFAULT)
 
 
 def model_meta(model) -> dict:
@@ -762,17 +774,21 @@ def check_report(log: list[dict], other: list[dict] | None = None) -> dict:
                                       "over_pairs": sorted(f"{a}/{b}" for a in nz for b in nz if nz[a] / nz[b] > GRAD_RATIO)})
         if "update_over_lr" in row:
             m = row["update_over_lr"]
-            rms = sorted(v["rms_over_lr"] for v in m.values())
+            rms = sorted(v["rms_over_lr"] for v in m.values() if v["rms_over_lr"])
             med = rms[len(rms) // 2] if rms else 0.0
             out["update_over_lr"].append({"update": row["update"], "lr": row.get("lr"), "median_rms_over_lr": med,
-                                          "modules": {k: {**v, "over_median": v["rms_over_lr"] / med if med > 0 else 0.0} for k, v in m.items()}})
+                                          "modules": {k: {**v, "over_median": v["rms_over_lr"] / med if med > 0 and v["rms_over_lr"] is not None else None}
+                                                      for k, v in m.items()}})
     if other is not None:
-        n = min(len(log), len(other))
-        seeds = {"updates": n}
+        ra = {r["update"]: r for r in log if "update" in r}
+        rb = {r["update"]: r for r in other if "update" in r}
+        common = sorted(set(ra) & set(rb))
+        seeds = {"updates": len(common)}
         for k in CURVE_KEYS:
-            a = [r[k] for r in log[:n] if r.get(k) is not None]
-            b = [r[k] for r in other[:n] if r.get(k) is not None]
-            m = min(len(a), len(b))
+            both = [u for u in common if ra[u].get(k) is not None and rb[u].get(k) is not None]
+            a = [ra[u][k] for u in both]
+            b = [rb[u][k] for u in both]
+            m = len(both)
             if m == 0:
                 continue
             d = [abs(a[i] - b[i]) for i in range(m)]
@@ -818,6 +834,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--data-root", type=Path, default=None, help="shared root holding the shards and split lists (default URANIUM_SHARED_DIR)")
     p.add_argument("--log", type=Path, default=None, help="append one JSON line per update (loss curve for 032-R19 comparisons)")
     a = p.parse_args(argv)
+    if a.backend == "cuda":
+        alloc_default()
     import torch
 
     from uranium.storage import stop
