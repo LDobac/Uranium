@@ -105,6 +105,7 @@ cp -n <shared>/datasets/replays/build/maps/*.toml <URANIUM_MAPS_DIR>/     # Wind
 - 같은 수식, 장비별 빠른 쪽. 근거 [pytorch_opt](../report/bench/2026_10_24_07_03_pytorch_opt.md).
 - 미지정이면 백엔드 기본값(`python/uranium/device.py` `IMPL_DEFAULTS`). 표의 "학습" = BC 학습 진입점(`bc`·`bench bc`·`bc-profile`)에서만 쓰는 `TRAIN_DEFAULTS`(추론 프로세스는 컴파일이 느려지는 스위치를 켜지 않음). 환경변수·`.env`가 이김.
 - 적용 값은 체크포인트 메타 `kernels`에 남음(041-R15). 층 모양이 가정과 다르면 그 최적화는 자동으로 라이브러리 경로.
+- 1단계 학습(`python -m uranium train`, CUDA): `PYTORCH_CUDA_ALLOC_CONF`가 없으면 `expandable_segments:True`(기본 할당기는 조각화로 16 GB를 넘침, [train_t1024](../report/bench/2026_12_12_11_14_train_t1024.md) 2절). 환경변수·`.env`가 이김.
 
 | 키 | 내용 | CUDA 호스트 | Linux ROCm 호스트 |
 |---|---|---|---|
@@ -113,7 +114,7 @@ cp -n <shared>/datasets/replays/build/maps/*.toml <URANIUM_MAPS_DIR>/     # Wind
 | `URANIUM_BIAS_GRAD` | 거리 bias gather·표 gradient | `embedding` | `table_t` |
 | `URANIUM_CONV_WGRAD` | stem·stride-2·64채널 이하 ResBlock conv 가중치 gradient | `vendor` | `bmm` |
 | `URANIUM_LINEAR_WGRAD` | Linear 가중치 gradient(f32만) | `vendor` | `splitk` |
-| `URANIUM_BIN_CE` | 세계 모델·belief 구간 CE: `fused` = 칸 수를 몇 개 묶음(최대 8)으로 채워 한 번에, `groups` = 칸 수 종류별 묶음(기준·끄는 설정). T 1,024·레인 4 학습 30 update 95.0 → 51.3 s, 최대 할당 같음 | `fused` | `fused` |
+| `URANIUM_BIN_CE` | 세계 모델·belief 구간 CE: `fused` = 칸 수를 몇 개 묶음(최대 8)으로 채워 한 번에, `groups` = 칸 수 종류별 묶음(기준·끄는 설정). T 1,024·레인 4 학습 30 update 95.0 → 51.3 s, 최대 할당 같음([train_t1024](../report/bench/2026_12_12_11_14_train_t1024.md) 3절) | `fused` | `fused` |
 | `URANIUM_ENTITY_ATTN` | 엔티티 attention 직접 작성 커널([060-R1](../spec/2026_10_15_22_24_060-infra.md)) | `fused` | `fused` |
 | `URANIUM_INFER_GRAPH` | 추론 `act`를 CUDA/HIP graph로 | `on` | `on` |
 | `URANIUM_INFER_GRAPH_MAX_BATCH` | graph 최대 배치(넘으면 eager) | 제한 없음 | 제한 없음(새 모델 예산 TBD(M10), [060-R3](../spec/2026_10_15_22_24_060-infra.md)) |
