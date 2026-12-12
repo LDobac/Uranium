@@ -122,7 +122,7 @@ def segment_loss(sw: Stage2Window, model: Stage1, s0: int, s1: int, obs, enc, gr
 
 
 def bind(sw: Stage2Window):
-    def extra(model, s0, s1, obs, enc, gr, u):
+    def extra(model, s0, s1, obs, enc, gr, u, wm_out=None):
         return segment_loss(sw, model, s0, s1, obs, enc, gr, u)
 
     return extra

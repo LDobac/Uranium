@@ -135,7 +135,7 @@ def _segment_body(model: Stage1, win: Window, x_target, counts: dict, bel_count,
         for name in PARTS:
             parts[f"{k}.{name}"] = p[name].detach().float()
     if win.extra is not None:
-        e_loss, e_parts, e_terms = win.extra(model, s0, s1, obs, enc, gr, u)
+        e_loss, e_parts, e_terms = win.extra(model, s0, s1, obs, enc, gr, u, o)
         loss = loss + e_loss
         parts.update(e_parts)
         terms.update(e_terms)

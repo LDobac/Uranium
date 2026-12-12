@@ -89,6 +89,19 @@ def stage2_fingerprint(base: str, s2: Stage2Cfg, sources: list) -> str:
     return hashlib.sha256(blob).hexdigest()
 
 
+def stage1_meta(d: Path, tr: train.Trainer) -> dict:
+    meta = json.loads((d / train.STATE).read_text(encoding="utf-8"))
+    if meta.get("stage", 1) != 1:
+        raise RuntimeError(f"{d}: stage {meta.get('stage')} checkpoint, --init takes a stage 1 checkpoint (041-R33)")
+    if meta.get("bins_sha256") != train.bins_digest(tr.bins):
+        raise RuntimeError(f"{d}: bin table differs from the stage 1 checkpoint (035 §2.1): give its bins.json to --bins")
+    cur = json.loads(json.dumps(train.model_meta(tr.model, tr.belief_kw), sort_keys=True))
+    for k in ("wm_config", "belief_config"):
+        if meta.get(k) != cur[k]:
+            raise RuntimeError(f"{d}: {k} differs from this model (041-R33)")
+    return meta
+
+
 class Stage2Trainer(train.Trainer):
     def __init__(self, cfg: train.TrainCfg, items: list, device, s2: Stage2Cfg, sources: list, **kw):
         s2.check()
@@ -133,15 +146,7 @@ class Stage2Trainer(train.Trainer):
 
     def init_weights(self, d: Path) -> None:
         d = Path(d)
-        meta = json.loads((d / train.STATE).read_text(encoding="utf-8"))
-        if meta.get("stage", 1) != 1:
-            raise RuntimeError(f"{d}: stage {meta.get('stage')} checkpoint, --init takes a stage 1 checkpoint (041-R33)")
-        if meta.get("bins_sha256") != train.bins_digest(self.bins):
-            raise RuntimeError(f"{d}: bin table differs from the stage 1 checkpoint (035 §2.1): give its bins.json to --bins")
-        cur = json.loads(json.dumps(train.model_meta(self.model, self.belief_kw), sort_keys=True))
-        for k in ("wm_config", "belief_config"):
-            if meta.get(k) != cur[k]:
-                raise RuntimeError(f"{d}: {k} differs from this model (041-R33)")
+        meta = stage1_meta(d, self)
         train.load_model(self.model, d / train.MODEL)
         self.init_from = {"dir": d.name, "step": int(meta["step"]), "fingerprint": meta["fingerprint"]}
 

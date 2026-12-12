@@ -1,0 +1,274 @@
+import json
+
+import pytest
+
+from test_train_stage1 import BELIEF, SOURCES, TINY
+from test_train_stage2 import data  # noqa: F401
+from uranium import ckpt
+from uranium.shard import loader as ld
+
+pytestmark = pytest.mark.cpp
+
+torch = pytest.importorskip("torch")
+
+
+def tcfg(**over):
+    from uranium import train
+
+    kw = dict(lanes=2, steps=32, segment=16, warmup=2, epochs=1, seed=5, game_workers=2, label_threads=2, grad_terms_every=0)
+    kw.update(over)
+    return train.TrainCfg(**kw)
+
+
+def make(data, mode="train", cc=None, **over):
+    from uranium import imagine_cmp as ic
+    from uranium.model.world import WMConfig
+
+    torch.set_num_threads(1)
+    return ic.CompareTrainer(tcfg(**over), ld.catalog([data]), "cpu", cc or ic.CompareCfg(), ["test"], mode, net_sizes=TINY,
+                             wm_cfg=WMConfig(action=16, sample=16), belief_kw=BELIEF, feed_opt={"sources": SOURCES}, provisional=True)
+
+
+@pytest.fixture(scope="module")
+def stage1(data, tmp_path_factory):
+    from uranium import train
+    from uranium.model.world import WMConfig
+
+    d = tmp_path_factory.mktemp("cmp_s1")
+    s1 = train.Trainer(tcfg(), ld.catalog([data]), "cpu", net_sizes=TINY, wm_cfg=WMConfig(action=16, sample=16), belief_kw=BELIEF,
+                       feed_opt={"sources": SOURCES}, provisional=True)
+    try:
+        assert s1.train()
+        s1.save(d)
+    finally:
+        s1.close()
+    return d
+
+
+def digest(tr) -> str:
+    return ckpt.digest({"model": tr.model.state_dict(), "opt": tr.opt.state_dict(), "lanes": list(tr.state)})
+
+
+def trunk(tr) -> dict:
+    return {k: v.detach().clone() for k, v in tr.model.state_dict().items() if not k.startswith("cmp.")}
+
+
+def test_candidate_head_sizes_041_r35_k207():
+    from uranium import imagine_cmp as ic
+    from uranium.model.config import new_net_config
+    from uranium.model.heads import ActionTable, ImagineHead, table_columns
+
+    cfg = new_net_config()
+    assert cfg.state_width() == 5120
+    table = ActionTable(table_columns())
+    want = {ic.BASE: 6.5e6, ic.SMALL: 2.7e6, ic.LARGE: 15.0e6, ic.SEED2: 6.5e6, ic.ROLLOUT: 6.5e6}
+    for name, hidden in ic.HEADS.items():
+        h = ImagineHead(cfg, table, hidden)
+        n = sum(p.numel() for p in h.parameters())
+        assert abs(n - want[name]) / want[name] < 0.03, (name, n)
+        assert h.type_out.out_features + h.loc_out.out_features == 166
+
+
+def test_trunk_frozen_heads_learn_041_r35_k279(data, stage1):
+    from uranium import imagine_cmp as ic
+
+    tr = make(data)
+    try:
+        tr.init_weights(stage1)
+        h = tr.heads
+        same = lambda a, b: all(torch.equal(x, y) for x, y in zip(a.parameters(), b.parameters()))  # noqa: E731
+        assert same(h[ic.BASE], h[ic.ROLLOUT]) and not same(h[ic.BASE], h[ic.SEED2])
+        assert all(not p.requires_grad for n, p in tr.model.named_parameters() if not n.startswith("cmp."))
+        assert {id(p) for p in tr.params} == {id(p) for p in h.parameters()}
+        before = trunk(tr)
+        heads0 = {k: [p.detach().clone() for p in m.parameters()] for k, m in h.items()}
+        seen = set()
+        for _ in range(3):
+            assert tr.train()
+            seen |= set(tr.last["loss"])
+        after = trunk(tr)
+        assert before.keys() == after.keys() and all(torch.equal(before[k], after[k]) for k in before)
+        for k, m in h.items():
+            assert any(not torch.equal(a, b) for a, b in zip(heads0[k], m.parameters())), k
+        assert not same(h[ic.BASE], h[ic.ROLLOUT])
+        assert seen == set(ic.HEADS)
+    finally:
+        tr.close()
+
+
+def test_rollout_rows_041_r35_k278():
+    from uranium import imagine_cmp as ic
+
+    live = torch.tensor([[True, True, True, False], [True, True, True, True]])
+    lane = torch.tensor([0, 0, 1, 1, 0])
+    i = torch.tensor([0, 2, 3, 1, 3])
+    pc, ok = ic.rollout_rows(lane, i, 2, live)
+    assert pc.tolist() == [0, 1, 2, 0, 2]
+    assert ok.tolist() == [False, True, True, True, True]
+    pc, ok = ic.rollout_rows(lane, i, 4, live)
+    assert pc.tolist() == [0, 0, 0, 0, 0]
+    assert ok.tolist() == [False, False, True, False, True]
+
+
+def test_rollout_states_are_the_world_model_rollout_041_r35_k278(data, stage1, monkeypatch):
+    from uranium import imagine_cmp as ic
+
+    seen = []
+    real = ic.head_states
+
+    def spy(cw, net, s0, s1, obs, gr, wm_out, rollout):
+        out = real(cw, net, s0, s1, obs, gr, wm_out, rollout)
+        if out is not None:
+            seen.append((sorted(out[3]), sorted(wm_out["g"])))
+        return out
+
+    monkeypatch.setattr(ic, "head_states", spy)
+    tr = make(data)
+    try:
+        tr.init_weights(stage1)
+        assert tr.train()
+        k = tr.model.wm.cfg.rollout
+    finally:
+        tr.close()
+    rolled = [f"r{j}" for j in range(2, k + 1)]
+    assert seen and all(keys == sorted([ic.REAL] + rolled) and g == sorted(rolled) for keys, g in seen)
+
+
+def _run(data, mode, tmp_path, cuts, limit=None, init=None):
+    tr = make(data, mode)
+    n = 0
+    try:
+        if mode == "train":
+            tr.init_weights(init)
+        else:
+            tr.init_trained(init)
+        while limit is None or tr.step < limit:
+            if not tr.train():
+                break
+            n += 1
+            if n in cuts:
+                d = tmp_path / f"{mode}_{n}"
+                d.mkdir(parents=True)
+                tr.save(d)
+                tr.close()
+                tr = make(data, mode)
+                tr.load(d)
+        return list(tr.counters["loss"]), digest(tr), json.loads(json.dumps(tr.counters["eval"]))
+    finally:
+        tr.close()
+
+
+def test_train_and_eval_resume_same_041_r40(data, stage1, tmp_path):
+    from uranium import imagine_cmp as ic
+    from uranium import train
+
+    want = _run(data, "train", tmp_path / "a", (), 4, stage1)
+    got = _run(data, "train", tmp_path / "b", (2,), 4, stage1)
+    assert got == want
+    tr = make(data)
+    d = tmp_path / "trained"
+    d.mkdir()
+    try:
+        tr.init_weights(stage1)
+        for _ in range(4):
+            assert tr.train()
+        tr.save(d)
+    finally:
+        tr.close()
+    meta = json.loads((d / train.STATE).read_text(encoding="utf-8"))
+    assert meta["stage"] == "imagine-compare" and meta["mode"] == "train" and meta["init_from"]["step"] == 1
+    e_want = _run(data, "eval", tmp_path / "c", (), None, d)
+    e_got = _run(data, "eval", tmp_path / "e", (1, 3), None, d)
+    assert e_got == e_want
+    ev = e_want[2]
+    assert set(ev) == set(ic.HEADS)
+    assert all(v["real"][2] > 0 for v in ev.values())
+
+
+def test_eval_leaves_heads_unchanged_and_refusals(data, stage1, tmp_path):
+    from uranium import imagine_cmp as ic
+    from uranium import train
+
+    tr = make(data)
+    d = tmp_path / "trained"
+    d.mkdir()
+    try:
+        with pytest.raises(RuntimeError, match="resume refused|stage"):
+            tr.load(stage1)
+        tr.init_weights(stage1)
+        assert tr.train()
+        tr.save(d)
+        with pytest.raises(RuntimeError, match="stage 1"):
+            tr.init_weights(d)
+    finally:
+        tr.close()
+    ev = make(data, "eval")
+    try:
+        with pytest.raises(RuntimeError, match="--from"):
+            ev.init_trained(stage1)
+        ev.init_trained(d)
+        w0 = {k: v.clone() for k, v in ev.model.state_dict().items()}
+        assert ev.train()
+        assert all(torch.equal(w0[k], v) for k, v in ev.model.state_dict().items())
+        with pytest.raises(RuntimeError, match="resume refused|resume takes"):
+            ev.load(d)
+    finally:
+        ev.close()
+    other = make(data, "eval", cc=ic.CompareCfg(seed=2))
+    try:
+        with pytest.raises(RuntimeError, match="compare"):
+            other.init_trained(d)
+    finally:
+        other.close()
+    assert json.loads((d / train.STATE).read_text(encoding="utf-8"))["heads"][ic.LARGE] > 0
+
+
+def _meta(nll: dict, rolled: dict | None = None) -> dict:
+    from uranium import imagine_cmp as ic
+
+    ev = {}
+    for name in ic.HEADS:
+        ev[name] = {"real": [nll[name] * 10.0, 2.0 * 10.0, 10.0]}
+        if rolled is not None:
+            ev[name]["r2"] = [rolled[name] * 4.0, 4.0, 4.0]
+            ev[name]["r3"] = [rolled[name] * 2.0, 2.0, 2.0]
+    return {"counters": {"eval": ev}, "heads": {k: 1 for k in ic.HEADS}, "step": 7, "init_from": None, "sources": ["test"]}
+
+
+def test_judgment_table_041_r35():
+    from uranium import imagine_cmp as ic
+
+    base = {ic.BASE: 2.00, ic.SEED2: 2.01, ic.SMALL: 2.05, ic.LARGE: 1.98, ic.ROLLOUT: 2.005}
+    t = ic.nll_table(_meta(base, {k: v + 0.5 for k, v in base.items()} | {ic.ROLLOUT: 2.3}))
+    assert t["noise"] == pytest.approx(0.01)
+    assert t["size_verdict"] == "15.0M"
+    assert t["rows"][ic.LARGE]["vs_base"] == pytest.approx(-0.02)
+    assert t["rows"][ic.BASE]["by_state"]["real"]["loc"] == pytest.approx(2.0)
+    assert t["rows"][ic.BASE]["rolled_type"] == pytest.approx(2.5)
+    assert t["rollout"]["real_beyond_noise"] is False and t["rollout"]["rolled_beyond_noise"] is True
+    assert t["rollout"]["rolled_vs_base"] == pytest.approx(-0.2)
+    t2 = ic.nll_table(_meta(base | {ic.LARGE: 1.995}))
+    assert t2["size_verdict"] == "6.5M" and t2["rows"][ic.BASE]["rolled_type"] is None
+    t3 = ic.nll_table(_meta(base | {ic.LARGE: 2.2}))
+    assert t3["size_verdict"] == "6.5M"
+    md = ic.markdown(t)
+    assert "15.0M" in md and "noise width" in md and md.count("\n|") >= 6
+    empty = _meta(base)
+    empty["counters"]["eval"][ic.BASE]["real"][2] = 0.0
+    with pytest.raises(ValueError, match="no BC label"):
+        ic.nll_table(empty)
+
+
+def test_config_and_cell_length_041_r37(tmp_path):
+    from uranium import imagine_cmp as ic
+
+    p = tmp_path / "c.toml"
+    p.write_text('[train]\nlanes = 4\nsteps = 1024\n[data]\nsources = ["community"]\n[compare]\nseed = 3\n', encoding="utf-8")
+    cfg, data, _, cc = ic.load_config(p)
+    assert ic.cell_updates(cfg) == 2442 and data.sources == ["community"] and cc.seeds()[ic.SEED2] == 4
+    p.write_text('[compare]\nimagine = {type = 1.0}\n[data]\nsources = ["community"]\n', encoding="utf-8")
+    with pytest.raises(ValueError, match="imagine"):
+        ic.load_config(p)
+    p.write_text('[other]\n', encoding="utf-8")
+    with pytest.raises(ValueError, match="unknown tables"):
+        ic.load_config(p)

@@ -54,6 +54,10 @@ def main(argv: list[str] | None = None) -> int:
         from uranium import train2
 
         return train2.main(args[1:])
+    if args[:1] == ["imagine-compare"]:
+        from uranium import imagine_cmp
+
+        return imagine_cmp.main(args[1:])
     if args[:1] == ["train-check"]:
         from uranium import train
 
@@ -103,6 +107,7 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("calibrate", help="measure concurrent games for hostd (020-R10)", add_help=False)
     sub.add_parser("train", help="stage 1 world model + belief training (035, 036, 041-R2)", add_help=False)
     sub.add_parser("train2", help="stage 2 BC fine-tuning: BC, imagine head, critic, world model + belief (041)", add_help=False)
+    sub.add_parser("imagine-compare", help="imagine head size comparison on a frozen stage 1 trunk: train, eval, report (041-R35)", add_help=False)
     sub.add_parser("train-check", help="first short run checks: gradient size per term, seed spread, update size / lr (K254, D13, D14)", add_help=False)
     sub.add_parser("train-compare", help="compare 30-update loss curves of two training runs (032-R19)", add_help=False)
     a = p.parse_args(args)

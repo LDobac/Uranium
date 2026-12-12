@@ -391,7 +391,7 @@ def wm_loss(wm: WorldModel, net, gr, enc: Encoded, labels: ActionBatch, bank: Ba
     b_f = b.reshape(rows, -1)
     cell0 = acts.cell[:, :steps].reshape(rows)
     a1 = wm.unknown(wm.action_full(enc, labels, cell0, drop.reshape(rows)), unknown.reshape(rows))
-    terms, xs = {}, {}
+    terms, xs, gs = {}, {}, {}
     for di, k in enumerate(c.distances):
         if k == 1:
             a = a1
@@ -414,6 +414,7 @@ def wm_loss(wm: WorldModel, net, gr, enc: Encoded, labels: ActionBatch, bank: Ba
                                           targets(j, j - 1, 0), flat(masks[f"r{j}"]), cnt.get(f"r{j}"))
             x_prev = x.view(lanes, steps, -1)
             xs[f"r{j}"] = x_prev
+            gs[f"r{j}"] = (g_j, live)
     recon = recon_loss(wm, enc.x, tgt.self_idx[:, :steps].reshape(rows, -1), tgt.self_frac[:, :steps].reshape(rows, -1), masks["start"].reshape(rows),
                        cnt.get("start"))
-    return {"wm": combine_terms(terms, c), "recon": recon, "terms": terms, "x": xs, "unknown": unknown, "drop": drop}
+    return {"wm": combine_terms(terms, c), "recon": recon, "terms": terms, "x": xs, "g": gs, "unknown": unknown, "drop": drop}
