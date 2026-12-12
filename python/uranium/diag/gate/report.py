@@ -6,6 +6,7 @@ import numpy as np
 from uranium.diag.gate import measure as gm
 from uranium.diag.gate import stats as gs
 from uranium.shard.build import HUMAN_SOURCES
+from uranium.shard.trainfeed import tally_total
 from uranium.wmlabel import EVENTS
 
 SPLIT_J = (1, 8, 16, 32)
@@ -352,6 +353,8 @@ def report(run: Run, keep=None, value_mask=None, baseline=None, n_boot: int = gs
     mask = unit_mask(run, keep)
     out = {"run": str(run.out), "checkpoint_sha256": run.meta["checkpoint_sha256"], "data": run.meta["data"], "units": int(mask.sum()),
            "boot": n_boot, "boot_seed": seed}
+    by = run.meta.get("labels", {})
+    out["labels"] = {"total": tally_total(by), "by_source": by}
     out.update(unit_stats(run, w, mask))
     out["①-6"] = rare_events(run, w, mask, distances)
     iron = iron_explicit(run, w, mask)

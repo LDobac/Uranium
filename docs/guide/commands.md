@@ -106,6 +106,7 @@ cp -n <shared>/datasets/replays/build/maps/*.toml <URANIUM_MAPS_DIR>/     # Wind
 - 미지정이면 백엔드 기본값(`python/uranium/device.py` `IMPL_DEFAULTS`). 표의 "학습" = BC 학습 진입점(`bc`·`bench bc`·`bc-profile`)에서만 쓰는 `TRAIN_DEFAULTS`(추론 프로세스는 컴파일이 느려지는 스위치를 켜지 않음). 환경변수·`.env`가 이김.
 - 적용 값은 체크포인트 메타 `kernels`에 남음(041-R15). 층 모양이 가정과 다르면 그 최적화는 자동으로 라이브러리 경로.
 - 1단계 학습(`python -m uranium train`, CUDA): `PYTORCH_CUDA_ALLOC_CONF`가 없으면 `expandable_segments:True`(기본 할당기는 조각화로 16 GB를 넘침, [train_t1024](../report/bench/2026_12_12_11_14_train_t1024.md) 2절). 환경변수·`.env`가 이김.
+- 2단계 학습([041](../spec/2026_10_15_22_24_041-imitation-learning.md)): `python -m uranium train2 --run <id> --config <toml> (--init <1단계 체크포인트> | --target-from <전체 맵 끝 체크포인트>) [--bins <1단계 bins.json>] [--log <jsonl>]`. 설정 `[stage2] world`(세계 모델·belief 가중, 041-R36·R37) 필수, `[data] sources` = 이 단계 BC 출처. 전체 맵 단계는 `--init`으로 새 run, 대상 맵 단계는 그 끝 체크포인트에서 `--target-from`으로 다른 run(학습률 × `target_lr_scale`, `target_epochs` 바퀴, 041-R4). `train`·`train2` 모두 체크포인트마다 레이블 셈(버림·미룸·무효, 048-R10 ⑧) 한 줄을 `--log`·stderr에.
 
 | 키 | 내용 | CUDA 호스트 | Linux ROCm 호스트 |
 |---|---|---|---|

@@ -196,6 +196,7 @@ class GatePass:
             self.tl_unit[u] = True
         self.n_units = len(self.items)
         self.unit_class: dict = {}
+        self.labels: dict = {}
         self.windows = 0
         self.parts = 0
         self.snap = 0
@@ -326,6 +327,7 @@ class GatePass:
             if it.key not in self.unit_class:
                 self.unit_class[it.key] = start_class(self.cache.get(it).regions())
         self.cache.keep({items[int(i)].key for i in np.unique(rows["item"][ok])} | {it.key for it in nxt})
+        tf.tally_rows(self.labels, self.feed, main.rows, main.bc_label, self.feed.sources)
         return make_window(main, la, raw, rows, r, self.device), rows, raw
 
     def run(self, max_windows: int | None = None, stop=None) -> bool:
@@ -900,7 +902,7 @@ class GatePass:
                 "items": items_fingerprint(self.items), "n_units": self.n_units, "windows": self.windows, "parts": self.parts, "snap": self.snap, "done": self.done,
                 "ended": self.ended and self.held is None, "feed": fs, "cfg": asdict(self.cfg), "starts": len(self.starts), "starts_sha256": starts_hash(self.starts), "probe": len(self.probe), "step_frames": self._step_frames(),
                 "device": str(self.device), "precision": "f32", "distances": [int(k) for k in self.model.wm.cfg.distances], "units": self.units_info(), "unit_class": [[k[0], int(k[1]), v] for k, v in self.unit_class.items()],
-                "wall_s": time.time() - self.started_at}
+                "labels": self.labels, "wall_s": time.time() - self.started_at}
         _atomic(self.out / STATE, lambda p: p.write_text(json.dumps(meta), encoding="utf-8"))
         self._drop_snaps()
 
@@ -936,6 +938,7 @@ class GatePass:
         self.carry = (blob["carry_ev"].numpy().copy(), blob["carry_unit"].numpy().copy())
         self.policy_tail = self._tail_to(blob["policy_tail"], self.device)
         self.unit_class = {(r[0], int(r[1])): r[2] for r in meta["unit_class"]}
+        self.labels = meta.get("labels", {})
         if not self.done and meta["feed"] is not None:
             self._open(list(meta["feed"]["pos"]))
             self.ended = bool(meta.get("ended", False))

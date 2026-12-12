@@ -109,7 +109,7 @@ def test_world_weight_scales_stage1_loss_only_041_r36(data):
         b, pb = _window_loss(tr, win, replace(base, world=0.25))
         extra = lambda p: float(p["bc"] + p["imagine"] + tr.s2w.critic * p["critic"])  # noqa: E731
         assert extra(pa) == pytest.approx(extra(pb), rel=1e-6)
-        assert float(b) - extra(pb) == pytest.approx(0.25 * (float(a) - extra(pa)), rel=1e-5)
+        assert float(b.detach()) - extra(pb) == pytest.approx(0.25 * (float(a.detach()) - extra(pa)), rel=1e-5)
         assert float(pa["wm"]) == pytest.approx(float(pb["wm"]), rel=1e-6)
     finally:
         tr.close()
@@ -275,7 +275,7 @@ def _phase_run(data, tmp_path, cuts: tuple):
             if not tr.train():
                 if tr.phase == "all":
                     d = tmp_path / f"boundary_{n}"
-                    d.mkdir()
+                    d.mkdir(parents=True)
                     tr.save(d)
                     tr.close()
                     tr = make(data)
@@ -288,7 +288,7 @@ def _phase_run(data, tmp_path, cuts: tuple):
             n += 1
             if n in cuts:
                 d = tmp_path / f"cut_{n}"
-                d.mkdir()
+                d.mkdir(parents=True)
                 tr.save(d)
                 tr.close()
                 tr = make(data)

@@ -265,6 +265,10 @@ def test_gate_pass_shapes_050_r11(tiny, ref_run):
     meta, acc, parts = _read(ref_run)
     assert meta["done"] and meta["units"] and len(meta["units"]) == len(tiny["items"])
     assert acc["exp_cnt"].sum() > 0 and acc["bel_cnt"].sum() > 0
+    from uranium.shard.trainfeed import tally_total
+
+    lab = tally_total(meta["labels"])
+    assert lab["games"] == len(tiny["items"]) and lab["record"]["commands"] > 0 and sum(lab["bc_reason"].values()) == lab["rows"] > 0
     st = parts["starts"]
     assert len(st["unit"]) == len(tiny["starts"])
     trunk = np.array([meta["units"][u]["branch_frame"] is None for u in st["unit"]]) & (st["group"] >= 0)
@@ -306,8 +310,9 @@ def test_gate_pass_resume_same(tiny, ref_run, stop):
         assert p.run()
     finally:
         p.close()
-    _, a, pa = _read(ref_run)
-    _, b, pb = _read(out)
+    ma, a, pa = _read(ref_run)
+    mb, b, pb = _read(out)
+    assert ma["labels"] == mb["labels"]
     assert set(a) == set(b)
     for k in a:
         np.testing.assert_array_equal(a[k], b[k])
