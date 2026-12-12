@@ -132,7 +132,7 @@ def test_head_imagine_critic_weights_and_trunk_grad_041_ac12(data):
             tr.s2w.imagine = w
             tr.s2w.critic = 0.0
             loss, parts = _window_loss(tr, win, zero)
-            assert float(loss) == pytest.approx(float(parts[name]), rel=1e-6) and float(loss) > 0
+            assert float(loss.detach()) == pytest.approx(float(parts[name]), rel=1e-6) and float(loss.detach()) > 0
             loss.backward()
             assert any(p.grad is not None and float(p.grad.abs().sum()) > 0 for p in enc), w
         tr.s2w.heads = dict(HEAD_WEIGHTS)

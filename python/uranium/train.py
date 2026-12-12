@@ -864,8 +864,8 @@ def read_curve(path: Path) -> list[dict]:
 
 
 def compare_curves(base: list[dict], cand: list[dict], noise: list[dict] | None = None, updates: int = 30) -> dict:
-    base, cand = [r for r in base if "update" in r], [r for r in cand if "update" in r]
-    noise = None if noise is None else [r for r in noise if "update" in r]
+    base, cand = [r for r in base if "checkpoint" not in r], [r for r in cand if "checkpoint" not in r]
+    noise = None if noise is None else [r for r in noise if "checkpoint" not in r]
     n = min(updates, len(base), len(cand), len(noise) if noise is not None else updates)
     if n < updates:
         raise ValueError(f"curves have {n} updates, need {updates} (032-R19 ⑤)")
