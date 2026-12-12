@@ -1,4 +1,5 @@
 import json
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -767,3 +768,72 @@ def test_policy_refuses_window_without_bc_labels_048_r7():
 
     with pytest.raises(RuntimeError, match="bc_labels_of"):
         gm.GatePass._policy(SimpleNamespace(), SimpleNamespace(bc_labels_of=None, labels_of=lambda a, b: None), {})
+
+
+def test_k483_dagger_list_and_gate_run_val_list_050_r11(tiny):
+    from uranium.diag.gate import measure as gm
+    from uranium.diag.gate import report as gr
+    from uranium.diag.gate import round_eval
+    from uranium.diag.gate.__main__ import main
+    from uranium.shard import split
+    from uranium.shard.hashlist import read_hash_list
+
+    root = tiny["base"] / "dagger_root"
+    hashes = root / split.HASHES
+    hashes.mkdir(parents=True)
+    for f in (split.TEST_ONLY_GAMES, split.TEST_ONLY_PROBE_TRUNKS, split.TEST_ONLY_B1_TRUNKS, split.HALF_ROUND_UNITS):
+        (root / f).write_text("", encoding="utf-8")
+    (root / split.HALF_ROUND_SEED).write_text("1\n", encoding="utf-8")
+    rules = split.load_rules(root)
+
+    def sha(g):
+        return tsf.hashlib.sha256(bytes([g])).hexdigest()
+
+    def share(g):
+        return split.share({"rep_sha256": sha(g), "src": "dagger"}, rules)
+
+    val = [g for g in range(7, 256) if share(g) == split.VAL]
+    train_g = next(g for g in range(7, 256) if share(g) == split.TRAIN)
+    assert len(val) >= 5
+    first, later = tiny["base"] / "dagger_a", tiny["base"] / "dagger_b"
+    old = tsf.STEPS
+    tsf.STEPS = GAME_STEPS
+    try:
+        for g in val[:2] + [train_g]:
+            tsf._write_game(first, g, crowd=True, src="dagger")
+        tsf._write_game(first, val[2], crowd=True, src="botgen")
+        tsf._write_game(first, val[3], crowd=True, src="dagger", bc_short=True)
+        tsf._write_game(later, val[4], crowd=True, src="dagger")
+    finally:
+        tsf.STEPS = old
+    listed = tiny["base"] / "dagger_val.txt"
+    base = ["dagger-list", "--data-root", str(root), "--out", str(listed), "--folders", str(first)]
+    assert main(base) == 0
+    want = frozenset(sha(g) for g in val[:2])
+    saved = listed.read_bytes()
+    assert read_hash_list(listed) == want
+    assert main(base) == 0 and listed.read_bytes() == saved
+    with pytest.raises(ValueError, match="already holds other games"):
+        main([*base, str(later)])
+    assert listed.read_bytes() == saved
+
+    def run(out, *folders):
+        return main(["run", "--ckpt", str(tiny["base"] / "ckpt"), "--out", str(out), "--val-list", str(listed), "--data-root", str(root),
+                     "--policy", "--no-maps", "--lanes", "2", "--steps", "32", "--segment", "16", "--folders", *map(str, folders)])
+
+    out = tiny["base"] / "dagger_score"
+    assert run(out, first, later) == 0
+    score = gr.Run(out)
+    assert score.meta["data"] == round_eval.list_tag(want) and score.meta["cfg"]["policy"]
+    assert {u["rep"] for u in score.units} == want and {u["src"] for u in score.units} == {"dagger"}
+    assert score.acc["bc_cnt"].sum() > 0 and score.acc["bc_no_obs"].sum() == 0
+    swapped = tiny["base"] / "dagger_score_swapped"
+    assert run(swapped, later, first) == 0
+    assert gr.Run(swapped).meta["items"] == score.meta["items"] == gm.items_fingerprint(round_eval.fixed_val_items(
+        ld.catalog([later, first]), rules, want)[0])
+    stage = SimpleNamespace(record={"checkpoint_sha256": tiny["loaded"].sha256, "checkpoint_id": "ckpt"}, path=out)
+    round_eval._check_score(score, stage)
+    with pytest.raises(ValueError, match="not the checkpoint"):
+        round_eval._check_score(score, SimpleNamespace(record={"checkpoint_sha256": "0" * 64, "checkpoint_id": "x"}, path=out))
+    with pytest.raises(ValueError, match="listed games are not in the validation share"):
+        run(tiny["base"] / "dagger_missing", later)

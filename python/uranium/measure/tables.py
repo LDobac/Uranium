@@ -370,7 +370,7 @@ def job_tables(job: Path, cache: Path, override: dict[str, str] | None = None, l
                    "lineage": rec.get("lineage"), "point": rec.get("point"), "checkpoint_sha256": rec.get("checkpoint_sha256"),
                    "git_commit": rec.get("git", {}).get("commit"), "protocol_files_dirty": rec.get("git", {}).get("protocol_files_dirty"),
                    "platforms": sorted({h.get("platform") or "?" for h in rec.get("hosts", [])}), "t1_platforms": rec.get("t1_platforms")},
-               "conditions_sha256": lineage.conditions_sha256(plan), "plan_sha256": ec.file_sha256(f),
+               "conditions_sha256": lineage.conditions_sha256(plan, pid is not None and lineage.is_gate(lin, pid)), "plan_sha256": ec.file_sha256(f),
                "games_planned": sum(m["games"] for m in plan["matchup"]), "rows": len(rows),
                "invalid_games": sorted(g for g in invalid if ec.stage_of(g) == k),
                "skipped_lines": skipped,

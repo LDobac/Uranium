@@ -125,7 +125,7 @@ def fixed_val_items(items: list, rules, listed: frozenset[str]) -> tuple[list, s
     from uranium.shard import split
 
     val = split.select(items, rules)[split.VAL]
-    keep = [it for it in val if split.unit_of(it.meta) in listed]
+    keep = sorted((it for it in val if split.unit_of(it.meta) in listed), key=lambda it: it.key)
     missing = set(listed) - {split.unit_of(it.meta) for it in keep}
     if missing or not listed:
         raise ValueError(f"{len(missing)} of {len(listed)} listed games are not in the validation share of these folders (K483 fixed list)"

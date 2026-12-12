@@ -85,7 +85,7 @@ class Buffers:
 
 def items_fingerprint(items: list) -> str:
     h = hashlib.sha256()
-    for it in items:
+    for it in sorted(items, key=lambda it: it.key):
         h.update(f"{it.key[0]}:{it.key[1]}:{it.entry.n_steps};".encode())
     return h.hexdigest()
 

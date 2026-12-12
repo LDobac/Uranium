@@ -31,8 +31,9 @@ def model_sides(plan: dict):
                 yield m[s]
 
 
-def normalize(plan: dict) -> dict:
-    p = {**PLAN_DEFAULTS, **{k: v for k, v in plan.items() if k not in ("name", "matchup", HOST_GAMES)}}
+def normalize(plan: dict, gate: bool = False) -> dict:
+    drop = ("name", "matchup", HOST_GAMES) if gate else ("name", "matchup")
+    p = {**PLAN_DEFAULTS, **{k: v for k, v in plan.items() if k not in drop}}
     if "seeds" in p:
         p.pop("seed_base")
         p.pop("same_seed")
@@ -52,8 +53,12 @@ def normalize(plan: dict) -> dict:
     return p
 
 
-def conditions_sha256(plan: dict) -> str:
-    return hashlib.sha256(json.dumps(normalize(plan), sort_keys=True).encode("utf-8")).hexdigest()
+def conditions_sha256(plan: dict, gate: bool = False) -> str:
+    return hashlib.sha256(json.dumps(normalize(plan, gate), sort_keys=True).encode("utf-8")).hexdigest()
+
+
+def is_gate(lin: dict, plan_id: str) -> bool:
+    return bool(lin["plan"][plan_id].get("gate"))
 
 
 def template(lin: dict, plan_id: str) -> tuple[str, dict]:
@@ -94,7 +99,7 @@ def render(lin: dict, plan_id: str, checkpoint: str, name: str, host_games: int 
         raise Refused(f"template {plan_id}: substitution of the name / checkpoint failed")
     if plan.get(HOST_GAMES) != host_games:
         raise Refused(f"template {plan_id}: {HOST_GAMES} {plan.get(HOST_GAMES)} differs from {host_games}")
-    if conditions_sha256(plan) != lin["plan"][plan_id]["conditions_sha256"]:
+    if conditions_sha256(plan, is_gate(lin, plan_id)) != lin["plan"][plan_id]["conditions_sha256"]:
         raise Refused(f"template {plan_id}: rendered plan changed its conditions")
     return out
 
@@ -102,9 +107,9 @@ def render(lin: dict, plan_id: str, checkpoint: str, name: str, host_games: int 
 def identify_all(lin: dict, plan: dict) -> list[str]:
     if ec.is_branch_plan(plan):
         return []
-    h = conditions_sha256(plan)
+    h = {False: conditions_sha256(plan), True: conditions_sha256(plan, True)}
     key = "legacy_conditions_sha256" if LEGACY_KEY in plan else "conditions_sha256"
-    return [pid for pid, spec in lin["plan"].items() if spec.get(key) == h]
+    return [pid for pid, spec in lin["plan"].items() if spec.get(key) == h[bool(spec.get("gate"))]]
 
 
 def identify(lin: dict, plan: dict, prefer=()) -> str | None:

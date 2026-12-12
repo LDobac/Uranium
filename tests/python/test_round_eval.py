@@ -9,6 +9,7 @@ import pytest
 
 from uranium.diag.gate import measure as gm
 from uranium.diag.gate import round_eval
+from uranium.diag.gate import tables as gt
 from uranium.diag.gate.__main__ import main
 from uranium.measure import eval_common as ec
 from uranium.measure import lineage, protocol, tables
@@ -105,8 +106,20 @@ def test_050_r9_gate_job_pins_host_games_and_bot_hashes(env, monkeypatch, capsys
     assert set(rec["bot_hashes"]) == set(HOSTS) and all(set(v) == set(env.bots) for v in rec["bot_hashes"].values())
     raw = tomllib.loads((job / rec["plans"][0]["file"]).read_text(encoding="utf-8"))
     assert lineage.identify(lineage.load_lineage(), raw, prefer=(GATE_OSS,)) == GATE_OSS
-    assert lineage.conditions_sha256(raw) == lineage.load_lineage()["plan"][GATE_OSS]["conditions_sha256"]
+    assert lineage.conditions_sha256(raw, True) == lineage.load_lineage()["plan"][GATE_OSS]["conditions_sha256"] != lineage.conditions_sha256(raw)
     capsys.readouterr()
+
+
+def test_050_r9_host_games_outside_the_condition_hash_only_for_gate_plans():
+    lin = lineage.load_lineage()
+    assert not lineage.is_gate(lin, "t1_bc") and lineage.is_gate(lin, GATE_OSS)
+    raw = tomllib.loads(lineage.render(lin, "t1_bc", CKPT, "x"))
+    assert lineage.identify(lin, raw) == "t1_bc"
+    assert lineage.identify(lin, {**raw, lineage.HOST_GAMES: 3}) is None
+    with pytest.raises(lineage.Refused, match="changed its conditions"):
+        lineage.render(lin, "t1_bc", CKPT, "x", host_games=3)
+    gate = tomllib.loads(lineage.render(_lin(), GATE_OSS, CKPT, "x", host_games=HOST_GAMES))
+    assert gate[lineage.HOST_GAMES] == HOST_GAMES and lineage.identify(lin, gate) == GATE_OSS
 
 
 def _write_jsonl(path, records):
@@ -233,6 +246,33 @@ def test_050_r11_r12_round_report_020_r15_rebuilt_from_completed_games(env):
     assert main(args) == 0 and out.read_bytes() == first
 
 
+def _cells(md, row):
+    line = next(x for x in md.splitlines() if x.startswith(f"| {row} |"))
+    return [c.strip() for c in line.strip().strip("|").split("|")]
+
+
+def test_050_r11_first_round_and_stage_two_report(env):
+    current, _, _ = _stage(env, "current", True)
+    stage_two, _, _ = _stage(env, "stage_two", False)
+    score = _score(env.tmp / "score", env.sha, 0.8, 0.7)
+    out = env.tmp / "first.md"
+    args = ["round-report", "--stage", str(current), "--score", str(score), "--boot", "50", "--out", str(out)]
+    assert main(args) == 0
+    md = out.read_text(encoding="utf-8")
+    ua = _cells(md, "UAlbertaBot")
+    assert ua[3:7] == ["", "", "", ""] and ua[9] == f"{100 * (47 / 49 - 31 / 50):.1f}"
+    assert "| 행동 종류 (주) | 80.00 | 80.00~80.00 | — | — |" in md and "| 전체 행동 | 70.00 | 70.00~70.00 | — | — |" in md
+    assert "| 이번 | `ckpt-1@" in md and "| 직전 라운드 | `" not in md and "| 단계 ② 끝 | `" not in md
+    assert main([*args, "--stage-two", str(stage_two)]) == 0
+    md = out.read_text(encoding="utf-8")
+    ua = _cells(md, "UAlbertaBot")
+    c = gt.tally([g for g in round_eval.read_stage(stage_two).games if gt.BOT_LABEL.get(g["bot"], g["bot"]) == "UAlbertaBot"])
+    assert ua[3:5] == ["", ""] and ua[5] == f"{100 * (47 / 49 - c['won'] / c['n']):.1f}"
+    assert ua[6] == f"{ec.fisher_p(47, 49, c['won'], c['n']):.3f}"
+    assert _cells(md, "단계 ② 끝")[1].startswith("`ckpt-1@") and "| 직전 라운드 | `" not in md
+    assert "| 행동 종류 (주) | 80.00 | 80.00~80.00 | — | — |" in md
+
+
 def _items(n, src="dagger_r1"):
     out = []
     for k in range(n):
@@ -262,3 +302,14 @@ def test_k483_fixed_dagger_validation_list():
         round_eval.fixed_val_items(items, rules, units | {train})
     with pytest.raises(ValueError, match="not in the validation share"):
         round_eval.fixed_val_items([it for it in items if it.key[0] != min(val)], rules, units)
+
+
+def test_k483_val_list_and_fingerprint_ignore_folder_order():
+    rules = split.SplitRules(seed=1, half_round=frozenset())
+    items = [SimpleNamespace(key=it.key, meta=it.meta, entry=SimpleNamespace(n_steps=10 + k)) for k, it in enumerate(_items(400))]
+    units = round_eval.dagger_val_units(items, rules)
+    fwd, tag = round_eval.fixed_val_items(items, rules, units)
+    back, back_tag = round_eval.fixed_val_items(list(reversed(items)), rules, units)
+    assert [it.key for it in back] == [it.key for it in fwd] == sorted(it.key for it in fwd) and back_tag == tag
+    assert gm.items_fingerprint(list(reversed(fwd))) == gm.items_fingerprint(fwd) == gm.items_fingerprint(back)
+    assert gm.items_fingerprint(fwd[1:]) != gm.items_fingerprint(fwd)
