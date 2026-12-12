@@ -322,6 +322,102 @@ def test_020_r4_remote_server_reports_started_sessions():
     assert run.never_connected(0, 1) == "bridge never connected (0 of 1 sessions)" and run.never_connected(2, 2) is None
 
 
+def test_020_r11_route_clears_stale_records_of_reused_hid():
+    from uranium.agent.policies import PolicySpec, Router
+
+    r = Router({"t0": object()})
+    r.started[7] = 2
+    r.finished(7, {"game_id": 7, "slot": 0, "policy": "stale"})
+    r.finished(8, {"game_id": 8, "slot": 0})
+    r.route(7, 0, PolicySpec())
+    assert r.sessions(7, pop=False) == 0 and r.results(7, pop=False) == [] and len(r.results(8, pop=False)) == 1
+
+
+def test_020_r11_old_inference_server_without_results_op_stops_run(tmp_path, monkeypatch):
+    from uranium.agent import control as C
+    from uranium.agent.policies import Router
+    from uranium.runner import agent as ag
+
+    real = C.handle
+
+    def old(router, line):
+        if json.loads(line).get("op") == "results":
+            return {"ok": False, "error": "unknown op 'results'"}
+        return real(router, line)
+
+    monkeypatch.setattr(C, "handle", old)
+    ctl = C.Control(Router({"t0": object()}), "127.0.0.1:0")
+    pf = tmp_path / "p.toml"
+    pf.write_text(T0_PLAN, encoding="utf-8")
+    try:
+        with pytest.raises(ag.OldServer, match="no session results op"):
+            ag.RemoteAgent("127.0.0.1:1", ctl.addr)
+        with pytest.raises(run.RunError, match="no session results op"):
+            run.run_plan(pf, tmp_path / "o", [P.HostEntry("127.0.0.1:1")], {"addr": "127.0.0.1:1", "control": ctl.addr}, install_signals=False)
+        assert run.main(["--plan", str(pf), "--out", str(tmp_path / "o2"), "--agent", "127.0.0.1:1", "--agent-control", ctl.addr,
+                         "--host", "127.0.0.1:1"]) == 2
+    finally:
+        ctl.close()
+
+
+class Sink:
+    def __init__(self):
+        self.rows = []
+
+    def write(self, r):
+        self.rows.append(r)
+
+
+def test_020_r13_missing_session_results_counted_after_wait(monkeypatch):
+    import types
+
+    from uranium.runner import agent as ag
+
+    monkeypatch.setattr(ag, "SESSION_WAIT_S", 0.3)
+    held = {5: [{"game_id": 5, "slot": 0}]}
+    polls = []
+
+    class Agent:
+        def connected(self, game_id, want):
+            return 0
+
+        def results(self, game_id, want):
+            def fetch(pop):
+                polls.append(pop)
+                return held.pop(game_id, []) if pop else list(held.get(game_id, []))
+
+            return ag.wait_results(fetch, want)
+
+    sh = types.SimpleNamespace(agent=Agent(), results=Sink())
+    t = time.monotonic()
+    assert run.session_results(sh, 5, 1, 2) == 1
+    assert time.monotonic() - t >= 0.3 and polls.count(False) > 1 and polls[-1] is True
+    assert sh.results.rows == [{"game_id": 5, "slot": 0}] and 5 not in held
+    held[6] = [{"game_id": 6, "slot": 0}]
+    run.drop_sessions(sh, 6, 2)
+    assert 6 not in held and sh.results.rows[-1] == {"game_id": 6, "slot": 0}
+    assert run.session_results(types.SimpleNamespace(agent=Agent(), results=None), 7, 3, 2) == 0
+    pl = P.parse_plan({"name": "s", "matchup": [{"map": "fighting_spirit", "games": 1, "p0": {"kind": "t0", "race": "terran"},
+                                                  "p1": {"kind": "oss", "name": "b", "race": "zerg"}}]})
+    g = {"game_id": 1, "hostd_id": 5, "matchup": 0, "map": "FightingSpirit", "outcome": "Finished", "session_results_missing": 1}
+    md = report.markdown(pl, report.summarize(pl, [g], sh.results.rows[:1]))
+    assert "- session results missing: 1 " in md
+    assert "session results missing" not in report.markdown(pl, report.summarize(pl, [{**g, "session_results_missing": 0}], sh.results.rows[:1]))
+
+
+def test_020_r13_resumed_game_uses_only_latest_sessions_per_hid():
+    pl = P.parse_plan({"name": "s", "matchup": [{"map": "fighting_spirit", "games": 2, "p0": {"kind": "t0", "race": "terran"},
+                                                  "p1": {"kind": "t0", "race": "zerg"}}]})
+    s = lambda g, slot, w, idx: {"game_id": g, "slot": slot, "winner": w, "end_frame": 5000, "reason": "Elimination", "player_index": idx}
+    games = [{"game_id": 1, "matchup": 0, "map": "FightingSpirit", "outcome": "Finished"},
+             {"game_id": 2, "matchup": 0, "map": "FightingSpirit", "outcome": "Finished"}]
+    sessions = [s(1, 0, 1, 0), s(1, 1, 1, 1), s(2, 0, 0, 0), s(1, 1, 0, 1), s(1, 0, 0, 0), s(2, 1, 0, 1)]
+    latest = report.latest_sessions(sessions)
+    assert [x["winner"] for x in latest[1]] == [0, 0] and len(latest[2]) == 2
+    r, = report.summarize(pl, games, sessions).values()
+    assert (r.p0, r.p1, r.disagree) == (2, 0, 0)
+
+
 @pytest.mark.cpp
 def test_020_r11_r13_remote_server_session_results_in_run_output(tmp_path, monkeypatch):
     from uranium.agent import server as sv
@@ -331,6 +427,8 @@ def test_020_r11_r13_remote_server_session_results_in_run_output(tmp_path, monke
 
     monkeypatch.setattr(ag, "SESSION_WAIT_S", 5.0)
     router = Router({"t0": SpecTag()}, require_route=True)
+    router.started[1] = 2
+    router.finished(1, {"game_id": 1, "slot": 0, "player_index": 0, "policy": "stale", "winner": 1, "end_frame": 9999})
     ctl = Control(router, "127.0.0.1:0")
     s = sv.Server()
     agent_addr = s.listen("127.0.0.1:0")

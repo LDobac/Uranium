@@ -177,7 +177,7 @@ URANIUM_BC_FEED_THREADS=2                # 공급 스레드 (이 호스트는 3�
   - 모델 플레이어: 원격 추론 서버 `--agent <bridge 주소> --agent-control <제어 주소>`(그 서버는 `agent --checkpoint <경로> --control <주소>`, 내장 모델 추론은 아직 없음). 판이 끝나면 스케줄러가 제어 포트 `results`로 그 판 session 결과를 받아 run 출력 `results.jsonl`에 씀(승패 판정 [020-R13](../spec/2026_10_15_22_24_020-env-orchestration.md)).
   - 모델 플레이어 샘플링: plan 기본값은 `argmax`. DAgger·관문 plan([041-R38](../spec/2026_10_15_22_24_041-imitation-learning.md), [050-R1](../spec/2026_10_15_22_24_050-evaluation.md): 확률 표본 온도 1)은 모델 쪽에 `sample = "stochastic"`을 명시.
   - 출력: `games.jsonl`(`hostd_id` = 시도 × 10,000,000 + 판 번호), `results.jsonl`, `summary.md`(Wilson 95%, 브리지 미접속 판 따로). 같은 `--out`으로 다시 실행하면 이어 감. 호스트 목록 `URANIUM_HOSTS_FILE`(예시 `config/hosts.example.toml`).
-- hostd·스케줄러는 같은 커밋으로 빌드(제어 프로토콜 v3).
+- hostd·스케줄러는 같은 커밋으로 빌드(제어 프로토콜 v4, [020-R11](../spec/2026_10_15_22_24_020-env-orchestration.md)). 원격 추론 서버도 같은 커밋: 스케줄러가 연결 때 제어 op `results`를 한 번 확인하고 없으면 바로 멈춤(옛 서버).
 - 멈춘 Python 프로세스(Linux): `kill -USR1 <pid>` → 모든 스레드 스택을 그 프로세스 stderr(작업자·학습 로그)에 쓰고 계속 돔(root 불필요).
 
 ### plan 키
@@ -284,6 +284,7 @@ URANIUM_BC_FEED_THREADS=2                # 공급 스레드 (이 호스트는 3�
   - build는 `--time-limit 86400`(작은 값으로 확인할 때는 plan `max_frames`와 같은 값) → 상한에서 끝난 판 `result` 0·`result_source` `none`.
 
 ### DAgger ([041-R22](../spec/2026_10_15_22_24_041-imitation-learning.md), 출처 `dagger`)
+- 라운드 plan 초안 `config/plans/dagger_round.toml`(900판, [리포트](../report/bench/2026_12_12_16_35_dagger_concurrency.md)): 라운드 R은 `seed_base = 41,000,000 + 1,000 × R`(초안 R = 1 → seed 41,001,001~41,001,900, `plan-check --purpose dagger`), `checkpoint` = 직전 라운드 체크포인트. 이 두 값은 라운드 도구(아직 없음)가 라운드마다 바꿔 넣음, 나머지 키는 그대로.
 - 판 생성 plan: `python tools/eval/rush_check_plan.py --dagger --round R [--half] [--checkpoint <ckpt>]` → `config/plans/dagger_r<R>.toml`(기본 모델 `checkpoints/bc-mix-e10/ckpt-1053` stochastic, 10분 상한, 리플레이 저장).
   - 기본 러시 4상대 × 2맵 × 40 + 운영형 5상대 × 2맵 × 28 = 600판, `--half` × 20·× 14 = 300판.
   - seed 판 번호는 라운드마다 600 폭: 라운드 R은 n = (R − 1) × 600 + 1부터(2라운드 `--half` 601..900). 다른 plan(`--out-dir` 안 전부)과 겹침 검사.

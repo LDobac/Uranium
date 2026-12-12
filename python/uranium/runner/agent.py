@@ -8,6 +8,11 @@ from uranium.agent.policies import PolicySpec
 
 DEFAULT_LISTEN = "127.0.0.1:7600"
 SESSION_WAIT_S = 30.0
+PROBE_GAME = -1
+
+
+class OldServer(RuntimeError):
+    pass
 
 
 def listen_addr(environ=os.environ) -> str:
@@ -77,6 +82,11 @@ class RemoteAgent:
         self.addr = addr
         self.client = Client(control)
         self.lock = threading.Lock()
+        try:
+            self.client.results(PROBE_GAME, pop=False)
+        except RuntimeError as e:
+            self.client.close()
+            raise OldServer(f"inference server control {control} has no session results op (020-R11): {e}") from None
 
     def route(self, game_id: int, index: int, spec: PolicySpec) -> None:
         with self.lock:

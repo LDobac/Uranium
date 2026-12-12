@@ -330,6 +330,8 @@ def play(conn: HostConn, addr: str, oss_ids: dict[str, str], sh: Shared, g: _Gam
         except (OSError, EOFError, control.ControlError) as e:
             with sh.lock:
                 sh.inflight.pop(gid, None)
+            if want:
+                drop_sessions(sh, hid, gid)
             g.end(sh.record(job, addr, "Aborted", f"{HOSTD_LOST}: {e}", 0, oss_ids), None)
             log(f"[run] game {gid} Aborted: hostd {addr} lost")
             return False
@@ -339,6 +341,7 @@ def play(conn: HostConn, addr: str, oss_ids: dict[str, str], sh: Shared, g: _Gam
         sh.inflight.pop(gid, None)
     outcome = m.body.get("outcome", "Aborted")
     detail = m.body.get("reason") or None
+    missing = 0
     if want:
         try:
             got = sh.agent.connected(hid, len(want))
@@ -348,9 +351,11 @@ def play(conn: HostConn, addr: str, oss_ids: dict[str, str], sh: Shared, g: _Gam
         lost = never_connected(got, len(want)) if got is not None and outcome == "Finished" else None
         if lost is not None:
             outcome, detail = "Aborted", lost
-        if got:
-            session_results(sh, hid, gid, got)
-    g.end(sh.record(job, addr, outcome, detail, int(m.body.get("wall_s", 0)), oss_ids), m.blob)
+        missing = session_results(sh, hid, gid, got or 0)
+    rec = sh.record(job, addr, outcome, detail, int(m.body.get("wall_s", 0)), oss_ids)
+    if missing:
+        rec["session_results_missing"] = missing
+    g.end(rec, m.blob)
     with sh.lock:
         sh.done[0] += 1
         n = sh.done[0]
@@ -358,15 +363,28 @@ def play(conn: HostConn, addr: str, oss_ids: dict[str, str], sh: Shared, g: _Gam
     return True
 
 
-def session_results(sh: Shared, hid: int, gid: int, got: int) -> None:
+def session_results(sh: Shared, hid: int, gid: int, got: int) -> int:
     try:
         recs = sh.agent.results(hid, got)
     except (OSError, RuntimeError, ValueError) as e:
         log(f"[run] agent session results for game {gid} failed: {e}")
-        return
-    if sh.results is not None:
-        for r in recs:
-            sh.results.write(r)
+        recs = None
+    if sh.results is None:
+        return 0
+    for r in recs or []:
+        sh.results.write(r)
+    missing = max(0, got - len(recs or []))
+    if missing:
+        log(f"[run] game {gid}: {missing} of {got} session results missing (020-R13)")
+    return missing
+
+
+def drop_sessions(sh: Shared, hid: int, gid: int) -> None:
+    try:
+        sh.agent.connected(hid, 0)
+    except (OSError, RuntimeError, ValueError) as e:
+        log(f"[run] agent session count for game {gid} failed: {e}")
+    session_results(sh, hid, gid, 0)
 
 
 def host_slots(h: HostEntry, caps: dict, host_games: int | None, tag: str = "run") -> int | None:
@@ -404,7 +422,10 @@ def open_agent(plan: Plan, out: Path, agent: dict | None):
     if a.get("control"):
         if not a.get("addr"):
             raise RunError("--agent-control needs --agent (the inference server address the bridges connect to)")
-        return ag.RemoteAgent(a["addr"], a["control"])
+        try:
+            return ag.RemoteAgent(a["addr"], a["control"])
+        except ag.OldServer as e:
+            raise RunError(str(e)) from None
     if a.get("listen"):
         return ag.LocalAgent(a["listen"], out / "results.jsonl", a.get("public"))
     listen = ag.listen_addr()
@@ -482,6 +503,10 @@ def run_plan(plan_path: Path, out: Path, hosts: list[HostEntry], agent: dict | N
         if agent_conn is not None:
             agent_conn.close()
     report.write(out, plan)
+    last = {r.get("game_id"): r for r in read_records(games_path)}
+    missing = sum(int(r.get("session_results_missing") or 0) for r in last.values())
+    if missing:
+        log(f"[run] {missing} session results missing (020-R13)")
     left = len(jobs) - len(done_games(read_records(games_path)))
     log(f"[run] {left} games without a final record" if left else "[run] all games recorded")
     return 1 if left else 0

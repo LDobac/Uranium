@@ -80,6 +80,7 @@ class Row:
     dropped: int = 0
     suspect: int = 0
     no_session: int = 0
+    results_missing: int = 0
     minutes: list = field(default_factory=list)
     opponents: set = field(default_factory=set)
 
@@ -98,10 +99,18 @@ def p0_won(sessions: list[dict], v: Verdict, matchup: Matchup | None = None) -> 
     return None
 
 
-def summarize(plan: Plan, games: list[dict], sessions: list[dict]) -> dict:
+def latest_sessions(sessions: list[dict]) -> dict[int, list[dict]]:
     by_hostd: dict[int, list[dict]] = defaultdict(list)
     for s in sessions:
-        by_hostd[s.get("game_id")].append(s)
+        cur = by_hostd[s.get("game_id")]
+        if any(x.get("slot") == s.get("slot") for x in cur):
+            cur.clear()
+        cur.append(s)
+    return by_hostd
+
+
+def summarize(plan: Plan, games: list[dict], sessions: list[dict]) -> dict:
+    by_hostd = latest_sessions(sessions)
     last: dict[int, dict] = {}
     for g in games:
         last[g["game_id"]] = g
@@ -118,6 +127,7 @@ def summarize(plan: Plan, games: list[dict], sessions: list[dict]) -> dict:
         if outcome == "Aborted" and (g.get("detail") or "").startswith("bridge never connected"):
             outcome = "Aborted-bridge-never-connected"
         row.outcomes[outcome] += 1
+        row.results_missing += int(g.get("session_results_missing") or 0)
         if g.get("opponent"):
             row.opponents.add(g["opponent"])
         if g.get("outcome") != "Finished":
@@ -167,6 +177,9 @@ def markdown(plan: Plan, rows: dict) -> str:
                    f"{r.disagree} | {r.dropped} | {r.suspect} | {r.no_session} | {p50} |")
     out.append("")
     out.append("- winner: later-ending session (020-R13); dropped = both sessions report a Surrender win; no session = oss-vs-oss games (winner from the replay build)")
+    missing = sum(r.results_missing for r in rows.values())
+    if missing:
+        out.append(f"- session results missing: {missing} (connected sessions whose end record never reached the scheduler, 020-R13)")
     return "\n".join(out) + "\n"
 
 

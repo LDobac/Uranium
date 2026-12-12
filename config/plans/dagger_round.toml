@@ -1,5 +1,5 @@
 name = "dagger-round"
-seed_base = 41000000
+seed_base = 41001000
 save_replay = true
 concede = true
 max_frames = 14400

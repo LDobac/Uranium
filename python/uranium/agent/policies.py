@@ -216,6 +216,8 @@ class Router:
     def route(self, game_id: int, index: int, spec: PolicySpec) -> None:
         with self.lock:
             self.table[(game_id, index)] = spec
+            self.started.pop(game_id, None)
+            self.ended.pop(game_id, None)
 
     def start(self, game: Game) -> None:
         with self.lock:
