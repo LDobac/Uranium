@@ -42,6 +42,7 @@ class DataCfg2:
     root: str = "datasets/replays/shards/s048_v1"
     parts: list = field(default_factory=list)
     sources: list = field(default_factory=list)
+    subset: str = ""
 
     def check(self) -> "DataCfg2":
         if not self.sources:
@@ -78,6 +79,26 @@ def load_config(path: Path) -> tuple[train.TrainCfg, DataCfg2, dict, Stage2Cfg]:
 def select_sources(items: list, sources: list) -> list:
     want = set(sources)
     return [it for it in items if str(it.meta.get("src", "")) in want]
+
+
+def stage2_items(data: DataCfg2, root: Path) -> tuple[list, frozenset[str] | None]:
+    from uranium.shard import split
+
+    dc = train.DataCfg(data.root, data.parts, data.subset)
+    units = train.read_subset(dc, root)
+    items = select_sources(train.train_items(train.data_folders(dc, root), root, units), data.sources)
+    if units is not None:
+        out = units - {split.unit_of(it.meta) for it in items}
+        if out:
+            raise ValueError(f"{len(out)} subset units are not games of sources {data.sources} (K203 fixed train subset, 041-R13)")
+    return items, units
+
+
+def stage1_mix(d: Path, meta: dict, cfg: train.TrainCfg) -> None:
+    mix = float(meta.get("train", {}).get("belief_mix", 0.0))
+    if mix != cfg.belief_mix:
+        raise RuntimeError(f"{d}: stage 1 belief_mix {mix}, this config {cfg.belief_mix}: set [train] belief_mix = {mix} "
+                           f"(sample mix rate R5 carries over from stage 1, 041-R36)")
 
 
 def target_items(items: list) -> list:
@@ -162,6 +183,7 @@ class Stage2Trainer(train.Trainer):
     def init_weights(self, d: Path) -> None:
         d = Path(d)
         meta = stage1_meta(d, self)
+        stage1_mix(d, meta, self.cfg)
         train.load_model(self.model, d / train.MODEL)
         self.init_from = {"dir": d.name, "step": int(meta["step"]), "fingerprint": meta["fingerprint"]}
 
@@ -248,11 +270,11 @@ def main(argv: list[str] | None = None) -> int:
             elog(f"[train2] {e}")
             return 2
     root = a.data_root or sc.shared
-    items = select_sources(train.train_items(train.data_folders(train.DataCfg(data.root, data.parts), root), root), data.sources)
-    elog(f"[train2] {len(items)} train-share games of sources {data.sources} from {data.root}")
+    items, units = stage2_items(data, root)
+    elog(f"[train2] {len(items)} train-share games of sources {data.sources} from {data.root}{f' (subset {data.subset})' if data.subset else ''}")
     stop.install_stop_handler("train2")
     tr = Stage2Trainer(cfg, items, torch.device(a.backend), s2, data.sources, net_sizes=net_sizes, bins=bins, pre_of=train.map_pre_of(),
-                       provisional=a.provisional)
+                       provisional=a.provisional, subset=train.subset_digest(units))
     if a.init is not None:
         tr.init_weights(a.init)
     else:

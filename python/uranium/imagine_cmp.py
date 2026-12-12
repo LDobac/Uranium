@@ -144,7 +144,7 @@ class CompareTrainer(train.Trainer):
         cfg = replace(cfg, grad_terms_every=0, keep_half=False)
         opt = dict(kw.pop("feed_opt", None) or {})
         if mode == "eval":
-            cfg = replace(cfg, augment=False, race_mask=0.0, epochs=1)
+            cfg = replace(cfg, augment=False, race_mask=0.0, epochs=1, belief_mix=0.0)
             opt["unknown_ratio"] = 0.0
         kw["recompute"] = False
         super().__init__(cfg, items, device, feed_opt=opt, **kw)
@@ -392,16 +392,15 @@ def _bins(a, tag: str):
     return None
 
 
-def _items(a, data: train2.DataCfg2, root: Path, mode: str) -> list:
+def _items(a, data: train2.DataCfg2, root: Path, mode: str) -> tuple[list, frozenset[str] | None]:
     from uranium.shard import loader as ld
     from uranium.shard import split
 
-    folders = train.data_folders(train.DataCfg(data.root, data.parts), root)
     if mode == "train":
-        items = train.train_items(folders, root)
-    else:
-        items = split.select(ld.catalog(folders), split.load_rules(root))[a.data]
-    return train2.select_sources(items, data.sources)
+        return train2.stage2_items(data, root)
+    folders = train.data_folders(train.DataCfg(data.root, data.parts), root)
+    items = split.select(ld.catalog(folders), split.load_rules(root))[a.data]
+    return train2.select_sources(items, data.sources), None
 
 
 def _run(a, mode: str) -> int:
@@ -430,11 +429,11 @@ def _run(a, mode: str) -> int:
     else:
         total = 1 << 62
     root = a.data_root or sc.shared
-    items = _items(a, data, root, mode)
+    items, units = _items(a, data, root, mode)
     elog(f"[{tag}] {len(items)} games of sources {data.sources} from {data.root}")
     stop.install_stop_handler(STAGE)
     tr = CompareTrainer(cfg, items, torch.device(a.backend), cc, data.sources, mode, net_sizes=net_sizes, bins=bins, pre_of=train.map_pre_of(),
-                        provisional=a.provisional)
+                        provisional=a.provisional, subset=train.subset_digest(units))
     if mode == "train":
         tr.init_weights(a.init)
     else:

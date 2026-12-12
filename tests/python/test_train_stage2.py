@@ -729,3 +729,85 @@ def _host_runs(build, monkeypatch, n: int, start=None):
 def test_stage2_host_feed_same_as_device_buffer_041_r16(data, monkeypatch):
     off, on = _host_runs(lambda: make(data), monkeypatch, 4)
     assert on == off
+
+
+def test_stage2_belief_mix_carried_from_stage1_041_r36(data, tmp_path):
+    from uranium import train, train2
+    from uranium.model.world import WMConfig
+
+    cfg = train.TrainCfg(lanes=2, steps=32, segment=16, warmup=2, epochs=1, seed=5, game_workers=1, label_threads=1, grad_terms_every=0,
+                         belief_mix=0.5)
+    s1 = train.Trainer(cfg, ld.catalog([data]), "cpu", net_sizes=TINY, wm_cfg=WMConfig(action=16, sample=16), belief_kw=BELIEF,
+                       feed_opt={"sources": SOURCES}, provisional=True)
+    d1 = tmp_path / "s1"
+    d1.mkdir()
+    try:
+        assert s1.train()
+        s1.save(d1)
+    finally:
+        s1.close()
+    tr = make(data)
+    try:
+        with pytest.raises(RuntimeError, match="041-R36"):
+            tr.init_weights(d1)
+    finally:
+        tr.close()
+    tr = make(data, belief_mix=0.5)
+    try:
+        tr.init_weights(d1)
+        assert tr.weights.mix == 0.5 and tr.init_from["step"] == 1
+        assert tr.train()
+    finally:
+        tr.close()
+    train2.stage1_mix(d1, {}, train.TrainCfg())
+    with pytest.raises(RuntimeError, match="belief_mix = 0.0"):
+        train2.stage1_mix(d1, {}, train.TrainCfg(belief_mix=0.25))
+
+
+def test_stage2_data_subset_and_main_fingerprint_k203(tmp_path, monkeypatch):
+    import hashlib
+    from types import SimpleNamespace
+
+    from uranium import train, train2
+    from uranium.shard.hashlist import write_hash_list
+    from uranium.storage import stop
+
+    sha = [hashlib.sha256(bytes([g])).hexdigest() for g in range(4)]
+    games = [SimpleNamespace(meta={"src": s, "rep_sha256": h}) for s, h in zip(["community", "community", "botgen", "iron"], sha)]
+    seen = {}
+
+    def items(folders, root, sub):
+        seen["units"] = sub
+        return [g for g in games if sub is None or g.meta["rep_sha256"] in sub]
+
+    monkeypatch.setattr(train, "data_folders", lambda c, r: [])
+    monkeypatch.setattr(train, "train_items", items)
+    write_hash_list(tmp_path / "sub.txt", sha[:3])
+    write_hash_list(tmp_path / "bad.txt", sha[1:])
+    src = ["community", "botgen"]
+    got, units = train2.stage2_items(train2.DataCfg2(sources=src, subset="sub.txt").check(), tmp_path)
+    assert got == games[:3] and units == frozenset(sha[:3])
+    got, units = train2.stage2_items(train2.DataCfg2(sources=src), tmp_path)
+    assert got == games[:3] and units is None
+    with pytest.raises(ValueError, match="K203"):
+        train2.stage2_items(train2.DataCfg2(sources=src, subset="bad.txt"), tmp_path)
+    p = tmp_path / "c.toml"
+    p.write_text('[train]\nlanes = 2\n[data]\nsources = ["community", "botgen"]\nsubset = "sub.txt"\n[stage2]\nworld = 0.5\n', encoding="utf-8")
+    assert train2.load_config(p)[1].subset == "sub.txt"
+    monkeypatch.setenv("URANIUM_SHARED_DIR", str(tmp_path))
+    monkeypatch.setenv("URANIUM_CACHE_DIR", str(tmp_path / "cache"))
+
+    class Stop(Exception):
+        pass
+
+    def fake(*a, **k):
+        seen.update(k)
+        raise Stop
+
+    monkeypatch.setattr(train2, "Stage2Trainer", fake)
+    monkeypatch.setattr(train, "map_pre_of", lambda: None)
+    monkeypatch.setattr(stop, "install_stop_handler", lambda tag: None)
+    with pytest.raises(Stop):
+        train2.main(["--run", "x", "--config", str(p), "--init", str(tmp_path / "s1"), "--backend", "cpu", "--provisional",
+                     "--data-root", str(tmp_path)])
+    assert seen["units"] == frozenset(sha[:3]) and seen["subset"] == train.subset_digest(frozenset(sha[:3])) != ""

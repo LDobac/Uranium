@@ -315,7 +315,7 @@ def _cell_cfg(tmp_path, monkeypatch, toml: str, total=None):
     p.write_text(toml, encoding="utf-8")
     monkeypatch.setenv("URANIUM_SHARED_DIR", str(tmp_path / "shared"))
     monkeypatch.setenv("URANIUM_CACHE_DIR", str(tmp_path / "cache"))
-    monkeypatch.setattr(ic, "_items", lambda *a: [])
+    monkeypatch.setattr(ic, "_items", lambda *a: ([], None))
     monkeypatch.setattr(ic.train, "map_pre_of", lambda: None)
     monkeypatch.setattr(stop, "install_stop_handler", lambda *a: None)
     monkeypatch.setattr(dv, "configure", lambda backend: None)
@@ -341,3 +341,33 @@ def test_compare_run_applies_cell_warmup_and_warns_041_r37(tmp_path, monkeypatch
     assert _cell_cfg(tmp_path, monkeypatch, base + "[compare]\nwarmup = 50\n").warmup == 50
     err = capsys.readouterr().err
     assert "WARNING: [compare] warmup 50" in err and "123" in err
+
+
+def test_eval_has_no_belief_mix_041_r35_r36(data, stage1):
+    calls = []
+
+    def spy(tr):
+        inner = tr.model.belief.sample
+
+        def counted(*a, **k):
+            calls.append(tr.mode)
+            return inner(*a, **k)
+
+        tr.model.belief.sample = counted
+
+    tr = make(data, "eval", belief_mix=0.5)
+    try:
+        assert tr.cfg.belief_mix == 0.0 and tr.weights.mix == 0.0
+        spy(tr)
+        assert tr.train()
+    finally:
+        tr.close()
+    tr = make(data, belief_mix=1.0)
+    try:
+        assert tr.weights.mix == 1.0
+        tr.init_weights(stage1)
+        spy(tr)
+        assert tr.train()
+    finally:
+        tr.close()
+    assert "eval" not in calls and "train" in calls
