@@ -129,7 +129,7 @@ def teacher_busy_raws() -> list:
     attack = kit.action("Attack_Unit")
     return [Raw(20, 0x14, MOVE, False, [2], -1, 900, 480, bytes(3)), Raw(20, 0x14, MOVE, False, [3], -1, 930, 480, bytes(3)),
             Raw(21, 0x14, MOVE, False, [3], -1, 960, 480, bytes(3)), Raw(33, 0x14, MOVE, False, [2], -1, 1000, 480, bytes(3)),
-            Raw(34, 0x14, MOVE, False, [4], -1, 1040, 480, bytes(3)), Raw(35, 0x14, attack, False, [3], 6, 0xFFFF, 0xFFFF, bytes(3))]
+            Raw(34, 0x14, MOVE, False, [4], -1, 1040, 480, bytes(3)), Raw(35, 0x14, attack, False, [3], 7, 0xFFFF, 0xFFFF, bytes(3))]
 
 
 def teacher_dense_raws(steps: int, s: int = 6) -> list:

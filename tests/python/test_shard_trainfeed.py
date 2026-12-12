@@ -3,7 +3,7 @@ import hashlib
 import numpy as np
 import pytest
 
-from test_shard_feed import ARENA, _write_game, teacher_blob, teacher_raws
+from test_shard_feed import ARENA, _write_game, teacher_blob, teacher_busy_raws, teacher_raws
 from uranium import feat, label
 from uranium import shard as sh
 from uranium.shard import feed, split, trainfeed
