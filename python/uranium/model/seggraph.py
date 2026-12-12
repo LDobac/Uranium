@@ -185,6 +185,7 @@ class SegmentGraphs:
         return loss.detach(), {k: v.detach() for k, v in parts.items()}, g.detach(), h.detach(), n.detach()
 
     def _capture_forward(self, e: _Entry, amp: list) -> None:
+        torch.cuda.empty_cache()
         fn = self._fn(e)
         st = self.state
         keep = [st[k].clone() for k in ("g", "h", "n")]
@@ -223,6 +224,7 @@ class SegmentGraphs:
         torch.autograd.backward([loss, go, ho], [None, st["dg"], st["dh"]])
 
     def _capture_backward(self, e: _Entry, amp: list) -> None:
+        torch.cuda.empty_cache()
         fn = self._fn(e)
         st = self.state
         keep = [st["dg"].clone(), st["dh"].clone()]
