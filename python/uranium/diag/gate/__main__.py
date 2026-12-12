@@ -26,6 +26,13 @@ def _items(a):
 
     folders = [Path(p) for p in a.folders] if a.folders else train.data_folders(train.DataCfg(**({"root": a.shard_root} if a.shard_root else {})), root())
     items = ld.catalog(folders)
+    if getattr(a, "val_list", None):
+        from uranium.diag.gate import round_eval
+        from uranium.shard.hashlist import read_hash_list
+
+        if a.list:
+            raise ValueError("--val-list and --list are exclusive")
+        return round_eval.fixed_val_items(items, split.load_rules(root()), read_hash_list(a.val_list))
     if a.list:
         keep = {x.strip() for x in Path(a.list).read_text(encoding="utf-8").splitlines() if x.strip()}
         return [it for it in items if it.key[0] in keep or split.unit_of(it.meta) in keep], f"list:{Path(a.list).name}"
@@ -147,6 +154,24 @@ def cmd_dagger(a) -> int:
     return 0
 
 
+def cmd_dagger_list(a) -> int:
+    from uranium.diag.gate import round_eval
+    from uranium.shard import loader as ld
+    from uranium.shard import split
+    from uranium.shard.hashlist import read_hash_list, write_hash_list
+    from uranium.storage.config import StorageConfig
+
+    root = a.data_root or StorageConfig.from_env().shared
+    units = round_eval.dagger_val_units(ld.catalog([Path(p) for p in a.folders]), split.load_rules(root))
+    if a.out.exists():
+        if read_hash_list(a.out) != units:
+            raise ValueError(f"{a.out}: the fixed list already holds other games (K483: one list for every round)")
+    else:
+        write_hash_list(a.out, units)
+    print(json.dumps({"out": str(a.out), "games": len(units), "data": round_eval.list_tag(units)}))
+    return 0
+
+
 def cmd_round_report(a) -> int:
     from uranium.diag.gate import round_eval
     from uranium.fsutil import write_durable
@@ -154,11 +179,7 @@ def cmd_round_report(a) -> int:
     current = round_eval.read_stage(a.stage)
     previous = round_eval.read_stage(a.prev_stage) if a.prev_stage else None
     stage_two = round_eval.read_stage(a.stage_two) if a.stage_two else None
-    agreement = json.loads(a.agreement.read_text(encoding="utf-8"))
-    if a.prev_stage:
-        comparison = agreement.get("vs_prev", {})
-        if not all(comparison.get(k, {}).get("paired") for k in ("agree", "agree_full")):
-            raise ValueError("compare teacher agreement using dagger --prev on the same validation games")
+    agreement = round_eval.agreement(current, a.score, previous, a.prev_score, a.boot, a.seed)
     text = round_eval.markdown(current, previous, stage_two, agreement)
     if a.out:
         write_durable(a.out, text.encode("utf-8"))
@@ -309,6 +330,7 @@ def main(argv=None) -> int:
     p.add_argument("--policy", action="store_true", help="also run the policy heads with the data labels: BC NLL and greedy action agreement, type only and type + target + position (stage ② half round, ②-6)")
     p.add_argument("--probe-rows", type=int, default=0, help="[g, r] rows kept per game for the ①-11 understanding probe (100 = old probe), 0 = off")
     _data_args(p)
+    p.add_argument("--val-list", type=Path, help="fixed DAgger validation list from dagger-list (K483): every listed game, validation share only")
     p.set_defaults(fn=cmd_run)
     for name, fn, args in (("report", cmd_report, ("run",)), ("compare", cmd_compare, ("cur", "ref"))):
         p = sub.add_parser(name)
@@ -342,9 +364,15 @@ def main(argv=None) -> int:
     p.add_argument("--stage", type=Path, required=True, help="current gate_oss stage directory after eval-status")
     p.add_argument("--prev-stage", type=Path, help="previous round's gate_oss stage directory")
     p.add_argument("--stage-two", type=Path, help="stage ② final gate_oss stage directory, when available")
-    p.add_argument("--agreement", type=Path, required=True, help="JSON from the dagger command on validation games")
-    p.add_argument("--out", type=Path, help="Markdown output, stdout by default")
+    p.add_argument("--score", type=Path, required=True, help="finished `run --policy --val-list` of this round's checkpoint (K483)")
+    p.add_argument("--prev-score", type=Path, help="the previous round checkpoint's run on the same --val-list")
+    _boot_args(p)
     p.set_defaults(fn=cmd_round_report)
+    p = sub.add_parser("dagger-list", help="fixed DAgger validation game list (K483): DAgger games with BC labels in the validation share")
+    p.add_argument("--folders", nargs="+", required=True, help="DAgger shard part folders")
+    p.add_argument("--data-root", type=Path)
+    p.add_argument("--out", type=Path, required=True, help="list file; an existing list must hold the same games")
+    p.set_defaults(fn=cmd_dagger_list)
     p = sub.add_parser("self-ratio")
     p.add_argument("--self-run", type=Path, required=True)
     p.add_argument("--corpus", type=Path, required=True)

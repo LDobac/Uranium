@@ -16,7 +16,7 @@ from pathlib import Path
 
 from uranium.measure import eval_common as ec
 from uranium.measure import tables
-from uranium.measure.lineage import RECORD, Refused, identify, load_lineage, model_sides, read_record, render
+from uranium.measure.lineage import HOST_GAMES, RECORD, Refused, identify, load_lineage, model_sides, read_record, render
 
 ROOT = ec.ROOT
 BOTS = ROOT / "config" / "protocol" / "t1_bots.toml"
@@ -322,8 +322,113 @@ def cmd_job(a) -> None:
         print("wrote", d)
 
 
+def gate_spec(lin: dict, plan_id: str) -> dict:
+    spec = lin["plan"].get(plan_id)
+    if spec is None or not spec.get("gate"):
+        raise Refused(f"{plan_id} is not a gate plan (lineage.toml gate = true)")
+    return spec
+
+
+def same_binaries(bot_hashes: dict[str, dict[str, str]], bots: list[str]) -> list[str]:
+    out = []
+    for b in bots:
+        got = {hs.get(b) for hs in bot_hashes.values()}
+        if len(got) != 1:
+            out.append(f"{b}: hosts run different builds {sorted(str(x)[:12] for x in got)} (050-R9: one binary copied to every host)")
+    return out
+
+
+def cmd_gate_job(a) -> None:
+    lin = load_lineage()
+    spec = gate_spec(lin, a.plan)
+    host_games = spec.get(HOST_GAMES)
+    if host_games is None:
+        raise Refused(f"plan {a.plan}: {HOST_GAMES} is not pinned in lineage.toml (050-R9, 020-R11: measure it per gate plan, then pin)")
+    git = git_state()
+    if git["protocol_files_dirty"] and not a.allow_dirty:
+        raise Refused("uncommitted protocol files (" + ", ".join(git["dirty_paths"]) + "); --allow-dirty records them in protocol.json")
+    checkpoint = a.checkpoint.replace("\\", "/")
+    sha = checkpoint_sha256(a.checkpoint)
+    text = render(lin, a.plan, checkpoint, a.name, host_games)
+    hosts = load_hosts(Path(a.hosts))
+    small = [f"{h['addr']} (max_games {h['max_games']})" for h in hosts if "max_games" in h and int(h["max_games"]) < host_games]
+    if small:
+        raise Refused(f"{HOST_GAMES} = {host_games} of plan {a.plan}: hosts below it would never run a game: " + ", ".join(small))
+    bad = [f"{h['addr']} ({h.get('platform', 'no platform')})" for h in hosts if h.get("platform") not in PLATFORMS]
+    if bad:
+        raise Refused("host list without a platform (windows / linux): " + ", ".join(bad))
+    bots = oss_bots([tomllib.loads(text)])
+    bot_hashes = check_bots(hosts, bots, Path(a.bot_hashes) if a.bot_hashes else None)
+    bot_hashes = {h: {b: v for b, v in hs.items() if b in bots} for h, hs in bot_hashes.items()}
+    diff = same_binaries(bot_hashes, bots)
+    if diff:
+        raise Refused("bot builds:\n  " + "\n  ".join(diff))
+    d = (Path(a.out_root) if a.out_root else ec.shared_dir() / "eval") / a.job
+    if a.dry_run:
+        print(f"[dry run] {d}: {a.plan} as stage {a.name}, {HOST_GAMES} {host_games}")
+        return
+    (d / "plans").mkdir(parents=True, exist_ok=False)
+    f = d / "plans" / f"01-{a.plan}.toml"
+    f.write_bytes(text.encode("utf-8"))
+    (d / "job.toml").write_text(f'stages = ["plans/{f.name}"]\nhosts = "hosts.toml"\n', encoding="utf-8")
+    (d / "hosts.toml").write_text(job_hosts_toml(hosts), encoding="utf-8")
+    rec = {
+        "protocol": "config/protocol/lineage.toml (050-R9)", "gate": a.plan, "stage": a.name,
+        "checkpoint": checkpoint, "checkpoint_sha256": sha, "checkpoint_id": f"{Path(checkpoint).name}@{sha[:12]}",
+        "git": git, "plans": [{"plan": a.plan, "file": f"plans/{f.name}", "content_sha256": ec.file_sha256(f),
+                               "conditions_sha256": spec["conditions_sha256"], "template": spec["template"]}],
+        HOST_GAMES: host_games, "hosts": [{"addr": h["addr"], "platform": h["platform"]} for h in hosts],
+        "platforms": sorted({h["platform"] for h in hosts}), "bot_hashes": bot_hashes,
+        "created": datetime.datetime.now().astimezone().isoformat(timespec="seconds"),
+    }
+    (d / RECORD).write_text(json.dumps(rec, indent=1), encoding="utf-8")
+    print("wrote", d)
+
+
+def gate_job_record(job: Path, plan_id: str, stage: str) -> tuple[dict, Path, dict]:
+    lin = load_lineage()
+    gate_spec(lin, plan_id)
+    rec = read_record(job)
+    if rec is None or rec.get("gate") != plan_id:
+        raise Refused(f"{job}: no {RECORD} of a {plan_id} gate job (protocol.py gate-job, 050-R9)")
+    if rec.get("git", {}).get("protocol_files_dirty"):
+        raise Refused(f"{job}: made with uncommitted protocol files {rec['git'].get('dirty_paths')}")
+    if rec.get("stage") != stage:
+        raise Refused(f"{job}: {RECORD} is for stage {rec.get('stage')!r}, not {stage!r}")
+    entries = [p for p in rec.get("plans", []) if p.get("plan") == plan_id]
+    if len(entries) != 1:
+        raise Refused(f"{job}: {RECORD} does not record one {plan_id} plan")
+    entry = entries[0]
+    f = job / entry["file"]
+    if not f.is_file() or ec.file_sha256(f) != entry["content_sha256"]:
+        raise Refused(f"{job}: {entry['file']} differs from its recorded content_sha256")
+    plan = tomllib.loads(f.read_text(encoding="utf-8"))
+    if identify(lin, plan, prefer=(plan_id,)) != plan_id:
+        raise Refused(f"{job}: {entry['file']} conditions are not plan {plan_id}")
+    if plan.get("name") != stage or {s["checkpoint"] for s in model_sides(plan)} != {rec["checkpoint"]}:
+        raise Refused(f"{job}: {entry['file']} is not stage {stage} of checkpoint {rec['checkpoint']}")
+    hg = rec.get(HOST_GAMES)
+    if not isinstance(hg, int) or plan.get(HOST_GAMES) != hg:
+        raise Refused(f"{job}: plan {HOST_GAMES} {plan.get(HOST_GAMES)} differs from the recorded {hg} (050-R9)")
+    accepted = tomllib.loads(BOTS.read_text(encoding="utf-8"))["bot"]
+    bots = oss_bots([plan])
+    hashes = rec.get("bot_hashes") or {}
+    problems = []
+    for h in rec.get("hosts", []):
+        got = hashes.get(h["addr"], {})
+        for b in bots:
+            if got.get(b) not in accepted.get(b, {}).get("sha256", []):
+                problems.append(f"{h['addr']}: {b} {str(got.get(b))[:12]} is not an accepted NDEBUG build")
+    problems += same_binaries({h["addr"]: hashes.get(h["addr"], {}) for h in rec.get("hosts", [])}, bots)
+    if problems or not rec.get("hosts"):
+        raise Refused(f"{job}: bot builds of the record:\n  " + "\n  ".join(problems or ["no hosts"]))
+    return rec, f, plan
+
+
 def cmd_render(a) -> None:
     lin = load_lineage()
+    if lin["plan"].get(a.plan, {}).get("gate"):
+        raise Refused(f"{a.plan} is a gate plan: make its job with `protocol.py gate-job` (050-R9 bot hashes and {HOST_GAMES})")
     text = render(lin, a.plan, a.checkpoint.replace("\\", "/"), a.name)
     if a.out:
         Path(a.out).write_bytes(text.encode("utf-8"))
@@ -514,6 +619,17 @@ def main(argv=None) -> None:
     s.add_argument("--cache", default=None)
     s.add_argument("--ops", default="live", help="ops tables: live row values (default) or off")
     s.set_defaults(f=cmd_tables)
+    s = sub.add_parser("gate-job", help="eval job of one gate plan: host_games, bot hashes, record (050-R9)")
+    s.add_argument("--plan", required=True, help="gate plan of lineage.toml (gate = true)")
+    s.add_argument("--checkpoint", required=True, help="relative to URANIUM_SHARED_DIR")
+    s.add_argument("--name", required=True, help="stage name")
+    s.add_argument("--job", required=True, help="job folder name under <shared>/eval")
+    s.add_argument("--hosts", default=str(HOSTS))
+    s.add_argument("--bot-hashes", default=None, help="file of `<addr> <bot> <sha256>` lines for hosts without local / ssh")
+    s.add_argument("--out-root", default=None, help="default <shared>/eval")
+    s.add_argument("--allow-dirty", action="store_true", help="record uncommitted protocol files (paths, diff hash) instead of refusing")
+    s.add_argument("--dry-run", action="store_true")
+    s.set_defaults(f=cmd_gate_job)
     s = sub.add_parser("render", help="one measurement plan from its template")
     s.add_argument("--plan", required=True)
     s.add_argument("--checkpoint", required=True)

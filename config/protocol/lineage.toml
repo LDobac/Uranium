@@ -191,6 +191,7 @@ legacy_conditions_sha256 = "a176734c88b906a0852d474f1a2ca1fe2c92ccbee078ed4ea93d
 [plan.gate_oss]
 template = "config/plans/protocol/gate_oss.toml"
 kind = "t1"
+gate = true
 families = ["bc"]
 games = 300
 sample = ["stochastic"]

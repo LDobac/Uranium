@@ -154,18 +154,22 @@ def test_table_a_counts_050_r12():
              + [{"result": "invalid", "race": "terran", "map": "circuit_breaker", "start": "adjacent", "bot": "Iron"}])
     t = gt.table_a(games, {"cp4": (54, 297)})
     total = t["rows"][0]
-    assert (total["won"], total["n"]) == (3, 5)
-    assert total["wilson"] == list(ec.wilson(3, 5))
-    assert total["cp4"]["p"] == pytest.approx(ec.fisher_p(3, 5, 54, 297))
+    assert (total["won"], total["n"]) == (3, 6)
+    assert total["wilson"] == list(ec.wilson(3, 6))
+    assert total["cp4"]["p"] == pytest.approx(ec.fisher_p(3, 6, 54, 297))
     zfs = next(r for r in t["rows"] if r["row"] == "저그 × 투혼")
     assert (zfs["won"], zfs["n"]) == (3, 5) and zfs["cp4"]["p"] is None
+    tcb = next(r for r in t["rows"] if r["row"] == "테란 × 서킷브레이커")
+    assert (tcb["won"], tcb["n"]) == (0, 1)
     assert (t["draw"], t["invalid"]) == (1, 1)
     md = gt.md_table_a(t)
-    assert "3/5(60.0)" in md and "무효 1" in md
+    assert "3/6(50.0)" in md and "무효 1" in md
     zzz = gt.BOT_LABEL["ZZZKBot"]
     t2 = gt.table_a(games, {"cp4": {"전체": (54, 297), "ZZZKBot": (10, 50)}})
     zr = next(r for r in t2["rows"] if r["row"] == zzz)
     assert zr["cp4"]["p"] == pytest.approx(ec.fisher_p(3, 5, 10, 50)) and zzz in gt.md_table_a(t2, "표 A (탐색 켬)")
+    tl = gt.table_a([{"result": "time_limit", "race": "zerg", "map": "fighting_spirit", "start": "adjacent", "bot": "Iron"}], {})
+    assert (tl["rows"][0]["won"], tl["rows"][0]["n"], tl["time_limit"]) == (0, 1, 1)
 
 
 def test_table_b_branch_rows_050_r11():
@@ -633,7 +637,7 @@ def test_policy_bc_nll_agree_half_round_dagger_050_r11(tiny):
     from uranium.diag.gate import report as gr
     from uranium.shard import trainfeed as tf
 
-    gaps, flips, weights, deferred, missing, from_prev, teacher_rows = [], [], [], [], [], [], []
+    gaps, flips, weights, deferred, missing, from_prev, from_prev_window, teacher_rows = [], [], [], [], [], [], [], []
 
     def found(rows, lane, js, r):
         return [j for j in js if rows["flags"][lane, j] & tf.ROW_VALID and rows["item"][lane, j] == r["item"] and rows["step"][lane, j] == r["bc_obs_step"]]
@@ -655,8 +659,6 @@ def test_policy_bc_nll_agree_half_round_dagger_050_r11(tiny):
             before = {k: self.acc[k].copy() for k in ("bc_sum", "agree_sum", "agree_full_sum", "bc_deferred", "bc_no_obs")}
             super()._policy(win, c)
             s0, s1 = c["s0"], c["s1"]
-            if s0 == 0:
-                self.prev = None
             rows = c["rows"][:, s0:s1]
             w = rows["bc_weight"].astype(np.float64) * c["valid"][:, s0:s1]
             n = s1 - s0
@@ -685,6 +687,8 @@ def test_policy_bc_nll_agree_half_round_dagger_050_r11(tiny):
                     arr[rr.numpy()] = v
             self.prev = (out.sp, out.enc, c["obs"], rows)
             from_prev.append(len(back))
+            if s0 == 0:
+                from_prev_window.append(len(back))
             wf = w.reshape(-1)
             teacher_rows.append(int(((wf > 0) & ((lab.action != rec.action) | (lab.target_loc != rec.target_loc)).numpy()).sum()))
             ref = nll * wf
@@ -709,9 +713,10 @@ def test_policy_bc_nll_agree_half_round_dagger_050_r11(tiny):
         p.close()
     assert gaps and max(gaps) < 1e-6 and max(flips) == 0.0
     assert all(a == b for a, b in deferred + missing) and sum(b for _, b in deferred) > 0
-    assert sum(from_prev) > 0 and sum(b for _, b in missing) > 0 and sum(teacher_rows) > 0
+    assert sum(from_prev) > 0 and sum(from_prev_window) > 0 and sum(teacher_rows) > 0
+    assert sum(b for _, b in missing) == 0
     run = gr.Run(tiny["base"] / "policy")
-    assert run.acc["bc_deferred"].sum() == sum(b for _, b in deferred) and run.acc["bc_no_obs"].sum() == sum(b for _, b in missing)
+    assert run.acc["bc_deferred"].sum() == sum(b for _, b in deferred) and run.acc["bc_no_obs"].sum() == 0
     assert run.acc["bc_cnt"].sum() == pytest.approx(sum(weights)) and run.acc["bc_bad"].sum() == 0
     assert (run.acc["agree_full_sum"] <= run.acc["agree_sum"]).all()
     u = gr.unit_stats(run, gs.boot_weights(len(run.units), 20, 0), gr.unit_mask(run))
@@ -722,6 +727,37 @@ def test_policy_bc_nll_agree_half_round_dagger_050_r11(tiny):
     assert d["main"] == "②-6.agree" and d["②-6.agree"]["value"] == pytest.approx(u["agree"]["value"])
     assert d["②-6.agree_full"]["value"] == pytest.approx(u["agree_full"]["value"])
     assert all(d["vs_prev"][k]["paired"] and d["vs_prev"][k]["diff"] == 0.0 for k in ("agree", "agree_full"))
+
+
+def test_policy_tail_survives_every_window_resume_048_r12_050_r20(tiny):
+    from uranium.diag.gate import measure as gm
+
+    cfg = gm.GateCfg(lanes=2, steps=32, segment=16, save_every=1, label_threads=2, game_workers=2, policy=True)
+
+    def gate(out):
+        return gm.GatePass(tiny["loaded"], tiny["items"], "cpu", out, cfg, starts=tiny["starts"], feed_opt={"sources": tiny["sources"]})
+
+    ref = tiny["base"] / "policy_ref"
+    p = gate(ref)
+    try:
+        assert p.run()
+    finally:
+        p.close()
+    out = tiny["base"] / "policy_steps"
+    stops, done = 0, False
+    while not done:
+        p = gate(out)
+        try:
+            p.resume()
+            done = p.run(max_windows=1)
+        finally:
+            p.close()
+        stops += 1
+    _, a, _ = _read(ref)
+    _, b, _ = _read(out)
+    assert stops > 3 and a["bc_cnt"].sum() > 0 and a["bc_no_obs"].sum() == 0
+    for k in a:
+        np.testing.assert_array_equal(a[k], b[k])
 
 
 def test_policy_refuses_window_without_bc_labels_048_r7():

@@ -15,7 +15,7 @@ from uranium.shard import loader as ld
 from uranium.shard import trainfeed as tf
 from uranium.shard import wmtargets as wt
 
-VERSION = 6
+VERSION = 7
 STATE = "gate.json"
 LANES = "lanes"
 ACC = "acc"
@@ -204,6 +204,7 @@ class GatePass:
         self.bufs = Buffers()
         self.state = self._zero_state()
         self.carry = (np.zeros((self.cfg.lanes, 4), bool), np.zeros(self.cfg.lanes, np.int64) - 1)
+        self.policy_tail = None
         self.started_at = time.time()
 
     def _start_keys(self, starts: list) -> dict:
@@ -375,7 +376,7 @@ class GatePass:
         last_ok = (rows["flags"][:, T - 1] & tf.ROW_VALID) != 0
         self.carry = (np.where(last_ok[:, None], ev1[:, T - 1], False), np.where(last_ok, units[:, T - 1], -1))
         tl, tl_want = self._timeline(rows, raw, valid_np, units)
-        tail = None
+        tail = self.policy_tail
         with torch.no_grad():
             for s0 in range(0, T, seg):
                 s1 = s0 + seg
@@ -393,6 +394,7 @@ class GatePass:
                 if self.cfg.policy:
                     self._policy(win, ctx)
                     tail = self._policy_tail(ctx, min(tf.BC_OBS_LEAD, seg))
+        self.policy_tail = tail
         self.state = (st.g.float(), st.h.float(), st.n)
         if tl_want.any():
             self.bufs.add("timeline", {k: tl[k][tl_want] for k in gu.TIMELINE.names})
@@ -628,6 +630,16 @@ class GatePass:
 
     def _row_of(self, c, lane: int, t: int) -> int:
         return lane * self.cfg.segment + (t - c["s0"])
+
+    @staticmethod
+    def _tail_to(tail: dict | None, device) -> dict | None:
+        from uranium.model.encoder import Encoded
+
+        if tail is None:
+            return None
+        e = tail["enc"]
+        enc = Encoded(e.x.to(device), e.e.to(device), e.s8.to(device), [s.to(device) for s in e.skips], e.c.to(device), e.s_raw.to(device))
+        return {"rows": tail["rows"].copy(), "gr": tail["gr"].to(device), "u": tail["u"].to(device), "enc": enc, "obs": tail["obs"].to(device)}
 
     def _enc_rows(self, enc, rows):
         from uranium.model.encoder import Encoded
@@ -878,7 +890,8 @@ class GatePass:
         self.snap += 1
         _save_npz(snap_path(self.out, ACC, self.snap), self.acc)
         g, h, n = self.state
-        blob = {"g": g.cpu(), "h": h.cpu(), "n": n.cpu(), "carry_ev": torch.from_numpy(self.carry[0].copy()), "carry_unit": torch.from_numpy(self.carry[1].copy())}
+        blob = {"g": g.cpu(), "h": h.cpu(), "n": n.cpu(), "carry_ev": torch.from_numpy(self.carry[0].copy()), "carry_unit": torch.from_numpy(self.carry[1].copy()),
+                "policy_tail": self._tail_to(self.policy_tail, "cpu")}
         _atomic(snap_path(self.out, LANES, self.snap), lambda p: torch.save(blob, p))
         fs = self.feed.state() if self.feed is not None else None
         if fs is not None and self.pos_before is not None:
@@ -921,6 +934,7 @@ class GatePass:
         blob = torch.load(snap_path(self.out, LANES, self.snap), map_location="cpu", weights_only=False)
         self.state = (blob["g"].to(self.device), blob["h"].to(self.device), blob["n"].to(self.device))
         self.carry = (blob["carry_ev"].numpy().copy(), blob["carry_unit"].numpy().copy())
+        self.policy_tail = self._tail_to(blob["policy_tail"], self.device)
         self.unit_class = {(r[0], int(r[1])): r[2] for r in meta["unit_class"]}
         if not self.done and meta["feed"] is not None:
             self._open(list(meta["feed"]["pos"]))

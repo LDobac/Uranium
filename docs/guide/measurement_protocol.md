@@ -39,17 +39,28 @@
 
 [평가 명세 050-R11·R12][s050], [관문 지표 정의서 ②-6·표 A](../report/plan/2026_12_05_01_44_gate_metrics.md).
 
-1. 관문 plan 사본 생성. 기존 T1 300판 상대·종족·맵 구성, 평가 전용 seed 10,000,000~10,000,299, 확률 표본, 탐색·붕괴 항복 끔, 60분 상한.
-   `python tools/eval/protocol.py render --plan gate_oss --name <stage> --checkpoint <ckpt> --out <job>/plans/gate_oss.toml`
-2. 이 사본을 `job.toml`의 `stages`에 등록. 같은 봇 바이너리·호스트별 동시 판 수로 [평가 작업][commands] 실행·재개. 완료 후 `eval-status`로 단계별 판·세션 기록 생성.
-3. 같은 체크포인트의 DAgger 검증 판 채점. 두 체크포인트 비교는 같은 검증 판 목록 사용.
-   `python -m uranium.diag.gate run --ckpt <ckpt> --policy --data val --folders <DAgger-shard-part> ... --out <score-dir>`
-   `python -m uranium.diag.gate dagger --run <score-dir> --prev <previous-score-dir> --out <agreement.json>`
-4. 표 A와 교사 일치율 표. 진행·중단 판정은 사용자. 결과 문서 위치와 이름은 [050-R4][s050].
-   `python -m uranium.diag.gate round-report --stage <job>/<stage> --prev-stage <previous-job>/<stage> --agreement <agreement.json> --out <report.md>`
-   직전 비교 자료가 없으면 두 명령의 `--prev`·`--prev-stage` 생략. 단계 ② 최종 관문 기록이 있으면 `--stage-two <job>/<stage>` 추가.
+1. 관문 job 생성. 기존 T1 300판 상대·종족·맵 구성, 평가 전용 seed 10,000,000~10,000,299, 확률 표본, 탐색·붕괴 항복 끔, 60분 상한.
+   `python tools/eval/protocol.py gate-job --plan gate_oss --checkpoint <ckpt> --name <stage> --job <job>`
+   - 호스트별 동시 판 수: `lineage.toml` `[plan.gate_oss]` `host_games`(측정 뒤 고정, [020-R11](../spec/2026_10_15_22_24_020-env-orchestration.md)). 없으면 거부. plan에 그 값을 넣음(조건 해시 밖).
+   - 거부: 호스트 `max_games` < `host_games`, 호스트 플랫폼 없음, 봇 해시가 `t1_bots.toml` 밖, 호스트마다 봇 빌드가 다름.
+   - `protocol.json`: 체크포인트 sha256, git 커밋, plan 내용 해시, `host_games`, 호스트·플랫폼, 봇 해시.
+   - `render`는 관문 plan을 거부(job은 `gate-job`만).
+2. [평가 작업][commands] 실행·재개. 완료 후 `eval-status`로 단계별 판·세션 기록 생성.
+3. 고정 DAgger 검증 판 목록(K483): 첫 DAgger shard가 생긴 뒤 한 번. 있는 목록과 다른 판이면 거부.
+   `python -m uranium.diag.gate dagger-list --folders <DAgger-shard-part> ... --out <list>`
+   - DAgger 출처, BC 정답 있음, 검증 몫인 판.
+4. 라운드 체크포인트 채점(직전 라운드 체크포인트도 같은 목록으로).
+   `python -m uranium.diag.gate run --ckpt <ckpt> --policy --val-list <list> --folders <DAgger-shard-part> ... --out <score-dir>`
+   - 목록의 판이 하나라도 검증 몫에 없으면 거부.
+5. 표 A·비교 조건·교사 일치율 표. 진행·중단 판정은 사용자. 결과 문서 위치와 이름은 [050-R4][s050].
+   `python -m uranium.diag.gate round-report --stage <job>/<stage> --score <score-dir> --prev-stage <previous-job>/<stage> --prev-score <previous-score-dir> --out <report.md>`
+   - 직전 라운드 없으면 `--prev-stage`·`--prev-score` 생략(둘은 함께). 단계 ② 최종 관문 기록이 있으면 `--stage-two <job>/<stage>` 추가.
+   - 거부: `gate-job` 기록 없는 job, plan 내용·봇 해시·`host_games`·호스트가 기록과 다름, 세션 행의 체크포인트가 기록과 다름, 채점 run의 체크포인트가 그 단계와 다름, 고정 목록이 아닌 채점(검증 몫 전체·학습 몫 등), DAgger 아닌 출처, 두 채점의 판 목록이 다름.
+   - `games.jsonl`의 Finished 판에 모델 세션 행이 없으면(게시 중 끊김·한 줄 누락) 거부, `eval-status` 다시. 보고서는 덮어쓰지 않음.
 
-시작 위치는 판 seed의 시작 슬롯(020-R21) 기준. 투혼 1.3·서킷브레이커 1.0 모두 슬롯 0–2, 1–3이 대각. 일반 무승부와 60분 상한 무승부는 표 아래 따로 집계, 벽시계 초과는 무효.
+- 승률 분모 = 유효 판(무승부·60분 상한 무승부 포함, 무효 제외). T0 기준 63/236·Checkpoint 4 기록 54/297과 같음. 무승부·시간 상한·무효 수는 표 아래.
+- Checkpoint 4 기록은 봇별 칸도 비교([m2b_scaleup](../report/experiment/2026_11_20_10_33_m2b_scaleup.md) 8절). 비교 조건 표에 기준별 체크포인트·plan·seed·실행기·호스트·분모.
+- 시작 위치는 판 seed의 시작 슬롯(020-R21) 기준. 투혼 1.3·서킷브레이커 1.0 모두 슬롯 0–2, 1–3이 대각. 벽시계 초과는 무효.
 
 ## 지점과 지표
 
