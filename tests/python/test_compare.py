@@ -203,6 +203,7 @@ def test_compare_log_stats_k204(tmp_path):
     rows = _curve(200)
     rows[150]["grad_terms"] = {"a": 1.0}
     rows[150]["update_s"] = 900.0
+    rows[150]["max_alloc_gib"] = 99.0
     rows += [{**rows[180], "update_s": 27.0}]
     _log(tmp_path / "t.jsonl", rows)
     st = cmp.log_stats(tmp_path / "t.jsonl", 4, 1024, 10)
