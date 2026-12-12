@@ -415,6 +415,7 @@ class GatePass:
         self.carry = (np.where(last_ok[:, None], ev1[:, T - 1], False), np.where(last_ok, units[:, T - 1], -1))
         tl, tl_want = self._timeline(rows, raw, valid_np, units)
         tail = self.policy_tail
+        self.ema_cache = {}
         with torch.no_grad():
             x_target = ema_targets(wm, win, T + self.reach, seg) if self.cfg.latent else None
             for s0 in range(0, T, seg):
@@ -700,7 +701,7 @@ class GatePass:
         enc = Encoded(e.x.to(device), e.e.to(device), e.s8.to(device), [s.to(device) for s in e.skips], e.c.to(device), e.s_raw.to(device))
         return {"rows": tail["rows"].copy(), "gr": tail["gr"].to(device), "u": tail["u"].to(device), "enc": enc, "obs": tail["obs"].to(device)}
 
-    def _encode(self, obs):
+    def _encode(self, obs, encoder=None):
         import torch
 
         from uranium.device import gate_fast
@@ -710,7 +711,7 @@ class GatePass:
         m = obs.entity_mask
         rows, n = m.shape
         if not gate_fast() or rows <= ENC_ROWS:
-            return net.encode(obs)
+            return net.encode(obs) if encoder is None else encoder(obs)
         last = (m.long() * torch.arange(1, n + 1, device=m.device)).amax(1)
         order = torch.argsort(last, stable=True)
         tops = last[order].cpu().numpy()
@@ -721,7 +722,7 @@ class GatePass:
             k = max(1, int(tops[b - 1]))
             sub = obs.index(idx)
             sub = replace(sub, **{f: getattr(sub, f)[:, :k] for f in ENTITY_FIELDS})
-            got = net.encode(sub)
+            got = net.encode(sub) if encoder is None else encoder(sub)
             if out is None:
                 def blank(t):
                     return t.new_empty((rows,) + tuple(t.shape[1:]))
@@ -931,9 +932,22 @@ class GatePass:
     def _ema_span(self, win, a: int, b: int):
         import torch
 
+        from uranium.device import gate_fast
+
         T = self.cfg.steps
         L = self.cfg.lanes
         parts = []
+        if gate_fast():
+            seg = self.cfg.segment
+            a0 = a - a % seg
+            for c0 in range(a0, b, seg):
+                x = self.ema_cache.get(c0)
+                if x is None:
+                    c1 = min(c0 + seg, T if c0 < T else T + self.reach)
+                    x = self._encode(win.obs_of(c0, c1), self.model.wm.ema.enc).x.view(L, c1 - c0, -1)
+                    self.ema_cache[c0] = x
+                parts.append(x)
+            return torch.cat(parts, 1)[:, a - a0:b - a0]
         if a < T:
             e = min(b, T)
             parts.append(self.model.wm.ema(win.obs_of(a, e)).view(L, e - a, -1))
