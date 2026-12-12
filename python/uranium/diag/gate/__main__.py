@@ -56,7 +56,8 @@ def cmd_run(a) -> int:
     if not a.no_maps:
         from uranium import train
         pre_of = train.map_pre_of()
-    cfg = gm.GateCfg(lanes=a.lanes, steps=a.steps, segment=a.segment, save_every=a.save_every, seed=a.seed, probe_rows=a.probe_rows, policy=a.policy)
+    cfg = gm.GateCfg(lanes=a.lanes, steps=a.steps, segment=a.segment, save_every=a.save_every, seed=a.seed, probe_rows=a.probe_rows, policy=a.policy,
+                     cond=a.cond, latent=a.latent)
     starts = gst.read(a.starts) if a.starts else []
     feed_opt = None
     if a.extra_sources:
@@ -328,6 +329,9 @@ def main(argv=None) -> int:
     p.add_argument("--no-maps", action="store_true")
     p.add_argument("--extra-sources", nargs="*", help="source names added to the feed source table (test data)")
     p.add_argument("--policy", action="store_true", help="also run the policy heads with the data labels: BC NLL and greedy action agreement, type only and type + target + position (stage ② half round, ②-6)")
+    p.add_argument("--cond", choices=("truth", "sample"), default="truth",
+                   help="world model belief condition in the loss rows: truth (privileged answer) or sample (the model's own belief sample, R5 short compare, K260)")
+    p.add_argument("--latent", action="store_true", help="also the x (latent) prediction loss against the EMA encoder, per distance (short compare, K258)")
     p.add_argument("--probe-rows", type=int, default=0, help="[g, r] rows kept per game for the ①-11 understanding probe (100 = old probe), 0 = off")
     _data_args(p)
     p.add_argument("--val-list", type=Path, help="fixed DAgger validation list from dagger-list (K483): every listed game, validation share only")

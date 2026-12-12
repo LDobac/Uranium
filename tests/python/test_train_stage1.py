@@ -261,6 +261,33 @@ def test_test_share_never_trained_k234_k321(tmp_path):
     assert {it.key for it in items} == {k for k, s in shares.items() if s == split.TRAIN}
     assert shares[(listed, 0)] == split.TEST and (listed, 0) not in {it.key for it in items}
     assert {split.VAL, split.TEST} & set(shares.values()) and items
+    units = sorted({split.unit_of(it.meta) for it in items})[:3]
+    write_hash_list(root / "sub.txt", units)
+    data = train.DataCfg(subset="sub.txt")
+    sub = train.train_items([d], root, train.read_subset(data, root))
+    assert {split.unit_of(it.meta) for it in sub} == set(units) and len(sub) < len(items)
+    assert train.subset_path(train.DataCfg(), root) is None and train.read_subset(train.DataCfg(), root) is None
+    assert train.subset_path(train.DataCfg(subset=str(root / "sub.txt")), tmp_path) == root / "sub.txt"
+    val = next(k for k, s in shares.items() if s == split.VAL)
+    write_hash_list(root / "bad.txt", units + [val[0]])
+    with pytest.raises(ValueError, match="subset"):
+        train.train_items([d], root, train.read_subset(train.DataCfg(subset="bad.txt"), root))
+
+
+def test_belief_mix_refused_and_fingerprint_r5_k260():
+    import hashlib
+    import json
+    from dataclasses import asdict
+
+    from uranium import train
+
+    c = train.TrainCfg()
+    d = {k: v for k, v in asdict(c).items() if k not in train.FINGERPRINT_SKIP and k != "belief_mix"}
+    old = hashlib.sha256(json.dumps({"train": d, "net": {}, "bins": {}}, sort_keys=True).encode()).hexdigest()
+    assert train.fingerprint(c, {}, {}) == old
+    assert train.fingerprint(train.TrainCfg(belief_mix=0.5), {}, {}) != old
+    with pytest.raises(ValueError, match="belief_mix"):
+        train.Trainer(train.TrainCfg(belief_mix=0.5), [], "cpu", provisional=True)
 
 
 def test_bins_roundtrip_and_belief_reps_036_r6():

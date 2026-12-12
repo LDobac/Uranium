@@ -52,6 +52,8 @@ class GateCfg:
     probe_seed: int = gu.PROBE_SEED
     probe_max_frame: int = gu.PROBE_MAX_FRAME
     policy: bool = False
+    cond: str = "truth"
+    latent: bool = False
 
 
 @dataclass
@@ -92,6 +94,11 @@ def items_fingerprint(items: list) -> str:
 
 def start_seed(seed: int, key: tuple, step: int) -> int:
     d = hashlib.sha256(f"{seed}:{key[0]}:{key[1]}:{step}".encode()).digest()
+    return int.from_bytes(d[:8], "little") & ((1 << 63) - 1)
+
+
+def cond_seed(seed: int, window: int, s0: int) -> int:
+    d = hashlib.sha256(f"cond:{seed}:{window}:{s0}".encode()).digest()
     return int.from_bytes(d[:8], "little") & ((1 << 63) - 1)
 
 
@@ -174,6 +181,8 @@ class GatePass:
         self.reach = m.wm.cfg.reach()
         if self.reach < J:
             raise ValueError(f"world model reach {self.reach} < open-loop depth {J}")
+        if self.cfg.cond not in CONDS:
+            raise ValueError(f"cond {self.cfg.cond!r}: expected one of {list(CONDS)}")
         if self.cfg.segment % m.net.core.every or self.cfg.steps % self.cfg.segment:
             raise ValueError(f"segment {self.cfg.segment} must divide T {self.cfg.steps} and be a multiple of the memory write period {m.net.core.every}")
         self.ctx = wt.context()
@@ -248,7 +257,7 @@ class GatePass:
         u, nk = len(self.items), len(self.model.wm.cfg.distances)
         dx = self.model.wm.widths[0]
         return {"exp_sum": np.zeros((u, nk, len(TERMS))), "exp_cnt": np.zeros((u, nk, len(TERMS))), "exp_all_sum": np.zeros((u, nk, len(TERMS))),
-                "exp_all_cnt": np.zeros((u, nk, len(TERMS))), "bel_sum": np.zeros(u), "bel_cnt": np.zeros(u),
+                "exp_all_cnt": np.zeros((u, nk, len(TERMS))), "lat_sum": np.zeros((u, nk)), "lat_cnt": np.zeros((u, nk)), "bel_sum": np.zeros(u), "bel_cnt": np.zeros(u),
                 "rec_sum": np.zeros(u), "rec_cnt": np.zeros(u), "s1_sum": np.zeros((3, len(S1_STEPS), dx)), "s1_sq": np.zeros((3, len(S1_STEPS), dx)),
                 "s1_n": np.zeros((3, len(S1_STEPS))), "s1_ent": np.zeros((3, len(S1_STEPS))), "bc_sum": np.zeros(u), "bc_cnt": np.zeros(u),
                 "agree_sum": np.zeros(u), "agree_full_sum": np.zeros(u), "bc_bad": np.zeros(u), "bc_deferred": np.zeros(u), "bc_no_obs": np.zeros(u)}
@@ -358,6 +367,7 @@ class GatePass:
         import torch
 
         from uranium.model.core import State
+        from uranium.model.stage1 import ema_targets
         from uranium.model.world import target_masks
 
         m = self.model
@@ -380,6 +390,7 @@ class GatePass:
         tl, tl_want = self._timeline(rows, raw, valid_np, units)
         tail = self.policy_tail
         with torch.no_grad():
+            x_target = ema_targets(wm, win, T + self.reach, seg) if self.cfg.latent else None
             for s0 in range(0, T, seg):
                 s1 = s0 + seg
                 obs = win.obs_of(s0, s1)
@@ -388,7 +399,7 @@ class GatePass:
                 base = net.core.refresh(st)
                 gr, uu, st, _ = net.core.seq_bank(x, st, win.first[:, s0:s1])
                 ctx = {"s0": s0, "s1": s1, "enc": enc, "obs": obs, "gr": gr, "u": uu, "base": base, "x": x, "masks": masks, "masks_all": masks_all, "units": units, "valid": valid_np,
-                       "game": game_np, "pers": pers, "rows": rows, "raw": raw, "tail": tail}
+                       "game": game_np, "pers": pers, "rows": rows, "raw": raw, "tail": tail, "x_target": x_target}
                 self._rows(win, ctx)
                 self._specials(win, ctx)
                 self._probe(ctx)
@@ -535,7 +546,8 @@ class GatePass:
         gr_f = c["gr"].reshape(R, -1)
         tg = win.tgt
         y = BeliefTarget(win.belief.idx[:, s0:s1].reshape(R, -1), win.belief.frac[:, s0:s1].reshape(R, -1), win.belief.mask[:, s0:s1].reshape(R))
-        b_f = bel.condition(gr_f, y, 0.0)
+        b_f = self._cond_b(gr_f, y, c)
+        xt = c.get("x_target")
         labels = win.labels_of(s0, s1)
         iron = tg.iron.bool()[:, s0:s1]
         unknown = (win.unknown[:, s0:s1].bool() | iron).reshape(R)
@@ -548,6 +560,8 @@ class GatePass:
         exp_m = torch.zeros_like(exp_v)
         exp_va = torch.zeros_like(exp_v)
         exp_ma = torch.zeros_like(exp_v)
+        lat_v = torch.zeros(R, len(wm.cfg.distances), dtype=torch.float64, device=gr_f.device)
+        lat_m = torch.zeros_like(lat_v)
         ev_mask_all = torch.zeros(R, len(wm.cfg.distances), dtype=torch.bool, device=gr_f.device)
         ev_score = torch.zeros(R, 2, len(wm.cfg.distances), 4, dtype=torch.float32, device=gr_f.device)
         ev_mask = torch.zeros(R, len(wm.cfg.distances), dtype=torch.bool, device=gr_f.device)
@@ -577,6 +591,10 @@ class GatePass:
                 exp_m[:, di, ti] = mm.double()
                 exp_va[:, di, ti] = torch.where(ma, v.double(), 0.0)
                 exp_ma[:, di, ti] = ma.double()
+            if xt is not None:
+                lv = (o.x.float() - xt[:, s0 + k:s1 + k].reshape(R, -1).float()).pow(2).mean(-1)
+                lat_v[:, di] = torch.where(mk["state"], lv.double(), 0.0)
+                lat_m[:, di] = mk["state"].double()
             ev_mask_all[:, di] = mka["interval"]
             ev_score[:, 0, di] = torch.sigmoid(o.event.float())
             ev_score[:, 1, di] = torch.sigmoid(ou.event.float())
@@ -591,6 +609,9 @@ class GatePass:
         np.add.at(a["exp_cnt"], units, exp_m.cpu().numpy())
         np.add.at(a["exp_all_sum"], units, exp_va.cpu().numpy())
         np.add.at(a["exp_all_cnt"], units, exp_ma.cpu().numpy())
+        if xt is not None:
+            np.add.at(a["lat_sum"], units, lat_v.cpu().numpy())
+            np.add.at(a["lat_cnt"], units, lat_m.cpu().numpy())
         np.add.at(a["bel_sum"], units, torch.where(bm, bnll.double(), 0.0).cpu().numpy())
         np.add.at(a["bel_cnt"], units, bm.double().cpu().numpy())
         np.add.at(a["rec_sum"], units, torch.where(rec_m, rec.double(), 0.0).cpu().numpy())
@@ -605,6 +626,15 @@ class GatePass:
                                    "ev_score": ev_score.cpu().numpy()[keep].astype(np.float16), "ev_label": ev_lab[keep].astype(bool),
                                    "ev_mask": ev_mask.cpu().numpy()[keep], "ev_mask_all": ev_mask_all.cpu().numpy()[keep], "ev_pers": pers[keep].astype(bool),
                                    "outcome": np.where(ook, outc, -1)[keep].astype(np.int8), "value": vals.cpu().numpy()[keep].astype(np.float16)})
+
+    def _cond_b(self, gr_f, y, c):
+        import torch
+
+        bel = self.model.belief
+        if self.cfg.cond == "truth":
+            return bel.condition(gr_f, y, 0.0)
+        gen = torch.Generator().manual_seed(cond_seed(self.cfg.seed, self.windows, c["s0"]))
+        return bel.vector(bel.normalize_bins(bel.sample(gr_f, 1, 1.0, gen)[:, 0]))
 
     def _special_rows(self, c, keys: dict):
         L, seg = self.cfg.lanes, self.cfg.segment
@@ -922,7 +952,7 @@ class GatePass:
         meta = json.loads(p.read_text(encoding="utf-8"))
         if meta["version"] != VERSION:
             raise RuntimeError(f"{p}: version {meta['version']}")
-        if meta["checkpoint_sha256"] != self.loaded.sha256 or meta["items"] != items_fingerprint(self.items) or meta["cfg"] != asdict(self.cfg):
+        if meta["checkpoint_sha256"] != self.loaded.sha256 or meta["items"] != items_fingerprint(self.items) or {**asdict(GateCfg()), **meta["cfg"]} != asdict(self.cfg):
             raise RuntimeError(f"{p}: checkpoint, data or settings differ from the saved run, resume refused")
         if meta["starts"] != len(self.starts) or meta["starts_sha256"] != starts_hash(self.starts):
             raise RuntimeError(f"{p}: start list differs from the saved run, resume refused")
@@ -932,7 +962,7 @@ class GatePass:
                 if int(f.stem.split("_")[-1]) >= self.parts:
                     f.unlink()
         self._drop_snaps()
-        self.acc = read_acc(self.out, meta)
+        self.acc = {**self._zero_acc(), **read_acc(self.out, meta)}
         blob = torch.load(snap_path(self.out, LANES, self.snap), map_location="cpu", weights_only=False)
         self.state = (blob["g"].to(self.device), blob["h"].to(self.device), blob["n"].to(self.device))
         self.carry = (blob["carry_ev"].numpy().copy(), blob["carry_unit"].numpy().copy())

@@ -1,0 +1,781 @@
+"""Stage 1 short compare cells (041, K203, K204, K258, K260, K262, K263, K496~K498): fixed train subset, config checks, mid-run stop, judgement table, resume check."""
+
+import argparse
+import hashlib
+import json
+import math
+import sys
+import tomllib
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+
+import numpy as np
+
+CELLS = Path("config/compare/cells.toml")
+GATE_MID, GATE_END, GATE_SAMPLE, TRAIN_LOG = "gate_mid", "gate_end", "gate_end_sample", "train.jsonl"
+SEED2 = "_s2"
+MAIN = ("explicit", "belief")
+AUX = ("latent", "game_values", "event", "outcome", "recon")
+TERM_IDX = {"priv": 0, "self": 1, "event": 2, "outcome": 3}
+WORSE, BETTER, WITHIN = "worse", "better", "within"
+TIE_KEEP, TIE_ADOPT = "keep_base", "adopt"
+AXES = ("base", "encoder", "belief_size", "belief_cond", "weight_belief", "weight_recon", "mix")
+STRUCTURE = ("encoder", "belief_size", "belief_cond")
+WEIGHTS = ("weight_belief", "weight_recon", "mix")
+WHEN = ("always", "if_adopted", "if_k480_changed", "if_outside_noise")
+KEEP_LATEST = 5
+
+
+@dataclass
+class Cell:
+    name: str
+    config: str
+    axis: str
+    order: int
+    when: str = "always"
+    after: str = ""
+    tie: str = TIE_KEEP
+    same_encoder: bool = True
+    note: str = ""
+
+
+@dataclass
+class Plan:
+    steps: int
+    mid_steps: int
+    warmup_share: float
+    lr: float
+    base: list
+    cells: list = field(default_factory=list)
+
+    def by_name(self) -> dict:
+        return {c.name: c for c in self.cells}
+
+
+def load_plan(path: Path) -> Plan:
+    with open(path, "rb") as f:
+        t = tomllib.load(f)
+    unknown = set(t) - {"common", "cell"}
+    if unknown:
+        raise ValueError(f"{path}: unknown tables {sorted(unknown)}")
+    c = t["common"]
+    cells = [Cell(**x) for x in t.get("cell", [])]
+    names = [x.name for x in cells]
+    if len(set(names)) != len(names):
+        raise ValueError(f"{path}: cell names repeat")
+    for x in cells:
+        if x.axis not in AXES:
+            raise ValueError(f"{path}: cell {x.name}: axis {x.axis!r} not in {list(AXES)}")
+        if x.when not in WHEN:
+            raise ValueError(f"{path}: cell {x.name}: when {x.when!r} not in {list(WHEN)}")
+        if x.tie not in (TIE_KEEP, TIE_ADOPT):
+            raise ValueError(f"{path}: cell {x.name}: tie {x.tie!r}")
+        if x.when in ("if_adopted", "if_outside_noise") and x.after not in names:
+            raise ValueError(f"{path}: cell {x.name}: after {x.after!r} is not a cell")
+    plan = Plan(int(c["steps"]), int(c["mid_steps"]), float(c["warmup_share"]), float(c["lr"]), list(c["base"]), cells)
+    if len(plan.base) != 2 or any(b not in names for b in plan.base):
+        raise ValueError(f"{path}: common.base must name the two base seed cells")
+    return plan
+
+
+def updates_for(steps: int, lanes: int, t: int) -> int:
+    return math.ceil(steps / (lanes * t))
+
+
+def check_cell_config(plan: Plan, cell: Cell, root: Path) -> list[str]:
+    from uranium import train
+
+    cfg, data, _ = train.load_config(root / cell.config)
+    per = cfg.lanes * cfg.steps
+    total = updates_for(plan.steps, cfg.lanes, cfg.steps)
+    mid = updates_for(plan.mid_steps, cfg.lanes, cfg.steps)
+    bad = []
+    if cfg.total != total:
+        bad.append(f"total {cfg.total} != {total} updates ({plan.steps} steps / {per})")
+    if cfg.warmup != round(plan.warmup_share * total):
+        bad.append(f"warmup {cfg.warmup} != {round(plan.warmup_share * total)} ({plan.warmup_share:.0%} of {total}, K323)")
+    if cfg.decay_start >= 0:
+        bad.append("decay_start set: short compare cells have no decay (K261)")
+    if cfg.lr != plan.lr:
+        bad.append(f"lr {cfg.lr} != {plan.lr} (K261)")
+    if cfg.epochs:
+        bad.append("epochs set: a cell ends at total updates")
+    every = cfg.checkpoint_every
+    if every <= 0 or mid % every:
+        bad.append(f"checkpoint_every {every} does not hit the mid update {mid} (K497)")
+    elif total // every - mid // every + 1 + (1 if total % every else 0) > KEEP_LATEST:
+        bad.append(f"mid checkpoint {mid} is pruned before the end (keep_latest {KEEP_LATEST})")
+    if cfg.checkpoint_minutes > 0:
+        bad.append(f"checkpoint_minutes > 0: time checkpoints can prune the mid checkpoint (keep_latest {KEEP_LATEST})")
+    if not data.subset:
+        bad.append("[data] subset missing: the fixed train subset (K203)")
+    return bad
+
+
+def config_diff(base: Path, other: Path) -> dict:
+    a, b = _flat(_read_toml(base)), _flat(_read_toml(other))
+    return {k: (a.get(k), b.get(k)) for k in sorted(set(a) | set(b)) if a.get(k) != b.get(k)}
+
+
+def effective(path: Path) -> dict:
+    from uranium import train
+    from uranium.model.config import NET_TABLES, InputDims, new_net_config
+
+    cfg, data, net = train.load_config(path)
+    nc = new_net_config(net, InputDims())
+    out = {f"train.{k}": v for k, v in asdict(cfg).items()}
+    out.update({f"data.{k}": v for k, v in asdict(data).items()})
+    for sec in NET_TABLES:
+        out.update({f"net.{sec}.{k}": v for k, v in asdict(getattr(nc, sec)).items()})
+    return out
+
+
+def check_plan(plan: Plan, root: Path) -> dict:
+    out = {}
+    base = effective(root / plan.by_name()[plan.base[0]].config)
+    for c in plan.cells:
+        bad = check_cell_config(plan, c, root)
+        cur = effective(root / c.config)
+        diff = {k: (base.get(k), cur.get(k)) for k in sorted(set(base) | set(cur)) if k != "train.seed" and base.get(k) != cur.get(k)}
+        if c.axis == "base" and diff:
+            bad.append(f"base cell differs from {plan.base[0]} beyond the seed: {sorted(diff)}")
+        if c.axis != "base" and not diff:
+            bad.append(f"no change from {plan.base[0]}")
+        out[c.name] = {"problems": bad, "changes": {k: list(v) for k, v in diff.items()}}
+    seeds = [effective(root / plan.by_name()[b].config)["train.seed"] for b in plan.base]
+    if seeds[0] == seeds[1]:
+        out[plan.base[1]]["problems"].append("base cells use the same seed")
+    return out
+
+
+def _read_toml(path: Path) -> dict:
+    with open(path, "rb") as f:
+        return tomllib.load(f)
+
+
+def _flat(d: dict, pre: str = "") -> dict:
+    out = {}
+    for k, v in d.items():
+        if isinstance(v, dict):
+            out.update(_flat(v, f"{pre}{k}."))
+        else:
+            out[f"{pre}{k}"] = v
+    return out
+
+
+def _unflat(f: dict) -> dict:
+    out: dict = {}
+    for k, v in f.items():
+        parts = k.split(".")
+        d = out
+        for p in parts[:-1]:
+            d = d.setdefault(p, {})
+        d[parts[-1]] = v
+    return out
+
+
+def _toml_value(v) -> str:
+    if isinstance(v, bool):
+        return "true" if v else "false"
+    if isinstance(v, int):
+        return str(v)
+    if isinstance(v, float):
+        r = repr(v)
+        return r if any(c in r for c in ".en") else r + ".0"
+    if isinstance(v, str):
+        return json.dumps(v, ensure_ascii=False)
+    if isinstance(v, list):
+        return "[" + ", ".join(_toml_value(x) for x in v) + "]"
+    raise TypeError(f"no TOML form for {v!r}")
+
+
+def dump_toml(d: dict) -> str:
+    lines: list[str] = []
+
+    def table(name: str, t: dict) -> None:
+        plain = {k: v for k, v in t.items() if not isinstance(v, dict)}
+        if plain or not t:
+            if lines:
+                lines.append("")
+            lines.append(f"[{name}]")
+            lines.extend(f"{k} = {_toml_value(v)}" for k, v in plain.items())
+        for k, v in t.items():
+            if isinstance(v, dict):
+                table(f"{name}.{k}", v)
+
+    for k, v in d.items():
+        if not isinstance(v, dict):
+            raise ValueError(f"top-level key {k!r} outside a table")
+        table(k, v)
+    return "\n".join(lines) + "\n"
+
+
+def derive(src: Path, out: Path, seed: int) -> None:
+    f = _flat(_read_toml(src))
+    f["train.seed"] = seed
+    out.write_text(dump_toml(_unflat(f)), encoding="utf-8", newline="\n")
+
+
+def combine(base: Path, cells: list[Path], out: Path) -> dict:
+    b = _flat(_read_toml(base))
+    merged = dict(b)
+    took: dict = {}
+    for c in cells:
+        for k, (old, new) in config_diff(base, c).items():
+            if k == "train.seed":
+                continue
+            if k in took and took[k][1] != new:
+                raise ValueError(f"{k}: {took[k][0]} sets {took[k][1]!r}, {c} sets {new!r}")
+            took[k] = (str(c), new)
+            if new is None:
+                merged.pop(k, None)
+            else:
+                merged[k] = new
+    out.write_text(dump_toml(_unflat(merged)), encoding="utf-8", newline="\n")
+    return {k: v[1] for k, v in took.items()}
+
+
+def unit_order(seed: int, unit: str) -> bytes:
+    return hashlib.sha256(f"compare-subset:{seed}:{unit}".encode()).digest()
+
+
+def draw_subset(units: dict, steps: int, seed: int) -> tuple[list[str], dict]:
+    by_src: dict = {}
+    for u, (src, n) in units.items():
+        by_src.setdefault(src, []).append((u, n))
+    total = sum(n for _, n in units.values())
+    if total < steps:
+        raise ValueError(f"train share has {total} steps, the subset needs {steps}")
+    pick, report = [], {}
+    for src in sorted(by_src):
+        rows = sorted(by_src[src], key=lambda r: (unit_order(seed, r[0]), r[0]))
+        have = sum(n for _, n in rows)
+        quota = steps * have / total
+        got = 0
+        k = 0
+        while got < quota and k < len(rows):
+            pick.append(rows[k][0])
+            got += rows[k][1]
+            k += 1
+        report[src] = {"units": k, "steps": got, "share_train": have / total, "share_subset": 0.0}
+    n = sum(r["steps"] for r in report.values())
+    for r in report.values():
+        r["share_subset"] = r["steps"] / n if n else 0.0
+    return sorted(pick), {"steps": n, "units": len(pick), "seed": seed, "sources": report}
+
+
+def subset_units(items: list, step_frames: int) -> dict:
+    from uranium.shard import split
+
+    out: dict = {}
+    for it in items:
+        u = split.unit_of(it.meta)
+        src = str(it.meta.get("src", ""))
+        prev = out.get(u)
+        if prev is not None and prev[0] != src:
+            raise ValueError(f"unit {u} has games from two sources ({prev[0]}, {src})")
+        out[u] = (src, (prev[1] if prev else 0) + it.steps(step_frames))
+    return out
+
+
+def _ratio(num, den):
+    with np.errstate(invalid="ignore", divide="ignore"):
+        return np.where(den > 0, num / np.where(den > 0, den, 1), np.nan)
+
+
+def _kmean(sums, cnts):
+    per = _ratio(sums, cnts)
+    per = np.where(cnts > 0, per, 0.0)
+    return per.sum(-1).mean(-1)
+
+
+def run_metrics(run, w: np.ndarray) -> dict:
+    a = run.acc
+    one = np.ones(len(run.units))
+
+    def tot(x, weights):
+        return np.tensordot(weights, x, axes=([weights.ndim - 1], [0]))
+
+    def both(fn):
+        return float(fn(one)), np.asarray(fn(w), np.float64)
+
+    es, ec = a["exp_sum"], a["exp_cnt"]
+
+    def terms(idx):
+        return lambda ww: _kmean(tot(es[..., idx], ww), tot(ec[..., idx], ww))
+
+    out = {"explicit": both(terms(list(range(es.shape[-1])))),
+           "game_values": both(terms([TERM_IDX["priv"], TERM_IDX["self"]])),
+           "event": both(terms([TERM_IDX["event"]])),
+           "outcome": both(terms([TERM_IDX["outcome"]])),
+           "belief": both(lambda ww: _ratio(tot(a["bel_sum"], ww), tot(a["bel_cnt"], ww))),
+           "recon": both(lambda ww: _ratio(tot(a["rec_sum"], ww), tot(a["rec_cnt"], ww)))}
+    if "lat_cnt" in a and float(a["lat_cnt"].sum()) > 0:
+        out["latent"] = both(lambda ww: _kmean(tot(a["lat_sum"][..., None], ww), tot(a["lat_cnt"][..., None], ww)))
+    return out
+
+
+def verdict(d: float, noise: float) -> str:
+    if not (math.isfinite(d) and math.isfinite(noise)):
+        return "unknown"
+    return WORSE if d > noise else BETTER if d < -noise else WITHIN
+
+
+def judge(cell: dict, b1: dict, b2: dict, keys) -> dict:
+    out = {}
+    for k in keys:
+        if k not in cell or k not in b1 or k not in b2:
+            continue
+        v, reps = cell[k]
+        base = 0.5 * (b1[k][0] + b2[k][0])
+        noise = abs(b1[k][0] - b2[k][0])
+        d = v - base
+        dr = reps - 0.5 * (b1[k][1] + b2[k][1])
+        dr = dr[np.isfinite(dr)]
+        lo, hi = (float(np.percentile(dr, 2.5)), float(np.percentile(dr, 97.5))) if len(dr) else (float("nan"), float("nan"))
+        out[k] = {"value": v, "base": base, "diff": d, "noise": noise, "verdict": verdict(d, noise), "boot_lo": lo, "boot_hi": hi,
+                  "boot_excludes_0": bool(lo > 0 or hi < 0) if math.isfinite(lo) else None}
+    return out
+
+
+def adopt_rule(j: dict, tie: str, keys=MAIN) -> bool | None:
+    vs = [j[k]["verdict"] for k in keys if k in j]
+    if len(vs) != len(keys) or "unknown" in vs:
+        return None
+    if WORSE in vs:
+        return False
+    return BETTER in vs or tie == TIE_ADOPT
+
+
+def mix_rule(j_truth: dict, j_sample: dict) -> bool | None:
+    s = j_sample.get("explicit", {}).get("verdict")
+    vs = [j_truth[k]["verdict"] for k in MAIN if k in j_truth]
+    if s is None or len(vs) != len(MAIN) or "unknown" in vs + [s]:
+        return None
+    return s == BETTER and WORSE not in vs
+
+
+def mid_stop(j: dict) -> bool | None:
+    vs = [j[k]["verdict"] for k in MAIN if k in j]
+    if len(vs) != len(MAIN) or "unknown" in vs:
+        return None
+    return all(v == WORSE for v in vs)
+
+
+def read_log(path: Path) -> dict[int, dict]:
+    out: dict = {}
+    for line in Path(path).read_text(encoding="utf-8").splitlines():
+        if line.strip():
+            r = json.loads(line)
+            if "update" in r:
+                out[int(r["update"])] = r
+    return out
+
+
+def log_stats(path: Path, lanes: int, t: int, warmup: int) -> dict:
+    rows = read_log(path)
+    times = [r["update_s"] for u, r in sorted(rows.items()) if u > warmup and "grad_terms" not in r and r.get("update_s") is not None]
+    mem = [r["max_alloc_gib"] for r in rows.values() if r.get("max_alloc_gib") is not None]
+    res = [r["max_reserved_gib"] for r in rows.values() if r.get("max_reserved_gib") is not None]
+    return {"updates": max(rows) if rows else 0, "ms_per_step": float(np.median(times)) * 1000.0 / (lanes * t) if times else None,
+            "max_alloc_gib": max(mem) if mem else None, "max_reserved_gib": max(res) if res else None,
+            "skipped": sum(1 for r in rows.values() if r.get("skipped"))}
+
+
+def _open_run(path: Path):
+    from uranium.diag.gate import report as gr
+
+    return gr.Run(path) if (path / "gate.json").exists() else None
+
+
+class Results:
+    def __init__(self, root: Path, n_boot: int, seed: int):
+        from uranium.diag.gate import stats as gs
+
+        self.root = Path(root)
+        self.n_boot, self.seed = n_boot, seed
+        self.w = None
+        self.keys = None
+        self.cache: dict = {}
+        self.gs = gs
+
+    def metrics(self, name: str, kind: str) -> dict | None:
+        key = (name, kind)
+        if key not in self.cache:
+            run = _open_run(self.root / name / kind)
+            if run is None:
+                self.cache[key] = None
+            else:
+                if self.keys is None:
+                    self.keys = run.keys()
+                    self.w = self.gs.boot_weights(len(run.units), self.n_boot, self.seed)
+                elif run.keys() != self.keys:
+                    raise ValueError(f"{self.root / name / kind}: validation units differ from the other cells (same fixed set needed, K203)")
+                self.cache[key] = run_metrics(run, self.w)
+        return self.cache[key]
+
+
+def judge_cell(res: Results, plan: Plan, name: str, kind: str) -> dict | None:
+    b = [res.metrics(x, kind) for x in plan.base]
+    c = res.metrics(name, kind)
+    if c is None or b[0] is None or b[1] is None:
+        return None
+    return judge(c, b[0], b[1], MAIN + AUX)
+
+
+def mid_main(a) -> int:
+    from uranium.diag.gate import report as gr
+    from uranium.diag.gate import stats as gs
+
+    runs = [gr.Run(p) for p in (a.base[0], a.base[1], a.cell)]
+    if not (runs[0].keys() == runs[1].keys() == runs[2].keys()):
+        raise ValueError("mid stop: the three gate passes must cover the same validation units")
+    w = gs.boot_weights(len(runs[0].units), a.boot, a.seed)
+    m = [run_metrics(r, w) for r in runs]
+    j = judge(m[2], m[0], m[1], MAIN)
+    out = {"metrics": j, "stop": mid_stop(j)}
+    text = json.dumps(out, indent=1)
+    if a.out:
+        a.out.write_text(text, encoding="utf-8")
+    print(text)
+    return 0
+
+
+def _cell_sizes(cfg_path: Path) -> dict:
+    from uranium import train
+
+    cfg, _, net = train.load_config(cfg_path)
+    return {"lanes": cfg.lanes, "T": cfg.steps, "segment": cfg.segment, "warmup": cfg.warmup, "net": net}
+
+
+def build_table(plan: Plan, cfg_root: Path, res: Results, k480_changed: bool | None = None, extra: dict | None = None, x_in_rule: bool = False) -> dict:
+    extra = extra or {}
+    cells = sorted(plan.cells, key=lambda c: c.order)
+    base_sizes = _cell_sizes(cfg_root / plan.by_name()[plan.base[0]].config)
+    rows, due, adopted = [], [], []
+    verdicts: dict = {}
+    for c in cells:
+        sizes = _cell_sizes(cfg_root / c.config)
+        row = {"cell": c.name, "axis": c.axis, "config": c.config, "when": c.when, "after": c.after, "tie": c.tie, "same_encoder": c.same_encoder,
+               "lanes": sizes["lanes"], "T": sizes["T"], "segment": sizes["segment"], "note": c.note, **extra.get(c.name, {})}
+        log = res.root / c.name / TRAIN_LOG
+        if log.exists():
+            row["train"] = log_stats(log, sizes["lanes"], sizes["T"], sizes["warmup"])
+        if c.axis == "encoder" and (sizes["segment"], sizes["lanes"], sizes["T"]) != (base_sizes["segment"], base_sizes["lanes"], base_sizes["T"]):
+            row["unroll_change"] = {"segment": [base_sizes["segment"], sizes["segment"]], "lanes": [base_sizes["lanes"], sizes["lanes"]],
+                                    "T": [base_sizes["T"], sizes["T"]]}
+        if c.axis == "base":
+            for kind in (GATE_END, GATE_MID, GATE_SAMPLE):
+                m = res.metrics(c.name, kind)
+                if m is not None:
+                    row[kind] = {k: v[0] for k, v in m.items()}
+            rows.append(row)
+            continue
+        keys = MAIN + ("latent",) if (x_in_rule and c.same_encoder) else MAIN
+        j_end = judge_cell(res, plan, c.name, GATE_END)
+        j_mid = judge_cell(res, plan, c.name, GATE_MID)
+        if j_mid is not None:
+            row["mid"] = {"judge": j_mid, "stop": mid_stop(j_mid)}
+        if j_end is not None:
+            if not c.same_encoder:
+                j_end.pop("latent", None)
+            row["end"] = j_end
+        if c.axis == "mix":
+            j_s = judge_cell(res, plan, c.name, GATE_SAMPLE)
+            if j_s is not None:
+                row["sample"] = j_s
+            ok = mix_rule(j_end, j_s) if (j_end is not None and j_s is not None) else None
+            row["outside_noise"] = None if j_s is None else j_s.get("explicit", {}).get("verdict") in (WORSE, BETTER)
+        else:
+            ok = adopt_rule(j_end, c.tie, keys) if j_end is not None else None
+        if row.get("mid", {}).get("stop"):
+            ok = False
+        row["adopt_seed1"] = ok
+        s2 = c.name + SEED2
+        if ok:
+            j2 = judge_cell(res, plan, s2, GATE_END)
+            if j2 is not None:
+                j2s = judge_cell(res, plan, s2, GATE_SAMPLE) if c.axis == "mix" else None
+                ok2 = (mix_rule(j2, j2s) if j2s is not None else None) if c.axis == "mix" else adopt_rule(j2, c.tie, keys)
+                row["seed2"] = {"end": j2, "adopt": ok2}
+                row["adopt"] = bool(ok and ok2) if ok2 is not None else None
+            else:
+                row["adopt"] = None
+                due.append({"cell": s2, "why": f"{c.name} passed with seed 1: seed rerun (K262)", "derive": {"from": c.config, "seed": 2}})
+        else:
+            row["adopt"] = ok
+        if row["adopt"]:
+            adopted.append(c)
+        verdicts[c.name] = row
+        rows.append(row)
+    ran = {c.name for c in cells if res.metrics(c.name, GATE_END) is not None or verdicts.get(c.name, {}).get("mid", {}).get("stop")}
+    for c in cells:
+        if c.name in ran or c.axis == "base":
+            continue
+        if c.when == "always":
+            due.append({"cell": c.name, "why": "planned"})
+        elif c.when == "if_adopted" and verdicts.get(c.after, {}).get("adopt_seed1"):
+            due.append({"cell": c.name, "why": f"{c.after} better than base (K495)"})
+        elif c.when == "if_outside_noise" and verdicts.get(c.after, {}).get("outside_noise"):
+            due.append({"cell": c.name, "why": f"{c.after} sample-condition loss outside the noise width (K496)"})
+        elif c.when == "if_k480_changed" and k480_changed:
+            due.append({"cell": c.name, "why": "K480 re-decision changed the term scaling (K495)"})
+    if k480_changed:
+        due.append({"cell": "base_new_s1, base_new_s2", "why": "K480 re-decision changed the term scaling: base again with seeds 1 and 2 (K498)"})
+    structure = [c.name for c in adopted if c.axis in STRUCTURE]
+    weights = [c.name for c in adopted if c.axis in WEIGHTS]
+    combo = None
+    if structure and weights:
+        combo = {"cells": structure + weights, "why": "structure winner + weight winner (K263)"}
+    return {"rows": rows, "due": due, "adopted": [c.name for c in adopted], "combo": combo,
+            "rule": {"main": list(MAIN) + (["latent (same encoder)"] if x_in_rule else []), "noise": "|base seed 1 - base seed 2|",
+                     "adopt": "no main metric worse than noise and one better (K203); tie=adopt cells also when all within (K205, K206)",
+                     "mix": "sample-condition explicit loss better than noise and truth-condition main metrics not worse (K260, K496)",
+                     "mid_stop": "at the mid checkpoint both main metrics worse than noise (K497)", "boot": f"{res.n_boot} unit bootstrap 95% (K262)"}}
+
+
+def _fmt(x, nd=4):
+    if x is None:
+        return ""
+    if isinstance(x, float):
+        return f"{x:.{nd}f}" if math.isfinite(x) else "nan"
+    return str(x)
+
+
+def _cellv(j: dict | None, k: str) -> str:
+    if not j or k not in j:
+        return ""
+    r = j[k]
+    return f"{_fmt(r['value'])} ({r['diff']:+.4f} / {r['noise']:.4f} {r['verdict']}, CI {r['boot_lo']:+.4f}~{r['boot_hi']:+.4f})"
+
+
+def markdown(t: dict) -> str:
+    head = ["칸", "축", "명시 정답 손실", "belief NLL", "x 손실(같은 인코더)", "게임 값", "사건", "복원", "ms/step", "최대 할당 GiB", "레인·T·구간",
+            "중간 멈춤", "판정 seed 1", "판정"]
+    lines = ["| " + " | ".join(head) + " |", "|" + "---|" * len(head)]
+    for r in t["rows"]:
+        tr = r.get("train", {})
+        if r["axis"] == "base":
+            e = r.get(GATE_END, {})
+            vals = [_fmt(e.get(k)) for k in ("explicit", "belief", "latent", "game_values", "event", "recon")]
+            mid = ""
+            adopt1 = adopt = "기준"
+        else:
+            j = r.get("end")
+            vals = [_cellv(j, k) for k in ("explicit", "belief", "latent", "game_values", "event", "recon")]
+            mid = "" if "mid" not in r else ("멈춤" if r["mid"]["stop"] else "계속")
+            adopt1 = {True: "채택 후보", False: "기각", None: "대기"}[r.get("adopt_seed1")]
+            adopt = {True: "채택", False: "기각", None: "대기"}[r.get("adopt")]
+        lines.append("| " + " | ".join([r["cell"], r["axis"], *vals, _fmt(tr.get("ms_per_step"), 3), _fmt(tr.get("max_alloc_gib"), 2),
+                                          f"{r['lanes']}·{r['T']}·{r['segment']}", mid, adopt1, adopt]) + " |")
+    out = "\n".join(lines) + "\n"
+    if any(r["axis"] == "mix" and "sample" in r for r in t["rows"]):
+        out += "\n| 표본 섞기 칸 | 표본 조건 명시 정답 손실 | 정답 조건 명시 정답 손실 | 정답 조건 belief NLL |\n|---|---|---|---|\n"
+        for r in t["rows"]:
+            if r["axis"] == "mix" and "sample" in r:
+                out += f"| {r['cell']} | {_cellv(r['sample'], 'explicit')} | {_cellv(r.get('end'), 'explicit')} | {_cellv(r.get('end'), 'belief')} |\n"
+    ch = [r for r in t["rows"] if "unroll_change" in r]
+    if ch:
+        out += "\n| 인코더 칸 펼침 변화(K204) | 구간 | 레인 | T |\n|---|---|---|---|\n"
+        for r in ch:
+            u = r["unroll_change"]
+            out += f"| {r['cell']} | {u['segment'][0]} → {u['segment'][1]} | {u['lanes'][0]} → {u['lanes'][1]} | {u['T'][0]} → {u['T'][1]} |\n"
+    if t["due"]:
+        out += "\n다음 칸:\n" + "".join(f"- {d['cell']}: {d['why']}\n" for d in t["due"])
+    if t["combo"]:
+        out += f"\n조합 칸(K263): {', '.join(t['combo']['cells'])}\n"
+    return out
+
+
+def table_main(a) -> int:
+    plan = load_plan(a.cells)
+    res = Results(a.root, a.boot, a.seed)
+    extra = json.loads(a.extra.read_text(encoding="utf-8")) if a.extra else None
+    k480 = {"changed": True, "same": False, "unknown": None}[a.k480]
+    t = build_table(plan, a.cfg_root, res, k480, extra, a.x_in_rule)
+    text = json.dumps(t, indent=1, default=float)
+    if a.out_json:
+        a.out_json.write_text(text, encoding="utf-8")
+    md = markdown(t)
+    if a.out_md:
+        a.out_md.write_text(md, encoding="utf-8")
+    print(md)
+    return 0
+
+
+def check_main(a) -> int:
+    plan = load_plan(a.cells)
+    out = check_plan(plan, a.cfg_root)
+    print(json.dumps(out, indent=1, ensure_ascii=False))
+    return 1 if any(v["problems"] for v in out.values()) else 0
+
+
+def subset_main(a) -> int:
+    from uranium import train
+    from uranium.shard import loader as ld
+    from uranium.shard import split
+    from uranium.shard.hashlist import write_hash_list
+    from uranium.step import STEP_FRAMES
+    from uranium.storage.config import StorageConfig
+
+    root = a.data_root or StorageConfig.from_env().shared
+    folders = [Path(p) for p in a.folders] if a.folders else train.data_folders(train.DataCfg(**({"root": a.shard_root} if a.shard_root else {})), root)
+    rules = split.load_rules(root)
+    items = [it for it in ld.catalog(folders) if split.share(it.meta, rules) == split.TRAIN]
+    units, rep = draw_subset(subset_units(items, a.step_frames or STEP_FRAMES), a.steps, a.seed)
+    out = a.out if a.out.is_absolute() else root / a.out
+    if out.exists() and not a.force:
+        raise FileExistsError(f"{out} exists: the subset is fixed once (K203), --force to replace")
+    write_hash_list(out, units)
+    print(json.dumps({"out": str(out), **rep}, indent=1))
+    return 0
+
+
+def weight_diff(a_dir: Path, b_dir: Path) -> dict:
+    from safetensors.numpy import load_file
+
+    from uranium import train
+
+    a, b = load_file(str(Path(a_dir) / train.MODEL)), load_file(str(Path(b_dir) / train.MODEL))
+    if set(a) != set(b):
+        raise ValueError("checkpoints hold different tensors")
+    num = den = 0.0
+    worst = (0.0, "")
+    for k in sorted(a):
+        x, y = a[k].astype(np.float64), b[k].astype(np.float64)
+        d = float(((x - y) ** 2).sum())
+        n = float((x ** 2).sum())
+        num += d
+        den += n
+        rel = math.sqrt(d / n) if n > 0 else math.sqrt(d)
+        if rel > worst[0]:
+            worst = (rel, k)
+    return {"relative_l2": math.sqrt(num / den) if den > 0 else 0.0, "worst_tensor": worst[1], "worst_relative_l2": worst[0], "bit_equal": num == 0.0}
+
+
+def resume_check(cut: Path, ref: Path, noise: tuple[Path, Path] | None, upto: int | None = None, keys=("loss", "wm", "belief", "recon")) -> dict:
+    a, b = read_log(cut), read_log(ref)
+    common = sorted(set(a) & set(b))
+    if upto is not None:
+        common = [u for u in common if u <= upto]
+    if not common:
+        raise ValueError("no common updates")
+    want = list(range(1, common[-1] + 1))
+    if common != want:
+        raise ValueError(f"updates missing in one log: {sorted(set(want) - set(common))[:5]}")
+    z = None
+    if noise is not None:
+        n1, n2 = read_log(noise[0]), read_log(noise[1])
+        if not all(u in n1 and u in n2 for u in common):
+            raise ValueError("noise logs do not cover the compared updates")
+        z = (n1, n2)
+    out = {"updates": len(common)}
+    ok = True
+    for k in keys:
+        d = [abs(a[u][k] - b[u][k]) for u in common if a[u].get(k) is not None and b[u].get(k) is not None]
+        if not d:
+            continue
+        row = {"mean_diff": sum(d) / len(d), "max_diff": max(d), "bit_equal": max(d) == 0.0}
+        if z is not None:
+            zz = [abs(z[0][u][k] - z[1][u][k]) for u in common if z[0][u].get(k) is not None and z[1][u].get(k) is not None]
+            row["noise_mean"] = sum(zz) / len(zz) if zz else float("nan")
+            row["within"] = row["mean_diff"] <= row["noise_mean"]
+            ok = ok and row["within"]
+        out[k] = row
+    if z is not None:
+        out["within"] = ok
+    return out
+
+
+def resume_main(a) -> int:
+    out = resume_check(a.cut, a.ref, tuple(a.noise) if a.noise else None, a.upto)
+    if a.ckpt:
+        out["weights"] = weight_diff(a.ckpt[0], a.ckpt[1])
+    if a.floor:
+        out["weights_floor"] = weight_diff(a.floor[0], a.floor[1])
+    print(json.dumps(out, indent=1))
+    return 0 if out.get("within", True) else 1
+
+
+def derive_main(a) -> int:
+    derive(a.src, a.out, a.seed)
+    print(a.out)
+    return 0
+
+
+def combine_main(a) -> int:
+    took = combine(a.base, a.cells, a.out)
+    print(json.dumps({"out": str(a.out), "changes": took}, indent=1))
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    from uranium.diag.gate import stats as gs
+
+    p = argparse.ArgumentParser(prog="python -m uranium compare", description=__doc__)
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    s = sub.add_parser("check", help="cell configs against the run table rules (K203, K261, K323, K497)")
+    s.add_argument("--cells", type=Path, default=CELLS)
+    s.add_argument("--cfg-root", type=Path, default=Path("."))
+    s.set_defaults(fn=check_main)
+
+    s = sub.add_parser("subset", help="draw the fixed train subset once: per source in step proportion (K175, K203)")
+    s.add_argument("--steps", type=int, required=True)
+    s.add_argument("--seed", type=int, required=True)
+    s.add_argument("--out", type=Path, required=True, help="hash list, relative paths under the shared root")
+    s.add_argument("--data-root", type=Path)
+    s.add_argument("--shard-root")
+    s.add_argument("--folders", nargs="*")
+    s.add_argument("--step-frames", type=int, default=0)
+    s.add_argument("--force", action="store_true")
+    s.set_defaults(fn=subset_main)
+
+    s = sub.add_parser("mid", help="mid-run stop at the 5M step checkpoint (K497)")
+    s.add_argument("--base", type=Path, nargs=2, required=True, help="gate passes of the two base seeds at the same update")
+    s.add_argument("--cell", type=Path, required=True)
+    s.add_argument("--boot", type=int, default=gs.BOOT)
+    s.add_argument("--seed", type=int, default=gs.BOOT_SEED)
+    s.add_argument("--out", type=Path)
+    s.set_defaults(fn=mid_main)
+
+    s = sub.add_parser("table", help="judgement table: <root>/<cell>/{gate_mid,gate_end,gate_end_sample,train.jsonl}")
+    s.add_argument("--cells", type=Path, default=CELLS)
+    s.add_argument("--cfg-root", type=Path, default=Path("."))
+    s.add_argument("--root", type=Path, required=True)
+    s.add_argument("--k480", choices=("changed", "same", "unknown"), default="unknown")
+    s.add_argument("--extra", type=Path, help="JSON {cell: {column: value}}, e.g. bc250 belief sample latency (K226)")
+    s.add_argument("--x-in-rule", action="store_true", help="also judge same-encoder cells on the x loss (K258)")
+    s.add_argument("--boot", type=int, default=gs.BOOT)
+    s.add_argument("--seed", type=int, default=gs.BOOT_SEED)
+    s.add_argument("--out-json", type=Path)
+    s.add_argument("--out-md", type=Path)
+    s.set_defaults(fn=table_main)
+
+    s = sub.add_parser("resume", help="killed-and-resumed cell vs uninterrupted run: loss curves and weights (D33, 032-R19)")
+    s.add_argument("--cut", type=Path, required=True, help="--log of the killed and resumed run (later lines win)")
+    s.add_argument("--ref", type=Path, required=True, help="--log of the uninterrupted run")
+    s.add_argument("--noise", type=Path, nargs=2, help="--log of base seed 1 and seed 2: the noise band")
+    s.add_argument("--upto", type=int)
+    s.add_argument("--ckpt", type=Path, nargs=2, help="checkpoints of the two runs at the same update")
+    s.add_argument("--floor", type=Path, nargs=2, help="checkpoints of the two runs at an update before the kill (nondeterminism floor)")
+    s.set_defaults(fn=resume_main)
+
+    s = sub.add_parser("derive", help="same cell config with another seed (K262 rerun)")
+    s.add_argument("--src", type=Path, required=True)
+    s.add_argument("--seed", type=int, required=True)
+    s.add_argument("--out", type=Path, required=True)
+    s.set_defaults(fn=derive_main)
+
+    s = sub.add_parser("combine", help="base config + the changes of winner cells (K263)")
+    s.add_argument("--base", type=Path, required=True)
+    s.add_argument("--cells", type=Path, nargs="+", required=True)
+    s.add_argument("--out", type=Path, required=True)
+    s.set_defaults(fn=combine_main)
+
+    a = p.parse_args(argv)
+    return a.fn(a)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

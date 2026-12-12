@@ -1,0 +1,15 @@
+[train]
+lanes = 4
+steps = 1024
+segment = 16
+lr = 0.0003
+warmup = 122
+total = 2442
+seed = 1
+checkpoint_every = 407
+checkpoint_minutes = 0.0
+belief = 1.0
+recon = 0.5
+
+[data]
+subset = "datasets/replays/build/hashes/compare_subset.txt"

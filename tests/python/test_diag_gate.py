@@ -842,3 +842,98 @@ def test_k483_dagger_list_and_gate_run_val_list_050_r11(tiny):
         round_eval._check_score(score, SimpleNamespace(record={"checkpoint_sha256": "0" * 64, "checkpoint_id": "x"}, path=out))
     with pytest.raises(ValueError, match="listed games are not in the validation share"):
         run(tiny["base"] / "dagger_missing", later)
+def _cpass(t, out, **kw):
+    from uranium.diag.gate import measure as gm
+
+    cfg = gm.GateCfg(lanes=2, steps=32, segment=16, save_every=2, label_threads=2, game_workers=2, **kw)
+    return gm.GatePass(t["loaded"], t["items"], "cpu", out, cfg, feed_opt={"sources": t["sources"]})
+
+
+def _cdone(t, out, stop=None, **kw):
+    p = _cpass(t, out, **kw)
+    try:
+        if stop:
+            assert not p.run(max_windows=stop)
+        else:
+            assert p.run()
+    finally:
+        p.close()
+
+
+@pytest.fixture(scope="module")
+def cond_runs(tiny):
+    outs = {}
+    for name, kw in (("truth", {}), ("latent", {"latent": True}), ("sample", {"cond": "sample", "latent": True})):
+        outs[name] = tiny["base"] / f"c_{name}"
+        _cdone(tiny, outs[name], **kw)
+    return outs
+
+
+def test_gate_latent_and_sample_cond_k258_k260(tiny, cond_runs):
+    _, t, _ = _read(cond_runs["truth"])
+    _, lat, _ = _read(cond_runs["latent"])
+    _, s, _ = _read(cond_runs["sample"])
+    assert t["lat_cnt"].sum() == 0 and lat["lat_cnt"].sum() > 0 and np.isfinite(lat["lat_sum"]).all() and (lat["lat_sum"] > 0).any()
+    for k in ("exp_sum", "exp_cnt", "bel_sum", "bel_cnt", "rec_sum", "rec_cnt"):
+        np.testing.assert_array_equal(t[k], lat[k])
+    np.testing.assert_array_equal(lat["lat_cnt"], lat["exp_cnt"][..., 0])
+    for k in ("exp_cnt", "bel_sum", "bel_cnt", "lat_cnt"):
+        np.testing.assert_array_equal(s[k], lat[k])
+    assert not np.array_equal(s["exp_sum"], lat["exp_sum"]) and not np.array_equal(s["lat_sum"], lat["lat_sum"])
+    with pytest.raises(ValueError, match="cond"):
+        _cpass(tiny, tiny["base"] / "c_bad", cond="other")
+
+
+def test_gate_sample_cond_resume_same_d33(tiny, cond_runs):
+    out = tiny["base"] / "c_sample_res"
+    _cdone(tiny, out, stop=1, cond="sample", latent=True)
+    p = _cpass(tiny, out, cond="sample", latent=True)
+    try:
+        assert p.resume() and p.run()
+    finally:
+        p.close()
+    _, a, _ = _read(cond_runs["sample"])
+    _, b, _ = _read(out)
+    assert set(a) == set(b)
+    for k in a:
+        np.testing.assert_array_equal(a[k], b[k])
+
+
+def test_gate_resume_old_saved_run_without_new_keys(tiny, cond_runs):
+    from uranium.diag.gate import measure as gm
+
+    out = tiny["base"] / "c_old"
+    _cdone(tiny, out, stop=1)
+    meta = json.loads((out / gm.STATE).read_text(encoding="utf-8"))
+    meta["cfg"].pop("cond")
+    meta["cfg"].pop("latent")
+    (out / gm.STATE).write_text(json.dumps(meta), encoding="utf-8")
+    acc = gm.read_acc(out, meta)
+    gm._save_npz(gm.snap_path(out, gm.ACC, meta["snap"]), {k: v for k, v in acc.items() if not k.startswith("lat_")})
+    p = _cpass(tiny, out)
+    try:
+        assert p.resume() and p.run()
+    finally:
+        p.close()
+    _, a, _ = _read(cond_runs["truth"])
+    _, b, _ = _read(out)
+    for k in a:
+        np.testing.assert_array_equal(a[k], b[k])
+
+
+def test_compare_metrics_and_mid_from_gate_runs_k258_k497(tiny, cond_runs, tmp_path):
+    from uranium.diag import compare as cmp
+    from uranium.diag.gate import report as gr
+
+    w = gs.boot_weights(len(tiny["items"]), 20, 0)
+    m = cmp.run_metrics(gr.Run(cond_runs["latent"]), w)
+    assert set(m) == {"explicit", "game_values", "event", "outcome", "belief", "recon", "latent"}
+    assert "latent" not in cmp.run_metrics(gr.Run(cond_runs["truth"]), w)
+    ref = gr.unit_stats(gr.Run(cond_runs["latent"]), w, np.ones(len(tiny["items"]), bool))
+    assert m["explicit"][0] == pytest.approx(ref["①-7"]["value"]) and m["belief"][0] == pytest.approx(ref["①-8"]["value"])
+    assert m["latent"][1].shape == (20,) and all(np.isfinite(v[0]) for v in m.values())
+    out = tmp_path / "mid.json"
+    assert cmp.main(["mid", "--base", str(cond_runs["latent"]), str(cond_runs["sample"]), "--cell", str(cond_runs["truth"]), "--boot", "20",
+                     "--out", str(out)]) == 0
+    res = json.loads(out.read_text(encoding="utf-8"))
+    assert res["stop"] is False and set(res["metrics"]) == {"explicit", "belief"}

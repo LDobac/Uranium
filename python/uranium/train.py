@@ -60,16 +60,19 @@ class TrainCfg:
     augment: bool = True
     grad_terms_every: int = 500
     keep_half: bool = True
+    belief_mix: float = 0.0
 
 
 @dataclass
 class DataCfg:
     root: str = "datasets/replays/shards/s048_v1"
     parts: list = field(default_factory=list)
+    subset: str = ""
 
 
 FINGERPRINT_SKIP = ("total", "epochs", "checkpoint_every", "checkpoint_minutes", "label_threads", "game_workers", "decay_start", "decay_updates",
                     "grad_terms_every", "keep_half")
+FINGERPRINT_IF_SET = ("belief_mix",)
 DECAY_SHARE = 0.05
 GRAD_RATIO = 10.0
 
@@ -109,7 +112,7 @@ def lr_at(c: TrainCfg, u: int, decay: int | None = None) -> float:
 
 
 def fingerprint(c: TrainCfg, net: dict, bins: dict) -> str:
-    d = {k: v for k, v in asdict(c).items() if k not in FINGERPRINT_SKIP}
+    d = {k: v for k, v in asdict(c).items() if k not in FINGERPRINT_SKIP and not (k in FINGERPRINT_IF_SET and not v)}
     blob = json.dumps({"train": d, "net": net, "bins": bins}, sort_keys=True).encode()
     return hashlib.sha256(blob).hexdigest()
 
@@ -295,6 +298,8 @@ class Trainer:
         from uranium.model.stage1 import LossWeights, Stage1
         from uranium.model.world import WMConfig
 
+        if cfg.belief_mix:
+            raise ValueError(f"[train] belief_mix = {cfg.belief_mix}: belief sample mixing (R5, 036 §4, K260) is not implemented yet")
         self.cfg = cfg
         self.items = items
         self.device = torch.device(device)
@@ -818,11 +823,32 @@ def load_model(model, path: Path) -> None:
     model.load_state_dict(load_file(str(path)))
 
 
-def train_items(folders: list[Path], shared_root: Path) -> list:
+def train_items(folders: list[Path], shared_root: Path, subset: frozenset[str] | None = None) -> list:
     from uranium.shard import split
 
     rules = split.load_rules(shared_root)
-    return [it for it in ld.catalog(folders) if split.share(it.meta, rules) == split.TRAIN]
+    out = [it for it in ld.catalog(folders) if split.share(it.meta, rules) == split.TRAIN]
+    if subset is None:
+        return out
+    out = [it for it in out if split.unit_of(it.meta) in subset]
+    missing = len(subset - {split.unit_of(it.meta) for it in out})
+    if missing:
+        raise ValueError(f"{missing} subset units are not train-share games in the data folders (K203: fixed subset of the train share)")
+    return out
+
+
+def subset_path(c: DataCfg, shared_root: Path) -> Path | None:
+    if not c.subset:
+        return None
+    p = Path(c.subset)
+    return p if p.is_absolute() else Path(shared_root) / p
+
+
+def read_subset(c: DataCfg, shared_root: Path) -> frozenset[str] | None:
+    from uranium.shard.hashlist import read_hash_list
+
+    p = subset_path(c, shared_root)
+    return None if p is None else read_hash_list(p)
 
 
 def data_folders(c: DataCfg, shared_root: Path) -> list[Path]:
@@ -1016,8 +1042,8 @@ def main(argv: list[str] | None = None) -> int:
         elog("[train] WARNING: provisional bin table, smoke run only (K463)")
     configure(a.backend)
     root = a.data_root or sc.shared
-    items = train_items(data_folders(data, root), root)
-    elog(f"[train] {len(items)} train-share games from {data.root}")
+    items = train_items(data_folders(data, root), root, read_subset(data, root))
+    elog(f"[train] {len(items)} train-share games from {data.root}{f' (subset {data.subset})' if data.subset else ''}")
     stop.install_stop_handler("train")
     tr = Trainer(cfg, items, torch.device(a.backend), net_sizes=net_sizes, bins=bins, pre_of=map_pre_of(), provisional=a.provisional)
     inner = tr.train
