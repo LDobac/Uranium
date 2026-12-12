@@ -222,9 +222,17 @@ class _Fake(cmp.Results):
         self.root = Path(root)
         self.n_boot, self.seed = 8, 0
         self.table = table
+        self.expect = {}
 
     def metrics(self, name, kind):
         return self.table.get((name, kind))
+
+    def quality(self, name):
+        return self.table.get((name, "quality"))
+
+
+def _q(v):
+    return _m(**{f"q.{s}.{k}": v for s in cmp.Q_SETS for k in cmp.Q_MEASURES})
 
 
 def test_compare_table_flow_k203_k262_k263_k495_k496_k497(tmp_path):
@@ -239,6 +247,7 @@ def test_compare_table_flow_k203_k262_k263_k495_k496_k497(tmp_path):
     t[("enc4x512_s2", cmp.GATE_END)] = good
     t[("belief_s", cmp.GATE_END)] = _m(explicit=1.01, belief=2.02)
     t[("belief_l", cmp.GATE_END)] = _m(explicit=0.90, belief=2.20)
+    t[("base_s1", "quality")], t[("base_s2", "quality")], t[("belief_s", "quality")] = _q(0.10), _q(0.11), _q(0.105)
     t[("w_belief05", cmp.GATE_MID)] = _m(explicit=1.20, belief=2.20)
     t[("mix50", cmp.GATE_END)] = _m(explicit=1.01, belief=2.02)
     t[("mix50", cmp.GATE_SAMPLE)] = _m(explicit=1.40, belief=2.02)
@@ -255,7 +264,12 @@ def test_compare_table_flow_k203_k262_k263_k495_k496_k497(tmp_path):
     assert rows["belief_l"]["adopt"] is False and rows["belief_l"]["end"]["belief"]["verdict"] == cmp.WORSE
     assert rows["w_belief05"]["mid"]["stop"] and rows["w_belief05"]["adopt"] is False
     assert rows["mix50"]["adopt"] and rows["mix50"]["outside_noise"]
-    assert tab["adopted"] == ["enc4x512", "mix50"] and tab["combo"]["cells"] == ["enc4x512", "mix50"]
+    assert tab["adopted"] == ["enc4x512", "mix50"] and tab["combo"]["cells"] == ["enc4x512", "mix50"] and not tab["combo"]["user_decision"]
+    assert rows["belief_s"]["quality"]["verdict"] == cmp.WITHIN and rows["belief_l"]["quality"]["judge"] is None
+    assert cmp.GATE_END in rows["base_s1"] and rows["base_s1"]["quality"]["q.human.crps"] == 0.10
+    fake = _Fake(tmp_path, t)
+    cmp.build_table(plan, ROOT, fake)
+    assert fake.expect["base_s1"] == {cmp.GATE_MID: 1221, cmp.GATE_END: 2442, cmp.GATE_SAMPLE: 2442} == fake.expect["belief_s_s2"]
     due = {d["cell"] for d in tab["due"]}
     assert {"belief_s_s2", "enc6x512", "mix25", "w_recon01", "w_recon1", "belief_prepend", "belief_cross5", "w_belief2"} <= due
     assert not due & {"enc4x512", "enc4x512_s2", "w_belief05", "belief_l", "mix50", "mix50_s2", "base_s1", "base_s2"}
@@ -265,6 +279,126 @@ def test_compare_table_flow_k203_k262_k263_k495_k496_k497(tmp_path):
     assert not due2 & {"w_recon01", "w_recon1"} and not any("K498" in d["why"] for d in tab2["due"])
     md = cmp.markdown(tab)
     assert "| enc4x512 | encoder |" in md and "채택" in md and "mix50" in md.split("표본 섞기 칸")[1]
+    assert "승패" in md.splitlines()[0] and "| belief_s | within | within |" in md.split("belief 축 칸")[1] and "①-9 없음" in md
     t[("mix50", cmp.GATE_SAMPLE)] = _m(explicit=1.51, belief=2.02)
     tab3 = cmp.build_table(plan, ROOT, _Fake(tmp_path, t))
     assert "mix25" not in {d["cell"] for d in tab3["due"]} and {r["cell"]: r for r in tab3["rows"]}["mix50"]["adopt"] is False
+
+
+def test_compare_belief_quality_decides_within_nll_k205_k206_k259(tmp_path):
+    b1, b2 = _m(explicit=1.00, belief=2.00), _m(explicit=1.02, belief=2.04)
+    q1, q2 = _q(0.10), _q(0.11)
+    keys = tuple(f"q.{s}.{k}" for s in cmp.Q_SETS for k in cmp.Q_MEASURES)
+    j = cmp.judge(_m(explicit=1.01, belief=2.02), b1, b2, cmp.MAIN)
+    assert j["belief"]["verdict"] == cmp.WITHIN
+    better = cmp.quality_verdict(cmp.judge(_q(0.08), q1, q2, keys))
+    worse = cmp.quality_verdict(cmp.judge(_q(0.13), q1, q2, keys))
+    same = cmp.quality_verdict(cmp.judge(_q(0.105), q1, q2, keys))
+    assert (better, worse, same) == (cmp.BETTER, cmp.WORSE, cmp.WITHIN)
+    assert cmp.adopt_rule(j, cmp.TIE_KEEP, quality=better) is True
+    assert cmp.adopt_rule(j, cmp.TIE_ADOPT, quality=worse) is False
+    assert cmp.adopt_rule(j, cmp.TIE_ADOPT, quality=same) is True and cmp.adopt_rule(j, cmp.TIE_KEEP, quality=same) is False
+    assert cmp.adopt_rule(j, cmp.TIE_ADOPT, quality="unknown") is None and cmp.quality_verdict(None) == "unknown"
+    mixed = cmp.judge({**_q(0.105), "q.human.crps": _m(x=0.05)["x"], "q.human.brier": _m(x=0.2)["x"]}, q1, q2, keys)
+    assert cmp.quality_verdict(mixed) == cmp.WITHIN
+    jb = cmp.judge(_m(explicit=1.01, belief=1.90), b1, b2, cmp.MAIN)
+    assert cmp.adopt_rule(jb, cmp.TIE_KEEP, quality=worse) is True
+    t = {("base_s1", cmp.GATE_END): b1, ("base_s2", cmp.GATE_END): b2, ("base_s1", "quality"): q1, ("base_s2", "quality"): q2,
+         ("belief_l", cmp.GATE_END): _m(explicit=1.01, belief=2.02), ("belief_l", "quality"): _q(0.08),
+         ("belief_s", cmp.GATE_END): _m(explicit=1.01, belief=2.02), ("belief_s", "quality"): _q(0.13),
+         ("belief_prepend", cmp.GATE_END): _m(explicit=1.01, belief=2.02)}
+    tab = cmp.build_table(cmp.load_plan(CELLS), ROOT, _Fake(tmp_path, t))
+    rows = {r["cell"]: r for r in tab["rows"]}
+    assert rows["belief_l"]["adopt_seed1"] is True and rows["belief_s"]["adopt_seed1"] is False
+    assert rows["belief_prepend"]["adopt_seed1"] is None and rows["belief_prepend"]["quality"]["verdict"] == "unknown"
+    assert "quality" not in rows["w_belief2"]
+
+
+def test_compare_combo_user_decision_k263():
+    by = cmp.load_plan(CELLS).by_name()
+    assert cmp.combo_cells([by["enc4x512"]]) is None
+    auto = cmp.combo_cells([by["enc4x512"], by["mix50"]])
+    assert auto["cells"] == ["enc4x512", "mix50"] and not auto["user_decision"]
+    two = cmp.combo_cells([by["enc4x512"], by["belief_s"], by["mix50"]])
+    assert two["user_decision"] and "structure winners" in two["why"]
+    same = cmp.combo_cells([by["belief_s"], by["belief_l"]])
+    assert same["user_decision"] and "same axis belief_size" in same["why"]
+    w = cmp.combo_cells([by["w_belief2"], by["mix50"]])
+    assert w["user_decision"] and "weight winners" in w["why"]
+    md = cmp.markdown({"rows": [], "due": [], "combo": two})
+    assert "사용자 판단 필요" in md
+
+
+def test_compare_check_one_axis_per_cell_k203_k324(tmp_path):
+    plan = _copy_cells(tmp_path, ("enc4x512", "recon = 0.5", "recon = 0.1"))
+    out = cmp.check_plan(plan, tmp_path)
+    assert any("outside the encoder axis" in p and "train.recon" in p for p in out["enc4x512"]["problems"])
+    plan = _copy_cells(tmp_path / "b", ("mix50", "belief = 1.0", "belief = 2.0"))
+    out = cmp.check_plan(plan, tmp_path / "b")
+    assert [k for k, v in out.items() if v["problems"]] == ["mix50"] and "train.belief" in out["mix50"]["problems"][0]
+    plan = _copy_cells(tmp_path / "c", ("enc4x512", "segment = 16", "segment = 8"))
+    out = cmp.check_plan(plan, tmp_path / "c")
+    assert out["enc4x512"]["problems"] == [] and out["enc4x512"]["changes"]["train.segment"] == [16, 8]
+    assert cmp.on_axis("encoder", "net.entity.layers") and not cmp.on_axis("belief_size", "net.belief.cond")
+
+
+def test_compare_gate_meta_checks_k234_k261_k497(tmp_path):
+    good = {"data": "val", "cfg": {"cond": "truth", "latent": True}, "train_step": 2442}
+    cmp.check_gate(good, "x", cmp.GATE_END, 2442)
+    cmp.check_gate({**good, "cfg": {"cond": "truth", "latent": False}}, "x", cmp.GATE_MID, None)
+    for meta, kind, upd, want in (({**good, "data": "test"}, cmp.GATE_END, None, "validation share"),
+                                  ({**good, "data": "half_round"}, cmp.GATE_MID, None, "validation share"),
+                                  ({**good, "cfg": {"cond": "truth", "latent": False}}, cmp.GATE_END, None, "latent"),
+                                  ({**good, "cfg": {"cond": "truth", "latent": True}}, cmp.GATE_SAMPLE, None, "cond"),
+                                  ({**good, "cfg": {"cond": "sample", "latent": True}}, cmp.GATE_MID, None, "cond"),
+                                  (good, cmp.GATE_MID, 1221, "update")):
+        with pytest.raises(ValueError, match=want):
+            cmp.check_gate(meta, "x", kind, upd)
+    assert cmp.train_step_of({"checkpoint": "/a/cmp-x/ckpt-1221"}) == 1221 and cmp.train_step_of({"checkpoint": "/a/copy"}) is None
+    assert cmp.train_step_of({"train_step": 7, "checkpoint": "/a/ckpt-1221"}) == 7
+    d = tmp_path / "base_s1" / cmp.GATE_END
+    d.mkdir(parents=True)
+    from uranium.diag.gate import measure as gm
+
+    (d / gm.STATE).write_text(json.dumps({**good, "done": False}), encoding="utf-8")
+    assert cmp._open_run(d, cmp.GATE_END, 2442) is None
+    (d / gm.STATE).write_text(json.dumps({**good, "data": "test", "done": False}), encoding="utf-8")
+    res = cmp.Results(tmp_path, 8, 0)
+    res.expect["base_s1"] = {cmp.GATE_END: 2442}
+    with pytest.raises(ValueError, match="validation share"):
+        res.metrics("base_s1", cmp.GATE_END)
+
+
+def test_compare_subset_main_draws_train_share_only_k203_k234(tmp_path):
+    from test_shard_feed import _write_game
+    from uranium import train
+    from uranium.shard import loader as ld
+    from uranium.shard import split
+    from uranium.shard.hashlist import read_hash_list, write_hash_list
+    from uranium.step import STEP_FRAMES
+
+    root = tmp_path / "root"
+    (root / split.HASHES).mkdir(parents=True)
+    (root / split.HASHES / split.HALF_ROUND_SEED.name).write_text("7\n")
+    write_hash_list(root / split.TEST_ONLY_GAMES, [])
+    write_hash_list(root / split.TEST_ONLY_PROBE_TRUNKS, [])
+    write_hash_list(root / split.TEST_ONLY_B1_TRUNKS, [])
+    d = tmp_path / "parts"
+    for g in range(1, 41):
+        _write_game(d, g)
+    rules = split.load_rules(root)
+    items = ld.catalog([d])
+    shares = {split.unit_of(it.meta): split.share(it.meta, rules) for it in items}
+    tr_units = {u for u, s in shares.items() if s == split.TRAIN}
+    assert tr_units and set(shares.values()) - {split.TRAIN}
+    total = sum(it.steps(STEP_FRAMES) for it in items if split.unit_of(it.meta) in tr_units)
+    args = ["subset", "--steps", str(total // 2), "--seed", "3", "--out", "sub.txt", "--data-root", str(root), "--folders", str(d)]
+    assert cmp.main(args) == 0
+    got = read_hash_list(root / "sub.txt")
+    assert got and got <= tr_units and len(got) < len(tr_units)
+    assert sum(it.steps(STEP_FRAMES) for it in items if split.unit_of(it.meta) in got) >= total // 2 * 0.5
+    with pytest.raises(FileExistsError):
+        cmp.main(args)
+    assert cmp.main(args + ["--force"]) == 0 and read_hash_list(root / "sub.txt") == got
+    sub = train.train_items([d], root, train.read_subset(train.DataCfg(subset="sub.txt"), root))
+    assert {split.unit_of(it.meta) for it in sub} == got

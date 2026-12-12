@@ -846,7 +846,7 @@ def _cpass(t, out, **kw):
     from uranium.diag.gate import measure as gm
 
     cfg = gm.GateCfg(lanes=2, steps=32, segment=16, save_every=2, label_threads=2, game_workers=2, **kw)
-    return gm.GatePass(t["loaded"], t["items"], "cpu", out, cfg, feed_opt={"sources": t["sources"]})
+    return gm.GatePass(t["loaded"], t["items"], "cpu", out, cfg, feed_opt={"sources": t["sources"]}, data_tag="val")
 
 
 def _cdone(t, out, stop=None, **kw):
@@ -921,11 +921,20 @@ def test_gate_resume_old_saved_run_without_new_keys(tiny, cond_runs):
         np.testing.assert_array_equal(a[k], b[k])
 
 
-def test_compare_metrics_and_mid_from_gate_runs_k258_k497(tiny, cond_runs, tmp_path):
+def test_compare_metrics_and_mid_from_gate_runs_k258_k497(tiny, cond_runs, ref_run, tmp_path):
+    import shutil
+
     from uranium.diag import compare as cmp
+    from uranium.diag.gate import measure as gm
     from uranium.diag.gate import report as gr
 
     w = gs.boot_weights(len(tiny["items"]), 20, 0)
+    q = cmp.quality_metrics(gr.Run(ref_run), w)
+    assert set(q) == {f"q.human.{k}" for k in cmp.Q_MEASURES} and all(v[1].shape == (20,) for v in q.values())
+    ref_q = gr.belief_quality(gr.Run(ref_run), w, np.ones(len(tiny["items"]), bool), start_set="human")[f"model.m{gm.M_BIG}"]
+    assert q["q.human.crps"][0] == pytest.approx(ref_q["crps"]["value"]) and q["q.human.calib"][0] == pytest.approx(abs(ref_q["calib"]["value"]))
+    meta = json.loads((cond_runs["truth"] / gm.STATE).read_text(encoding="utf-8"))
+    assert meta["data"] == "val" and meta["train_step"] == 2 and cmp.train_step_of(meta) == 2
     m = cmp.run_metrics(gr.Run(cond_runs["latent"]), w)
     assert set(m) == {"explicit", "game_values", "event", "outcome", "belief", "recon", "latent"}
     assert "latent" not in cmp.run_metrics(gr.Run(cond_runs["truth"]), w)
@@ -933,7 +942,19 @@ def test_compare_metrics_and_mid_from_gate_runs_k258_k497(tiny, cond_runs, tmp_p
     assert m["explicit"][0] == pytest.approx(ref["①-7"]["value"]) and m["belief"][0] == pytest.approx(ref["①-8"]["value"])
     assert m["latent"][1].shape == (20,) and all(np.isfinite(v[0]) for v in m.values())
     out = tmp_path / "mid.json"
-    assert cmp.main(["mid", "--base", str(cond_runs["latent"]), str(cond_runs["sample"]), "--cell", str(cond_runs["truth"]), "--boot", "20",
-                     "--out", str(out)]) == 0
+    assert cmp.main(["mid", "--base", str(cond_runs["latent"]), str(cond_runs["truth"]), "--cell", str(cond_runs["truth"]), "--boot", "20",
+                     "--update", "2", "--out", str(out)]) == 0
     res = json.loads(out.read_text(encoding="utf-8"))
-    assert res["stop"] is False and set(res["metrics"]) == {"explicit", "belief"}
+    assert res["stop"] is False and set(res["metrics"]) == {"explicit", "belief"} and res["update"] == 2
+    with pytest.raises(ValueError, match="cond"):
+        cmp.main(["mid", "--base", str(cond_runs["latent"]), str(cond_runs["sample"]), "--cell", str(cond_runs["truth"]), "--boot", "20"])
+    with pytest.raises(ValueError, match="update"):
+        cmp.main(["mid", "--base", str(cond_runs["latent"]), str(cond_runs["truth"]), "--cell", str(cond_runs["truth"]), "--update", "3"])
+    for key, val, want in (("data", "test", "validation share"), ("train_step", 5, "same update")):
+        bad = tmp_path / f"bad_{key}"
+        shutil.copytree(cond_runs["truth"], bad)
+        m = json.loads((bad / gm.STATE).read_text(encoding="utf-8"))
+        m[key] = val
+        (bad / gm.STATE).write_text(json.dumps(m), encoding="utf-8")
+        with pytest.raises(ValueError, match=want):
+            cmp.main(["mid", "--base", str(cond_runs["latent"]), str(cond_runs["truth"]), "--cell", str(bad), "--boot", "20"])

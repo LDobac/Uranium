@@ -4,6 +4,7 @@ import argparse
 import hashlib
 import json
 import math
+import re
 import sys
 import tomllib
 from dataclasses import asdict, dataclass, field
@@ -24,6 +25,13 @@ STRUCTURE = ("encoder", "belief_size", "belief_cond")
 WEIGHTS = ("weight_belief", "weight_recon", "mix")
 WHEN = ("always", "if_adopted", "if_k480_changed", "if_outside_noise")
 KEEP_LATEST = 5
+AXIS_KEYS = {"base": (), "encoder": ("net.entity.", "train.segment"), "belief_size": ("net.belief.size",), "belief_cond": ("net.belief.cond",),
+             "weight_belief": ("train.belief",), "weight_recon": ("train.recon",), "mix": ("train.belief_mix",)}
+BELIEF_AXES = ("belief_size", "belief_cond")
+Q_SETS = ("human", "public_bot")
+Q_MEASURES = ("calib", "crps", "brier")
+GATE_DATA = "val"
+GATE_NEEDS = {GATE_MID: {"cond": "truth"}, GATE_END: {"cond": "truth", "latent": True}, GATE_SAMPLE: {"cond": "sample"}}
 
 
 @dataclass
@@ -130,6 +138,10 @@ def effective(path: Path) -> dict:
     return out
 
 
+def on_axis(axis: str, key: str) -> bool:
+    return any(key.startswith(p) if p.endswith(".") else key == p for p in AXIS_KEYS[axis])
+
+
 def check_plan(plan: Plan, root: Path) -> dict:
     out = {}
     base = effective(root / plan.by_name()[plan.base[0]].config)
@@ -141,6 +153,9 @@ def check_plan(plan: Plan, root: Path) -> dict:
             bad.append(f"base cell differs from {plan.base[0]} beyond the seed: {sorted(diff)}")
         if c.axis != "base" and not diff:
             bad.append(f"no change from {plan.base[0]}")
+        outside = sorted(k for k in diff if not on_axis(c.axis, k))
+        if c.axis != "base" and outside:
+            bad.append(f"changes outside the {c.axis} axis: {outside} (one axis per cell, K203; encoder cells may change train.segment, K324)")
         out[c.name] = {"problems": bad, "changes": {k: list(v) for k, v in diff.items()}}
     seeds = [effective(root / plan.by_name()[b].config)["train.seed"] for b in plan.base]
     if seeds[0] == seeds[1]:
@@ -290,8 +305,11 @@ def _kmean(sums, cnts):
 
 
 def run_metrics(run, w: np.ndarray) -> dict:
+    from uranium.diag.gate import report as gr
+
     a = run.acc
     one = np.ones(len(run.units))
+    us = gr.unit_stats(run, w, np.ones(len(run.units), bool))
 
     def tot(x, weights):
         return np.tensordot(weights, x, axes=([weights.ndim - 1], [0]))
@@ -304,15 +322,49 @@ def run_metrics(run, w: np.ndarray) -> dict:
     def terms(idx):
         return lambda ww: _kmean(tot(es[..., idx], ww), tot(ec[..., idx], ww))
 
-    out = {"explicit": both(terms(list(range(es.shape[-1])))),
-           "game_values": both(terms([TERM_IDX["priv"], TERM_IDX["self"]])),
-           "event": both(terms([TERM_IDX["event"]])),
-           "outcome": both(terms([TERM_IDX["outcome"]])),
-           "belief": both(lambda ww: _ratio(tot(a["bel_sum"], ww), tot(a["bel_cnt"], ww))),
-           "recon": both(lambda ww: _ratio(tot(a["rec_sum"], ww), tot(a["rec_cnt"], ww)))}
+    out = {k: (float(us[mid]["value"]), np.asarray(us[mid]["reps"], np.float64)) for k, mid in (("explicit", "①-7"), ("belief", "①-8"), ("recon", "①-10"))}
+    out.update({"game_values": both(terms([TERM_IDX["priv"], TERM_IDX["self"]])),
+                "event": both(terms([TERM_IDX["event"]])),
+                "outcome": both(terms([TERM_IDX["outcome"]]))})
     if "lat_cnt" in a and float(a["lat_cnt"].sum()) > 0:
         out["latent"] = both(lambda ww: _kmean(tot(a["lat_sum"][..., None], ww), tot(a["lat_cnt"][..., None], ww)))
     return out
+
+
+def quality_metrics(run, w: np.ndarray) -> dict:
+    from uranium.diag.gate import measure as gm
+    from uranium.diag.gate import report as gr
+
+    out = {}
+    for s in Q_SETS:
+        r = gr.belief_quality(run, w, np.ones(len(run.units), bool), start_set=s).get(f"model.m{gm.M_BIG}")
+        if not r:
+            continue
+        for k in Q_MEASURES:
+            v, reps = float(r[k]["value"]), np.asarray(r[k]["reps"], np.float64)
+            if k == "calib":
+                v, reps = abs(v), np.abs(reps)
+            out[f"q.{s}.{k}"] = (v, reps)
+    return out
+
+
+def train_step_of(meta: dict) -> int | None:
+    s = meta.get("train_step")
+    if s is not None:
+        return int(s)
+    m = re.fullmatch(r"ckpt-(\d+)", Path(str(meta.get("checkpoint", ""))).name)
+    return int(m.group(1)) if m else None
+
+
+def check_gate(meta: dict, where, kind: str, update: int | None = None) -> None:
+    if meta.get("data") != GATE_DATA:
+        raise ValueError(f"{where}: gate pass over {meta.get('data')!r}, short compare judges on the validation share only (--data {GATE_DATA}, K234, K261)")
+    cfg = meta.get("cfg", {})
+    for k, v in GATE_NEEDS[kind].items():
+        if cfg.get(k) != v:
+            raise ValueError(f"{where}: {kind} needs {k} = {v!r}, the pass has {cfg.get(k)!r}")
+    if update is not None and train_step_of(meta) != update:
+        raise ValueError(f"{where}: {kind} measured checkpoint update {train_step_of(meta)}, expected {update} (K497 same point)")
 
 
 def verdict(d: float, noise: float) -> str:
@@ -338,8 +390,26 @@ def judge(cell: dict, b1: dict, b2: dict, keys) -> dict:
     return out
 
 
-def adopt_rule(j: dict, tie: str, keys=MAIN) -> bool | None:
-    vs = [j[k]["verdict"] for k in keys if k in j]
+def quality_verdict(jq: dict | None) -> str:
+    vs = [r["verdict"] for r in (jq or {}).values()]
+    if not vs or "unknown" in vs:
+        return "unknown"
+    if WORSE in vs and BETTER not in vs:
+        return WORSE
+    if BETTER in vs and WORSE not in vs:
+        return BETTER
+    return WITHIN
+
+
+def belief_verdicts(j: dict, quality: str | None, keys=MAIN) -> dict:
+    vs = {k: j[k]["verdict"] for k in keys if k in j}
+    if quality is not None and vs.get("belief") == WITHIN:
+        vs["belief"] = quality
+    return vs
+
+
+def adopt_rule(j: dict, tie: str, keys=MAIN, quality: str | None = None) -> bool | None:
+    vs = list(belief_verdicts(j, quality, keys).values())
     if len(vs) != len(keys) or "unknown" in vs:
         return None
     if WORSE in vs:
@@ -375,18 +445,22 @@ def read_log(path: Path) -> dict[int, dict]:
 def log_stats(path: Path, lanes: int, t: int, warmup: int) -> dict:
     rows = read_log(path)
     times = [r["update_s"] for u, r in sorted(rows.items()) if u > warmup and "grad_terms" not in r and r.get("update_s") is not None]
-    mem = [r["max_alloc_gib"] for r in rows.values() if r.get("max_alloc_gib") is not None]
-    res = [r["max_reserved_gib"] for r in rows.values() if r.get("max_reserved_gib") is not None]
+    mem = [r["max_alloc_gib"] for r in rows.values() if r.get("max_alloc_gib") is not None and "grad_terms" not in r]
+    res = [r["max_reserved_gib"] for r in rows.values() if r.get("max_reserved_gib") is not None and "grad_terms" not in r]
     return {"updates": max(rows) if rows else 0, "ms_per_step": float(np.median(times)) * 1000.0 / (lanes * t) if times else None,
             "max_alloc_gib": max(mem) if mem else None, "max_reserved_gib": max(res) if res else None,
             "skipped": sum(1 for r in rows.values() if r.get("skipped"))}
 
 
-def _open_run(path: Path):
+def _open_run(path: Path, kind: str, update: int | None = None):
     from uranium.diag.gate import report as gr
 
     p = path / gr.gm.STATE
-    if not p.exists() or not json.loads(p.read_text(encoding="utf-8")).get("done"):
+    if not p.exists():
+        return None
+    meta = json.loads(p.read_text(encoding="utf-8"))
+    check_gate(meta, path, kind, update)
+    if not meta.get("done"):
         return None
     return gr.Run(path)
 
@@ -399,22 +473,45 @@ class Results:
         self.n_boot, self.seed = n_boot, seed
         self.w = None
         self.keys = None
+        self.starts = None
+        self.expect: dict = {}
         self.cache: dict = {}
+        self.runs: dict = {}
         self.gs = gs
 
-    def metrics(self, name: str, kind: str) -> dict | None:
+    def run(self, name: str, kind: str):
         key = (name, kind)
-        if key not in self.cache:
-            run = _open_run(self.root / name / kind)
-            if run is None:
-                self.cache[key] = None
-            else:
+        if key not in self.runs:
+            run = _open_run(self.root / name / kind, kind, self.expect.get(name, {}).get(kind))
+            if run is not None:
                 if self.keys is None:
                     self.keys = run.keys()
                     self.w = self.gs.boot_weights(len(run.units), self.n_boot, self.seed)
                 elif run.keys() != self.keys:
                     raise ValueError(f"{self.root / name / kind}: validation units differ from the other cells (same fixed set needed, K203)")
-                self.cache[key] = run_metrics(run, self.w)
+            self.runs[key] = run
+        return self.runs[key]
+
+    def metrics(self, name: str, kind: str) -> dict | None:
+        key = (name, kind)
+        if key not in self.cache:
+            run = self.run(name, kind)
+            self.cache[key] = None if run is None else run_metrics(run, self.w)
+        return self.cache[key]
+
+    def quality(self, name: str) -> dict | None:
+        key = (name, "quality")
+        if key not in self.cache:
+            run = self.run(name, GATE_END)
+            q = None
+            if run is not None and int(run.meta.get("starts", 0)) > 0:
+                sha = run.meta.get("starts_sha256")
+                if self.starts is None:
+                    self.starts = sha
+                elif sha != self.starts:
+                    raise ValueError(f"{self.root / name / GATE_END}: start points differ from the other cells (same --starts file needed, ①-9)")
+                q = quality_metrics(run, self.w) or None
+            self.cache[key] = q
         return self.cache[key]
 
 
@@ -426,17 +523,30 @@ def judge_cell(res: Results, plan: Plan, name: str, kind: str) -> dict | None:
     return judge(c, b[0], b[1], MAIN + AUX)
 
 
+def judge_quality(res: Results, plan: Plan, name: str) -> dict | None:
+    b = [res.quality(x) for x in plan.base]
+    c = res.quality(name)
+    if c is None or b[0] is None or b[1] is None:
+        return None
+    return judge(c, b[0], b[1], tuple(f"q.{s}.{k}" for s in Q_SETS for k in Q_MEASURES))
+
+
 def mid_main(a) -> int:
     from uranium.diag.gate import report as gr
     from uranium.diag.gate import stats as gs
 
     runs = [gr.Run(p) for p in (a.base[0], a.base[1], a.cell)]
+    for p, r in zip((a.base[0], a.base[1], a.cell), runs):
+        check_gate(r.meta, p, GATE_MID, a.update)
+    steps = {train_step_of(r.meta) for r in runs}
+    if len(steps) != 1 or None in steps:
+        raise ValueError(f"mid stop: the three gate passes must measure checkpoints at the same update (K497), got {sorted(steps, key=str)}")
     if not (runs[0].keys() == runs[1].keys() == runs[2].keys()):
         raise ValueError("mid stop: the three gate passes must cover the same validation units")
     w = gs.boot_weights(len(runs[0].units), a.boot, a.seed)
     m = [run_metrics(r, w) for r in runs]
     j = judge(m[2], m[0], m[1], MAIN)
-    out = {"metrics": j, "stop": mid_stop(j)}
+    out = {"metrics": j, "stop": mid_stop(j), "update": steps.pop()}
     text = json.dumps(out, indent=1)
     if a.out:
         a.out.write_text(text, encoding="utf-8")
@@ -444,17 +554,47 @@ def mid_main(a) -> int:
     return 0
 
 
-def _cell_sizes(cfg_path: Path) -> dict:
+def _cell_sizes(cfg_path: Path, plan: Plan | None = None) -> dict:
     from uranium import train
 
     cfg, _, net = train.load_config(cfg_path)
-    return {"lanes": cfg.lanes, "T": cfg.steps, "segment": cfg.segment, "warmup": cfg.warmup, "net": net}
+    out = {"lanes": cfg.lanes, "T": cfg.steps, "segment": cfg.segment, "warmup": cfg.warmup, "net": net}
+    if plan is not None:
+        end = updates_for(plan.steps, cfg.lanes, cfg.steps)
+        out["expect"] = {GATE_MID: updates_for(plan.mid_steps, cfg.lanes, cfg.steps), GATE_END: end, GATE_SAMPLE: end}
+    return out
+
+
+def combo_cells(adopted: list) -> dict | None:
+    if len(adopted) < 2:
+        return None
+    names = [c.name for c in adopted]
+    structure = [c.name for c in adopted if c.axis in STRUCTURE]
+    weights = [c.name for c in adopted if c.axis in WEIGHTS]
+    if len(structure) == 1 and len(weights) == 1:
+        return {"cells": structure + weights, "user_decision": False, "why": "structure winner + weight winner (K263)"}
+    axes: dict = {}
+    for c in adopted:
+        axes.setdefault(c.axis, []).append(c.name)
+    why = []
+    if len(structure) > 1:
+        why.append(f"structure winners {structure}")
+    if len(weights) > 1:
+        why.append(f"weight winners {weights}")
+    why += [f"same axis {a}: {n}" for a, n in axes.items() if len(n) > 1]
+    if not (structure and weights):
+        why.append("no structure + weight pair")
+    return {"cells": names, "user_decision": True, "why": "; ".join(why) + ": the combo rule (K263) does not cover this, user decision"}
 
 
 def build_table(plan: Plan, cfg_root: Path, res: Results, k480_changed: bool | None = None, extra: dict | None = None, x_in_rule: bool = False) -> dict:
     extra = extra or {}
     cells = sorted(plan.cells, key=lambda c: c.order)
     base_sizes = _cell_sizes(cfg_root / plan.by_name()[plan.base[0]].config)
+    for c in cells:
+        e = _cell_sizes(cfg_root / c.config, plan)["expect"]
+        res.expect[c.name] = e
+        res.expect.setdefault(c.name + SEED2, e)
     rows, due, adopted = [], [], []
     verdicts: dict = {}
     for c in cells:
@@ -472,8 +612,18 @@ def build_table(plan: Plan, cfg_root: Path, res: Results, k480_changed: bool | N
                 m = res.metrics(c.name, kind)
                 if m is not None:
                     row[kind] = {k: v[0] for k, v in m.items()}
+            q = res.quality(c.name)
+            if q is not None:
+                row["quality"] = {k: v[0] for k, v in q.items()}
             rows.append(row)
             continue
+        belief = c.axis in BELIEF_AXES
+
+        def quality_of(name: str) -> tuple[dict | None, str | None]:
+            if not belief:
+                return None, None
+            jq = judge_quality(res, plan, name)
+            return jq, quality_verdict(jq)
         keys = MAIN + ("latent",) if (x_in_rule and c.same_encoder) else MAIN
         j_end = judge_cell(res, plan, c.name, GATE_END)
         j_mid = judge_cell(res, plan, c.name, GATE_MID)
@@ -490,7 +640,10 @@ def build_table(plan: Plan, cfg_root: Path, res: Results, k480_changed: bool | N
             ok = mix_rule(j_end, j_s) if (j_end is not None and j_s is not None) else None
             row["outside_noise"] = None if j_s is None else j_s.get("explicit", {}).get("verdict") in (WORSE, BETTER)
         else:
-            ok = adopt_rule(j_end, c.tie, keys) if j_end is not None else None
+            jq, qv = quality_of(c.name)
+            if belief:
+                row["quality"] = {"judge": jq, "verdict": qv}
+            ok = adopt_rule(j_end, c.tie, keys, qv) if j_end is not None else None
         if row.get("mid", {}).get("stop"):
             ok = False
         row["adopt_seed1"] = ok
@@ -499,8 +652,11 @@ def build_table(plan: Plan, cfg_root: Path, res: Results, k480_changed: bool | N
             j2 = judge_cell(res, plan, s2, GATE_END)
             if j2 is not None:
                 j2s = judge_cell(res, plan, s2, GATE_SAMPLE) if c.axis == "mix" else None
-                ok2 = (mix_rule(j2, j2s) if j2s is not None else None) if c.axis == "mix" else adopt_rule(j2, c.tie, keys)
+                jq2, qv2 = quality_of(s2)
+                ok2 = (mix_rule(j2, j2s) if j2s is not None else None) if c.axis == "mix" else adopt_rule(j2, c.tie, keys, qv2)
                 row["seed2"] = {"end": j2, "adopt": ok2}
+                if belief:
+                    row["seed2"]["quality"] = {"judge": jq2, "verdict": qv2}
                 row["adopt"] = bool(ok and ok2) if ok2 is not None else None
             else:
                 row["adopt"] = None
@@ -525,14 +681,10 @@ def build_table(plan: Plan, cfg_root: Path, res: Results, k480_changed: bool | N
             due.append({"cell": c.name, "why": "K480 re-decision changed the term scaling (K495)"})
     if k480_changed:
         due.append({"cell": "base_new_s1, base_new_s2", "why": "K480 re-decision changed the term scaling: base again with seeds 1 and 2 (K498)"})
-    structure = [c.name for c in adopted if c.axis in STRUCTURE]
-    weights = [c.name for c in adopted if c.axis in WEIGHTS]
-    combo = None
-    if structure and weights:
-        combo = {"cells": structure + weights, "why": "structure winner + weight winner (K263)"}
-    return {"rows": rows, "due": due, "adopted": [c.name for c in adopted], "combo": combo,
+    return {"rows": rows, "due": due, "adopted": [c.name for c in adopted], "combo": combo_cells(adopted),
             "rule": {"main": list(MAIN) + (["latent (same encoder)"] if x_in_rule else []), "noise": "|base seed 1 - base seed 2|",
                      "adopt": "no main metric worse than noise and one better (K203); tie=adopt cells also when all within (K205, K206)",
+                     "belief_quality": "belief axes: belief NLL within noise -> sample quality (①-9, m 32, human and public bot, |calib|, CRPS, Brier) decides (K205, K259, 036 §2)",
                      "mix": "sample-condition explicit loss better than noise and truth-condition main metrics not worse (K260, K496)",
                      "mid_stop": "at the mid checkpoint both main metrics worse than noise (K497)", "boot": f"{res.n_boot} unit bootstrap 95% (K262)"}}
 
@@ -553,19 +705,19 @@ def _cellv(j: dict | None, k: str) -> str:
 
 
 def markdown(t: dict) -> str:
-    head = ["칸", "축", "명시 정답 손실", "belief NLL", "x 손실(같은 인코더)", "게임 값", "사건", "복원", "ms/step", "최대 할당 GiB", "레인·T·구간",
+    head = ["칸", "축", "명시 정답 손실", "belief NLL", "x 손실(같은 인코더)", "게임 값", "사건", "승패", "복원", "ms/step", "최대 할당 GiB", "레인·T·구간",
             "중간 멈춤", "판정 seed 1", "판정"]
     lines = ["| " + " | ".join(head) + " |", "|" + "---|" * len(head)]
     for r in t["rows"]:
         tr = r.get("train", {})
         if r["axis"] == "base":
             e = r.get(GATE_END, {})
-            vals = [_fmt(e.get(k)) for k in ("explicit", "belief", "latent", "game_values", "event", "recon")]
+            vals = [_fmt(e.get(k)) for k in ("explicit", "belief", "latent", "game_values", "event", "outcome", "recon")]
             mid = ""
             adopt1 = adopt = "기준"
         else:
             j = r.get("end")
-            vals = [_cellv(j, k) for k in ("explicit", "belief", "latent", "game_values", "event", "recon")]
+            vals = [_cellv(j, k) for k in ("explicit", "belief", "latent", "game_values", "event", "outcome", "recon")]
             mid = "" if "mid" not in r else ("멈춤" if r["mid"]["stop"] else "계속")
             adopt1 = {True: "채택 후보", False: "기각", None: "대기"}[r.get("adopt_seed1")]
             adopt = {True: "채택", False: "기각", None: "대기"}[r.get("adopt")]
@@ -577,6 +729,14 @@ def markdown(t: dict) -> str:
         for r in t["rows"]:
             if r["axis"] == "mix" and "sample" in r:
                 out += f"| {r['cell']} | {_cellv(r['sample'], 'explicit')} | {_cellv(r.get('end'), 'explicit')} | {_cellv(r.get('end'), 'belief')} |\n"
+    qrows = [r for r in t["rows"] if "quality" in r and r["axis"] != "base"]
+    if qrows:
+        qkeys = [f"q.{s}.{k}" for s in Q_SETS for k in Q_MEASURES]
+        out += ("\n| belief 축 칸 | belief NLL 판정 | 표본 품질 판정(①-9) | " + " | ".join(qkeys) + " |\n|" + "---|" * (3 + len(qkeys)) + "\n")
+        for r in qrows:
+            q = r["quality"]
+            nll = (r.get("end") or {}).get("belief", {}).get("verdict", "")
+            out += f"| {r['cell']} | {nll} | {q['verdict'] if q['judge'] is not None else '①-9 없음'} | " + " | ".join(_cellv(q["judge"], k) for k in qkeys) + " |\n"
     ch = [r for r in t["rows"] if "unroll_change" in r]
     if ch:
         out += "\n| 인코더 칸 펼침 변화(K204) | 구간 | 레인 | T |\n|---|---|---|---|\n"
@@ -586,7 +746,8 @@ def markdown(t: dict) -> str:
     if t["due"]:
         out += "\n다음 칸:\n" + "".join(f"- {d['cell']}: {d['why']}\n" for d in t["due"])
     if t["combo"]:
-        out += f"\n조합 칸(K263): {', '.join(t['combo']['cells'])}\n"
+        c = t["combo"]
+        out += f"\n조합 칸(K263): {', '.join(c['cells'])}" + (f" — 사용자 판단 필요({c['why']})" if c["user_decision"] else "") + "\n"
     return out
 
 
@@ -737,6 +898,7 @@ def main(argv: list[str] | None = None) -> int:
     s = sub.add_parser("mid", help="mid-run stop at the 5M step checkpoint (K497)")
     s.add_argument("--base", type=Path, nargs=2, required=True, help="gate passes of the two base seeds at the same update")
     s.add_argument("--cell", type=Path, required=True)
+    s.add_argument("--update", type=int, help="checkpoint update all three passes must have measured (default: only the same update)")
     s.add_argument("--boot", type=int, default=gs.BOOT)
     s.add_argument("--seed", type=int, default=gs.BOOT_SEED)
     s.add_argument("--out", type=Path)

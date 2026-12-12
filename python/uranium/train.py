@@ -111,10 +111,16 @@ def lr_at(c: TrainCfg, u: int, decay: int | None = None) -> float:
     return c.lr * min(1.0, (u + 1) / c.warmup) if c.warmup > 0 else c.lr
 
 
-def fingerprint(c: TrainCfg, net: dict, bins: dict) -> str:
+def fingerprint(c: TrainCfg, net: dict, bins: dict, subset: str = "") -> str:
     d = {k: v for k, v in asdict(c).items() if k not in FINGERPRINT_SKIP and not (k in FINGERPRINT_IF_SET and not v)}
-    blob = json.dumps({"train": d, "net": net, "bins": bins}, sort_keys=True).encode()
-    return hashlib.sha256(blob).hexdigest()
+    blob = {"train": d, "net": net, "bins": bins}
+    if subset:
+        blob["subset"] = subset
+    return hashlib.sha256(json.dumps(blob, sort_keys=True).encode()).hexdigest()
+
+
+def subset_digest(units: frozenset[str] | None) -> str:
+    return "" if units is None else hashlib.sha256("\n".join(sorted(units)).encode()).hexdigest()
 
 
 class Data:
@@ -289,7 +295,7 @@ def make_window(main: Data, la: Data | None, raw: dict, rows: np.ndarray, reach:
 class Trainer:
     def __init__(self, cfg: TrainCfg, items: list, device, *, net_sizes: dict | None = None, bins: wt.Bins | None = None, pre_of=None,
                  wm_cfg=None, belief_kw: dict | None = None, inp=None, feed_opt: dict | None = None, recompute: bool = True,
-                 provisional: bool = False):
+                 provisional: bool = False, subset: str = ""):
         import torch
 
         from uranium.device import feed_host
@@ -362,7 +368,7 @@ class Trainer:
         self.ended = False
         self.cache = wt.GameCache(self.ctx, pre_of, workers=cfg.game_workers)
         self.lanes_of = None
-        self.fp = fingerprint(cfg, self.net_sizes, self.bins.to_dict())
+        self.fp = fingerprint(cfg, self.net_sizes, self.bins.to_dict(), subset)
         self.last = {}
 
     def _zero_state(self):
@@ -1042,10 +1048,12 @@ def main(argv: list[str] | None = None) -> int:
         elog("[train] WARNING: provisional bin table, smoke run only (K463)")
     configure(a.backend)
     root = a.data_root or sc.shared
-    items = train_items(data_folders(data, root), root, read_subset(data, root))
+    units = read_subset(data, root)
+    items = train_items(data_folders(data, root), root, units)
     elog(f"[train] {len(items)} train-share games from {data.root}{f' (subset {data.subset})' if data.subset else ''}")
     stop.install_stop_handler("train")
-    tr = Trainer(cfg, items, torch.device(a.backend), net_sizes=net_sizes, bins=bins, pre_of=map_pre_of(), provisional=a.provisional)
+    tr = Trainer(cfg, items, torch.device(a.backend), net_sizes=net_sizes, bins=bins, pre_of=map_pre_of(), provisional=a.provisional,
+                 subset=subset_digest(units))
     inner = tr.train
 
     def logged() -> bool:

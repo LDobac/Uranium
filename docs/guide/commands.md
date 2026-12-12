@@ -138,9 +138,9 @@ cp -n <shared>/datasets/replays/build/maps/*.toml <URANIUM_MAPS_DIR>/     # Wind
 - 커널 시작 검사([060-R1](../spec/2026_10_15_22_24_060-infra.md) ⑤~⑧): GPU 진입점(1단계 학습 `train`·BC·RL·추론 서버·`serve`·SC:R·`bc-eval`·증류·진단·측정·벤치)은 모델을 만든(불러온) 직후 커널을 불러 본다. `URANIUM_ENTITY_ATTN=fused`(백엔드 기본값 포함)인데 빌드·로드가 실패하면 시작 오류(`[kernels] attn_bias: ... did not build or load`). 컴파일러(MSVC·nvcc·hipcc)가 없는 GPU 호스트나 일부러 기준 구현을 쓸 때는 `.env`에 `URANIUM_ENTITY_ATTN=torch`. 모델 모양이 커널 밖(head 폭 ≠ 32, bias 표 행 > 64)이면 경고 한 줄 뒤 기준 구현. 체크포인트 메타 `kernels`에는 실제 쓴 구현(`URANIUM_ENTITY_ATTN=fused|torch`)을 쓰고, 설정값과 다르면 `requested:URANIUM_ENTITY_ATTN=<설정값>`을 덧붙임. `bench bc` JSON 그룹의 `kernels`도 같은 형식.
 
 ### 단계 ① 짧은 비교 ([실행 표](../report/plan/2026_12_13_02_20_stage1_short_compare_run.md))
-- 칸 설정 `config/compare/<칸>.toml`, 칸 목록·조건 `config/compare/cells.toml`. `python -m uranium compare check`: 칸 설정 규칙 검사(길이·warmup·감쇠·중간 체크포인트·부분집합).
+- 칸 설정 `config/compare/<칸>.toml`, 칸 목록·조건 `config/compare/cells.toml`. `python -m uranium compare check`: 칸 설정 규칙 검사(길이·warmup·감쇠·중간 체크포인트·부분집합·한 칸 한 축).
 - 부분집합(한 번): `python -m uranium compare subset --steps <N> --seed <S> --out datasets/replays/build/hashes/compare_subset.txt`(학습 몫, 출처별 step 비례). 학습 설정 `[data] subset`(공용 루트 기준 경로).
-- 검증: `python -m uranium.diag.gate run --ckpt <ckpt> --data val [--latent] [--cond sample] --out <R>/<칸>/gate_end`(`--latent` = x 예측 손실, `--cond sample` = belief 표본 조건 세계 모델 손실).
+- 검증: `python -m uranium.diag.gate run --ckpt <ckpt> --data val --lanes 2 [--latent] [--cond sample] [--starts <R>/starts_val.jsonl] --out <R>/<칸>/gate_end`(`--latent` = x 예측 손실, `--cond sample` = belief 표본 조건 세계 모델 손실, `--starts` = ①-9 표본 품질, Linux ROCm 호스트는 레인 2). 판정 도구가 gate 기록(검증 몫·조건·update)을 확인.
 - 중간 멈춤 `compare mid`, 판정 표 `compare table --root <R>`, 재개 시험 `compare resume`, seed 재실행 설정 `compare derive`, 조합 설정 `compare combine`(`--help`).
 
 ### 호스트 메모리 설정 (`.env`)

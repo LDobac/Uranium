@@ -41,11 +41,12 @@ def make(data, **over):
 
     torch.set_num_threads(1)
     kw = dict(lanes=2, steps=32, segment=16, warmup=2, epochs=3, seed=5, game_workers=2, label_threads=2)
+    subset = over.pop("subset", "")
     kw.update(over)
     cfg = train.TrainCfg(**kw)
     items = ld.catalog([data])
     return train.Trainer(cfg, items, "cpu", net_sizes=TINY, wm_cfg=WMConfig(action=16, sample=16), belief_kw=BELIEF,
-                         feed_opt={"sources": SOURCES}, provisional=True)
+                         feed_opt={"sources": SOURCES}, provisional=True, subset=subset)
 
 
 def digest(tr) -> str:
@@ -274,7 +275,7 @@ def test_test_share_never_trained_k234_k321(tmp_path):
         train.train_items([d], root, train.read_subset(train.DataCfg(subset="bad.txt"), root))
 
 
-def test_belief_mix_range_and_fingerprint_r5_k260():
+def test_belief_mix_range_and_fingerprint_r5_k260_k203():
     import hashlib
     import json
     from dataclasses import asdict
@@ -286,12 +287,16 @@ def test_belief_mix_range_and_fingerprint_r5_k260():
     old = hashlib.sha256(json.dumps({"train": d, "net": {}, "bins": {}}, sort_keys=True).encode()).hexdigest()
     assert train.fingerprint(c, {}, {}) == old
     assert train.fingerprint(train.TrainCfg(belief_mix=0.5), {}, {}) != old
+    assert train.subset_digest(None) == "" and train.fingerprint(c, {}, {}, train.subset_digest(None)) == old
+    a, b = train.subset_digest(frozenset({"u1", "u2"})), train.subset_digest(frozenset({"u2", "u1"}))
+    assert a == b and a != train.subset_digest(frozenset({"u1"}))
+    assert len({old, train.fingerprint(c, {}, {}, a), train.fingerprint(c, {}, {}, train.subset_digest(frozenset({"u1"})))}) == 3
     for bad in (-0.1, 1.5):
         with pytest.raises(ValueError, match="belief_mix"):
             train.Trainer(train.TrainCfg(belief_mix=bad), [], "cpu", provisional=True)
 
 
-def test_belief_mix_trains_resumes_and_recomputes_r5_k260(data, tmp_path):
+def test_belief_mix_trains_resumes_and_recomputes_r5_k260_k203(data, tmp_path):
     from uranium.model.core import State
     from uranium.model.stage1 import window_loss
 
@@ -323,6 +328,14 @@ def test_belief_mix_trains_resumes_and_recomputes_r5_k260(data, tmp_path):
         assert run(b, 5) == want
     finally:
         b.close()
+    from uranium import train
+
+    c = make(data, belief_mix=0.5, subset=train.subset_digest(frozenset({"u1"})))
+    try:
+        with pytest.raises(RuntimeError, match="resume refused"):
+            c.load(tmp_path)
+    finally:
+        c.close()
     tr = make(data, belief_mix=1.0)
     try:
         win = tr._window()
