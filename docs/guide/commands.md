@@ -174,7 +174,7 @@ URANIUM_BC_FEED_THREADS=2                # 공급 스레드 (이 호스트는 3�
 - 동시 게임 수([020-R10](../spec/2026_10_15_22_24_020-env-orchestration.md)): 게임 호스트에서 `python -m uranium calibrate [--max N] [--frames 8000] [--fresh]` → `<URANIUM_CACHE_DIR>/hostd_calibration.toml`(`URANIUM_HOSTD_MAX_GAMES` 없을 때 사용). 단계 결과 `<cache>/calibrate/n<N>/step.json`, 다시 실행하면 이어 감.
 - 스케줄러: `python -m uranium run --plan <plan> [--out runs/<dir>] [--hosts <file> | --host <addr>]`
   - T0 플레이어: 내장 에이전트 서버(`--agent-listen`, 기본 `URANIUM_AGENT_LISTEN`; 다른 호스트 판이면 `URANIUM_AGENT_PUBLIC_ADDR` 또는 `--agent-public`을 LAN 주소로), 판마다 라우팅 등록([020-R11](../spec/2026_10_15_22_24_020-env-orchestration.md)).
-  - 모델 플레이어: 원격 추론 서버 `--agent <bridge 주소> --agent-control <제어 주소>`(그 서버는 `agent --checkpoint <경로> --control <주소>`, 내장 모델 추론은 아직 없음).
+  - 모델 플레이어: 원격 추론 서버 `--agent <bridge 주소> --agent-control <제어 주소>`(그 서버는 `agent --checkpoint <경로> --control <주소>`, 내장 모델 추론은 아직 없음). 판이 끝나면 스케줄러가 제어 포트 `results`로 그 판 session 결과를 받아 run 출력 `results.jsonl`에 씀(승패 판정 [020-R13](../spec/2026_10_15_22_24_020-env-orchestration.md)).
   - 모델 플레이어 샘플링: plan 기본값은 `argmax`. DAgger·관문 plan([041-R38](../spec/2026_10_15_22_24_041-imitation-learning.md), [050-R1](../spec/2026_10_15_22_24_050-evaluation.md): 확률 표본 온도 1)은 모델 쪽에 `sample = "stochastic"`을 명시.
   - 출력: `games.jsonl`(`hostd_id` = 시도 × 10,000,000 + 판 번호), `results.jsonl`, `summary.md`(Wilson 95%, 브리지 미접속 판 따로). 같은 `--out`으로 다시 실행하면 이어 감. 호스트 목록 `URANIUM_HOSTS_FILE`(예시 `config/hosts.example.toml`).
 - hostd·스케줄러는 같은 커밋으로 빌드(제어 프로토콜 v3).

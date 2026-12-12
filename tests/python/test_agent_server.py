@@ -534,3 +534,39 @@ def test_enemy_race_revealed_for_random_lobby_and_read_by_measure_tables_020_r5(
             t.join()
         assert r["enemy_race"] == want and r["enemy_race_lobby"] == ("Random" if races[1] == 6 else "Protoss")
         assert mt._matchup(json.loads(json.dumps(r))) == f"Tv{want[0]}"
+
+
+def test_control_session_results_020_r11_020_r13(monkeypatch):
+    import json
+
+    from uranium.agent import policies as pol
+    from uranium.agent.control import Client, Control
+    from uranium.agent.policies import Router
+
+    router = Router({"t0": _Tag(4)})
+    ctl = Control(router, "127.0.0.1:0")
+    try:
+        with sv.Server() as s:
+            addr = s.listen(_addr("shm"))
+            out = {}
+            ts = [threading.Thread(target=_bridge_quiet, args=(addr, 52, i, 3, out)) for i in range(2)]
+            for t in ts:
+                t.start()
+            serve = sv.Serve(s, router)
+            results = []
+            while len(results) < 2:
+                results += serve.step(500)
+            for t in ts:
+                t.join()
+        with Client(ctl.addr) as c:
+            assert c.results(53) == []
+            got = c.results(52, pop=False)
+            want = sorted(json.dumps(r.record(), sort_keys=True) for r in results)
+            assert sorted(json.dumps(r, sort_keys=True) for r in got) == want
+            assert len(c.results(52)) == 2 and c.results(52) == []
+    finally:
+        ctl.close()
+    monkeypatch.setattr(pol, "RESULTS_KEEP", 2)
+    for gid in (1, 2, 3):
+        router.finished(gid, {"game_id": gid})
+    assert router.results(1) == [] and router.results(3) == [{"game_id": 3}] and list(router.ended) == [2]

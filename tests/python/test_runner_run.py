@@ -320,3 +320,57 @@ def test_020_r4_remote_server_reports_started_sessions():
     ask = lambda pop: handle(r, js.dumps({"op": "sessions", "game_id": 10_000_003, "pop": pop}).encode())
     assert ask(False) == {"ok": True, "sessions": 1} and ask(True)["sessions"] == 1 and ask(True)["sessions"] == 0
     assert run.never_connected(0, 1) == "bridge never connected (0 of 1 sessions)" and run.never_connected(2, 2) is None
+
+
+@pytest.mark.cpp
+def test_020_r11_r13_remote_server_session_results_in_run_output(tmp_path, monkeypatch):
+    from uranium.agent import server as sv
+    from uranium.agent.control import Control
+    from uranium.agent.policies import Router
+    from uranium.runner import agent as ag
+
+    monkeypatch.setattr(ag, "SESSION_WAIT_S", 5.0)
+    router = Router({"t0": SpecTag()}, require_route=True)
+    ctl = Control(router, "127.0.0.1:0")
+    s = sv.Server()
+    agent_addr = s.listen("127.0.0.1:0")
+    serve = sv.Serve(s, router)
+    stop = threading.Event()
+
+    def loop():
+        while not stop.is_set():
+            serve.step(100)
+
+    th = threading.Thread(target=loop, daemon=True)
+    th.start()
+    cfg = Config(listen="127.0.0.1:0", bwapi_dir=tmp_path, bridge_lib=tmp_path, data_dir=tmp_path, maps_dir=tmp_path, max_games=2,
+                 work_dir=tmp_path / "w", oss_bots_dir=None)
+    h = server.Host(cfg, None, bridge_game(-1))
+    srv = server.listen("127.0.0.1:0")
+
+    def accept():
+        while True:
+            try:
+                sock, _ = srv.accept()
+            except OSError:
+                return
+            threading.Thread(target=server.Connection(h, sock).serve, daemon=True).start()
+
+    threading.Thread(target=accept, daemon=True).start()
+    pf = tmp_path / "p.toml"
+    pf.write_text(T0_PLAN, encoding="utf-8")
+    out = tmp_path / "out"
+    try:
+        assert run.run_plan(pf, out, [P.HostEntry(f"127.0.0.1:{srv.getsockname()[1]}")], {"addr": agent_addr, "control": ctl.addr},
+                            install_signals=False) == 0
+    finally:
+        stop.set()
+        th.join()
+        s.close()
+        ctl.close()
+        srv.close()
+    sessions = report.lines(out / "results.jsonl")
+    assert sorted(x["game_id"] for x in sessions) == [1, 2, 3, 4] and all(x["policy"] == "tag" for x in sessions)
+    rows = report.summarize(P.load_plan(pf), run.read_records(out / "games.jsonl"), sessions)
+    assert sum(r.games for r in rows.values()) == 4 and sum(r.no_session for r in rows.values()) == 0
+    assert dict(router.ended) == {}

@@ -9,6 +9,7 @@ from uranium.agent.policies import PolicySpec, Router
 SPEC_TYPES = {"kind": str, "build": str, "seed": int, "name": str, "surrender": bool, "sampling": str}
 
 MAX_LINE = 1 << 16
+MAX_REPLY = 1 << 24
 
 
 def spec_from(d: dict) -> PolicySpec:
@@ -47,6 +48,8 @@ def handle(router: Router, line: bytes) -> dict:
             return {"ok": True}
         if op == "sessions":
             return {"ok": True, "sessions": router.sessions(int(req["game_id"]), bool(req.get("pop", True)))}
+        if op == "results":
+            return {"ok": True, "results": router.results(int(req["game_id"]), bool(req.get("pop", True)))}
         if op in ("load", "model"):
             model = router.policies.get("model")
             if model is None:
@@ -104,7 +107,7 @@ class Client:
 
     def call(self, req: dict) -> dict:
         self.sock.sendall((json.dumps(req) + "\n").encode())
-        line = self.rf.readline(MAX_LINE)
+        line = self.rf.readline(MAX_REPLY)
         if not line:
             raise ConnectionError("agent control closed")
         return json.loads(line)
@@ -119,6 +122,12 @@ class Client:
         if not r.get("ok"):
             raise RuntimeError(f"sessions ({game_id}) failed: {r.get('error')}")
         return int(r["sessions"])
+
+    def results(self, game_id: int, pop: bool = True) -> list[dict]:
+        r = self.call({"op": "results", "game_id": game_id, "pop": pop})
+        if not r.get("ok"):
+            raise RuntimeError(f"results ({game_id}) failed: {r.get('error')}")
+        return list(r["results"])
 
     def load(self, checkpoint: str) -> str:
         r = self.call({"op": "load", "checkpoint": checkpoint})

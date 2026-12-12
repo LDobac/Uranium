@@ -1,5 +1,6 @@
 import sys
 import threading
+from collections import OrderedDict
 from dataclasses import dataclass
 from typing import Callable
 
@@ -14,6 +15,7 @@ ORD_HOLD, ORD_STOP = 3, 4
 RACE_TERRAN = 1
 FPS = 24
 OPS_WINDOW_END = 14_400
+RESULTS_KEEP = 4096
 
 
 def act_msg(advance_frames: int, cmds: np.ndarray | None = None, pool: np.ndarray | None = None) -> bytes:
@@ -209,6 +211,7 @@ class Router:
         self.games_conceded: set[int] = set()
         self.live: dict[int, int] = {}
         self.started: dict[int, int] = {}
+        self.ended: OrderedDict[int, list[dict]] = OrderedDict()
 
     def route(self, game_id: int, index: int, spec: PolicySpec) -> None:
         with self.lock:
@@ -233,6 +236,17 @@ class Router:
     def sessions(self, game_id: int, pop: bool = True) -> int:
         with self.lock:
             return self.started.pop(game_id, 0) if pop else self.started.get(game_id, 0)
+
+    def finished(self, game_id: int, rec: dict) -> None:
+        with self.lock:
+            self.ended.setdefault(game_id, []).append(rec)
+            self.ended.move_to_end(game_id)
+            while len(self.ended) > RESULTS_KEEP:
+                self.ended.popitem(last=False)
+
+    def results(self, game_id: int, pop: bool = True) -> list[dict]:
+        with self.lock:
+            return list(self.ended.pop(game_id, []) if pop else self.ended.get(game_id, []))
 
     def _collapsed(self, f: Frame) -> bool:
         s = f.game.session

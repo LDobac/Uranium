@@ -25,6 +25,13 @@ def wait_sessions(count, want: int) -> int:
     return count(True)
 
 
+def wait_results(fetch, want: int) -> list[dict]:
+    end = time.monotonic() + SESSION_WAIT_S
+    while len(fetch(False)) < want and time.monotonic() < end:
+        time.sleep(0.05)
+    return fetch(True)
+
+
 class LocalAgent:
     def __init__(self, listen: str, results: Path, public: str | None = None, policies: dict | None = None):
         from uranium.agent import server as sv
@@ -53,6 +60,10 @@ class LocalAgent:
     def connected(self, game_id: int, want: int) -> int:
         return wait_sessions(lambda pop: self.router.sessions(game_id, pop), want)
 
+    def results(self, game_id: int, want: int) -> list[dict]:
+        self.router.results(game_id)
+        return []
+
     def close(self) -> None:
         self.stop.set()
         self.thread.join()
@@ -77,6 +88,13 @@ class RemoteAgent:
                 return self.client.sessions(game_id, pop)
 
         return wait_sessions(count, want)
+
+    def results(self, game_id: int, want: int) -> list[dict]:
+        def fetch(pop: bool) -> list[dict]:
+            with self.lock:
+                return self.client.results(game_id, pop)
+
+        return wait_results(fetch, want)
 
     def close(self) -> None:
         self.client.close()

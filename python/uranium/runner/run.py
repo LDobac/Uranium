@@ -223,6 +223,7 @@ class Shared:
     leaving: set = field(default_factory=set)
     tag: object = None
     finish: object = None
+    results: object = None
 
     def record(self, job: Job, addr: str, outcome: str, detail: str | None, wall_s: int, oss_ids: dict[str, str]) -> dict:
         rec = game_record(job, addr, outcome, detail, wall_s, oss_ids, self.slots.get(addr))
@@ -347,12 +348,25 @@ def play(conn: HostConn, addr: str, oss_ids: dict[str, str], sh: Shared, g: _Gam
         lost = never_connected(got, len(want)) if got is not None and outcome == "Finished" else None
         if lost is not None:
             outcome, detail = "Aborted", lost
+        if got:
+            session_results(sh, hid, gid, got)
     g.end(sh.record(job, addr, outcome, detail, int(m.body.get("wall_s", 0)), oss_ids), m.blob)
     with sh.lock:
         sh.done[0] += 1
         n = sh.done[0]
     log(f"[run] {n} game {gid} {outcome} ({m.body.get('wall_s', 0)}s)")
     return True
+
+
+def session_results(sh: Shared, hid: int, gid: int, got: int) -> None:
+    try:
+        recs = sh.agent.results(hid, got)
+    except (OSError, RuntimeError, ValueError) as e:
+        log(f"[run] agent session results for game {gid} failed: {e}")
+        return
+    if sh.results is not None:
+        for r in recs:
+            sh.results.write(r)
 
 
 def host_slots(h: HostEntry, caps: dict, host_games: int | None, tag: str = "run") -> int | None:
@@ -414,6 +428,8 @@ def run_plan(plan_path: Path, out: Path, hosts: list[HostEntry], agent: dict | N
     if agent_conn is not None:
         log(f"[run] agent {agent_conn.addr}")
     sh = Shared(Queue(todo), Recorder(games_path), out / "replays", {}, threading.Lock(), threading.Event(), [0], agent_conn, plan.concede)
+    if agent_conn is not None and (agent or {}).get("control"):
+        sh.results = Recorder(out / "results.jsonl")
     presses = [0]
 
     def on_sigint(*_):
@@ -461,6 +477,8 @@ def run_plan(plan_path: Path, out: Path, hosts: list[HostEntry], agent: dict | N
         if install_signals:
             signal.signal(signal.SIGINT, old)
         sh.recorder.close()
+        if sh.results is not None:
+            sh.results.close()
         if agent_conn is not None:
             agent_conn.close()
     report.write(out, plan)

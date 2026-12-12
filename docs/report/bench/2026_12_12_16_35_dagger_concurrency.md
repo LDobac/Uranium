@@ -70,7 +70,7 @@
 | `.rep` | 32개 저장 |
 | 판별 기록 지연 메타 | 판 기록 32줄 모두 `protocol_version` 7 → 기록 지연 3([048-R13](../../spec/2026_12_05_08_06_048-six-frame-shard.md), `record_delay_of`) |
 | 결과 행 | `games.jsonl` 32줄(`host`·`host_games` 20·`opponent`·`seed`), `summary.md` |
-| 승패 | 추론 서버 session 결과를 run 폴더 `results.jsonl`로 두면 32줄 모두 판정(무작위 모델 32전 32패, 판 길이 p50 5.1분). 원격 추론 서버만 쓰면 run 폴더에 session 결과가 없어 `summary.md` 승패 칸이 빔(6절) |
+| 승패 | 추론 서버 session 결과를 run 폴더 `results.jsonl`로 두면 32줄 모두 판정(무작위 모델 32전 32패, 판 길이 p50 5.1분). 원격 추론 서버만 쓰면 run 폴더에 session 결과가 없어 `summary.md` 승패 칸이 빔 → 고침(7절) |
 
 ## 6. 라운드 900판 소요 어림
 - 판 프레임: 옛 teacher-t2 900판 모델 판 합 11,186,060프레임(평균 12,429, 상한 도달 433판) [확인: 공용 드라이브 `eval/m2b-lineage/jobs/t2/results`].
@@ -79,5 +79,5 @@
 - 한계 [추정]: 무작위 모델은 유닛을 거의 만들지 않아 엔티티 수가 실제 모델 판보다 적음 → 실제 판은 act가 길어질 수 있음(B16·N256 순전파만 52 ms). act가 두 배면 약 3.2시간. 붕괴 항복 켬으로 판이 옛 판보다 짧아지는 몫은 넣지 않음.
 
 ## 7. 열린 문제
-- 모델 판 plan은 지금 원격 추론 서버(`--agent`·`--agent-control`)만 받고, 판별 승패(session 결과)는 추론 서버 `--results` 파일에만 남음. 라운드 판 생성 도구(②.9.2)에서 추론 서버 `--results`를 run 출력 `results.jsonl`로 두거나 합쳐야 함.
+- (고침) 모델 판 plan은 원격 추론 서버(`--agent`·`--agent-control`)만 받는데, 판별 승패(session 결과)가 추론 서버 `--results` 파일에만 남았음 → 스케줄러가 판 끝에 제어 포트 `results`로 받아 run 출력 `results.jsonl`에 씀. 스모크(bc250_2, 8판): `summary.md` 8줄 모두 승패 판정(no session 0), run 출력 session 11줄 = 추론 서버 기록 11줄(원자료 `local/work/area2/concurrency/resfix/`).
 - 실제 학습된 모델로 N=20 한 설정 재확인(②.9.2 첫 판들에서).
