@@ -182,6 +182,7 @@ UR_API int32_t ur_feed_next(void* h, uint32_t* buffer, uint32_t timeout_ms);
 UR_API int32_t ur_feed_release(void* h, uint32_t buffer);
 UR_API int32_t ur_feed_position(void* h, uint64_t* out, uint32_t n);
 UR_API int32_t ur_feed_validity(void* h, uint64_t item, UrLabelValidity* out);
+UR_API int32_t ur_feed_counts(void* h, uint64_t item, UrLabelCounts* record, UrLabelCounts* teacher);
 UR_API int32_t ur_feed_stats(void* h, UrFeedStats* out);
 UR_API void ur_feed_free(void* h);
 UR_API int32_t ur_feed_map_spec(UrFeedMapSpec* out);

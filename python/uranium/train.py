@@ -208,6 +208,10 @@ class Data:
     def actions(self, a: int, b: int):
         return _action_batch(self.labels, self.lanes * (b - a), a, b)
 
+    def priv(self, a: int, b: int):
+        v = self.dev["privileged"][:, a:b]
+        return v.reshape(self.lanes * (b - a), *v.shape[2:]).float()
+
     def bc_actions(self, a: int, b: int):
         if self._bc_labels is None:
             same = self.bc_label.tobytes() == self.label.tobytes()
@@ -332,7 +336,10 @@ class Trainer:
         self.state = self._zero_state()
         self.step = 0
         self.epoch = 0
-        self.counters: dict = {"loss": [], "skipped": 0, "lane_resets": 0, "grad_terms": []}
+        self.counters: dict = {"loss": [], "skipped": 0, "lane_resets": 0, "grad_terms": [], "labels": {}}
+        self.lr_scale = 1.0
+        self.epochs_cap = cfg.epochs
+        self.on_save = None
         self.known_invalid: dict = {}
         self.feed = None
         self.held: tf.Chunk | None = None
@@ -396,7 +403,7 @@ class Trainer:
                 if d is not None:
                     return d
                 self.ended = True
-            if self.cfg.epochs > 0 and self.epoch + 1 >= self.cfg.epochs:
+            if self.epochs_cap > 0 and self.epoch + 1 >= self.epochs_cap:
                 return None
             self.epoch += 1
             self._open(None)
@@ -442,7 +449,20 @@ class Trainer:
         ok = (rows["flags"] & tf.ROW_VALID) != 0
         keep = {feed_items[int(i)].key for i in np.unique(rows["item"][ok])} | {it.key for it in nxt}
         self.cache.keep(keep)
-        return make_window(main, la, raw, rows, r, self.device)
+        tf.tally_rows(self.counters.setdefault("labels", {}), self.feed, main.rows, main.bc_label, self.feed.sources)
+        return self._finish_window(make_window(main, la, raw, rows, r, self.device), main, raw)
+
+    def _finish_window(self, win, main: Data, raw: dict):
+        return win
+
+    def extra_log(self, vals: dict) -> dict:
+        return {}
+
+    def extra_meta(self) -> dict:
+        return {}
+
+    def extra_load(self, meta: dict) -> None:
+        pass
 
     def _flipped_map(self, main: Data, la: Data | None, rows: np.ndarray, raw: dict) -> None:
         import torch
@@ -539,7 +559,7 @@ class Trainer:
             loss, parts, out = window_loss(m, win, st, drop, self.weights, self.cfg.segment, self.recompute)
         vals = {k: float(v) for k, v in parts.items()}
         finite = math.isfinite(float(loss.detach())) and all(math.isfinite(v) for v in vals.values())
-        lr = lr_at(self.cfg, self.step, self.decay)
+        lr = lr_at(self.cfg, self.step, self.decay) * self.lr_scale
         norm = float("nan")
         if finite:
             self.opt.zero_grad(set_to_none=True)
@@ -578,6 +598,7 @@ class Trainer:
         self.last = {"update": self.step, "epoch": self.epoch, "loss": float(loss.detach()), "wm": vals.get("wm"), "belief": vals.get("belief"),
                      "recon": vals.get("recon"), "lr": lr, "grad_norm": norm, "skipped": not finite, "data_s": t1 - t0, "update_s": t2 - t0}
         self.last["lane_resets"] = resets
+        self.last.update(self.extra_log(vals))
         if gt is not None:
             nz = [v for v in gt.values() if v > 0]
             ratio = max(nz) / min(nz) if nz else 0.0
@@ -612,9 +633,12 @@ class Trainer:
                 "feature_schema": feat.SCHEMA_VERSION, "action_schema": feat.ACTION_SCHEMA_VERSION, "bins_source": self.bins.source,
                 "precision": "bf16-mixed" if self.device.type == "cuda" else "f32", "recompute": f"segment {self.cfg.segment}" if self.recompute else "none",
                 "optimizer_groups": groups, "drop_gen": rng_json(self.drop_gen.get_state()), "rng": rng_to_json(ckpt.rng_state()),
-                **model_meta(self.model, self.belief_kw), "bins_sha256": bins_digest(self.bins), "kernels": self.kernels}
+                **model_meta(self.model, self.belief_kw), "bins_sha256": bins_digest(self.bins), "kernels": self.kernels,
+                **self.extra_meta()}
         (d / BINS).write_text(json.dumps(self.bins.to_dict()), encoding="utf-8")
         (d / STATE).write_text(json.dumps(meta, sort_keys=True), encoding="utf-8")
+        if self.on_save is not None:
+            self.on_save(self)
 
     def load(self, d: Path) -> None:
         from safetensors.torch import load_file
@@ -639,6 +663,7 @@ class Trainer:
         self.drop_gen.set_state(rng_tensor(meta["drop_gen"]))
         self.step, self.epoch, self.counters = int(meta["step"]), int(meta["epoch"]), meta["counters"]
         self.known_invalid = {(h, p): bool(v) for h, p, v in meta["known_invalid"]}
+        self.extra_load(meta)
         if self.feed is not None:
             self.feed.close()
             self.feed = None
@@ -809,6 +834,24 @@ def map_pre_of():
     return pre_of
 
 
+def label_line(tr) -> dict:
+    by = tr.counters.get("labels", {})
+    return {"checkpoint": tr.step, "labels": tf.tally_total(by), "labels_by_source": by}
+
+
+def label_logger(tag: str, log: Path | None):
+    from uranium.storage.config import elog
+
+    def on_save(tr) -> None:
+        line = json.dumps(label_line(tr), sort_keys=True)
+        elog(f"[{tag}] {line}")
+        if log:
+            with open(log, "a", encoding="utf-8") as f:
+                f.write(line + "\n")
+
+    return on_save
+
+
 CURVE_KEYS = ("loss", "wm", "belief", "recon")
 
 
@@ -821,6 +864,8 @@ def read_curve(path: Path) -> list[dict]:
 
 
 def compare_curves(base: list[dict], cand: list[dict], noise: list[dict] | None = None, updates: int = 30) -> dict:
+    base, cand = [r for r in base if "update" in r], [r for r in cand if "update" in r]
+    noise = None if noise is None else [r for r in noise if "update" in r]
     n = min(updates, len(base), len(cand), len(noise) if noise is not None else updates)
     if n < updates:
         raise ValueError(f"curves have {n} updates, need {updates} (032-R19 ⑤)")
@@ -968,6 +1013,7 @@ def main(argv: list[str] | None = None) -> int:
         return ok
 
     tr.train = logged
+    tr.on_save = label_logger("train", a.log)
     big = total if total > 0 else 1 << 62
     s = TrainSession(sc, a.run, big, cfg.checkpoint_every, cfg.checkpoint_minutes,
                      {"backend": a.backend, "precision": "bf16-mixed" if a.backend == "cuda" else "f32", "bins": tr.bins.source, "kernels": tr.kernels},

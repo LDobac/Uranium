@@ -353,9 +353,8 @@ public:
         load_events();
         const uint32_t n = std::max<uint32_t>(it_.n_steps, 1);
         labels_.resize(n);
-        UrLabelCounts counts{};
         UrLabelCmds c = cmds_.rec();
-        r = ur_label_steps(w_.fe[SELF], &c, it_.n_steps, sf_, g_->cutoff, nullptr, labels_.data(), &counts);
+        r = ur_label_steps(w_.fe[SELF], &c, it_.n_steps, sf_, g_->cutoff, nullptr, labels_.data(), &counts_);
         if (r < 0) throw Fail{UR_FEED_ERR_LABEL, who_ + ": label steps " + std::to_string(r)};
         if (it_.teacher_len) {
             std::vector<uint32_t> repeat;
@@ -367,8 +366,7 @@ public:
             }
             bc_labels_.resize(n);
             UrLabelCmds tc = tcmds_.rec();
-            UrLabelCounts tcounts{};
-            r = ur_label_steps(w_.fe[SELF], &tc, it_.n_steps, sf_, g_->cutoff, drop.data(), bc_labels_.data(), &tcounts);
+            r = ur_label_steps(w_.fe[SELF], &tc, it_.n_steps, sf_, g_->cutoff, drop.data(), bc_labels_.data(), &tcounts_);
             if (r < 0) throw Fail{UR_FEED_ERR_LABEL, who_ + ": teacher label steps " + std::to_string(r) + " (048-R7)"};
             teacher_ = true;
         }
@@ -377,6 +375,10 @@ public:
     uint32_t next() const { return next_; }
 
     const UrLabelValidity& validity() const { return validity_; }
+
+    const UrLabelCounts& counts() const { return counts_; }
+
+    const UrLabelCounts* teacher_counts() const { return teacher_ ? &tcounts_ : nullptr; }
 
     void step(uint32_t s, UrFeatObs* self_out, UrFeatObs* enemy_out, float* priv, uint32_t priv_cap, UrLabelHost* host, uint32_t* obs_step,
               bool* unknown = nullptr, UrLabelHost* bc = nullptr, uint32_t* bc_obs_step = nullptr) {
@@ -594,6 +596,8 @@ private:
     uint32_t ring_step_[kRing] = {UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX};
     std::vector<uint8_t> ring_raw_[kRing];
     UrLabelValidity validity_{};
+    UrLabelCounts counts_{};
+    UrLabelCounts tcounts_{};
     uint32_t next_ = 0;
 };
 
@@ -725,6 +729,9 @@ public:
         invalid_.resize(items_.size(), UR_FEED_INVALID_UNKNOWN);
         queued_.resize(items_.size(), 0);
         validity_.resize(items_.size());
+        counts_.resize(items_.size());
+        tcounts_.resize(items_.size());
+        counts_known_.resize(items_.size(), 0);
         return 0;
     }
 
@@ -884,6 +891,15 @@ public:
         return invalid_[id];
     }
 
+    int32_t counts(uint64_t id, UrLabelCounts* record, UrLabelCounts* teacher) {
+        std::lock_guard<std::mutex> g(mu_);
+        if (id >= items_.size()) return fail(UR_FEED_ERR_ARG, "item out of range");
+        const uint8_t k = counts_known_[id];
+        if (record) *record = (k & 1) ? counts_[id] : UrLabelCounts{};
+        if (teacher) *teacher = (k & 2) ? tcounts_[id] : UrLabelCounts{};
+        return k;
+    }
+
     void stats(UrFeedStats* s) {
         std::lock_guard<std::mutex> g(mu_);
         s->chunks = chunks_;
@@ -899,6 +915,13 @@ public:
     }
 
 private:
+    void keep_counts(uint64_t id, const Pass& p) {
+        counts_[id] = p.counts();
+        const UrLabelCounts* t = p.teacher_counts();
+        if (t) tcounts_[id] = *t;
+        counts_known_[id] = uint8_t(1 | (t ? 2 : 0));
+    }
+
     void normalize(LaneState& ln) {
         while (ln.cursor < ln.items.size() && ln.step >= items_[ln.items[ln.cursor]].n_steps) {
             ++ln.cursor;
@@ -936,6 +959,10 @@ private:
     UrLabelValidity run_prepass(Worker& w, uint64_t id, std::shared_ptr<const Game> g) {
         const Item& it = items_[id];
         Pass p(w, it, std::move(g), c_.step_frames, false, tile_ops_);
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            keep_counts(id, p);
+        }
         for (uint32_t s = 0; s < it.n_steps; ++s) p.step(s, nullptr, nullptr, nullptr, 0, nullptr, nullptr);
         prepass_items_ += 1;
         prepass_steps_ += it.n_steps;
@@ -1177,6 +1204,7 @@ private:
                 {
                     std::lock_guard<std::mutex> lk(mu_);
                     cur.invalid = invalid_[id] == UR_FEED_INVALID_YES;
+                    keep_counts(id, *cur.pass);
                 }
                 cur.excluded = cur.game->bc_excluded || cur.invalid;
                 items_started_ += 1;
@@ -1324,6 +1352,8 @@ private:
     std::vector<std::shared_ptr<const Game>> games_;
     std::vector<uint8_t> finished_, invalid_, queued_;
     std::vector<UrLabelValidity> validity_;
+    std::vector<UrLabelCounts> counts_, tcounts_;
+    std::vector<uint8_t> counts_known_;
     std::deque<uint64_t> queue_;
     std::vector<Buffer> buf_;
     std::vector<std::thread> threads_;
@@ -1453,6 +1483,10 @@ UR_API int32_t ur_feed_position(void* h, uint64_t* out, uint32_t n) {
 
 UR_API int32_t ur_feed_validity(void* h, uint64_t item, UrLabelValidity* out) {
     return guard([&] { return h ? as(h)->validity(item, out) : fail(UR_FEED_ERR_ARG, "no feed"); });
+}
+
+UR_API int32_t ur_feed_counts(void* h, uint64_t item, UrLabelCounts* record, UrLabelCounts* teacher) {
+    return guard([&] { return h ? as(h)->counts(item, record, teacher) : fail(UR_FEED_ERR_ARG, "no feed"); });
 }
 
 UR_API int32_t ur_feed_stats(void* h, UrFeedStats* out) {

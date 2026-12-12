@@ -22,6 +22,7 @@ SEGMENT = 16
 class LossWeights:
     belief: float = 1.0
     recon: float = 0.5
+    world: float = 1.0
 
 
 class Stage1(nn.Module):
@@ -55,6 +56,7 @@ class Window:
     acts: WMActions
     belief: BeliefTarget
     bc_labels_of: Callable | None = None
+    extra: Callable | None = None
 
 
 def sub_target(t: WMTarget, a: int, b: int) -> WMTarget:
@@ -113,7 +115,7 @@ def _segment_body(model: Stage1, win: Window, x_target, counts: dict, bel_count,
     enc = net.encode(obs)
     x = enc.x.view(lanes, seg, -1)
     st = State(g, h, h.new_empty(0), h.new_empty(0), n)
-    gr, _, out, bank = net.core.seq_bank(x, st, win.first[:, s0:s1], detach=False)
+    gr, u, out, bank = net.core.seq_bank(x, st, win.first[:, s0:s1], detach=False)
     y = BeliefTarget(win.belief.idx[:, s0:s1].reshape(rows, -1), win.belief.frac[:, s0:s1].reshape(rows, -1), win.belief.mask[:, s0:s1].reshape(rows))
     b = bel.condition(gr.reshape(rows, -1), y, 0.0).view(lanes, seg, -1)
     labels: ActionBatch = win.labels_of(s0, s1)
@@ -125,10 +127,18 @@ def _segment_body(model: Stage1, win: Window, x_target, counts: dict, bel_count,
     terms = part_terms(wm, o["terms"])
     terms["belief"] = w.belief * bel_loss
     terms["recon"] = w.recon * o["recon"]
+    if w.world != 1.0:
+        loss = w.world * loss
+        terms = {k: w.world * v for k, v in terms.items()}
     parts = {"wm": o["wm"].detach().float(), "belief": bel_loss.detach().float(), "recon": o["recon"].detach().float()}
     for k, p in o["terms"].items():
         for name in PARTS:
             parts[f"{k}.{name}"] = p[name].detach().float()
+    if win.extra is not None:
+        e_loss, e_parts, e_terms = win.extra(model, s0, s1, obs, enc, gr, u)
+        loss = loss + e_loss
+        parts.update(e_parts)
+        terms.update(e_terms)
     return loss, parts, terms, out.g, out.h, out.n
 
 

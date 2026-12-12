@@ -193,6 +193,62 @@ def bc_obs_cols(rows: np.ndarray, lead: int = 0) -> tuple[np.ndarray, np.ndarray
     return np.where(hit, col, t)[:, lead:], hit[:, lead:]
 
 
+def counts_dict(rec) -> dict:
+    return {n: (rec[n].tolist() if np.ndim(rec[n]) else int(rec[n])) for n in label.COUNTS.names}
+
+
+def label_tally() -> dict:
+    return {"games": 0, "record": {}, "teacher": {}, "rows": 0, "bc_rows": 0, "bc_deferred": 0, "bc_reason": {}}
+
+
+def add_counts(acc: dict, c: dict) -> None:
+    for k, v in c.items():
+        if isinstance(v, list):
+            cur = acc.setdefault(k, [0] * len(v))
+            acc[k] = [a + b for a, b in zip(cur, v)]
+        else:
+            acc[k] = acc.get(k, 0) + v
+
+
+def tally_rows(by_source: dict, feed, rows: np.ndarray, bc_label: np.ndarray, sources: tuple) -> None:
+    ok = (rows["flags"] & ROW_VALID) != 0
+    if not ok.any():
+        return
+    src = rows["source"][ok]
+    start = ((rows["flags"] & ROW_START) != 0)[ok]
+    item = rows["item"][ok]
+    reason = bc_label["reason"][ok]
+    w = rows["bc_weight"][ok]
+    deferred = (w > 0) & (rows["bc_obs_step"][ok] != rows["step"][ok])
+    for s in np.unique(src):
+        m = src == s
+        t = by_source.setdefault(sources[int(s)], label_tally())
+        t["rows"] += int(m.sum())
+        t["bc_rows"] += int((w[m] > 0).sum())
+        t["bc_deferred"] += int(deferred[m].sum())
+        for r, n in zip(*np.unique(reason[m], return_counts=True)):
+            name = label.REASONS[int(r)] if int(r) < len(label.REASONS) else str(int(r))
+            t["bc_reason"][name] = t["bc_reason"].get(name, 0) + int(n)
+        for i in item[m & start]:
+            rec, tea = feed.counts(int(i))
+            t["games"] += 1
+            if rec is not None:
+                add_counts(t["record"], rec)
+            if tea is not None:
+                add_counts(t["teacher"], tea)
+
+
+def tally_total(by_source: dict) -> dict:
+    out = label_tally()
+    for t in by_source.values():
+        for k in ("games", "rows", "bc_rows", "bc_deferred"):
+            out[k] += t[k]
+        add_counts(out["record"], t["record"])
+        add_counts(out["teacher"], t["teacher"])
+        add_counts(out["bc_reason"], t["bc_reason"])
+    return out
+
+
 def fingerprint(items: list[Item], step_frames: int) -> str:
     h = hashlib.sha256()
     for it in items:
@@ -218,6 +274,7 @@ def _bind(lib: ctypes.CDLL) -> ctypes.CDLL:
         "ur_feed_release": (i32, [vp, u32]),
         "ur_feed_position": (i32, [vp, vp, u32]),
         "ur_feed_validity": (i32, [vp, u64, vp]),
+        "ur_feed_counts": (i32, [vp, u64, vp, vp]),
         "ur_feed_stats": (i32, [vp, vp]),
         "ur_feed_free": (None, [vp]),
         "ur_feed_map_spec": (i32, [vp]),
@@ -591,6 +648,11 @@ class TrainFeed:
             if s != INVALID_UNKNOWN:
                 out[it.key] = s == INVALID_YES
         return out
+
+    def counts(self, i: int) -> tuple[dict | None, dict | None]:
+        rec, tea = np.zeros(1, label.COUNTS), np.zeros(1, label.COUNTS)
+        k = _check(self._lib.ur_feed_counts(self._h, i, _p(rec), _p(tea)), "feed counts")
+        return (counts_dict(rec[0]) if k & 1 else None), (counts_dict(tea[0]) if k & 2 else None)
 
     def stats(self) -> dict:
         s = np.zeros(1, STATS)

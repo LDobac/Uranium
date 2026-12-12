@@ -1,0 +1,441 @@
+import json
+import math
+
+import numpy as np
+import pytest
+
+from test_shard_feed import _write_game, teacher_blob, teacher_busy_raws, teacher_raws
+from test_train_stage1 import BELIEF, SOURCES, TINY
+from uranium import ckpt
+from uranium.shard import loader as ld
+from uranium.shard import trainfeed
+
+pytestmark = pytest.mark.cpp
+
+torch = pytest.importorskip("torch")
+
+TARGET = ("fighting_spirit", "circuit_breaker")
+
+
+def _meta_of(g: int) -> dict:
+    fam = TARGET[g % 2] if g <= 8 else "other"
+    end = ("natural", "time_limit", "unknown", "surrender")[g % 4]
+    return {"map_family": fam, "end_reason": end, "result": (1, -1, 0)[g % 3]}
+
+
+@pytest.fixture(scope="module")
+def data(tmp_path_factory):
+    d = tmp_path_factory.mktemp("stage2") / "data"
+    for g in range(1, 17):
+        kw = _meta_of(g)
+        if g in (5, 11):
+            kw["teacher_col"] = teacher_blob(teacher_raws())
+        if g == 7:
+            kw["teacher_col"] = teacher_blob(teacher_busy_raws(), repeats=(19,))
+        if g == 9:
+            kw["sel"] = (999,)
+        _write_game(d, g, crowd=True, **kw)
+    return d
+
+
+def s2cfg(**over):
+    from uranium import train2
+
+    kw = {"world": 0.5}
+    kw.update(over)
+    return train2.Stage2Cfg(**kw)
+
+
+def make(data, s2=None, **over):
+    from uranium import train, train2
+    from uranium.model.world import WMConfig
+
+    torch.set_num_threads(1)
+    kw = dict(lanes=2, steps=32, segment=16, warmup=2, epochs=1, seed=5, game_workers=2, label_threads=2, grad_terms_every=0)
+    kw.update(over)
+    cfg = train.TrainCfg(**kw)
+    items = ld.catalog([data])
+    return train2.Stage2Trainer(cfg, items, "cpu", s2 or s2cfg(), ["test"], net_sizes=TINY, wm_cfg=WMConfig(action=16, sample=16), belief_kw=BELIEF,
+                                feed_opt={"sources": SOURCES}, provisional=True)
+
+
+def digest(tr) -> str:
+    return ckpt.digest({"model": tr.model.state_dict(), "opt": tr.opt.state_dict(), "lanes": list(tr.state)})
+
+
+def run_out(tr, limit=None):
+    while limit is None or tr.step < limit:
+        if not tr.train():
+            return False
+    return True
+
+
+def test_stage2_smoke_losses_finite_041_r1_r7_r33(data):
+    tr = make(data)
+    try:
+        assert tr.train() and tr.train()
+        last = tr.last
+        for k in ("loss", "wm", "belief", "recon", "bc", "imagine", "critic"):
+            assert last[k] is not None and math.isfinite(last[k]), k
+        assert last["bc"] > 0 and last["imagine"] > 0 and last["critic"] > 0
+        assert last["phase"] == "all"
+    finally:
+        tr.close()
+
+
+def _window_loss(tr, win, weights):
+    from uranium.model.core import State
+    from uranium.model.stage1 import window_loss
+
+    m = tr.model
+    m.eval()
+    m.zero_grad(set_to_none=True)
+    g, h, n = tr._zero_state()
+    drop = torch.zeros(tr.cfg.lanes, tr.cfg.steps, dtype=torch.bool)
+    loss, parts, _ = window_loss(m, win, State(g, h, h.new_empty(0), h.new_empty(0), n), drop, weights, tr.cfg.segment, True)
+    return loss, parts
+
+
+def test_world_weight_scales_stage1_loss_only_041_r36(data):
+    from dataclasses import replace
+
+    from uranium.model.stage1 import LossWeights
+
+    tr = make(data)
+    try:
+        win = tr._window()
+        base = LossWeights(tr.weights.belief, tr.weights.recon, 1.0)
+        a, pa = _window_loss(tr, win, base)
+        b, pb = _window_loss(tr, win, replace(base, world=0.25))
+        extra = lambda p: float(p["bc"] + p["imagine"] + tr.s2w.critic * p["critic"])  # noqa: E731
+        assert extra(pa) == pytest.approx(extra(pb), rel=1e-6)
+        assert float(b) - extra(pb) == pytest.approx(0.25 * (float(a) - extra(pa)), rel=1e-5)
+        assert float(pa["wm"]) == pytest.approx(float(pb["wm"]), rel=1e-6)
+    finally:
+        tr.close()
+
+
+def test_head_imagine_critic_weights_and_trunk_grad_041_ac12(data):
+    from uranium.model.heads import HEAD_NAMES
+    from uranium.model.stage1 import LossWeights
+    from uranium.model.stage2 import HEAD_WEIGHTS
+
+    assert HEAD_NAMES == ("action", "queued", "selected", "target_unit", "target_loc") and "delay" not in HEAD_NAMES
+    assert HEAD_WEIGHTS == {"action": 1.0, "queued": 0.2, "selected": 1.0, "target_unit": 1.0, "target_loc": 1.0}
+    tr = make(data)
+    try:
+        win = tr._window()
+        zero = LossWeights(0.0, 0.0, 0.0)
+        enc = [p for p in tr.model.net.encoder.parameters() if p.requires_grad]
+        for name, w in (("imagine", {"type": 1.0, "loc": 0.0}), ("imagine", {"type": 0.0, "loc": 1.0})):
+            tr.s2w.heads = {k: 0.0 for k in HEAD_WEIGHTS}
+            tr.s2w.imagine = w
+            tr.s2w.critic = 0.0
+            loss, parts = _window_loss(tr, win, zero)
+            assert float(loss) == pytest.approx(float(parts[name]), rel=1e-6) and float(loss) > 0
+            loss.backward()
+            assert any(p.grad is not None and float(p.grad.abs().sum()) > 0 for p in enc), w
+        tr.s2w.heads = dict(HEAD_WEIGHTS)
+        tr.s2w.imagine = {"type": 1.0, "loc": 1.0}
+        tr.s2w.critic = 0.5
+        loss, parts = _window_loss(tr, win, zero)
+        bc = sum(HEAD_WEIGHTS[h] * float(parts[f"bc.{h}"]) for h in HEAD_NAMES)
+        assert float(parts["bc"]) == pytest.approx(bc, rel=1e-6)
+        assert float(parts["imagine"]) == pytest.approx(float(parts["imagine.type"]) + float(parts["imagine.loc"]), rel=1e-6)
+        assert float(loss) == pytest.approx(float(parts["bc"]) + float(parts["imagine"]) + 0.5 * float(parts["critic"]), rel=1e-5)
+    finally:
+        tr.close()
+
+
+def test_unused_heads_masked_041_r1(data):
+    tr = make(data)
+    try:
+        main = tr._main()
+        net = tr.model.net
+        obs = main.obs(0, 16)
+        lab = main.bc_actions(0, 16)
+        enc = net.encode(obs)
+        sp = torch.randn(obs.rows, net.cfg.state_width())
+        out = net.heads(sp, enc, obs, lab, 1.0, None)
+        info = net.table.info(lab.action.long())
+        lp = out["logp"]
+        assert bool((lp[~info["target_loc"], 4] == 0).all()) and bool((lp[~info["target_unit"], 3] == 0).all())
+        assert bool((lp[~info["uses_select"], 2] == 0).all()) and bool((lp[~info["uses_queued"], 1] == 0).all())
+        assert bool(info["target_loc"].any())
+    finally:
+        tr.close()
+
+
+def test_critic_target_masks_041_r7():
+    from uranium import wmlabel
+    from uranium.model.stage2 import critic_targets
+
+    W, L, D, N = wmlabel.RESULT_WIN, wmlabel.RESULT_LOSS, wmlabel.RESULT_DRAW, wmlabel.RESULT_NONE
+    res = np.array([[W, L, D, N, W]], np.uint8)
+    lm = np.array([[trainfeed.LOSS_CRITIC, trainfeed.LOSS_CRITIC, trainfeed.LOSS_CRITIC, trainfeed.LOSS_CRITIC, 0]], np.uint32)
+    valid = np.array([[True, True, True, True, True]])
+    y, w = critic_targets(res, lm, valid)
+    assert y.tolist() == [[1.0, -1.0, 0.0, 0.0, 0.0]]
+    assert w.tolist() == [[1.0, 1.0, 1.0, 0.0, 0.0]]
+    _, w2 = critic_targets(res, lm, np.array([[True, False, True, True, True]]))
+    assert w2.tolist() == [[1.0, 0.0, 1.0, 0.0, 0.0]]
+    assert trainfeed.loss_mask({"end_reason": "time_limit", "src": "test"}) & trainfeed.LOSS_CRITIC == 0
+    assert trainfeed.loss_mask({"end_reason": "natural", "src": "test"}) & trainfeed.LOSS_CRITIC
+
+
+def test_critic_rows_only_known_results_in_window_041_r7(data):
+    tr = make(data)
+    seen = []
+    real = tr._finish_window
+
+    def spy(win, main, raw):
+        seen.append(main.rows.copy())
+        return real(win, main, raw)
+
+    tr._finish_window = spy
+    try:
+        kinds = set()
+        for _ in range(3):
+            if tr._window() is None:
+                break
+            rows, sw = seen[-1], tr.last_sw
+            cw, y = sw.critic_w.numpy(), sw.critic_y.numpy()
+            assert float(sw.critic_count) == float(cw.sum())
+            for lane, t in zip(*np.nonzero((rows["flags"] & trainfeed.ROW_VALID) != 0)):
+                meta = tr.feed.items[int(rows["item"][lane, t])].meta
+                known = meta["end_reason"] in ("natural", "surrender")
+                kinds.add((meta["end_reason"], known))
+                assert cw[lane, t] == (1.0 if known else 0.0)
+                assert y[lane, t] == ({1: 1.0, -1: -1.0, 0: 0.0}[meta["result"]] if known else 0.0)
+        assert ("natural", True) in kinds and ("time_limit", False) in kinds and ("unknown", False) in kinds
+    finally:
+        tr.close()
+
+
+def test_bc_rows_use_label_obs_step_041_r1_048_r7():
+    from uranium.model.stage2 import bc_rows
+
+    rows = np.zeros((1, 6), trainfeed.ROW)
+    rows["flags"] = trainfeed.ROW_VALID
+    rows["item"] = 3
+    rows["step"] = np.arange(10, 16)
+    rows["bc_obs_step"] = [10, 11, 11, 13, 9, 15]
+    bw = np.array([[1, 1, 1, 0, 1, 1]], np.uint8)
+    valid = np.ones((1, 6), bool)
+    row, src, w, col = bc_rows(rows, bw, valid)
+    assert row.tolist() == [0, 1, 2, 5] and src.tolist() == [0, 1, 1, 5] and col.tolist() == [0, 1, 1, 5]
+    assert w.tolist() == [1.0, 1.0, 1.0, 1.0]
+    valid[0, 2] = False
+    row, _, _, _ = bc_rows(rows, bw, valid)
+    assert row.tolist() == [0, 1, 5]
+
+
+def test_deferred_bc_label_scored_at_obs_row_041_r1(data, monkeypatch):
+    from uranium.model import stage2 as m2
+
+    tr = make(data)
+    calls = []
+    real = m2.enc_rows
+
+    def spy(enc, r):
+        calls.append(r.clone())
+        return real(enc, r)
+
+    monkeypatch.setattr(m2, "enc_rows", spy)
+    try:
+        for _ in range(4):
+            win = tr._window()
+            if win is None:
+                break
+            sw = tr.last_sw
+            if not bool((sw.bc_row != sw.bc_src).any()):
+                continue
+            assert bool((sw.bc_src <= sw.bc_row).all())
+            calls.clear()
+            with torch.no_grad():
+                _window_loss(tr, win, tr.weights)
+            seg = tr.cfg.segment
+            got = torch.cat(calls)
+            want = (sw.bc_src // sw.steps) * seg + (sw.bc_src % sw.steps) % seg
+            own = (sw.bc_row // sw.steps) * seg + (sw.bc_row % sw.steps) % seg
+            assert torch.equal(got, want) and not torch.equal(got, own)
+            return
+        pytest.fail("no deferred BC label in the first windows")
+    finally:
+        tr.close()
+
+
+def _phase_run(data, tmp_path, cuts: tuple):
+    tr = make(data)
+    marks = []
+    n = 0
+    d = None
+    try:
+        while True:
+            if not tr.train():
+                if tr.phase == "all":
+                    d = tmp_path / f"boundary_{n}"
+                    d.mkdir()
+                    tr.save(d)
+                    tr.close()
+                    tr = make(data)
+                    tr.load(d)
+                    assert tr.phase == "all" and tr.lr_scale == 1.0
+                    tr.to_target()
+                    marks.append(("switch", tr.step))
+                    continue
+                break
+            n += 1
+            if n in cuts:
+                d = tmp_path / f"cut_{n}"
+                d.mkdir()
+                tr.save(d)
+                tr.close()
+                tr = make(data)
+                tr.load(d)
+                marks.append(("cut", tr.step, tr.phase))
+        return list(tr.counters["loss"]), digest(tr), tr.counters["labels"], marks
+    finally:
+        tr.close()
+
+
+def test_resume_across_map_phase_boundary_041_r4_r40_ac10(data, tmp_path):
+    tr = make(data)
+    lrs = []
+    try:
+        assert run_out(tr) is False
+        n_all = tr.step
+        tr.to_target()
+        assert tr.phase == "target" and tr.lr_scale == pytest.approx(0.1) and tr.epochs_cap == 1
+        fams = {str(it.meta["map_family"]) for it in tr.feed.items}
+        assert fams <= set(TARGET) and len(tr.feed.items) == 8
+        while tr.train():
+            lrs.append(tr.last["lr"])
+        want = (list(tr.counters["loss"]), digest(tr), tr.counters["labels"])
+    finally:
+        tr.close()
+    assert n_all >= 3 and len(want[0]) > n_all
+    assert lrs and all(v == pytest.approx(0.1 * 3e-4) for v in lrs)
+    for cuts in ((1,), (n_all - 1, n_all + 1), (n_all,)):
+        got = _phase_run(data, tmp_path / f"c{'_'.join(map(str, cuts))}", cuts)
+        assert got[:3] == want, cuts
+
+
+def test_label_counts_logged_once_per_game_resume_safe_048_r10(data, tmp_path):
+    from uranium import train
+
+    tr = make(data)
+    try:
+        assert run_out(tr) is False
+        whole = json.loads(json.dumps(tr.counters["labels"]))
+        line = train.label_line(tr)
+    finally:
+        tr.close()
+    t = whole["test"]
+    assert t["games"] == 16
+    assert t["teacher"]["commands"] > 0 and t["teacher"]["teacher_drop_steps"] > 0
+    assert t["record"]["commands"] > 0 and t["record"]["steps"] > 0
+    assert sum(t["bc_reason"].values()) == t["rows"] == 16 * 14
+    assert sum(v for k, v in t["bc_reason"].items() if k != "valid") > 0
+    assert line["labels"]["games"] == 16 and line["checkpoint"] > 0
+    with trainfeed.TrainFeed.create(ld.catalog([data]), 2, 32, seed=5,
+                                    opt=trainfeed.Options(sources=SOURCES, privileged=True, compact=True)) as f:
+        while (c := f.next()) is not None:
+            c.release()
+        ref_rec, ref_tea = {}, {}
+        for i in range(len(f.items)):
+            rec, tea = f.counts(i)
+            trainfeed.add_counts(ref_rec, rec)
+            if tea is not None:
+                trainfeed.add_counts(ref_tea, tea)
+    assert t["record"] == ref_rec and t["teacher"] == ref_tea
+    a = make(data)
+    try:
+        run_out(a, 2)
+        d = tmp_path / "ck"
+        d.mkdir()
+        a.save(d)
+    finally:
+        a.close()
+    b = make(data)
+    try:
+        b.load(d)
+        run_out(b)
+        assert json.loads(json.dumps(b.counters["labels"])) == whole
+    finally:
+        b.close()
+
+
+def test_init_from_stage1_checkpoint_and_refusals_041_r33(data, tmp_path):
+    from uranium import train
+    from uranium.model.world import WMConfig
+
+    cfg = train.TrainCfg(lanes=2, steps=32, segment=16, warmup=2, epochs=1, seed=5, game_workers=1, label_threads=1, grad_terms_every=0)
+    s1 = train.Trainer(cfg, ld.catalog([data]), "cpu", net_sizes=TINY, wm_cfg=WMConfig(action=16, sample=16), belief_kw=BELIEF,
+                       feed_opt={"sources": SOURCES}, provisional=True)
+    d1 = tmp_path / "s1"
+    d1.mkdir()
+    try:
+        assert s1.train()
+        s1.save(d1)
+        want = {k: v.clone() for k, v in s1.model.state_dict().items()}
+    finally:
+        s1.close()
+    tr = make(data)
+    try:
+        tr.init_weights(d1)
+        got = tr.model.state_dict()
+        assert all(torch.equal(got[k], want[k]) for k in want)
+        assert tr.init_from["step"] == 1
+        with pytest.raises(RuntimeError, match="resume refused|stage"):
+            tr.load(d1)
+        assert tr.train()
+        d2 = tmp_path / "s2"
+        d2.mkdir()
+        tr.save(d2)
+        meta = json.loads((d2 / train.STATE).read_text(encoding="utf-8"))
+        assert meta["stage"] == 2 and meta["phase"] == "all" and meta["init_from"]["step"] == 1 and meta["stage2"]["world"] == 0.5
+        with pytest.raises(RuntimeError, match="stage 1"):
+            tr.init_weights(d2)
+    finally:
+        tr.close()
+    other = make(data, s2=s2cfg(world=1.0))
+    try:
+        with pytest.raises(RuntimeError, match="041-R40"):
+            other.load(d2)
+    finally:
+        other.close()
+
+
+def test_config_checks_041_r13_r37(tmp_path):
+    from uranium import train2
+
+    with pytest.raises(ValueError, match="TBD"):
+        train2.Stage2Cfg().check()
+    with pytest.raises(ValueError, match="named twice"):
+        train2.DataCfg2(sources=["community", "community"]).check()
+    with pytest.raises(ValueError, match="sources"):
+        train2.DataCfg2().check()
+    with pytest.raises(ValueError, match="source table"):
+        train2.DataCfg2(sources=["nope"]).check()
+    p = tmp_path / "c.toml"
+    p.write_text('[train]\nlanes = 4\n[data]\nsources = ["community", "botgen"]\n[stage2]\nworld = 0.25\n', encoding="utf-8")
+    cfg, data, _, s2 = train2.load_config(p)
+    assert cfg.lanes == 4 and data.sources == ["community", "botgen"] and s2.world == 0.25 and s2.critic == 0.5
+    assert s2.target_lr_scale == 0.1 and s2.target_epochs == 1
+    p.write_text('[stage2]\nworld = 1.0\nbogus = 1\n[data]\nsources = ["community"]\n', encoding="utf-8")
+    with pytest.raises(ValueError, match="unknown keys"):
+        train2.load_config(p)
+
+
+def test_select_sources_and_target_items():
+    from uranium import train2
+
+    class It:
+        def __init__(self, src, fam):
+            self.meta = {"src": src, "map_family": fam}
+
+    items = [It("community", "fighting_spirit"), It("iron", "fighting_spirit"), It("botgen", "other"), It("community", "circuit_breaker")]
+    sel = train2.select_sources(items, ["community", "botgen"])
+    assert [i.meta["src"] for i in sel] == ["community", "botgen", "community"]
+    assert [i.meta["map_family"] for i in train2.target_items(sel)] == ["fighting_spirit", "circuit_breaker"]
