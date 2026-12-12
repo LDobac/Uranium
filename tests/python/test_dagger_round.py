@@ -1,6 +1,9 @@
 import json
 import os
+import subprocess
+import sys
 import threading
+import time
 import tomllib
 from pathlib import Path
 
@@ -231,3 +234,26 @@ def test_041_r22_monitor_samples_and_warns_under_4_gib(tmp_path, capsys):
     assert capsys.readouterr().err.count("WARNING") == 1
     s = D.take_sample(os.getpid(), D.drm_device(), False)
     assert s.mem_avail_mb is None or s.mem_avail_mb > 0
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="parent death signal is Linux only")
+def test_041_r40_started_inference_server_dies_with_play(tmp_path):
+    code = ("import subprocess, sys\nfrom uranium.runner import dagger as D\nimport os\n"
+            "c = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(120)'], start_new_session=True, preexec_fn=D.die_with_parent(os.getpid()))\n"
+            "print(c.pid, flush=True)\nimport time; time.sleep(120)\n")
+    p = subprocess.Popen([sys.executable, "-c", code], stdout=subprocess.PIPE, text=True, env={**os.environ, "PYTHONPATH": str(Path(D.__file__).parents[2])})
+    child = int(p.stdout.readline())
+    assert D.pid_alive(child)
+    p.kill()
+    p.wait(30)
+    end = time.monotonic() + 10
+    while time.monotonic() < end and not gone(child):
+        time.sleep(0.05)
+    assert gone(child)
+
+
+def gone(pid: int) -> bool:
+    try:
+        return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0] == "Z"
+    except OSError:
+        return True

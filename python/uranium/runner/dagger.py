@@ -12,6 +12,7 @@ import hashlib
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import threading
@@ -522,17 +523,32 @@ class Heartbeat:
         self.thread.join(10)
 
 
+def die_with_parent(parent: int):
+    def setup() -> None:
+        if sys.platform.startswith("linux"):
+            import ctypes
+
+            ctypes.CDLL(None).prctl(1, int(signal.SIGTERM), 0, 0, 0)
+        if os.getppid() != parent:
+            os.kill(os.getpid(), signal.SIGTERM)
+
+    return setup
+
+
 class InferServer:
     def __init__(self, checkpoint: str, listen: str, control: str, backend: str, capacity: int, log_path: Path, ready_s: float = INFER_READY_S):
-        from uranium.worker.supervise import PARENT_KEY
-
         log_path.parent.mkdir(parents=True, exist_ok=True)
         self.log = open(log_path, "ab")
         cmd = [sys.executable, "-m", "uranium", "agent", "--listen", listen, "--control", control, "--checkpoint", checkpoint, "--backend", backend,
                "--sample", "stochastic", "--require-route", "--capacity", str(capacity)]
-        env = {**os.environ, PARENT_KEY: str(os.getpid())}
-        kw = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if sys.platform == "win32" else {"start_new_session": True}
-        self.proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=self.log, stdin=subprocess.DEVNULL, env=env, **kw)
+        kw = {"stdout": subprocess.PIPE, "stderr": self.log, "stdin": subprocess.DEVNULL}
+        self.job = None
+        if sys.platform == "win32":
+            from uranium import winjob
+
+            self.proc, self.job = winjob.spawn(cmd, creationflags=subprocess.CREATE_NEW_PROCESS_GROUP, **kw)
+        else:
+            self.proc = subprocess.Popen(cmd, start_new_session=True, preexec_fn=die_with_parent(os.getpid()), **kw)
         self.addr, self.control = listen, None
         self.ready = threading.Event()
         self.reader = threading.Thread(target=self._read, daemon=True)
@@ -569,6 +585,8 @@ class InferServer:
                 self.proc.wait(30)
         self.reader.join(10)
         self.log.close()
+        if self.job is not None:
+            self.job.close()
 
 
 @dataclass
