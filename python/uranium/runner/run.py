@@ -379,7 +379,7 @@ def session_results(sh: Shared, hid: int, gid: int, got: int) -> int:
     except (OSError, RuntimeError, ValueError) as e:
         log(f"[run] agent session results for game {gid} failed: {e}")
         recs = None
-    if sh.results is None or not sh.owned():
+    if sh.results is None or (getattr(sh, "guard", None) is not None and not sh.owned()):
         return 0
     from uranium.runner.agent import began
 
