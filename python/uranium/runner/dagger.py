@@ -499,6 +499,42 @@ def acquire(cfg, name: str, take_over: bool, wait: bool, poll: float = 30.0):
     return Lease(cfg, name, TakeOver.if_unchanged(seen))
 
 
+class Fence:
+    def __init__(self, lease, tries: int = 3, pause: float = 1.0):
+        self.lease, self.tries, self.pause = lease, tries, pause
+        self.token = (lease.me.host, lease.me.pid, lease.me.started)
+        self.lost = threading.Event()
+        self.stop = threading.Event()
+
+    def mark_lost(self, holder=None) -> None:
+        if not self.lost.is_set():
+            who = f" by {holder.host} (pid {holder.pid})" if holder is not None else ""
+            log(f"[dagger] lock {self.lease.id} taken{who}: no new games, records of running games dropped (061-R5)")
+        self.lost.set()
+        self.stop.set()
+
+    def __call__(self) -> bool:
+        from uranium.storage.lock import LockInfo
+
+        if self.lost.is_set():
+            return False
+        error = None
+        for i in range(self.tries):
+            try:
+                held = LockInfo.parse(self.lease.path().read_bytes())
+            except (OSError, ValueError) as e:
+                error = e
+                if i + 1 < self.tries:
+                    time.sleep(self.pause)
+                continue
+            if (held.host, held.pid, held.started) != self.token:
+                self.mark_lost(held)
+                return False
+            return True
+        log(f"[dagger] lock {self.lease.id} unreadable ({error}): not writing")
+        return False
+
+
 class Heartbeat:
     def __init__(self, lease, every: float, on_lost):
         self.lease, self.every, self.on_lost = lease, every, on_lost
@@ -512,8 +548,7 @@ class Heartbeat:
         while not self.stop.wait(self.every):
             st = self.lease.heartbeat()
             if isinstance(st, Lost):
-                log(f"[dagger] lock {self.lease.id} taken by {st.holder.host} (pid {st.holder.pid}); stopping without more records (061-R5)")
-                self.on_lost()
+                self.on_lost(st.holder)
                 return
             if isinstance(st, Unreachable):
                 log(f"[dagger] lock {self.lease.id} heartbeat not written: {st.error}")
@@ -605,7 +640,7 @@ def play(cfg, rnd: Round, order: list[int], o: PlayOpts) -> int:
     rd = rnd.dir
     monitor = Monitor(rd / "memory" / f"{cfg.host}.tsv", o.every, o.warn_mb).start()
     server: InferServer | None = None
-    stopped = False
+    stopped = lost = False
     try:
         for k in order:
             pd = part_dir(rd, k)
@@ -619,6 +654,7 @@ def play(cfg, rnd: Round, order: list[int], o: PlayOpts) -> int:
             except (LockBusy, ValueError) as e:
                 log(f"[dagger] part {k} skipped: {e}")
                 continue
+            fence = Fence(lease)
             try:
                 if (pd / "DONE").exists():
                     continue
@@ -631,24 +667,25 @@ def play(cfg, rnd: Round, order: list[int], o: PlayOpts) -> int:
                     agent = {"addr": server.addr, "control": server.control}
                     monitor.pid = server.proc.pid
 
-                def lost(srv=server):
-                    if srv is not None and srv.proc.poll() is None:
-                        srv.proc.kill()
-                    os._exit(LOST_EXIT)
-
-                beat = Heartbeat(lease, cfg.heartbeat_every, lost)
+                beat = Heartbeat(lease, cfg.heartbeat_every, fence.mark_lost)
                 monitor.part = f"p{k}"
                 log(f"[dagger] round {rnd.round} part {k} on {cfg.host}: {len(rnd.parts[k - 1])} games, out {pd}")
                 try:
-                    rc = run.run_plan(rnd.part_plan(k), pd, o.hosts, agent, install_signals=o.install_signals)
+                    rc = run.run_plan(rnd.part_plan(k), pd, o.hosts, agent, install_signals=o.install_signals, guard=fence, stop=fence.stop)
                 finally:
                     beat.close()
                     monitor.part = "-"
-                if rc == 0:
+                if rc == 0 and fence():
                     write_durable(pd / "DONE", b"")
                     log(f"[dagger] part {k} done")
+                elif rc == 0:
+                    rc = 1
             finally:
-                lease.release()
+                if not fence.lost.is_set():
+                    lease.release()
+            if fence.lost.is_set():
+                lost = True
+                break
             if rc != 0:
                 stopped = True
                 break
@@ -657,6 +694,8 @@ def play(cfg, rnd: Round, order: list[int], o: PlayOpts) -> int:
             server.close()
         monitor.close()
         log(monitor.line())
+    if lost:
+        return LOST_EXIT
     if not all((part_dir(rd, k) / "DONE").exists() for k in range(1, len(rnd.parts) + 1)):
         log("[dagger] " + status(rd, cfg).replace("\n", "; "))
         return 130 if stopped else 1

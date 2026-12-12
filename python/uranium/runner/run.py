@@ -224,6 +224,13 @@ class Shared:
     tag: object = None
     finish: object = None
     results: object = None
+    guard: object = None
+
+    def owned(self) -> bool:
+        if self.guard is None or self.guard():
+            return True
+        self.queue.stopping.set()
+        return False
 
     def record(self, job: Job, addr: str, outcome: str, detail: str | None, wall_s: int, oss_ids: dict[str, str]) -> dict:
         rec = game_record(job, addr, outcome, detail, wall_s, oss_ids, self.slots.get(addr))
@@ -232,6 +239,9 @@ class Shared:
         return rec
 
     def end_game(self, job: Job, rec: dict, blob: bytes | None) -> None:
+        if not self.owned():
+            log(f"[run] game {job.spec.game_id} {rec.get('outcome')}: record dropped, the output is no longer ours")
+            return
         if self.finish is not None:
             self.finish(job, rec, blob)
             return
@@ -266,7 +276,7 @@ def worker(addr: str, oss_ids: dict[str, str], sh: Shared) -> None:
         return
     try:
         while True:
-            if addr in sh.leaving:
+            if addr in sh.leaving or not sh.owned():
                 return
             job = sh.queue.next(addr)
             if job is None:
@@ -369,7 +379,7 @@ def session_results(sh: Shared, hid: int, gid: int, got: int) -> int:
     except (OSError, RuntimeError, ValueError) as e:
         log(f"[run] agent session results for game {gid} failed: {e}")
         recs = None
-    if sh.results is None:
+    if sh.results is None or not sh.owned():
         return 0
     from uranium.runner.agent import began
 
@@ -434,7 +444,19 @@ def open_agent(plan: Plan, out: Path, agent: dict | None):
     return ag.LocalAgent(listen, out / "results.jsonl", a.get("public") or ag.public_addr(listen))
 
 
-def run_plan(plan_path: Path, out: Path, hosts: list[HostEntry], agent: dict | None = None, install_signals: bool = True) -> int:
+def halt(sh: Shared) -> None:
+    sh.queue.stopping.set()
+    sh.hard_stop.set()
+    with sh.lock:
+        for c, hid in list(sh.inflight.values()):
+            try:
+                c.send(Message("stop_game", {"game_id": hid}))
+            except OSError:
+                pass
+
+
+def run_plan(plan_path: Path, out: Path, hosts: list[HostEntry], agent: dict | None = None, install_signals: bool = True, guard=None,
+             stop: threading.Event | None = None) -> int:
     plan = load_plan(plan_path)
     prepare_out(plan_path, out)
     needs_agent = any(m.p0.kind != "oss" or m.p1.kind != "oss" for m in plan.matchups)
@@ -453,6 +475,7 @@ def run_plan(plan_path: Path, out: Path, hosts: list[HostEntry], agent: dict | N
     sh = Shared(Queue(todo), Recorder(games_path), out / "replays", {}, threading.Lock(), threading.Event(), [0], agent_conn, plan.concede)
     if agent_conn is not None and (agent or {}).get("control"):
         sh.results = Recorder(out / "results.jsonl")
+    sh.guard = guard
     presses = [0]
 
     def on_sigint(*_):
@@ -462,18 +485,23 @@ def run_plan(plan_path: Path, out: Path, hosts: list[HostEntry], agent: dict | N
             sh.queue.stopping.set()
         elif presses[0] == 2:
             log("[run] Ctrl+C again: stopping running games")
-            sh.hard_stop.set()
-            with sh.lock:
-                for c, hid in list(sh.inflight.values()):
-                    try:
-                        c.send(Message("stop_game", {"game_id": hid}))
-                    except OSError:
-                        pass
+            halt(sh)
         else:
             os._exit(130)
 
     old = signal.signal(signal.SIGINT, on_sigint) if install_signals else None
     threads = []
+    ended = threading.Event()
+
+    def on_stop():
+        while not ended.is_set():
+            if stop.wait(0.2):
+                log("[run] stop requested: stopping running games")
+                halt(sh)
+                return
+
+    if stop is not None:
+        threading.Thread(target=on_stop, daemon=True).start()
     try:
         for h in hosts:
             try:
@@ -497,6 +525,7 @@ def run_plan(plan_path: Path, out: Path, hosts: list[HostEntry], agent: dict | N
             while t.is_alive():
                 t.join(0.5)
     finally:
+        ended.set()
         if install_signals:
             signal.signal(signal.SIGINT, old)
         sh.recorder.close()
@@ -504,6 +533,9 @@ def run_plan(plan_path: Path, out: Path, hosts: list[HostEntry], agent: dict | N
             sh.results.close()
         if agent_conn is not None:
             agent_conn.close()
+    if not sh.owned():
+        log(f"[run] {out} is no longer ours: no summary, stopping")
+        return 1
     report.write(out, plan)
     last = {r.get("game_id"): r for r in read_records(games_path)}
     missing = sum(int(r.get("session_results_missing") or 0) for r in last.values())

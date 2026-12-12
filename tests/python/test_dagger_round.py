@@ -257,3 +257,50 @@ def gone(pid: int) -> bool:
         return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0] == "Z"
     except OSError:
         return True
+
+
+def test_041_r40_taken_part_gets_no_more_records_from_the_old_host(tmp_path):
+    srv, addr = start_hostd(tmp_path, 0.3)
+    try:
+        rnd = oss_round(tmp_path)
+        cfg = StorageConfig(tmp_path / "share", tmp_path / "cache", "hA", heartbeat_every=3600.0)
+        (tmp_path / "share" / "checkpoints").mkdir(parents=True)
+        pd = D.part_dir(rnd.dir, 1)
+        got = []
+        th = threading.Thread(target=lambda: got.append(play(cfg, rnd, [1], addr)), daemon=True)
+        th.start()
+        end = time.monotonic() + 60
+        while time.monotonic() < end and not run.read_records(pd / "games.jsonl"):
+            time.sleep(0.01)
+        path = lock_path(cfg, D.lock_name(2, 1))
+        write_durable(path, LockInfo("hB", 99, 5, 5).pretty())
+        time.sleep(0.05)
+        records = (pd / "games.jsonl").read_bytes()
+        replays = sorted(p.name for p in (pd / "replays").iterdir())
+        th.join(60)
+        assert got == [D.LOST_EXIT]
+        assert 1 <= len(run.read_records(pd / "games.jsonl")) < 4
+        assert (pd / "games.jsonl").read_bytes() == records
+        assert sorted(p.name for p in (pd / "replays").iterdir()) == replays
+        assert not (pd / "DONE").exists() and not (pd / "summary.md").exists()
+        assert LockInfo.parse(path.read_bytes()).host == "hB"
+    finally:
+        srv.close()
+
+
+def test_020_r23_run_guard_drops_records_and_starts_no_game_once_refused(tmp_path):
+    srv, addr = start_hostd(tmp_path, 0.2, max_games=1)
+    pf = tmp_path / "p.toml"
+    pf.write_text(OSS.replace('name = "dagger-round"', 'name = "g"').replace("host_games = 2\n", ""), encoding="utf-8")
+    out = tmp_path / "out"
+    n = [0]
+
+    def guard():
+        n[0] = len(run.read_records(out / "games.jsonl"))
+        return n[0] < 1
+
+    try:
+        assert run.run_plan(pf, out, [P.HostEntry(addr)], install_signals=False, guard=guard) == 1
+        assert len(run.read_records(out / "games.jsonl")) == 1 and not (out / "summary.md").exists()
+    finally:
+        srv.close()
