@@ -56,13 +56,13 @@
 - 이득 작고 반복 측정 없음 → 기본값 유지(채택 안 함).
 
 ## 4. 고른 값
-- **`host_games = 20`**(작성자 기준, 사용자 확인 전): 남은 메모리 최소가 bc250 메모리 가드(사용 가능 4 GiB 이상, [m2b_value_head](../investigation/2026_11_21_09_22_m2b_value_head.md) 재발 방지 안) 위인 설정 중 처리량 최대. 24는 2호기 4,041 MB로 가드 아래.
+- **`host_games = 20`**(사용자 확인 2026-12-13): 남은 메모리 최소가 bc250 메모리 가드(사용 가능 4 GiB 이상, [m2b_value_head](../investigation/2026_11_21_09_22_m2b_value_head.md) 재발 방지 안) 위인 설정 중 처리량 최대. 24는 2호기 4,041 MB로 가드 아래.
 - 두 대 합으로 N=16 대비 +5%(1호기 +7.0%, 2호기 +2.8%), N=24 대비 −12%(1호기 −12.3%, 2호기 −11.5%). 병목은 GPU(평균 80% 이상), CPU는 평균 21%.
-- 위험 [추정]: 이번 추론 서버 RSS는 2.2~2.3 GB(무작위 모델, 엔티티 적음). 옛 측정에서 추론 서버는 엔티티 64~512·할당자 조각화로 3.2~8.2 GiB까지 불어남([m2b_measure](2026_11_20_11_23_m2b_measure.md)) → 실제 모델 판에서 N=20 여유(5.2 GB)가 줄 수 있음. 라운드 첫 판들에서 남은 메모리를 보고 가드 아래면 16.
+- 위험 [추정]: 이번 추론 서버 RSS는 2.2~2.3 GB(무작위 모델, 엔티티 적음). 옛 측정에서 추론 서버는 엔티티 64~512·할당자 조각화로 3.2~8.2 GiB까지 불어남([m2b_measure](2026_11_20_11_23_m2b_measure.md)) → 실제 모델 판에서 N=20 여유(5.2 GB)가 줄 수 있음. 실제 모델 첫 라운드 판에서 남은 메모리가 4 GB 아래면 줄임(사용자 확인 2026-12-13).
 
 ## 5. DAgger 판 생성 스모크 (bc250_1, host_games 20)
 - plan 초안 [`config/plans/dagger_round.toml`](../../../config/plans/dagger_round.toml): 900판(테란·프로토스 300 + 저그 600), 붕괴 항복 켬, 상한 14,400, 확률 표본, seed 41,001,001~41,001,900(라운드 R은 seed 기준 41,000,000 + 1,000 × R, 초안 R = 1, seed 검사기 dagger ok), `host_games = 20`. 스모크 = 같은 plan의 matchup마다 1판(32판, 상대 16종 × 두 맵, 이때 seed 기준 41,000,000).
-- 구성: 옛 teacher-t2([m2b_scaleup](../experiment/2026_11_20_10_33_m2b_scaleup.md)) 그대로 + 공개 봇 덜어 넣기. 결정에 없어 기본안(미확정)으로 둔 것: McRave 30판 = 프로토스, Steamhammer 30판 = 테란(빠진 UAlbertaBot 프로토스 30·테란 30의 종족 그대로), ZZZKBot 56판 = `ualbertabot12poollings`·`ualbertabot9pool10lings`에서 28판씩(80 → 52). 체크포인트 칸은 측정용 무작위 체크포인트. 체크포인트·seed 기준은 라운드 도구(아직 없음)가 라운드마다 바꿔 넣음([commands](../../guide/commands.md) DAgger 절).
+- 구성: 옛 teacher-t2([m2b_scaleup](../experiment/2026_11_20_10_33_m2b_scaleup.md)) 그대로 + 공개 봇 덜어 넣기. 사용자 확인 2026-12-13: McRave 30판 = 프로토스, Steamhammer 30판 = 테란(빠진 UAlbertaBot 프로토스 30·테란 30의 종족 그대로), ZZZKBot 56판 = `ualbertabot12poollings`·`ualbertabot9pool10lings`에서 28판씩(80 → 52). 체크포인트 칸은 측정용 무작위 체크포인트. 체크포인트·seed 기준은 라운드 도구(아직 없음)가 라운드마다 바꿔 넣음([commands](../../guide/commands.md) DAgger 절).
 
 | 확인 | 결과 |
 |---|---|
@@ -81,7 +81,7 @@
 ## 7. 열린 문제
 - (고침) 모델 판 plan은 원격 추론 서버(`--agent`·`--agent-control`)만 받는데, 판별 승패(session 결과)가 추론 서버 `--results` 파일에만 남았음 → 스케줄러가 판 끝에 제어 포트 `results`로 받아 run 출력 `results.jsonl`에 씀. 스모크(bc250_2, 8판): `summary.md` 8줄 모두 승패 판정(no session 0), run 출력 session 11줄 = 추론 서버 기록 11줄(원자료 `local/work/area2/concurrency/resfix/`).
   - 11줄 = 모델 8 + T0 상대 3(T0 상대도 같은 추론 서버에서 돌아 session 기록이 남음, 공개 봇 상대 5판은 모델 쪽 1줄).
-  - 리뷰 반영: 재개 때 같은 hostd 판 번호의 지난 기록 비움, `results` 없는 옛 추론 서버면 시작 때 멈춤, 못 받은 session 수를 로그·`summary.md`에, 재개로 겹친 session 줄은 판마다 마지막 판 시도(route 시각 `routed_ns`)만, 시작 거부 session은 기다릴 수에서 뺌, hostd 끊김 판도 기록 회수. 제어 op 문안은 [020-R11](../../spec/2026_10_15_22_24_020-env-orchestration.md)(사용자 확인 대기).
+  - 리뷰 반영: 재개 때 같은 hostd 판 번호의 지난 기록 비움, `results` 없는 옛 추론 서버면 시작 때 멈춤, 못 받은 session 수를 로그·`summary.md`에, 재개로 겹친 session 줄은 판마다 마지막 판 시도(route 시각 `routed_ns`)만, 시작 거부 session은 기다릴 수에서 뺌, hostd 끊김 판도 기록 회수. 제어 op 문안은 [020-R11](../../spec/2026_10_15_22_24_020-env-orchestration.md)(사용자 확인 2026-12-13).
 - 실제 학습된 모델로 N=20 한 설정 재확인(②.9.2 첫 판들에서).
 
 ## 8. 진행 기록 (2026-12-12)
