@@ -466,8 +466,9 @@ def test_half_epoch_names_stage1_041_r14():
 
     from uranium import train
 
-    t = SimpleNamespace(step=0, phase_start=0, phase=train.PHASE, per_epoch=5)
+    t = SimpleNamespace(step=0, phase_start=0, phase=train.PHASE, per_epoch=5, cfg=train.TrainCfg())
     t.half_updates = lambda: train.Trainer.half_updates(t)
+    t.keep_due_at = lambda s: train.Trainer.keep_due_at(t, s)
     got = []
     for s in range(13):
         t.step = s
@@ -475,6 +476,10 @@ def test_half_epoch_names_stage1_041_r14():
     assert t.half_updates() == 3
     assert [(s, v) for s, v in enumerate(got) if v] == [(3, "stage1-half1-ckpt-3"), (6, "stage1-half2-ckpt-6"), (9, "stage1-half3-ckpt-9"),
                                                         (12, "stage1-half4-ckpt-12")]
+    assert train.Trainer.keep_due_at(t, 6) == "stage1-half2-ckpt-6"
+    t.cfg = train.TrainCfg(keep_half=False)
+    assert [train.Trainer.keep_due_at(t, s) for s in range(13)] == [None] * 13
+    assert train.fingerprint(train.TrainCfg(), {}, {}) == train.fingerprint(train.TrainCfg(keep_half=False), {}, {})
 
 
 def _grads(m) -> dict:
@@ -661,3 +666,15 @@ def test_curve_compare_uses_stage2_terms_032_r19():
     assert res["keys"] == list(train.CURVE_KEYS) and res["bc"]["max_diff"] == pytest.approx(0.3) and res["within"] is False
     res1 = train.compare_curves(curve(0.0, False), curve(0.0, False))
     assert res1["keys"] == ["loss", "wm", "belief", "recon"]
+
+
+def test_target_run_must_differ_from_the_all_map_run_041_r4(tmp_path):
+    from uranium import train2
+
+    shared = tmp_path / "shared"
+    for p in (shared / "checkpoints" / "all" / "ckpt-9", shared / "checkpoints" / "all" / "half" / "all-half1-ckpt-9"):
+        p.mkdir(parents=True)
+        with pytest.raises(ValueError, match="own --run"):
+            train2.check_target_run(p, shared, "all")
+        train2.check_target_run(p, shared, "target")
+    train2.check_target_run(shared / "checkpoints" / "all2" / "ckpt-1", shared, "all")

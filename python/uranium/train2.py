@@ -89,6 +89,12 @@ def stage2_fingerprint(base: str, s2: Stage2Cfg, sources: list) -> str:
     return hashlib.sha256(blob).hexdigest()
 
 
+def check_target_run(target_from: Path, shared: Path, run: str) -> None:
+    run_dir = (Path(shared) / "checkpoints" / run).resolve()
+    if Path(target_from).resolve().is_relative_to(run_dir):
+        raise ValueError(f"--target-from {target_from} is in run {run}: give the target map phase its own --run (041-R4)")
+
+
 def stage1_meta(d: Path, tr: train.Trainer) -> dict:
     meta = json.loads((d / train.STATE).read_text(encoding="utf-8"))
     if meta.get("stage", 1) != 1:
@@ -206,8 +212,10 @@ def main(argv: list[str] | None = None) -> int:
         p.error("give exactly one of --init (all-map phase start) or --target-from (target map phase start)")
     if a.backend == "cuda":
         train.alloc_default()
+        train.train_defaults()
     import torch
 
+    from uranium.device import configure
     from uranium.shard import wmtargets as wt
     from uranium.storage import stop
     from uranium.storage.config import StorageConfig, elog
@@ -226,8 +234,13 @@ def main(argv: list[str] | None = None) -> int:
         except FileNotFoundError as e:
             elog(f"[train2] no bin table {e.filename}: give --bins (035 §2.1), or --provisional for smoke runs only (K463)")
             return 2
-    if a.backend == "cuda":
-        torch.backends.cudnn.benchmark = True
+    configure(a.backend)
+    if a.target_from is not None:
+        try:
+            check_target_run(a.target_from, sc.shared, a.run)
+        except ValueError as e:
+            elog(f"[train2] {e}")
+            return 2
     root = a.data_root or sc.shared
     items = select_sources(train.train_items(train.data_folders(train.DataCfg(data.root, data.parts), root), root), data.sources)
     elog(f"[train2] {len(items)} train-share games of sources {data.sources} from {data.root}")
@@ -261,7 +274,8 @@ def main(argv: list[str] | None = None) -> int:
     tr.on_save = train.label_logger("train2", a.log)
     big = total if total > 0 else 1 << 62
     s = TrainSession(sc, a.run, big, cfg.checkpoint_every, cfg.checkpoint_minutes,
-                     {"backend": a.backend, "precision": "bf16-mixed" if a.backend == "cuda" else "f32", "bins": tr.bins.source, "phase": tr.phase},
+                     {"backend": a.backend, "precision": "bf16-mixed" if a.backend == "cuda" else "f32", "bins": tr.bins.source, "phase": tr.phase,
+                      "kernels": tr.kernels},
                      take=TakeOver.force() if a.take_over else NO_TAKE_OVER, tag="train2")
     try:
         return s.train(tr)

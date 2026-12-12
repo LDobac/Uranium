@@ -5,12 +5,13 @@ from typing import Protocol
 from uranium.storage import disk, status, stop
 from uranium.storage.config import StorageConfig, elog
 from uranium.storage.lock import NO_TAKE_OVER, LockBusy, Lost, TakeOver, Unreachable
-from uranium.storage.run import LockLost, Pushed, Run, ckpt_name
+from uranium.storage.run import LockLost, Pushed, Run, ckpt_id, ckpt_name, ckpt_steps
 from uranium.storage.yields import clear_yield, read_yield, yield_by_other
 
 EXIT_LOCK_BUSY = 75
 EXIT_YIELDED = 76
 STOP_NAME = "STOP"
+KEEP_RULE = "041-R14, plan common rule: keep half-epoch checkpoints"
 
 
 class Trainer(Protocol):
@@ -72,37 +73,52 @@ class TrainSession:
                 self.log(f"could not remove this host's yield request on {self.run_id} ({e}); it expires after 30 min (061-R14)")
         return r
 
-    def keep_due(self, trainer: Trainer) -> str | None:
-        f = getattr(trainer, "keep_due", None)
-        return f() if f is not None else None
+    def keep_due(self, trainer: Trainer, step: int | None = None) -> str | None:
+        f = getattr(trainer, "keep_due_at", None)
+        return f(trainer.step if step is None else step) if f is not None else None
+
+    def rescan_keeps(self, trainer: Trainer) -> None:
+        r = self.run
+        steps = set(ckpt_steps(r.shared_dir()))
+        if not self.cfg.shared_local:
+            for s in ckpt_steps(r.cache_dir()):
+                try:
+                    if ckpt_id(r.cache_dir() / ckpt_name(s)) in r.lineage:
+                        steps.add(s)
+                except (OSError, ValueError):
+                    pass
+        for step in sorted(s for s in steps if s <= trainer.step):
+            name = self.keep_due(trainer, step)
+            if name is not None and not r.half_kept(name):
+                self.keeps[step] = name
 
     def flush_keeps(self) -> None:
         r = self.run
         for step in sorted(self.keeps):
             name = self.keeps[step]
             if r.half_kept(name):
-                self.log(f"{name} is already kept (041-R14, D32)")
+                self.log(f"{name} is already kept ({KEEP_RULE})")
                 del self.keeps[step]
                 continue
             if not (r.shared_dir() / ckpt_name(step)).exists():
                 try:
                     out = r.push(step)
                 except RuntimeError as e:
-                    self.log(f"WARNING: {ckpt_name(step)} is gone ({e}): half-epoch checkpoint {name} not kept (041-R14, D32)")
+                    self.log(f"WARNING: {ckpt_name(step)} is gone ({e}): half-epoch checkpoint {name} not kept ({KEEP_RULE})")
                     del self.keeps[step]
                     continue
                 if out != Pushed():
-                    self.log(f"half-epoch checkpoint {name} waits for its push ({out}): tried again at the next checkpoint (041-R14)")
+                    self.log(f"half-epoch checkpoint {name} waits for its push ({out}): tried again at the next checkpoint ({KEEP_RULE})")
                     continue
             try:
                 dst = r.keep_half(step, name)
             except FileExistsError:
-                self.log(f"{name} is already kept (041-R14, D32)")
+                self.log(f"{name} is already kept ({KEEP_RULE})")
             except (OSError, ValueError) as e:
-                self.log(f"WARNING: keeping {name} failed ({e}): tried again at the next checkpoint (041-R14, D32)")
+                self.log(f"WARNING: keeping {name} failed ({e}): tried again at the next checkpoint ({KEEP_RULE})")
                 continue
             else:
-                self.log(f"half-epoch checkpoint {ckpt_name(step)} kept as {dst} (041-R14, D32)")
+                self.log(f"half-epoch checkpoint {ckpt_name(step)} kept as {dst} ({KEEP_RULE})")
             del self.keeps[step]
 
     def checkpoint(self, trainer: Trainer):
@@ -160,9 +176,8 @@ class TrainSession:
                 self.run.release()
                 raise RuntimeError(f"{res.dir} restored step {trainer.step}, the checkpoint is {ckpt_name(res.step)}")
             self.log(f"resumed from {res.dir} at step {res.step}{' (recovered unpushed, 061-R11-5)' if res.recovered else ''}")
-            name = self.keep_due(trainer)
-            if name is not None:
-                self.keeps[trainer.step] = name
+            self.rescan_keeps(trainer)
+            if self.keeps:
                 self.flush_keeps()
         disk.warn_storage(self.tag, self.cfg)
         self.device({"event": "start", "step": trainer.step, **self.start_line})

@@ -196,10 +196,10 @@ class HalfTrainer(FakeTrainer):
         super().__init__(**kw)
         self.half = half
 
-    def keep_due(self):
-        if self.step <= 0 or self.step % self.half:
+    def keep_due_at(self, step):
+        if step <= 0 or step % self.half:
             return None
-        return f"stage1-half{self.step // self.half}-ckpt-{self.step}"
+        return f"stage1-half{step // self.half}-ckpt-{step}"
 
 
 def kept(c: StorageConfig) -> dict:
@@ -273,3 +273,59 @@ def test_half_epoch_keep_after_restart_041_r14_041_r40(tmp_path, monkeypatch):
     assert calls == [6, 6, 12, 18]
     assert kept(c2) == half_digests(6, 12, 18)
     assert final_state(c2)["digest"] == uninterrupted(20)
+
+
+def _stop_at(t, step: int) -> stop.StopState:
+    s = stop.StopState()
+    inner = t.train
+
+    def train():
+        ok = inner()
+        if t.step == step:
+            s.press()
+        return ok
+
+    t.train = train
+    return s
+
+
+def test_unkept_half_epoch_checkpoint_on_share_kept_after_restart_041_r14(tmp_path, monkeypatch):
+    c = cfg(tmp_path, "pc-a", keep_latest=1)
+    orig = Run.keep_half
+
+    def broken(self, step, name):
+        raise OSError("share hiccup")
+
+    monkeypatch.setattr(Run, "keep_half", broken)
+    t = HalfTrainer()
+    stop._state = _stop_at(t, 10)
+    assert session(c).train(t) == 0
+    stop._state = None
+    assert final_state(c)["step"] == 10 and kept(c) == {}
+    assert (c.shared / "checkpoints" / "r" / "ckpt-6").exists()
+    monkeypatch.setattr(Run, "keep_half", orig)
+    c2 = cfg(tmp_path, "pc-b", keep_latest=1)
+    assert session(c2).train(HalfTrainer()) == 0
+    assert kept(c2) == half_digests(6, 12, 18)
+
+
+def test_unpushed_half_epoch_checkpoint_in_cache_kept_after_restart_041_r14(tmp_path, monkeypatch):
+    c = cfg(tmp_path, "pc-a", keep_latest=1)
+    orig = Run.push
+
+    def push(self, step, *a, **kw):
+        if step == 6:
+            return Deferred("share down")
+        return orig(self, step, *a, **kw)
+
+    monkeypatch.setattr(Run, "push", push)
+    t = HalfTrainer()
+    stop._state = _stop_at(t, 10)
+    assert session(c).train(t) == 0
+    stop._state = None
+    assert final_state(c)["step"] == 10 and kept(c) == {}
+    assert not (c.shared / "checkpoints" / "r" / "ckpt-6").exists()
+    assert (c.cache / "checkpoints" / "r" / "ckpt-6").exists()
+    monkeypatch.setattr(Run, "push", orig)
+    assert session(c).train(HalfTrainer()) == 0
+    assert kept(c) == half_digests(6, 12, 18)

@@ -59,6 +59,7 @@ class TrainCfg:
     game_workers: int = 4
     augment: bool = True
     grad_terms_every: int = 500
+    keep_half: bool = True
 
 
 @dataclass
@@ -68,7 +69,7 @@ class DataCfg:
 
 
 FINGERPRINT_SKIP = ("total", "epochs", "checkpoint_every", "checkpoint_minutes", "label_threads", "game_workers", "decay_start", "decay_updates",
-                    "grad_terms_every")
+                    "grad_terms_every", "keep_half")
 DECAY_SHARE = 0.05
 GRAD_RATIO = 10.0
 
@@ -211,7 +212,7 @@ class Data:
         return _action_batch(self.labels, self.lanes * (b - a), a, b)
 
     def priv(self, a: int, b: int):
-        v = self.dev["privileged"][:, a:b]
+        v = self.view(["privileged"], a, b)["privileged"]
         return v.reshape(self.lanes * (b - a), *v.shape[2:]).float()
 
     def bc_actions(self, a: int, b: int):
@@ -463,11 +464,14 @@ class Trainer:
         return max(1, math.ceil(self.per_epoch / 2))
 
     def keep_due(self) -> str | None:
-        n = self.step - self.phase_start
+        return self.keep_due_at(self.step)
+
+    def keep_due_at(self, step: int) -> str | None:
+        n = step - self.phase_start
         h = self.half_updates()
-        if n <= 0 or n % h:
+        if not self.cfg.keep_half or n <= 0 or n % h:
             return None
-        return f"{self.phase}-half{n // h}-{ckpt_name(self.step)}"
+        return f"{self.phase}-half{n // h}-{ckpt_name(step)}"
 
     def extra_log(self, vals: dict) -> dict:
         return {}

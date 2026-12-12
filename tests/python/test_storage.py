@@ -409,3 +409,21 @@ def test_heartbeat_retries_the_whole_read_check_write_061_r5(tmp_path, monkeypat
         monkeypatch.setattr(share_io, "DENIED_RETRY_SECS", 0.2)
         monkeypatch.setattr(lockmod, "write_durable", denied)
         assert isinstance(a.heartbeat(), Unreachable)
+
+
+def test_prune_spares_protected_half_epoch_steps_041_r14_061_r6(tmp_path):
+    run = Run.acquire(cfg(tmp_path, "pc-a", keep_latest=1), "run1")
+    for step in range(1, 5):
+        write_ckpt(run, step)
+        if step != 2:
+            assert run.push(step) == Pushed()
+    run.prune(protect={1, 2})
+    assert ckpt_names(run.shared_dir()) == ["ckpt-1", "ckpt-4"]
+    assert ckpt_names(run.cache_dir()) == ["ckpt-1", "ckpt-2", "ckpt-4"]
+    assert not run.half_kept("stage1-half1-ckpt-1")
+    run.keep_half(1, "stage1-half1-ckpt-1")
+    assert run.half_kept("stage1-half1-ckpt-1")
+    verify_dir(run.shared_dir() / "half" / "stage1-half1-ckpt-1")
+    run.prune()
+    assert ckpt_names(run.shared_dir()) == ["ckpt-4"] and ckpt_names(run.cache_dir()) == ["ckpt-4"]
+    assert run.half_kept("stage1-half1-ckpt-1")

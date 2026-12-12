@@ -80,6 +80,7 @@ def test_trunk_frozen_heads_learn_041_r35_k279(data, stage1):
         assert same(h[ic.BASE], h[ic.ROLLOUT]) and not same(h[ic.BASE], h[ic.SEED2])
         assert all(not p.requires_grad for n, p in tr.model.named_parameters() if not n.startswith("cmp."))
         assert {id(p) for p in tr.params} == {id(p) for p in h.parameters()}
+        assert not tr.cfg.keep_half and all(tr.keep_due_at(k * tr.half_updates()) is None for k in range(1, 5))
         before = trunk(tr)
         heads0 = {k: [p.detach().clone() for p in m.parameters()] for k, m in h.items()}
         seen = set()
@@ -263,12 +264,21 @@ def test_config_and_cell_length_041_r37(tmp_path):
     from uranium import imagine_cmp as ic
 
     p = tmp_path / "c.toml"
-    p.write_text('[train]\nlanes = 4\nsteps = 1024\n[data]\nsources = ["community"]\n[compare]\nseed = 3\n', encoding="utf-8")
+    p.write_text('[train]\nlanes = 4\nsteps = 1024\n[data]\nsources = ["community"]\n[compare]\nseed = 3\nwarmup = 7\n', encoding="utf-8")
     cfg, data, _, cc = ic.load_config(p)
-    assert ic.cell_updates(cfg) == 2442 and data.sources == ["community"] and cc.seeds()[ic.SEED2] == 4
+    assert ic.cell_updates(cfg) == 2442 and data.sources == ["community"] and cc.seeds()[ic.SEED2] == 4 and cc.warmup == 7
     p.write_text('[compare]\nimagine = {type = 1.0}\n[data]\nsources = ["community"]\n', encoding="utf-8")
     with pytest.raises(ValueError, match="imagine"):
         ic.load_config(p)
     p.write_text('[other]\n', encoding="utf-8")
     with pytest.raises(ValueError, match="unknown tables"):
         ic.load_config(p)
+
+
+def test_cell_warmup_is_five_percent_of_the_cell_041_r37():
+    from uranium import imagine_cmp as ic
+
+    assert ic.cell_warmup(ic.CompareCfg(), 2442) == (123, 123)
+    assert ic.cell_warmup(ic.CompareCfg(), 2000) == (100, 100)
+    assert ic.cell_warmup(ic.CompareCfg(), 1) == (1, 1)
+    assert ic.cell_warmup(ic.CompareCfg(warmup=50), 2442) == (50, 123)

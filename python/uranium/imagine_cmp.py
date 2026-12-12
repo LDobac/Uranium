@@ -18,6 +18,7 @@ from uranium.shard import trainfeed as tf
 
 STAGE = "imagine-compare"
 CELL_STEPS = 10_000_000
+CELL_WARMUP_PCT = 5
 BASE, SMALL, LARGE, SEED2, ROLLOUT = "h6_5m", "h2_7m", "h15_0m", "h6_5m_seed2", "h6_5m_rollout"
 HEADS = {BASE: [1024, 1024], SMALL: [512], LARGE: [2048, 2048], SEED2: [1024, 1024], ROLLOUT: [1024, 1024]}
 NAMES = {BASE: "6.5M", SMALL: "2.7M", LARGE: "15.0M", SEED2: "6.5M seed 2", ROLLOUT: "6.5M + rolled-out states"}
@@ -30,6 +31,7 @@ DATA = ("half_round", "val")
 class CompareCfg:
     seed: int = 1
     imagine: dict = field(default_factory=lambda: dict(IMAGINE_WEIGHTS))
+    warmup: int | None = None
 
     def check(self) -> "CompareCfg":
         if set(self.imagine) != set(IMAGINE_WEIGHTS):
@@ -62,6 +64,11 @@ def load_config(path: Path) -> tuple[train.TrainCfg, train2.DataCfg2, dict, Comp
 
 def cell_updates(cfg: train.TrainCfg) -> int:
     return math.ceil(CELL_STEPS / (cfg.lanes * cfg.steps))
+
+
+def cell_warmup(cc: CompareCfg, total: int) -> tuple[int, int]:
+    want = -(-total * CELL_WARMUP_PCT // 100)
+    return (want if cc.warmup is None else int(cc.warmup)), want
 
 
 @dataclass
@@ -134,7 +141,7 @@ class CompareTrainer(train.Trainer):
         cc.check()
         if mode not in MODES:
             raise ValueError(f"mode {mode!r}: one of {MODES}")
-        cfg = replace(cfg, grad_terms_every=0)
+        cfg = replace(cfg, grad_terms_every=0, keep_half=False)
         opt = dict(kw.pop("feed_opt", None) or {})
         if mode == "eval":
             cfg = replace(cfg, augment=False, race_mask=0.0, epochs=1)
@@ -315,6 +322,9 @@ class CompareTrainer(train.Trainer):
             n2 = torch.where(bad, z[2], n2)
         self.state = (g2, h2, n2)
         self.step += 1
+        if self.device.type == "cuda":
+            torch.cuda.synchronize()
+        self.release_hosted()
         last.update({"lane_resets": resets, "data_s": t1 - t0, "update_s": time.perf_counter() - t0})
         self.last = last
         return True
@@ -397,8 +407,10 @@ def _items(a, data: train2.DataCfg2, root: Path, mode: str) -> list:
 def _run(a, mode: str) -> int:
     if a.backend == "cuda":
         train.alloc_default()
+        train.train_defaults()
     import torch
 
+    from uranium.device import configure
     from uranium.storage import stop
     from uranium.storage.config import StorageConfig, elog
     from uranium.storage.lock import NO_TAKE_OVER, TakeOver
@@ -408,6 +420,15 @@ def _run(a, mode: str) -> int:
     cfg, data, net_sizes, cc = load_config(a.config)
     sc = StorageConfig.from_env()
     bins = _bins(a, tag)
+    configure(a.backend)
+    if mode == "train":
+        total = a.total if a.total is not None else (cfg.total or cell_updates(cfg))
+        warm, want = cell_warmup(cc, total)
+        if warm != want:
+            elog(f"[{tag}] WARNING: [compare] warmup {warm}, the cell rule is {want} = ceil(5% of {total} updates) (041-R37)")
+        cfg = replace(cfg, warmup=warm)
+    else:
+        total = 1 << 62
     root = a.data_root or sc.shared
     items = _items(a, data, root, mode)
     elog(f"[{tag}] {len(items)} games of sources {data.sources} from {data.root}")
@@ -416,10 +437,8 @@ def _run(a, mode: str) -> int:
                         provisional=a.provisional)
     if mode == "train":
         tr.init_weights(a.init)
-        total = a.total if a.total is not None else (cfg.total or cell_updates(cfg))
     else:
         tr.init_trained(getattr(a, "from"))
-        total = 1 << 62
     inner = tr.train
 
     def logged() -> bool:
@@ -434,7 +453,8 @@ def _run(a, mode: str) -> int:
 
     tr.train = logged
     s = TrainSession(sc, a.run, total, cfg.checkpoint_every, cfg.checkpoint_minutes,
-                     {"backend": a.backend, "precision": "bf16-mixed" if a.backend == "cuda" else "f32", "bins": tr.bins.source, "mode": mode},
+                     {"backend": a.backend, "precision": "bf16-mixed" if a.backend == "cuda" else "f32", "bins": tr.bins.source, "mode": mode,
+                      "kernels": tr.kernels},
                      take=TakeOver.force() if a.take_over else NO_TAKE_OVER, tag=STAGE)
     try:
         return s.train(tr)
