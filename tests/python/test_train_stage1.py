@@ -772,3 +772,31 @@ def test_formal_bin_table_loads_with_spec_widths_035_r2_k463():
         d = wt.tables_dims(ctx)
         assert (len(b.self_bins()), len(b.priv_bins())) == (d["self_scalar"] + d["self_visible"] + d["self_map"], d["privileged"])
     assert wt.Bins.from_dict(b.to_dict()).to_dict() == b.to_dict()
+
+
+def test_trainer_start_checks_requested_kernel_060_r1_ac8(data, monkeypatch):
+    from uranium import kernels, train
+    from uranium.model.world import WMConfig
+
+    def fail(name):
+        raise RuntimeError("simulated build failure")
+
+    monkeypatch.setattr(kernels, "_LOADED", {})
+    monkeypatch.setattr(kernels, "_ERRORS", {})
+    monkeypatch.setattr(kernels, "build", fail)
+    sizes = {**TINY, "entity": {**TINY["entity"], "d_model": 64, "heads": 2}}
+    cfg = train.TrainCfg(lanes=2, steps=32, segment=16, warmup=2, epochs=3, seed=5, game_workers=2, label_threads=2)
+
+    def start():
+        return train.Trainer(cfg, ld.catalog([data]), "cpu", net_sizes=sizes, wm_cfg=WMConfig(action=16, sample=16), belief_kw=BELIEF,
+                             feed_opt={"sources": SOURCES}, provisional=True)
+
+    monkeypatch.setenv(kernels.ENTITY_ATTN, "fused")
+    tr = start()
+    try:
+        assert f"{kernels.ENTITY_ATTN}=torch" in tr.kernels and f"{kernels.REQUESTED}{kernels.ENTITY_ATTN}=fused" in tr.kernels
+    finally:
+        tr.close()
+    monkeypatch.setattr(kernels, "on_gpu", lambda dev: True)
+    with pytest.raises(kernels.KernelError):
+        start()
