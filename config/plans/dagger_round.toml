@@ -1,0 +1,199 @@
+name = "dagger-round"
+seed_base = 41000000
+save_replay = true
+concede = true
+max_frames = 14400
+wall_timeout_s = 7200
+host_games = 20
+
+[[matchup]]
+map = "fighting_spirit"
+games = 60
+p0 = { kind = "model", checkpoint = "checkpoints/area2-conc-bench/ckpt-0", sample = "stochastic" }
+p1 = { kind = "t0", race = "protoss" }
+
+[[matchup]]
+map = "circuit_breaker"
+games = 60
+p0 = { kind = "model", checkpoint = "checkpoints/area2-conc-bench/ckpt-0", sample = "stochastic" }
+p1 = { kind = "t0", race = "protoss" }
+
+[[matchup]]
+map = "fighting_spirit"
+games = 30
+p0 = { kind = "model", checkpoint = "checkpoints/area2-conc-bench/ckpt-0", sample = "stochastic" }
+p1 = { kind = "t0", race = "terran" }
+
+[[matchup]]
+map = "circuit_breaker"
+games = 30
+p0 = { kind = "model", checkpoint = "checkpoints/area2-conc-bench/ckpt-0", sample = "stochastic" }
+p1 = { kind = "t0", race = "terran" }
+
+[[matchup]]
+map = "fighting_spirit"
+games = 15
+p0 = { kind = "model", checkpoint = "checkpoints/area2-conc-bench/ckpt-0", sample = "stochastic" }
+p1 = { kind = "oss", name = "stardust", race = "protoss" }
+
+[[matchup]]
+map = "circuit_breaker"
+games = 15
+p0 = { kind = "model", checkpoint = "checkpoints/area2-conc-bench/ckpt-0", sample = "stochastic" }
+p1 = { kind = "oss", name = "stardust", race = "protoss" }
+
+[[matchup]]
+map = "fighting_spirit"
+games = 15
+p0 = { kind = "model", checkpoint = "checkpoints/area2-conc-bench/ckpt-0", sample = "stochastic" }
+p1 = { kind = "oss", name = "iron", race = "terran" }
+
+[[matchup]]
+map = "circuit_breaker"
+games = 15
+p0 = { kind = "model", checkpoint = "checkpoints/area2-conc-bench/ckpt-0", sample = "stochastic" }
+p1 = { kind = "oss", name = "iron", race = "terran" }
+
+[[matchup]]
+map = "fighting_spirit"
+games = 15
+p0 = { kind = "model", checkpoint = "checkpoints/area2-conc-bench/ckpt-0", sample = "stochastic" }
+p1 = { kind = "oss", name = "mcrave", race = "protoss" }
+
+[[matchup]]
+map = "circuit_breaker"
+games = 15
+p0 = { kind = "model", checkpoint = "checkpoints/area2-conc-bench/ckpt-0", sample = "stochastic" }
+p1 = { kind = "oss", name = "mcrave", race = "protoss" }
+
+[[matchup]]
+map = "fighting_spirit"
+games = 15
+p0 = { kind = "model", checkpoint = "checkpoints/area2-conc-bench/ckpt-0", sample = "stochastic" }
+p1 = { kind = "oss", name = "steamhammer", race = "terran" }
+
+[[matchup]]
+map = "circuit_breaker"
+games = 15
+p0 = { kind = "model", checkpoint = "checkpoints/area2-conc-bench/ckpt-0", sample = "stochastic" }
+p1 = { kind = "oss", name = "steamhammer", race = "terran" }
+
+[[matchup]]
+map = "fighting_spirit"
+games = 40
+p0 = { kind = "model", checkpoint = "checkpoints/area2-conc-bench/ckpt-0", sample = "stochastic" }
+p1 = { kind = "t0", race = "zerg", build = "zerg_rush" }
+
+[[matchup]]
+map = "circuit_breaker"
+games = 40
+p0 = { kind = "model", checkpoint = "checkpoints/area2-conc-bench/ckpt-0", sample = "stochastic" }
+p1 = { kind = "t0", race = "zerg", build = "zerg_rush" }
+
+[[matchup]]
+map = "fighting_spirit"
+games = 26
+p0 = { kind = "model", checkpoint = "checkpoints/area2-conc-bench/ckpt-0", sample = "stochastic" }
+p1 = { kind = "oss", name = "ualbertabot12poollings", race = "zerg" }
+
+[[matchup]]
+map = "circuit_breaker"
+games = 26
+p0 = { kind = "model", checkpoint = "checkpoints/area2-conc-bench/ckpt-0", sample = "stochastic" }
+p1 = { kind = "oss", name = "ualbertabot12poollings", race = "zerg" }
+
+[[matchup]]
+map = "fighting_spirit"
+games = 26
+p0 = { kind = "model", checkpoint = "checkpoints/area2-conc-bench/ckpt-0", sample = "stochastic" }
+p1 = { kind = "oss", name = "ualbertabot9pool10lings", race = "zerg" }
+
+[[matchup]]
+map = "circuit_breaker"
+games = 26
+p0 = { kind = "model", checkpoint = "checkpoints/area2-conc-bench/ckpt-0", sample = "stochastic" }
+p1 = { kind = "oss", name = "ualbertabot9pool10lings", race = "zerg" }
+
+[[matchup]]
+map = "fighting_spirit"
+games = 40
+p0 = { kind = "model", checkpoint = "checkpoints/area2-conc-bench/ckpt-0", sample = "stochastic" }
+p1 = { kind = "oss", name = "ualbertabot9poolhydra", race = "zerg" }
+
+[[matchup]]
+map = "circuit_breaker"
+games = 40
+p0 = { kind = "model", checkpoint = "checkpoints/area2-conc-bench/ckpt-0", sample = "stochastic" }
+p1 = { kind = "oss", name = "ualbertabot9poolhydra", race = "zerg" }
+
+[[matchup]]
+map = "fighting_spirit"
+games = 28
+p0 = { kind = "model", checkpoint = "checkpoints/area2-conc-bench/ckpt-0", sample = "stochastic" }
+p1 = { kind = "oss", name = "ualbertabot2hatchhydra", race = "zerg" }
+
+[[matchup]]
+map = "circuit_breaker"
+games = 28
+p0 = { kind = "model", checkpoint = "checkpoints/area2-conc-bench/ckpt-0", sample = "stochastic" }
+p1 = { kind = "oss", name = "ualbertabot2hatchhydra", race = "zerg" }
+
+[[matchup]]
+map = "fighting_spirit"
+games = 28
+p0 = { kind = "model", checkpoint = "checkpoints/area2-conc-bench/ckpt-0", sample = "stochastic" }
+p1 = { kind = "oss", name = "ualbertabot3hatchmuta", race = "zerg" }
+
+[[matchup]]
+map = "circuit_breaker"
+games = 28
+p0 = { kind = "model", checkpoint = "checkpoints/area2-conc-bench/ckpt-0", sample = "stochastic" }
+p1 = { kind = "oss", name = "ualbertabot3hatchmuta", race = "zerg" }
+
+[[matchup]]
+map = "fighting_spirit"
+games = 28
+p0 = { kind = "model", checkpoint = "checkpoints/area2-conc-bench/ckpt-0", sample = "stochastic" }
+p1 = { kind = "oss", name = "zzzkbot", race = "zerg" }
+
+[[matchup]]
+map = "circuit_breaker"
+games = 28
+p0 = { kind = "model", checkpoint = "checkpoints/area2-conc-bench/ckpt-0", sample = "stochastic" }
+p1 = { kind = "oss", name = "zzzkbot", race = "zerg" }
+
+[[matchup]]
+map = "fighting_spirit"
+games = 28
+p0 = { kind = "model", checkpoint = "checkpoints/area2-conc-bench/ckpt-0", sample = "stochastic" }
+p1 = { kind = "oss", name = "steamhammer2hatchmuta", race = "zerg" }
+
+[[matchup]]
+map = "circuit_breaker"
+games = 28
+p0 = { kind = "model", checkpoint = "checkpoints/area2-conc-bench/ckpt-0", sample = "stochastic" }
+p1 = { kind = "oss", name = "steamhammer2hatchmuta", race = "zerg" }
+
+[[matchup]]
+map = "fighting_spirit"
+games = 28
+p0 = { kind = "model", checkpoint = "checkpoints/area2-conc-bench/ckpt-0", sample = "stochastic" }
+p1 = { kind = "t0", race = "zerg", build = "zerg_muta" }
+
+[[matchup]]
+map = "circuit_breaker"
+games = 28
+p0 = { kind = "model", checkpoint = "checkpoints/area2-conc-bench/ckpt-0", sample = "stochastic" }
+p1 = { kind = "t0", race = "zerg", build = "zerg_muta" }
+
+[[matchup]]
+map = "fighting_spirit"
+games = 28
+p0 = { kind = "model", checkpoint = "checkpoints/area2-conc-bench/ckpt-0", sample = "stochastic" }
+p1 = { kind = "t0", race = "zerg" }
+
+[[matchup]]
+map = "circuit_breaker"
+games = 28
+p0 = { kind = "model", checkpoint = "checkpoints/area2-conc-bench/ckpt-0", sample = "stochastic" }
+p1 = { kind = "t0", race = "zerg" }
