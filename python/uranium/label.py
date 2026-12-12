@@ -206,10 +206,7 @@ def steps(fe: "feat.Features", cmds: Commands, n_steps: int, cutoff_frame: int =
 def teacher_steps(fe: "feat.Features", blob: bytes, n_steps: int, cutoff_frame: int = 0,
                   step_frames: int = STEP_FRAMES) -> tuple[np.ndarray, dict]:
     cols = cpp.shard_unpack(blob)
-    if sh.TEACHER_REPEAT not in cols:
-        raise LabelError(f"teacher column has no {sh.TEACHER_REPEAT} (048 file table)")
-    drop = sh.teacher_drop_steps(np.frombuffer(cols[sh.TEACHER_REPEAT], "<u4"), n_steps, step_frames)
-    return steps(fe, Commands.from_columns(cols), n_steps, cutoff_frame, drop, step_frames)
+    return steps(fe, Commands.from_columns(cols), n_steps, cutoff_frame, sh.teacher_drop_cols(cols, n_steps, step_frames), step_frames)
 
 
 def resolve(fe: "feat.Features", obs: "feat.Obs", step: np.ndarray, raw_frame: bytes | None = None,

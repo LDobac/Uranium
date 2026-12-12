@@ -84,6 +84,7 @@ def test_train_feed_equals_python_rows_048_r10_032_r19(tmp_path, s, threads):
     _write_game(tmp_path / "f", 5, crowd=True, teacher_col=teacher_blob(teacher_raws()))
     _write_game(tmp_path / "f", 6, teacher_col=teacher_blob(teacher_raws(sel=(999,))))
     _write_game(tmp_path / "f", 7, sel=(999,), teacher_col=teacher_blob(teacher_raws()))
+    _write_game(tmp_path / "f", 8, crowd=True, teacher_col=teacher_blob(teacher_busy_raws(), repeats=(19,)))
     items = ld.catalog([tmp_path / "f"])
     bc_obs = {}
     want = _reference(items, s, bc_obs=bc_obs)
@@ -95,9 +96,11 @@ def test_train_feed_equals_python_rows_048_r10_032_r19(tmp_path, s, threads):
         assert vals == want[key], key
         assert frame == 1 + s * key[1]
         assert bool(flags & trainfeed.ROW_START) == (key[1] == 0)
-        assert (vals[8] != vals[1]) <= (key[0] in {items[i].key for i in (4, 5, 6)})
+        assert (vals[8] != vals[1]) <= (key[0] in {items[i].key for i in (4, 5, 6, 7)})
         assert obs_at[(key[0], vals[9])] == bc_obs[key], key
     assert any(vals[9] != key[1] for key, vals, *_ in got)
+    busy = [(key[1], vals) for key, vals, *_ in got if key[0] == items[7].key]
+    assert sum(v[9] != st for st, v in busy) >= 2 and any(v[9] != st and obs_at[(items[7].key, v[9])] != v[0] for st, v in busy)
     bad = {k[0] for k, v, *_ in got if v[7]}
     assert bad == {items[3].key, items[5].key}
 
@@ -810,3 +813,18 @@ def test_bc_obs_cols_reuse_label_observation_row_048_r12():
     rows["item"][2, 3] = 7
     col, hit = trainfeed.bc_obs_cols(rows)
     assert not hit[2, 4] and col[2, 4] == 4
+    cur = np.zeros((2, 3), trainfeed.ROW)
+    cur["flags"] = trainfeed.ROW_VALID
+    cur["item"] = [[4, 4, 4], [7, 7, 7]]
+    cur["step"] = [[16, 17, 18], [0, 1, 2]]
+    cur["bc_obs_step"] = [[13, 15, 18], [0, 0, 1]]
+    lead = rows[:2, 3:]
+    col, hit = trainfeed.bc_obs_cols(cur)
+    assert hit.tolist() == [[False, False, True], [True, True, True]]
+    col, hit = trainfeed.bc_obs_cols(np.concatenate([lead, cur], 1), 3)
+    assert col.tolist() == [[0, 2, 5], [3, 3, 4]] and hit.tolist() == [[True, True, True], [True, True, True]]
+    lead["item"][0] = 5
+    col, hit = trainfeed.bc_obs_cols(np.concatenate([lead, cur], 1), 3)
+    assert hit.tolist() == [[False, False, True], [True, True, True]] and col[0].tolist() == [3, 4, 5]
+    with pytest.raises(ValueError, match="lead"):
+        trainfeed.bc_obs_cols(cur, 4)

@@ -78,6 +78,12 @@ def teacher_drop_steps(repeat_frames, n_steps: int, step_frames: int) -> np.ndar
     return out
 
 
+def teacher_drop_cols(cols: dict, n_steps: int, step_frames: int) -> np.ndarray:
+    if TEACHER_REPEAT not in cols:
+        raise ShardError(f"teacher column has no {TEACHER_REPEAT} (048 file table)")
+    return teacher_drop_steps(np.frombuffer(cols[TEACHER_REPEAT], "<u4"), n_steps, step_frames)
+
+
 OBS_HEAD = np.dtype([("frame", "<u4"), ("n_units", "<u4"), ("n_effects", "<u4"), ("n_completed", "<u4"), ("n_producing", "<u4"),
                      ("grid_bytes", "<u4")])
 
@@ -536,7 +542,7 @@ class Reader:
         blob = self.teacher(e)
         if blob is None:
             return None
-        return teacher_drop_steps(np.frombuffer(cpp.shard_unpack(blob)[TEACHER_REPEAT], "<u4"), n_steps, step_frames)
+        return teacher_drop_cols(cpp.shard_unpack(blob), n_steps, step_frames)
 
     def meta(self, e: Entry) -> dict:
         return json.loads(self._read(META, *e.meta))

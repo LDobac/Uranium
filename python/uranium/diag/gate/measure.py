@@ -375,6 +375,7 @@ class GatePass:
         last_ok = (rows["flags"][:, T - 1] & tf.ROW_VALID) != 0
         self.carry = (np.where(last_ok[:, None], ev1[:, T - 1], False), np.where(last_ok, units[:, T - 1], -1))
         tl, tl_want = self._timeline(rows, raw, valid_np, units)
+        tail = None
         with torch.no_grad():
             for s0 in range(0, T, seg):
                 s1 = s0 + seg
@@ -384,13 +385,14 @@ class GatePass:
                 base = net.core.refresh(st)
                 gr, uu, st, _ = net.core.seq_bank(x, st, win.first[:, s0:s1])
                 ctx = {"s0": s0, "s1": s1, "enc": enc, "obs": obs, "gr": gr, "u": uu, "base": base, "x": x, "masks": masks, "masks_all": masks_all, "units": units, "valid": valid_np,
-                       "game": game_np, "pers": pers, "rows": rows, "raw": raw}
+                       "game": game_np, "pers": pers, "rows": rows, "raw": raw, "tail": tail}
                 self._rows(win, ctx)
                 self._specials(win, ctx)
                 self._probe(ctx)
                 self._bunker(ctx, tl, tl_want)
                 if self.cfg.policy:
                     self._policy(win, ctx)
+                    tail = self._policy_tail(ctx, min(tf.BC_OBS_LEAD, seg))
         self.state = (st.g.float(), st.h.float(), st.n)
         if tl_want.any():
             self.bufs.add("timeline", {k: tl[k][tl_want] for k in gu.TIMELINE.names})
@@ -429,13 +431,35 @@ class GatePass:
                                 "step": np.array([int(c["rows"]["step"][r[0], r[1]]) for r in pr], np.uint32),
                                 "x": c["gr"][lanes, ts].float().cpu().numpy().astype(np.float16)})
 
+    def _policy_tail(self, c, k: int) -> dict:
+        import torch
+
+        L, seg = self.cfg.lanes, self.cfg.segment
+        ti = torch.from_numpy((np.arange(L)[:, None] * seg + np.arange(seg - k, seg)).reshape(-1)).to(c["gr"].device)
+        return {"rows": c["rows"][:, c["s1"] - k:c["s1"]].copy(), "gr": c["gr"].reshape(L * seg, -1)[ti], "u": c["u"].reshape(L * seg, -1)[ti],
+                "enc": self._enc_rows(c["enc"], ti), "obs": c["obs"].index(ti)}
+
+    def _bc_score(self, sp, enc, obs, labels):
+        net = self.model.net
+        nll = (-net.heads(sp, enc, obs, labels, 1.0, None)["joint"]).double().cpu().numpy()
+        greedy = net.heads(sp, enc, obs, None, 0.0, None)["chosen"]
+        la = labels.action.long()
+        info = net.table.info(la)
+        same = greedy["action"] == la
+        full = same & (~info["target_unit"] | (greedy["target_unit"] == labels.target_unit.long())) & (~info["target_loc"] | (greedy["target_loc"] == labels.target_loc.long()))
+        return nll, same.cpu().numpy(), full.cpu().numpy()
+
     def _policy(self, win, c) -> None:
         import torch
 
+        if win.bc_labels_of is None:
+            raise RuntimeError("gate BC NLL needs the window BC labels (bc_labels_of, 048-R7): the model record is not the BC label")
         s0, s1 = c["s0"], c["s1"]
         rows = c["rows"][:, s0:s1]
+        tail = c.get("tail")
+        k = 0 if tail is None else tail["rows"].shape[1]
         w = rows["bc_weight"].astype(np.float64) * c["valid"][:, s0:s1]
-        col, hit = tf.bc_obs_cols(rows)
+        col, hit = tf.bc_obs_cols(np.concatenate([tail["rows"], rows], 1) if k else rows, k)
         units = c["units"][:, s0:s1].reshape(-1)
         a = self.acc
         np.add.at(a["bc_deferred"], units, ((w > 0) & (rows["bc_obs_step"] != rows["step"])).reshape(-1).astype(np.float64))
@@ -448,18 +472,20 @@ class GatePass:
         R = w.size
         sp = net.skip(c["gr"].reshape(R, -1), c["u"].reshape(R, -1))
         enc, obs = c["enc"], c["obs"]
-        if (col != np.arange(S)).any():
-            idx = torch.from_numpy((np.arange(L)[:, None] * S + col).reshape(R)).to(sp.device)
+        own = np.where(col >= k, col - k, np.arange(S))
+        if (own != np.arange(S)).any():
+            idx = torch.from_numpy((np.arange(L)[:, None] * S + own).reshape(R)).to(sp.device)
             sp, enc, obs = sp[idx], self._enc_rows(enc, idx), obs.index(idx)
-        labels = (win.bc_labels_of or win.labels_of)(s0, s1)
-        out = net.heads(sp, enc, obs, labels, 1.0, None)
-        nll = (-out["joint"]).double().cpu().numpy()
-        greedy = net.heads(sp, enc, obs, None, 0.0, None)["chosen"]
-        la = labels.action.long()
-        info = net.table.info(la)
-        same = greedy["action"] == la
-        full = same & (~info["target_unit"] | (greedy["target_unit"] == labels.target_unit.long())) & (~info["target_loc"] | (greedy["target_loc"] == labels.target_loc.long()))
-        agree, agree_full = same.cpu().numpy(), full.cpu().numpy()
+        labels = win.bc_labels_of(s0, s1)
+        nll, agree, agree_full = self._bc_score(sp, enc, obs, labels)
+        back = np.flatnonzero((hit & (col < k) & (w > 0)).reshape(R))
+        if back.size:
+            dev = sp.device
+            rr = torch.from_numpy(back).to(dev)
+            ti = torch.from_numpy((np.arange(L)[:, None] * k + np.minimum(col, k - 1)).reshape(R)[back]).to(dev)
+            got = self._bc_score(net.skip(tail["gr"][ti], tail["u"][ti]), self._enc_rows(tail["enc"], ti), tail["obs"].index(ti), labels.index(rr))
+            for arr, v in zip((nll, agree, agree_full), got):
+                arr[back] = v
         wf = w.reshape(R)
         ok = np.isfinite(nll)
         np.add.at(a["bc_sum"], units, np.where(ok, wf * np.where(ok, nll, 0.0), 0.0))

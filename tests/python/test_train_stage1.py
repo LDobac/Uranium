@@ -551,8 +551,8 @@ def test_schema_mismatch_refused_and_weights_safetensors_032_r6_061_r10(data, tm
     sz = st["model_sizes"]
     assert sz["self_bins"] == sum(a.bins.self_bins()) and sz["belief"] == sum(p.numel() for p in a.model.belief.parameters())
     assert st["bins_sha256"] == train.bins_digest(a.bins) and len(st["bins_sha256"]) == 64
-    assert st["version"] == train.VERSION == 2
-    bad = [({"feature_schema": st["feature_schema"] + 1}, "032-R6"), ({"version": 1}, "version 1"),
+    assert st["version"] == train.VERSION == 3
+    bad = [({"feature_schema": st["feature_schema"] + 1}, "032-R6"), ({"version": 1}, "version 1"), ({"version": 2}, "version 2"),
            ({"wm_config": {**st["wm_config"], "distances": [1, 8]}}, "wm_config"), ({"belief_config": {**st["belief_config"], "blocks": 99}}, "belief_config"),
            ({"belief_config": {**st["belief_config"], "tokens_n": 46}}, "belief_config")]
     b = make(data)

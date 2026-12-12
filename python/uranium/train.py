@@ -19,7 +19,7 @@ from uranium.shard import trainfeed as tf
 from uranium.shard import wmtargets as wt
 from uranium.step import STEP_FRAMES
 
-VERSION = 2
+VERSION = 3
 STATE = "train_state.json"
 OPTIM = "optim-adamw.safetensors"
 LANES = "lanes.safetensors"

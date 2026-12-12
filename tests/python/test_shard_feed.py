@@ -125,6 +125,18 @@ def teacher_raws(sel=(3, 4), frames=(8, 20, 32, 44, 56)) -> list:
     return [Raw(f, 0x14, MOVE, False, list(sel), -1, 1000 + 32 * k, 480, bytes(3)) for k, f in enumerate(frames)]
 
 
+def teacher_busy_raws() -> list:
+    attack = kit.action("Attack_Unit")
+    return [Raw(20, 0x14, MOVE, False, [2], -1, 900, 480, bytes(3)), Raw(20, 0x14, MOVE, False, [3], -1, 930, 480, bytes(3)),
+            Raw(21, 0x14, MOVE, False, [3], -1, 960, 480, bytes(3)), Raw(33, 0x14, MOVE, False, [2], -1, 1000, 480, bytes(3)),
+            Raw(34, 0x14, MOVE, False, [4], -1, 1040, 480, bytes(3)), Raw(35, 0x14, attack, False, [3], 6, 0xFFFF, 0xFFFF, bytes(3))]
+
+
+def teacher_dense_raws(steps: int, s: int = 6) -> list:
+    return [Raw(2 + s * k, 0x14, MOVE, False, [2 + j], -1, 640 + 32 * (k % 10), 320 + 32 * j, bytes(3))
+            for k in range(1, steps - 4, 3) for j in range(3)]
+
+
 def teacher_blob(raws, repeats=(19, 43)) -> bytes:
     cols = cpp.shard_unpack(cmd_blob(raws))
     cols[sh.TEACHER_REPEAT] = np.asarray(repeats, "<u4").tobytes()
