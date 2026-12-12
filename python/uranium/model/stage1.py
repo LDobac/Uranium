@@ -103,12 +103,12 @@ def shared_casts(model: Stage1, g):
     return bf16_linears(model.net.core, model.wm.heads_k) if shared_casts_on(g) else contextlib.nullcontext()
 
 
-def _segment(model: Stage1, win: Window, x_target, counts: dict, bel_count, drop, s0: int, seg: int, w: LossWeights, g, h, n):
+def _segment(model: Stage1, win: Window, x_target, counts: dict, bel_count, drop, s0: int, seg: int, w: LossWeights, g, h, n, cache: dict | None = None):
     with train_scope(), shared_casts(model, g):
-        return _segment_body(model, win, x_target, counts, bel_count, drop, s0, seg, w, g, h, n)
+        return _segment_body(model, win, x_target, counts, bel_count, drop, s0, seg, w, g, h, n, cache)
 
 
-def _segment_body(model: Stage1, win: Window, x_target, counts: dict, bel_count, drop, s0: int, seg: int, w: LossWeights, g, h, n):
+def _segment_body(model: Stage1, win: Window, x_target, counts: dict, bel_count, drop, s0: int, seg: int, w: LossWeights, g, h, n, cache: dict | None = None):
     net, wm, bel = model.net, model.wm, model.belief
     lanes, s1, r = win.lanes, s0 + seg, wm.cfg.reach()
     rows = lanes * seg
@@ -118,7 +118,7 @@ def _segment_body(model: Stage1, win: Window, x_target, counts: dict, bel_count,
     st = State(g, h, h.new_empty(0), h.new_empty(0), n)
     gr, u, out, bank = net.core.seq_bank(x, st, win.first[:, s0:s1], detach=False)
     y = BeliefTarget(win.belief.idx[:, s0:s1].reshape(rows, -1), win.belief.frac[:, s0:s1].reshape(rows, -1), win.belief.mask[:, s0:s1].reshape(rows))
-    b = bel.condition(gr.reshape(rows, -1), y, w.mix).view(lanes, seg, -1)
+    b = bel.condition(gr.reshape(rows, -1), y, w.mix, cache=cache).view(lanes, seg, -1)
     labels: ActionBatch = win.labels_of(s0, s1)
     o = wm_loss(wm, net, gr, enc, labels, bank, x_target[:, s0:s1 + r], b, sub_target(win.tgt, s0, s1 + r), sub_acts(win.acts, s0, s1, r),
                 win.unknown[:, s0:s1], drop=drop[:, s0:s1], counts=counts)
@@ -164,7 +164,7 @@ def window_loss(model: Stage1, win: Window, state: State, drop, weights: LossWei
     g, h, n = state.g, state.h, state.n
     total, parts, terms = None, {}, {}
     for s0 in range(0, t, seg):
-        fn = partial(_segment, model, win, x_target, counts, bel_count, drop, s0, seg, weights)
+        fn = partial(_segment, model, win, x_target, counts, bel_count, drop, s0, seg, weights, cache={})
         loss, p, tm, g, h, n = checkpoint(fn, g, h, n, use_reentrant=False) if recompute else fn(g, h, n)
         total = loss if total is None else total + loss
         for k, v in p.items():

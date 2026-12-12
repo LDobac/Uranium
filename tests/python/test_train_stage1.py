@@ -297,6 +297,7 @@ def test_belief_mix_range_and_fingerprint_r5_k260_k203():
 
 
 def test_belief_mix_trains_resumes_and_recomputes_r5_k260_k203(data, tmp_path):
+    from uranium.model.belief import BeliefTarget
     from uranium.model.core import State
     from uranium.model.stage1 import window_loss
 
@@ -343,16 +344,44 @@ def test_belief_mix_trains_resumes_and_recomputes_r5_k260_k203(data, tmp_path):
         m.eval()
         drop = torch.zeros(2, 32, dtype=torch.bool)
         res = []
-        for recompute in (True, False):
-            m.zero_grad(set_to_none=True)
-            torch.manual_seed(11)
-            g, h, n = tr._zero_state()
-            loss, _, _ = window_loss(m, win, State(g, h, h.new_empty(0), h.new_empty(0), n), drop, tr.weights, 16, recompute)
-            loss.backward()
-            res.append((loss.detach(), {k: p.grad.clone() for k, p in m.named_parameters() if p.grad is not None}))
+        sample = m.belief.sample
+        draws = []
+
+        def counted(*a, **k):
+            draws.append(1)
+            return sample(*a, **k)
+
+        m.belief.sample = counted
+        try:
+            for recompute in (True, False):
+                m.zero_grad(set_to_none=True)
+                torch.manual_seed(11)
+                draws.clear()
+                g, h, n = tr._zero_state()
+                loss, _, _ = window_loss(m, win, State(g, h, h.new_empty(0), h.new_empty(0), n), drop, tr.weights, 16, recompute)
+                loss.backward()
+                res.append((loss.detach(), {k: p.grad.clone() for k, p in m.named_parameters() if p.grad is not None}, len(draws), torch.rand(3)))
+        finally:
+            del m.belief.sample
         torch.testing.assert_close(res[0][0], res[1][0], rtol=1e-5, atol=1e-6)
         for k, v in res[1][1].items():
             torch.testing.assert_close(res[0][1][k], v, rtol=1e-4, atol=1e-6)
+        assert res[0][2] == res[1][2] == 32 // 16
+        torch.testing.assert_close(res[0][3], res[1][3], rtol=0, atol=0)
+        bel = m.belief
+        rows = 2 * 16
+        y = BeliefTarget(win.belief.idx[:, :16].reshape(rows, -1), win.belief.frac[:, :16].reshape(rows, -1), win.belief.mask[:, :16].reshape(rows))
+        gr = torch.randn(rows, bel.cond.in_features)
+        got = []
+        cache: dict = {}
+        for _ in range(2):
+            torch.manual_seed(3)
+            got.append((bel.condition(gr, y, 0.5, cache=cache).detach(), torch.rand(4)))
+        assert set(cache) == {"s", "pick", "rng"}
+        torch.testing.assert_close(got[0][0], got[1][0], rtol=0, atol=0)
+        torch.testing.assert_close(got[0][1], got[1][1], rtol=0, atol=0)
+        torch.manual_seed(3)
+        torch.testing.assert_close(bel.condition(gr, y, 0.5).detach(), got[0][0], rtol=0, atol=0)
     finally:
         tr.close()
 
@@ -980,3 +1009,40 @@ def test_train_switch_meta_records_applied_values_060_r1_k485(data, monkeypatch)
         monkeypatch.setenv(dv.TRAIN_COMPILE, mode)
         with pytest.raises(ValueError, match=dv.TRAIN_COMPILE):
             make(data)
+
+
+def test_train_main_passes_subset_to_fingerprint_k203(tmp_path, monkeypatch):
+    import hashlib
+
+    from uranium import train
+    from uranium.storage import stop
+    from uranium.shard.hashlist import write_hash_list
+
+    units = [hashlib.sha256(bytes([g])).hexdigest() for g in (1, 2, 3)]
+    write_hash_list(tmp_path / "sub.txt", units)
+    cfg = tmp_path / "c.toml"
+    cfg.write_text('[train]\nlanes = 2\n\n[data]\nsubset = "sub.txt"\n', encoding="utf-8")
+    monkeypatch.setenv("URANIUM_SHARED_DIR", str(tmp_path))
+    monkeypatch.setenv("URANIUM_CACHE_DIR", str(tmp_path / "cache"))
+    seen = {}
+
+    class Stop(Exception):
+        pass
+
+    def fake(*a, **k):
+        seen.update(k)
+        raise Stop
+
+    monkeypatch.setattr(train, "data_folders", lambda c, r: [])
+    def items(folders, root, sub):
+        seen["units"] = sub
+        return []
+
+    monkeypatch.setattr(train, "train_items", items)
+    monkeypatch.setattr(train, "map_pre_of", lambda: None)
+    monkeypatch.setattr(train, "Trainer", fake)
+    monkeypatch.setattr(stop, "install_stop_handler", lambda tag: None)
+    with pytest.raises(Stop):
+        train.main(["--run", "x", "--config", str(cfg), "--backend", "cpu", "--provisional", "--data-root", str(tmp_path)])
+    assert seen["units"] == frozenset(units)
+    assert seen["subset"] == train.subset_digest(frozenset(units)) != ""

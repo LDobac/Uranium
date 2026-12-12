@@ -78,6 +78,23 @@ class BeliefTarget:
     mask: torch.Tensor
 
 
+def rng_get(generator, device):
+    if generator is not None:
+        return generator.get_state()
+    if device.type == "cuda":
+        return torch.cuda.get_rng_state(device)
+    return torch.get_rng_state()
+
+
+def rng_set(state, generator, device) -> None:
+    if generator is not None:
+        generator.set_state(state)
+    elif device.type == "cuda":
+        torch.cuda.set_rng_state(state, device)
+    else:
+        torch.set_rng_state(state)
+
+
 def token_ranges(kinds: list[int], mode: str, group: int) -> list[tuple[int, int]]:
     if mode == TOKENS_VALUE:
         return [(v, v + 1) for v in range(len(kinds))]
@@ -290,11 +307,17 @@ class Belief(nn.Module):
     def vector(self, values):
         return self.vec(values.to(self.vec.l1.weight.dtype))
 
-    def condition(self, gr, y: BeliefTarget, rate: float, generator=None):
+    def condition(self, gr, y: BeliefTarget, rate: float, generator=None, cache: dict | None = None):
         values = self.normalize_target(y)
         if rate > 0:
-            with torch.no_grad():
-                s = self.normalize_bins(self.sample(gr.detach(), 1, 1.0, generator)[:, 0])
-            pick = torch.rand(values.shape[0], generator=generator, device=values.device) < rate
+            if cache is not None and "s" in cache:
+                s, pick = cache["s"], cache["pick"]
+                rng_set(cache["rng"], generator, values.device)
+            else:
+                with torch.no_grad():
+                    s = self.normalize_bins(self.sample(gr.detach(), 1, 1.0, generator)[:, 0])
+                pick = torch.rand(values.shape[0], generator=generator, device=values.device) < rate
+                if cache is not None:
+                    cache.update(s=s, pick=pick, rng=rng_get(generator, values.device))
             values = torch.where(pick[:, None], s, values)
         return self.vector(values)

@@ -842,6 +842,8 @@ def test_k483_dagger_list_and_gate_run_val_list_050_r11(tiny):
         round_eval._check_score(score, SimpleNamespace(record={"checkpoint_sha256": "0" * 64, "checkpoint_id": "x"}, path=out))
     with pytest.raises(ValueError, match="listed games are not in the validation share"):
         run(tiny["base"] / "dagger_missing", later)
+
+
 def _cpass(t, out, **kw):
     from uranium.diag.gate import measure as gm
 

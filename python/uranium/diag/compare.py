@@ -31,6 +31,8 @@ BELIEF_AXES = ("belief_size", "belief_cond")
 Q_SETS = ("human", "public_bot")
 Q_MEASURES = ("calib", "crps", "brier")
 GATE_DATA = "val"
+GATE_VAL_LIST = "val-list:"
+QUALITY_RULE = "default, unconfirmed (기본안(미확정, 사용자 확인 대기), run table 6.11): 6 measures each against the noise; better if none worse and one better, worse if none better and one worse, else within"
 GATE_NEEDS = {GATE_MID: {"cond": "truth"}, GATE_END: {"cond": "truth", "latent": True}, GATE_SAMPLE: {"cond": "sample"}}
 
 
@@ -357,8 +359,9 @@ def train_step_of(meta: dict) -> int | None:
 
 
 def check_gate(meta: dict, where, kind: str, update: int | None = None) -> None:
-    if meta.get("data") != GATE_DATA:
-        raise ValueError(f"{where}: gate pass over {meta.get('data')!r}, short compare judges on the validation share only (--data {GATE_DATA}, K234, K261)")
+    data = str(meta.get("data", ""))
+    if data != GATE_DATA and not data.startswith(GATE_VAL_LIST):
+        raise ValueError(f"{where}: gate pass over {meta.get('data')!r}, short compare judges on the validation share only (--data {GATE_DATA}, or a validation subset with --val-list; --list can hold test games, K234, K261)")
     cfg = meta.get("cfg", {})
     for k, v in GATE_NEEDS[kind].items():
         if cfg.get(k) != v:
@@ -684,7 +687,7 @@ def build_table(plan: Plan, cfg_root: Path, res: Results, k480_changed: bool | N
     return {"rows": rows, "due": due, "adopted": [c.name for c in adopted], "combo": combo_cells(adopted),
             "rule": {"main": list(MAIN) + (["latent (same encoder)"] if x_in_rule else []), "noise": "|base seed 1 - base seed 2|",
                      "adopt": "no main metric worse than noise and one better (K203); tie=adopt cells also when all within (K205, K206)",
-                     "belief_quality": "belief axes: belief NLL within noise -> sample quality (①-9, m 32, human and public bot, |calib|, CRPS, Brier) decides (K205, K259, 036 §2)",
+                     "belief_quality": "belief axes: belief NLL within noise -> sample quality (①-9, m 32, human and public bot, |calib|, CRPS, Brier) decides (K205, K259, 036 §2)", "quality_merge": QUALITY_RULE,
                      "mix": "sample-condition explicit loss better than noise and truth-condition main metrics not worse (K260, K496)",
                      "mid_stop": "at the mid checkpoint both main metrics worse than noise (K497)", "boot": f"{res.n_boot} unit bootstrap 95% (K262)"}}
 
@@ -732,7 +735,7 @@ def markdown(t: dict) -> str:
     qrows = [r for r in t["rows"] if "quality" in r and r["axis"] != "base"]
     if qrows:
         qkeys = [f"q.{s}.{k}" for s in Q_SETS for k in Q_MEASURES]
-        out += ("\n| belief 축 칸 | belief NLL 판정 | 표본 품질 판정(①-9) | " + " | ".join(qkeys) + " |\n|" + "---|" * (3 + len(qkeys)) + "\n")
+        out += ("\n| belief 축 칸 | belief NLL 판정 | 표본 품질 판정(①-9, 기본안(미확정, 사용자 확인 대기)) | " + " | ".join(qkeys) + " |\n|" + "---|" * (3 + len(qkeys)) + "\n")
         for r in qrows:
             q = r["quality"]
             nll = (r.get("end") or {}).get("belief", {}).get("verdict", "")

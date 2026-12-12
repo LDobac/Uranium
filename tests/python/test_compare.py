@@ -349,6 +349,7 @@ def test_compare_gate_meta_checks_k234_k261_k497(tmp_path):
     cmp.check_gate({**good, "cfg": {"cond": "truth", "latent": False}}, "x", cmp.GATE_MID, None)
     for meta, kind, upd, want in (({**good, "data": "test"}, cmp.GATE_END, None, "validation share"),
                                   ({**good, "data": "half_round"}, cmp.GATE_MID, None, "validation share"),
+                                  ({**good, "data": "list:sub.txt"}, cmp.GATE_END, None, "val-list"),
                                   ({**good, "cfg": {"cond": "truth", "latent": False}}, cmp.GATE_END, None, "latent"),
                                   ({**good, "cfg": {"cond": "truth", "latent": True}}, cmp.GATE_SAMPLE, None, "cond"),
                                   ({**good, "cfg": {"cond": "sample", "latent": True}}, cmp.GATE_MID, None, "cond"),
@@ -403,3 +404,33 @@ def test_compare_subset_main_draws_train_share_only_k203_k234(tmp_path):
     assert cmp.main(args + ["--force"]) == 0 and read_hash_list(root / "sub.txt") == got
     sub = train.train_items([d], root, train.read_subset(train.DataCfg(subset="sub.txt"), root))
     assert {split.unit_of(it.meta) for it in sub} == got
+
+
+def test_compare_gate_accepts_validation_list_k234_k483():
+    from uranium.diag.gate import round_eval
+
+    assert cmp.GATE_VAL_LIST == round_eval.VAL_LIST
+    meta = {"data": round_eval.list_tag(["u1", "u2"]), "cfg": {"cond": "truth", "latent": True}, "train_step": 2442}
+    cmp.check_gate(meta, "x", cmp.GATE_END, 2442)
+    cmp.check_gate({**meta, "cfg": {"cond": "truth"}}, "x", cmp.GATE_MID, None)
+
+
+def test_compare_quality_needs_same_start_points_259(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+
+    res = cmp.Results(tmp_path, 8, 0)
+    runs = {"a": SimpleNamespace(meta={"starts": 3, "starts_sha256": "x"}), "b": SimpleNamespace(meta={"starts": 3, "starts_sha256": "x"}),
+            "c": SimpleNamespace(meta={"starts": 3, "starts_sha256": "y"}), "d": SimpleNamespace(meta={"starts": 0, "starts_sha256": "z"}), "e": None}
+    monkeypatch.setattr(res, "run", lambda name, kind: runs[name])
+    monkeypatch.setattr(cmp, "quality_metrics", lambda run, w: {"q.human.crps": (1.0, np.zeros(8))})
+    assert res.quality("a") and res.quality("b") and res.quality("d") is None and res.quality("e") is None
+    with pytest.raises(ValueError, match="start points differ"):
+        res.quality("c")
+
+
+def test_compare_quality_rule_marked_unconfirmed(tmp_path):
+    tab = cmp.build_table(cmp.load_plan(CELLS), ROOT, _Fake(tmp_path, {}))
+    assert "기본안(미확정, 사용자 확인 대기)" in tab["rule"]["quality_merge"]
+    md = cmp.markdown({"rows": [{"cell": "belief_s", "axis": "belief_size", "quality": {"judge": None, "verdict": "unknown"}, "lanes": 4, "T": 1024,
+                                 "segment": 16}], "due": [], "combo": None})
+    assert "기본안(미확정, 사용자 확인 대기)" in md
