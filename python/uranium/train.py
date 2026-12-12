@@ -31,6 +31,7 @@ LOG_EVERY = 1
 ALLOC_CONF = "PYTORCH_CUDA_ALLOC_CONF"
 ALLOC_DEFAULT = "expandable_segments:True"
 FEED_HOST = "URANIUM_FEED_HOST"
+CUDA_TRAIN_DEFAULTS = {"URANIUM_TRAIN_COMPILE": "default", FEED_HOST: "on"}
 
 
 @dataclass
@@ -743,6 +744,11 @@ def alloc_default(environ=None) -> str:
     return environ.setdefault(ALLOC_CONF, ALLOC_DEFAULT)
 
 
+def train_defaults(environ=None) -> dict:
+    environ = os.environ if environ is None else environ
+    return {k: environ.setdefault(k, v) for k, v in CUDA_TRAIN_DEFAULTS.items()}
+
+
 def model_meta(model, belief_kw: dict | None = None) -> dict:
     d, blocks = model.belief.cfg.dims()
 
@@ -919,6 +925,7 @@ def main(argv: list[str] | None = None) -> int:
     a = p.parse_args(argv)
     if a.backend == "cuda":
         alloc_default()
+        train_defaults()
     import torch
 
     from uranium.device import configure

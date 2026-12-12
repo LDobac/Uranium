@@ -577,6 +577,8 @@ def test_alloc_conf_default_only_when_unset_on_cuda_user_2026_12_12(monkeypatch,
     missing = str(tmp_path / "none.toml")
     monkeypatch.setenv(train.ALLOC_CONF, "unset")
     monkeypatch.delenv(train.ALLOC_CONF)
+    for k in train.CUDA_TRAIN_DEFAULTS:
+        monkeypatch.delenv(k, raising=False)
     with pytest.raises(FileNotFoundError):
         train.main(["--run", "x", "--config", missing, "--backend", "cpu"])
     assert train.ALLOC_CONF not in __import__("os").environ
@@ -587,6 +589,28 @@ def test_alloc_conf_default_only_when_unset_on_cuda_user_2026_12_12(monkeypatch,
     with pytest.raises(FileNotFoundError):
         train.main(["--run", "x", "--config", missing])
     assert __import__("os").environ[train.ALLOC_CONF] == "max_split_size_mb:512"
+
+
+def test_train_speed_defaults_only_when_unset_on_cuda_k485(monkeypatch, tmp_path):
+    import os
+
+    from uranium import train
+
+    env = {}
+    assert train.train_defaults(env) == {"URANIUM_TRAIN_COMPILE": "default", "URANIUM_FEED_HOST": "on"} and env == train.CUDA_TRAIN_DEFAULTS
+    env = {"URANIUM_TRAIN_COMPILE": "off", "URANIUM_FEED_HOST": "off"}
+    assert train.train_defaults(env) == {"URANIUM_TRAIN_COMPILE": "off", "URANIUM_FEED_HOST": "off"}
+    missing = str(tmp_path / "none.toml")
+    for k in (*train.CUDA_TRAIN_DEFAULTS, train.ALLOC_CONF):
+        monkeypatch.setenv(k, "unset")
+        monkeypatch.delenv(k)
+    with pytest.raises(FileNotFoundError):
+        train.main(["--run", "x", "--config", missing, "--backend", "cpu"])
+    assert not any(k in os.environ for k in train.CUDA_TRAIN_DEFAULTS)
+    monkeypatch.setenv("URANIUM_FEED_HOST", "off")
+    with pytest.raises(FileNotFoundError):
+        train.main(["--run", "x", "--config", missing])
+    assert os.environ["URANIUM_TRAIN_COMPILE"] == "default" and os.environ["URANIUM_FEED_HOST"] == "off"
 
 
 def test_nonfinite_lane_state_reset_and_logged_o1(data):

@@ -208,6 +208,7 @@ class UraniumNet(nn.Module):
 - `ObsBatch`·`ActionBatch`·`PrivBatch`는 030 §1 레이아웃 텐서. 호스트 쪽 feature·collate(패딩 포함)는 C++(048), 미리 잡은 pinned 배치 버퍼에 직접 씀.
 - 인코더·머리는 B×T를 펼쳐 병렬, 코어만 T를 따라 순차.
 - BC: 머리별 CE × 사용 마스크(041). RL: 042. 세계 모델·belief 손실: 035·036.
+- 1단계 학습(`train`) 최적화 스위치(032-R19 채택, 2026-12-13 코디네이터 결정 K485): CUDA에서 환경변수가 없으면 `URANIUM_TRAIN_COMPILE=default`·`URANIUM_FEED_HOST=on`, `off` = 기준 구현. 엔티티 attention 커널은 060-R1. 측정 [train_speed_opt1](../report/bench/2026_12_12_22_15_train_speed_opt1.md)
 
 ## Acceptance Criteria
 - 032-AC1: CPU 대비 같은 가중치·입력의 forward 출력(헤드별 log-prob, critic) 차이가 ROCm f32 추론 ≤ 1e-4, CUDA f32(TF32) ≤ 1e-2. CUDA bf16 혼합은 출력 최대 차이 ≤ 0.15, 헤드별 정책 분포 KL 평균 ≤ 1e-3, greedy 액션 일치율 ≥ 95%. pytest `gpu` 마커

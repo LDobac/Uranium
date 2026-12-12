@@ -125,9 +125,9 @@ cp -n <shared>/datasets/replays/build/maps/*.toml <URANIUM_MAPS_DIR>/     # Wind
 | `URANIUM_BC_PAD_ENTITIES` | BC 학습 엔티티 패딩 단위(엔티티 상한 512의 약수; 평가·RL·추론은 설정값 그대로; CUDA에서 바꾸면 폭 종류가 늘어 torch.compile graph가 늘 수 있음, [041](../spec/2026_10_15_22_24_041-imitation-learning.md) 구현 메모) | 설정값(64) | 학습 `32` |
 | `URANIUM_COMPILE` | BC forward torch.compile(Triton 필요); `reduce-overhead` = CUDA graph 재생 | 학습 `reduce-overhead` | `off` |
 | `URANIUM_RL_COMPILE` | RL 학습기 forward·KL 참조 forward torch.compile(값은 `URANIUM_COMPILE`과 같음, Triton 필요). graph 모드(`reduce-overhead`)는 바깥 LSTM 모델의 실게임 RL에서 추론 서버를 오래 멈출 수 있어 권장하지 않음 | `off` | `off` |
-| `URANIUM_TRAIN_COMPILE` | 1단계 학습(`train`) torch.compile: 코어 구간 16 step 한 그래프·imagine step·세계 모델 머리, 구간마다 Linear bf16 변환 공유. `off` = 기준 구현. T 1,024·레인 4 30 update(공급 호스트·`fused`와 함께) 54.2 → 27.4 s, 최대 할당 13.60 → 10.32 GiB([train_speed_opt1](../report/bench/2026_12_12_22_15_train_speed_opt1.md)). 첫 update 컴파일 1~6분 | `off`(채택 기본값 사용자 결정 대기) | 학습 안 함 |
+| `URANIUM_TRAIN_COMPILE` | 1단계 학습(`train`) torch.compile: 코어 구간 16 step 한 그래프·imagine step·세계 모델 머리, 구간마다 Linear bf16 변환 공유. `off` = 기준 구현. T 1,024·레인 4 30 update(공급 호스트·`fused`와 함께) 54.2 → 27.4 s, 최대 할당 13.60 → 10.32 GiB([train_speed_opt1](../report/bench/2026_12_12_22_15_train_speed_opt1.md)). 첫 update 컴파일 1~6분 | 학습 `default`(`train` 진입점, 환경변수 없을 때, K485) | 학습 안 함 |
 | `URANIUM_TRAIN_COMPILE_PARTS` | 위 compile 부분 고르기(`core,imagine,head` 중) | 셋 다 | - |
-| `URANIUM_FEED_HOST` | 1단계 학습 공급기 고정 버퍼를 update 끝까지 쥐고 구간 칸만 GPU로 복사(GPU 공급 버퍼 1.49 GiB 없앰, 관측·손실 비트 동일) | `off`(채택 기본값 사용자 결정 대기) | 학습 안 함 |
+| `URANIUM_FEED_HOST` | 1단계 학습 공급기 고정 버퍼를 update 끝까지 쥐고 구간 칸만 GPU로 복사(GPU 공급 버퍼 1.49 GiB 없앰, 관측·손실 비트 동일) | 학습 `on`(`train` 진입점, 환경변수 없을 때, K485) | 학습 안 함 |
 | `URANIUM_RL_CHANNELS_LAST` | RL 학습기·KL 참조 모델만 channels-last + stem 채움(추론 서버 모델은 그대로) | `off` | `off` |
 | `URANIUM_ADAM`, `URANIUM_COMPILE_DYNAMIC`, `URANIUM_COMPILE_RNG` | 기본값 유지(`COMPILE_DYNAMIC=on`은 재컴파일 못 없앰) | - | - |
 
