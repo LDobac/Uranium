@@ -19,7 +19,7 @@ from uranium.model.world import PARTS, WMActions, WMConfig, WMTarget, WorldModel
 
 SEGMENT = 16
 TRAIN_GRAPH = "URANIUM_TRAIN_GRAPH"
-TRAIN_GRAPH_MODES = ("off", "manual")
+TRAIN_GRAPH_MODES = ("off", "manual", "on")
 
 
 @dataclass
@@ -196,10 +196,10 @@ def _amp_state(dev: torch.device) -> list:
     return [(k, torch.is_autocast_enabled(k), torch.get_autocast_dtype(k)) for k in kinds]
 
 
-def _autocast(amp: list):
+def _autocast(amp: list, cache: bool = True):
     stack = contextlib.ExitStack()
     for k, on, dtype in amp:
-        stack.enter_context(torch.autocast(k, dtype=dtype, enabled=on))
+        stack.enter_context(torch.autocast(k, dtype=dtype, enabled=on, cache_enabled=cache))
     return stack
 
 
@@ -215,22 +215,43 @@ def window_forward(model: Stage1, win: Window, state: State, drop, weights: Loss
     dev = state.g.device
     cuda = dev.type == "cuda"
     amp = _amp_state(dev)
+    if cuda and train_graph() == "on":
+        from uranium.model.seggraph import runner
+
+        graphs = runner(model, seg, weights, dev)
+        if graphs.ready():
+            return graphs.forward(win, state, x_target, counts, bel_count, drop, amp)
+        total, parts, out, back = _manual_forward(model, win, state, drop, weights, seg, x_target, counts, bel_count, amp, False)
+
+        def first_backward():
+            back()
+            graphs.learn_params(model.parameters())
+
+        return total, parts, out, first_backward
+    return _manual_forward(model, win, state, drop, weights, seg, x_target, counts, bel_count, amp)
+
+
+def _manual_forward(model: Stage1, win: Window, state: State, drop, weights: LossWeights, seg: int, x_target, counts: dict, bel_count, amp: list,
+                    cache: bool = True):
+    t = win.steps
+    dev = state.g.device
+    cuda = dev.type == "cuda"
     fn = partial(_segment, model, win, x_target, counts, bel_count, drop)
     g, h, n = state.g, state.h, state.n
     total, parts, saved = None, {}, []
     for s0 in range(0, t, seg):
         saved.append((s0, g, h, n, torch.get_rng_state(), torch.cuda.get_rng_state(dev) if cuda else None))
-        with torch.enable_grad(), plain_chunks(), torch.autograd.graph.saved_tensors_hooks(_pack_nothing, _unpack_nothing):
+        with torch.enable_grad(), plain_chunks(), torch.autograd.graph.saved_tensors_hooks(_pack_nothing, _unpack_nothing), _autocast(amp, cache):
             loss, p, _, g, h, n = fn(s0, seg, weights, g, h, n)
         loss, g, h, n = loss.detach(), g.detach(), h.detach(), n.detach()
         total = loss if total is None else total + loss
         for k, v in p.items():
             parts[k] = parts.get(k, 0.0) + v
     out = State(g, h, h.new_empty(0), h.new_empty(0), n)
-    return total, parts, out, partial(window_backward, fn, seg, weights, saved, amp, dev)
+    return total, parts, out, partial(window_backward, fn, seg, weights, saved, amp, dev, cache)
 
 
-def window_backward(fn, seg: int, weights: LossWeights, saved: list, amp: list, dev: torch.device) -> None:
+def window_backward(fn, seg: int, weights: LossWeights, saved: list, amp: list, dev: torch.device, cache: bool = True) -> None:
     cuda = dev.type == "cuda"
     dg = dh = None
     with torch.random.fork_rng(devices=[dev] if cuda else []):
@@ -241,7 +262,7 @@ def window_backward(fn, seg: int, weights: LossWeights, saved: list, amp: list, 
                 torch.cuda.set_rng_state(dev_rng, dev)
             if i:
                 g, h = g.detach().requires_grad_(), h.detach().requires_grad_()
-            with torch.enable_grad(), plain_chunks(), _autocast(amp):
+            with torch.enable_grad(), plain_chunks(), _autocast(amp, cache):
                 loss, _, _, go, ho, _ = fn(s0, seg, weights, g, h, n)
             outs, grads = ([loss], [None]) if loss.requires_grad else ([], [])
             for o, d in ((go, dg), (ho, dh)):

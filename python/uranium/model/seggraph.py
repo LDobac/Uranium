@@ -1,0 +1,265 @@
+import dataclasses
+import weakref
+from functools import partial
+
+import torch
+
+from uranium.model.belief import BeliefTarget
+from uranium.model.core import State
+from uranium.model.rollout import plain_chunks
+
+_RUNNERS: "weakref.WeakKeyDictionary" = weakref.WeakKeyDictionary()
+
+
+def _pack_nothing(t):
+    return None
+
+
+def _unpack_nothing(x):
+    raise RuntimeError("segment graph forward keeps no activations")
+
+
+def _flat(x, out: list):
+    if isinstance(x, torch.Tensor):
+        out.append(x)
+        return ("T",)
+    if dataclasses.is_dataclass(x):
+        return ("D", type(x), [(f.name, _flat(getattr(x, f.name), out)) for f in dataclasses.fields(x)])
+    if isinstance(x, dict):
+        return ("M", [(k, _flat(v, out)) for k, v in x.items()])
+    return ("C", x)
+
+
+def _unflat(spec, it):
+    kind = spec[0]
+    if kind == "T":
+        return next(it)
+    if kind == "D":
+        return spec[1](**{k: _unflat(s, it) for k, s in spec[2]})
+    if kind == "M":
+        return {k: _unflat(s, it) for k, s in spec[1]}
+    return spec[1]
+
+
+def _key(spec, flat: list) -> tuple:
+    return (repr(spec), tuple((tuple(t.shape), t.dtype) for t in flat))
+
+
+def segment_inputs(win, x_target, counts: dict, bel_count, drop, s0: int, seg: int, r: int) -> dict:
+    from uranium.model.stage1 import sub_acts, sub_target
+
+    s1 = s0 + seg
+    b = win.belief
+    return {"obs": win.obs_of(s0, s1), "labels": win.labels_of(s0, s1), "first": win.first[:, s0:s1], "unknown": win.unknown[:, s0:s1],
+            "tgt": sub_target(win.tgt, s0, s1 + r), "acts": sub_acts(win.acts, s0, s1, r),
+            "belief": BeliefTarget(b.idx[:, s0:s1], b.frac[:, s0:s1], b.mask[:, s0:s1]), "x_target": x_target[:, s0:s1 + r],
+            "drop": drop[:, s0:s1], "counts": counts, "bel_count": bel_count}
+
+
+class _StaticWindow:
+    def __init__(self, lanes: int, seg: int, inp: dict):
+        self.lanes, self.steps = lanes, seg
+        self._obs, self._labels = inp["obs"], inp["labels"]
+        self.first, self.unknown, self.tgt, self.acts, self.belief = inp["first"], inp["unknown"], inp["tgt"], inp["acts"], inp["belief"]
+
+    def obs_of(self, a: int, b: int):
+        return self._obs
+
+    def labels_of(self, a: int, b: int):
+        return self._labels
+
+
+class _Entry:
+    def __init__(self, spec, flat: list):
+        self.spec = spec
+        self.flat = [t.detach().clone() for t in flat]
+        self.fwd = None
+        self.bwd = None
+
+    def load(self, flat: list) -> None:
+        with torch.no_grad():
+            torch._foreach_copy_(self.flat, [t.detach() for t in flat])
+
+    def inputs(self) -> dict:
+        return _unflat(self.spec, iter(self.flat))
+
+
+class SegmentGraphs:
+    def __init__(self, model, seg: int, weights, device: torch.device):
+        self.model, self.seg, self.weights, self.device = model, seg, weights, device
+        model.net.core.dense_writes = True
+        self.pool = torch.cuda.graph_pool_handle()
+        self.entries: dict = {}
+        self.params = None
+        self.gbuf: list = []
+        self.state = None
+        self.acc = None
+        self.captures = 0
+
+    def _amp(self, amp: list):
+        from uranium.model.stage1 import _autocast
+
+        return _autocast(amp, False)
+
+    def _fn(self, entry: _Entry):
+        from uranium.model.stage1 import _segment
+
+        inp = entry.inputs()
+        win = _StaticWindow(inp["tgt"].valid.shape[0], self.seg, inp)
+        return partial(_segment, self.model, win, inp["x_target"], inp["counts"], inp["bel_count"], inp["drop"], 0, self.seg, self.weights)
+
+    def _entry(self, inp: dict) -> _Entry:
+        flat: list = []
+        spec = _flat(inp, flat)
+        key = _key(spec, flat)
+        e = self.entries.get(key)
+        if e is None:
+            e = self.entries[key] = _Entry(spec, flat)
+        else:
+            e.load(flat)
+        return e
+
+    def _buffers(self, state: State) -> None:
+        if self.state is None:
+            g, h, n = state.g.detach(), state.h.detach(), state.n.detach()
+            self.state = {"g": g.clone(), "h": h.clone(), "n": n.clone(), "gb": g.clone().requires_grad_(), "hb": h.clone().requires_grad_(),
+                          "nb": n.clone(), "dg": torch.zeros_like(g), "dh": torch.zeros_like(h)}
+            self.state["gb"].grad = torch.zeros_like(g)
+            self.state["hb"].grad = torch.zeros_like(h)
+
+    def ready(self) -> bool:
+        return self.params is not None
+
+    def learn_params(self, params) -> None:
+        self.params = [p for p in params if p.grad is not None]
+        self.gbuf = [torch.zeros_like(p) for p in self.params]
+
+    def _side(self, fn) -> None:
+        s = torch.cuda.Stream(self.device)
+        s.wait_stream(torch.cuda.current_stream(self.device))
+        with torch.cuda.stream(s):
+            fn()
+        torch.cuda.current_stream(self.device).wait_stream(s)
+
+    def _forward_body(self, fn, amp: list):
+        st = self.state
+        with torch.enable_grad(), plain_chunks(), torch.autograd.graph.saved_tensors_hooks(_pack_nothing, _unpack_nothing), self._amp(amp):
+            loss, parts, _, g, h, n = fn(st["g"], st["h"], st["n"])
+        return loss.detach(), {k: v.detach() for k, v in parts.items()}, g.detach(), h.detach(), n.detach()
+
+    def _capture_forward(self, e: _Entry, amp: list) -> None:
+        fn = self._fn(e)
+        st = self.state
+        keep = [st[k].clone() for k in ("g", "h", "n")]
+        if self.acc is None:
+            loss, parts, *_ = self._forward_body(fn, amp)
+            self.acc = {"loss": torch.zeros_like(loss, dtype=torch.float32), **{k: torch.zeros_like(v) for k, v in parts.items()}}
+            for k, t in zip(("g", "h", "n"), keep):
+                st[k].copy_(t)
+        self._side(lambda: self._forward_body(fn, amp))
+        with torch.no_grad():
+            for k, t in zip(("g", "h", "n"), keep):
+                st[k].copy_(t)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, pool=self.pool, capture_error_mode="thread_local"):
+            loss, parts, g, h, n = self._forward_body(fn, amp)
+            with torch.no_grad():
+                self.acc["loss"].add_(loss)
+                for k, v in parts.items():
+                    self.acc[k].add_(v)
+                st["g"].copy_(g)
+                st["h"].copy_(h)
+                st["n"].copy_(n)
+        del loss, parts, g, h, n
+        e.fwd = graph
+        self.captures += 1
+
+    def _backward_body(self, fn, amp: list) -> None:
+        st = self.state
+        gb, hb = st["gb"], st["hb"]
+        with torch.enable_grad(), plain_chunks(), self._amp(amp):
+            loss, _, _, go, ho, _ = fn(gb, hb, st["nb"])
+        torch.autograd.backward([loss, go, ho], [None, st["dg"], st["dh"]])
+
+    def _capture_backward(self, e: _Entry, amp: list) -> None:
+        fn = self._fn(e)
+        st = self.state
+        keep = [st["dg"].clone(), st["dh"].clone()]
+        held = [p.grad for p in self.params]
+        for p in self.params:
+            p.grad = None
+        try:
+            self._side(lambda: self._backward_body(fn, amp))
+        finally:
+            for p, gr in zip(self.params, held):
+                p.grad = gr
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, pool=self.pool, capture_error_mode="thread_local"):
+            with torch.no_grad():
+                st["gb"].grad.zero_()
+                st["hb"].grad.zero_()
+            self._backward_body(fn, amp)
+            with torch.no_grad():
+                st["dg"].copy_(st["gb"].grad)
+                st["dh"].copy_(st["hb"].grad)
+        with torch.no_grad():
+            st["dg"].copy_(keep[0])
+            st["dh"].copy_(keep[1])
+        e.bwd = graph
+        self.captures += 1
+
+    def forward(self, win, state: State, x_target, counts: dict, bel_count, drop, amp: list):
+        t, seg = win.steps, self.seg
+        r = self.model.wm.cfg.reach()
+        dev = self.device
+        self._buffers(state)
+        st = self.state
+        with torch.no_grad():
+            st["g"].copy_(state.g)
+            st["h"].copy_(state.h)
+            st["n"].copy_(state.n)
+            if self.acc is not None:
+                torch._foreach_zero_(list(self.acc.values()))
+        saved = []
+        for s0 in range(0, t, seg):
+            e = self._entry(segment_inputs(win, x_target, counts, bel_count, drop, s0, seg, r))
+            rng = torch.cuda.get_rng_state(dev)
+            saved.append((s0, st["g"].clone(), st["h"].clone(), st["n"].clone(), rng))
+            if e.fwd is None:
+                fresh = self.acc is None
+                self._capture_forward(e, amp)
+                if fresh:
+                    torch._foreach_zero_(list(self.acc.values()))
+                torch.cuda.set_rng_state(rng, dev)
+            e.fwd.replay()
+        total = self.acc["loss"].clone()
+        parts = {k: v.clone() for k, v in self.acc.items() if k != "loss"}
+        out = State(st["g"].clone(), st["h"].clone(), st["h"].new_empty(0), st["h"].new_empty(0), st["n"].clone())
+        return total, parts, out, partial(self.backward, win, x_target, counts, bel_count, drop, saved, amp)
+
+    def backward(self, win, x_target, counts: dict, bel_count, drop, saved: list, amp: list) -> None:
+        seg, dev = self.seg, self.device
+        r = self.model.wm.cfg.reach()
+        st = self.state
+        for p, b in zip(self.params, self.gbuf):
+            p.grad = b
+        with torch.no_grad():
+            torch._foreach_zero_(self.gbuf + [st["dg"], st["dh"]])
+        with torch.random.fork_rng(devices=[dev]):
+            for s0, g, h, n, rng in reversed(saved):
+                e = self._entry(segment_inputs(win, x_target, counts, bel_count, drop, s0, seg, r))
+                with torch.no_grad():
+                    st["gb"].copy_(g)
+                    st["hb"].copy_(h)
+                    st["nb"].copy_(n)
+                if e.bwd is None:
+                    self._capture_backward(e, amp)
+                torch.cuda.set_rng_state(rng, dev)
+                e.bwd.replay()
+
+
+def runner(model, seg: int, weights, device: torch.device) -> SegmentGraphs:
+    r = _RUNNERS.get(model)
+    if r is None or r.seg != seg or r.weights != weights:
+        r = _RUNNERS[model] = SegmentGraphs(model, seg, weights, device)
+    return r

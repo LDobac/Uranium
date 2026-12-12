@@ -35,7 +35,7 @@ def data(tmp_path_factory):
     return d
 
 
-def make(data, **over):
+def make(data, device="cpu", **over):
     from uranium import train
     from uranium.model.world import WMConfig
 
@@ -45,7 +45,7 @@ def make(data, **over):
     kw.update(over)
     cfg = train.TrainCfg(**kw)
     items = ld.catalog([data])
-    return train.Trainer(cfg, items, "cpu", net_sizes=TINY, wm_cfg=WMConfig(action=16, sample=16), belief_kw=BELIEF,
+    return train.Trainer(cfg, items, device, net_sizes=TINY, wm_cfg=WMConfig(action=16, sample=16), belief_kw=BELIEF,
                          feed_opt={"sources": SOURCES}, provisional=True, subset=subset)
 
 
@@ -105,6 +105,43 @@ def test_resume_in_process_is_bit_equal_032_ac25_035_ac9_041_r40(data, tmp_path,
         finally:
             b.close()
         assert got == want, n
+
+
+@pytest.mark.gpu
+def test_resume_in_process_graph_on_gpu_032_ac25_041_r40(data, tmp_path, monkeypatch):
+    if not torch.cuda.is_available() or torch.version.hip:
+        pytest.skip("CUDA training host check")
+    from uranium.model import stage1
+
+    monkeypatch.setenv(stage1.TRAIN_GRAPH, "on")
+
+    def finish(tr):
+        loss = run(tr, 4)[0]
+        return loss, {k: v.float().cpu() for k, v in tr.model.state_dict().items()}
+
+    tr = make(data, "cuda", grad_terms_every=0)
+    try:
+        want = finish(tr)
+    finally:
+        tr.close()
+    for n in (1, 2):
+        a = make(data, "cuda", grad_terms_every=0)
+        try:
+            run(a, n)
+            d = tmp_path / f"ck{n}"
+            d.mkdir()
+            a.save(d)
+        finally:
+            a.close()
+        b = make(data, "cuda", grad_terms_every=0)
+        try:
+            b.load(d)
+            got = finish(b)
+        finally:
+            b.close()
+        assert got[0] == want[0], n
+        for k, v in want[1].items():
+            assert float((got[1][k] - v).abs().max()) <= 1e-6 * max(float(v.abs().max()), 1e-12), (n, k)
 
 
 def test_resume_refuses_other_config_041_r40(data, tmp_path):
@@ -1078,6 +1115,129 @@ def test_manual_recompute_matches_checkpoint_cpu_032_r19(data, monkeypatch, chun
     assert grads["manual"].keys() == grads["off"].keys() and len(grads["off"]) > 0
     for k, v in grads["off"].items():
         assert float((grads["manual"][k] - v).abs().max()) <= 1e-6 * max(float(v.abs().max()), 1e-12), k
+
+
+def _first_grads(data, monkeypatch, mode, device, updates, chunk=512, fp32=False):
+    import dataclasses
+
+    from uranium.model import stage1
+
+    monkeypatch.setenv(stage1.TRAIN_GRAPH, mode)
+    if fp32:
+        auto = torch.autocast
+
+        def off(*a, **k):
+            k["enabled"] = False
+            return auto(*a, **k)
+
+        monkeypatch.setattr(torch, "autocast", off)
+    tr = make(data, device, grad_terms_every=0)
+    tr.model.wm.cfg = dataclasses.replace(tr.model.wm.cfg, loss_chunk=chunk)
+    grads = {}
+    step = tr.opt.step
+
+    def keep(*a, **k):
+        if not grads:
+            grads.update({n: p.grad.float().cpu() for n, p in tr.model.named_parameters() if p.grad is not None})
+        return step(*a, **k)
+
+    tr.opt.step = keep
+    try:
+        return run(tr, updates)[0], grads
+    finally:
+        tr.close()
+        if fp32:
+            monkeypatch.setattr(torch, "autocast", auto)
+
+
+def _norm_rel(a, ref):
+    num = sum(float((a[k] - v).pow(2).sum()) for k, v in ref.items())
+    return (num / sum(float(v.pow(2).sum()) for v in ref.values())) ** 0.5
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("compiled", ["off", "default"])
+def test_manual_recompute_matches_checkpoint_gpu_032_r19(data, monkeypatch, compiled):
+    if not torch.cuda.is_available() or torch.version.hip:
+        pytest.skip("CUDA training host check")
+    import importlib.util
+
+    if compiled != "off" and importlib.util.find_spec("triton") is None:
+        pytest.skip("torch.compile needs Triton")
+    monkeypatch.setenv("URANIUM_TRAIN_COMPILE", compiled)
+    chunk = 8 if compiled == "off" else 512
+    ref_loss, ref = _first_grads(data, monkeypatch, "off", "cuda", 2, chunk)
+    got_loss, got = _first_grads(data, monkeypatch, "manual", "cuda", 2, chunk)
+    assert got.keys() == ref.keys() and len(ref) > 0
+    assert got_loss[0] == ref_loss[0]
+    assert _norm_rel(got, ref) <= 2e-2
+
+
+@pytest.mark.gpu
+def test_manual_recompute_bf16_error_vs_f32_gpu_032_r19(data, monkeypatch):
+    if not torch.cuda.is_available() or torch.version.hip:
+        pytest.skip("CUDA training host check")
+    monkeypatch.setenv("URANIUM_TRAIN_COMPILE", "off")
+    monkeypatch.setattr(torch.backends.cuda.matmul, "allow_tf32", False)
+    monkeypatch.setattr(torch.backends.cudnn, "allow_tf32", False)
+    _, ref32 = _first_grads(data, monkeypatch, "off", "cuda", 1, 8, fp32=True)
+    _, man32 = _first_grads(data, monkeypatch, "manual", "cuda", 1, 8, fp32=True)
+    _, ck = _first_grads(data, monkeypatch, "off", "cuda", 1, 8)
+    _, man = _first_grads(data, monkeypatch, "manual", "cuda", 1, 8)
+    top = max(float(v.abs().max()) for v in ref32.values())
+    for k, v in ref32.items():
+        assert float((man32[k] - v).abs().max()) <= 1e-5 * max(float(v.abs().max()), 1e-3 * top), k
+    assert _norm_rel(man, ref32) <= 1.2 * _norm_rel(ck, ref32)
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("pad,compiled", [("off", "off"), ("16", "off"), ("off", "default"), ("16", "default")])
+def test_graph_replay_equals_eager_manual_without_autocast_cache_gpu_032_r19(data, monkeypatch, pad, compiled):
+    if not torch.cuda.is_available() or torch.version.hip:
+        pytest.skip("CUDA training host check")
+    import importlib.util
+
+    if compiled != "off" and importlib.util.find_spec("triton") is None:
+        pytest.skip("torch.compile needs Triton")
+    from uranium import train
+    from uranium.model import seggraph, stage1
+
+    monkeypatch.setenv(train.PAD_ENTITIES, pad)
+    monkeypatch.setenv("URANIUM_TRAIN_COMPILE", compiled)
+    auto = torch.autocast
+
+    class NoCache(auto):
+        def __init__(self, *a, **k):
+            k["cache_enabled"] = False
+            super().__init__(*a, **k)
+
+    out = {}
+    for mode in ("manual", "on"):
+        monkeypatch.setenv(stage1.TRAIN_GRAPH, mode)
+        monkeypatch.setattr(torch, "autocast", NoCache if mode == "manual" else auto)
+        tr = make(data, "cuda", grad_terms_every=0)
+        tr.model.net.core.dense_writes = True
+        seen = []
+        step = tr.opt.step
+
+        def keep(*a, tr=tr, step=step, seen=seen, **k):
+            seen.append({n: p.grad.float().cpu().clone() for n, p in tr.model.named_parameters() if p.grad is not None})
+            return step(*a, **k)
+
+        tr.opt.step = keep
+        try:
+            out[mode] = (run(tr, 4)[0], seen, seggraph._RUNNERS.get(tr.model))
+        finally:
+            tr.close()
+    monkeypatch.setattr(torch, "autocast", auto)
+    (ref_loss, ref, _), (got_loss, got, graphs) = out["manual"], out["on"]
+    assert graphs is not None and graphs.captures == 2 * len(graphs.entries) > 0
+    assert got_loss == ref_loss
+    assert len(got) == len(ref) == 4
+    for a, b in zip(ref, got):
+        assert a.keys() == b.keys()
+        for k, v in a.items():
+            assert float((b[k] - v).abs().max()) <= 1e-6 * float(v.abs().max()), k
 
 
 @pytest.mark.parametrize("unit", ["32", "512"])
