@@ -14,7 +14,7 @@ from uranium.model.belief import Belief, BeliefConfig, BeliefTarget
 from uranium.model.config import UraniumNetConfig
 from uranium.model.core import State
 from uranium.model.net import UraniumNet
-from uranium.model.rollout import plain_chunks
+from uranium.model.rollout import chunk_scope, plain_chunks
 from uranium.model.world import PARTS, WMActions, WMConfig, WMTarget, WorldModel, loss_counts, wm_loss
 
 SEGMENT = 16
@@ -107,8 +107,15 @@ def shared_casts(model: Stage1, g):
     return bf16_linears(model.net.core, model.wm.heads_k) if shared_casts_on(g) else contextlib.nullcontext()
 
 
-def _segment(model: Stage1, win: Window, x_target, counts: dict, bel_count, drop, s0: int, seg: int, w: LossWeights, g, h, n, cache: dict | None = None):
+@contextlib.contextmanager
+def segment_scope(model: Stage1, g):
     with train_scope(), shared_casts(model, g):
+        yield
+
+
+def _segment(model: Stage1, win: Window, x_target, counts: dict, bel_count, drop, s0: int, seg: int, w: LossWeights, g, h, n, cache: dict | None = None):
+    scope = partial(segment_scope, model, g)
+    with chunk_scope(scope), scope():
         return _segment_body(model, win, x_target, counts, bel_count, drop, s0, seg, w, g, h, n, cache)
 
 

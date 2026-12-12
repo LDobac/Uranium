@@ -1156,8 +1156,8 @@ def _norm_rel(a, ref):
 
 
 @pytest.mark.gpu
-@pytest.mark.parametrize("compiled", ["off", "default"])
-def test_manual_recompute_matches_checkpoint_gpu_032_r19(data, monkeypatch, compiled):
+@pytest.mark.parametrize("compiled,chunk", [("off", 8), ("default", 8), ("default", 512)])
+def test_manual_recompute_matches_checkpoint_gpu_032_r19(data, monkeypatch, compiled, chunk):
     if not torch.cuda.is_available() or torch.version.hip:
         pytest.skip("CUDA training host check")
     import importlib.util
@@ -1165,7 +1165,6 @@ def test_manual_recompute_matches_checkpoint_gpu_032_r19(data, monkeypatch, comp
     if compiled != "off" and importlib.util.find_spec("triton") is None:
         pytest.skip("torch.compile needs Triton")
     monkeypatch.setenv("URANIUM_TRAIN_COMPILE", compiled)
-    chunk = 8 if compiled == "off" else 512
     ref_loss, ref = _first_grads(data, monkeypatch, "off", "cuda", 2, chunk)
     got_loss, got = _first_grads(data, monkeypatch, "manual", "cuda", 2, chunk)
     assert got.keys() == ref.keys() and len(ref) > 0

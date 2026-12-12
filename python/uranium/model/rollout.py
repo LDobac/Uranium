@@ -12,6 +12,7 @@ from uranium.kernels import MASKED
 from uranium.model.core import Bank, Core, split_heads
 
 _PLAIN = contextvars.ContextVar("uranium_plain_chunks", default=False)
+_SCOPE = contextvars.ContextVar("uranium_chunk_scope", default=None)
 
 
 @contextlib.contextmanager
@@ -23,8 +24,25 @@ def plain_chunks():
         _PLAIN.reset(token)
 
 
+@contextlib.contextmanager
+def chunk_scope(scope):
+    token = _SCOPE.set(scope)
+    try:
+        yield
+    finally:
+        _SCOPE.reset(token)
+
+
+def _scoped(scope, fn, *args):
+    with scope():
+        return fn(*args)
+
+
 def chunk_call(fn, *args):
-    return fn(*args) if _PLAIN.get() else checkpoint(fn, *args, use_reentrant=False)
+    if _PLAIN.get():
+        return fn(*args)
+    scope = _SCOPE.get()
+    return checkpoint(fn if scope is None else partial(_scoped, scope, fn), *args, use_reentrant=False)
 
 
 def step_counts(n0, first, t: int):

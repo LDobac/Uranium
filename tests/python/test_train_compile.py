@@ -157,8 +157,8 @@ def test_compiled_parts_match_eager_window_loss_032_r19_ac8(monkeypatch, parts, 
         pytest.skip("torch.compile needs Triton")
     from test_model_world import segment, setup
 
-    torch.backends.cuda.matmul.allow_tf32 = False
-    torch.backends.cudnn.allow_tf32 = False
+    monkeypatch.setattr(torch.backends.cuda.matmul, "allow_tf32", False)
+    monkeypatch.setattr(torch.backends.cudnn, "allow_tf32", False)
     net, model = setup(7)
     lanes, steps = 2, 16
     first = torch.zeros(lanes, steps + 32, dtype=torch.bool)
@@ -194,8 +194,8 @@ def test_fused_entity_attention_matches_torch_in_window_loss_060_r1_032_r19(monk
 
     if not available("cuda"):
         pytest.skip("attn_bias kernel not built on this host")
-    torch.backends.cuda.matmul.allow_tf32 = False
-    torch.backends.cudnn.allow_tf32 = False
+    monkeypatch.setattr(torch.backends.cuda.matmul, "allow_tf32", False)
+    monkeypatch.setattr(torch.backends.cudnn, "allow_tf32", False)
     net = kit.tiny_net(7, **NET_SMALL, entity={"d_model": HEAD_DIM * 2, "heads": 2})
     torch.manual_seed(107)
     model = WorldModel(net.cfg, net.table, SELF_BINS, priv_bins([3] * 268), WMConfig(**WM_SMALL)).make_ema(net.encoder)
@@ -334,8 +334,8 @@ def test_feed_host_and_compile_resume_on_cuda_041_r40_032_r19(monkeypatch, tmp_p
     monkeypatch.setenv(train.FEED_HOST, "on")
     monkeypatch.setenv(dv.TRAIN_COMPILE, "default")
     monkeypatch.delenv(dv.TRAIN_COMPILE_PARTS, raising=False)
-    torch.backends.cuda.matmul.allow_tf32 = False
-    torch.backends.cudnn.allow_tf32 = False
+    monkeypatch.setattr(torch.backends.cuda.matmul, "allow_tf32", False)
+    monkeypatch.setattr(torch.backends.cudnn, "allow_tf32", False)
     seen = []
     body = stage1._segment_body
 
