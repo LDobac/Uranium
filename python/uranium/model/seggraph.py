@@ -95,7 +95,10 @@ class SegmentGraphs:
     def __init__(self, model, seg: int, weights, device: torch.device):
         self.model, self.seg, self.weights, self.device = model, seg, weights, device
         model.net.core.dense_writes = True
-        self.pool = torch.cuda.graph_pool_handle()
+        self.mempool = torch.cuda.MemPool()
+        self.pool = self.mempool.id
+        self.stream = torch.cuda.Stream(device)
+        self.allowed = None
         self.entries: dict = {}
         self.shared: dict = {}
         self.params = None
@@ -143,11 +146,37 @@ class SegmentGraphs:
         self.gbuf = [torch.zeros_like(p) for p in self.params]
 
     def _side(self, fn) -> None:
-        s = torch.cuda.Stream(self.device)
+        s = self.stream
         s.wait_stream(torch.cuda.current_stream(self.device))
-        with torch.cuda.stream(s):
+        with torch.cuda.stream(s), torch.cuda.use_mem_pool(self.mempool, self.device):
             fn()
         torch.cuda.current_stream(self.device).wait_stream(s)
+
+    def _live(self) -> set:
+        self.stream.synchronize()
+        out = set()
+        for seg in self.mempool.snapshot():
+            a = seg["address"]
+            for b in seg["blocks"]:
+                if b["state"] != "inactive":
+                    out.add((a, b["size"]))
+                a += b["size"]
+        return out
+
+    def _check_pool(self) -> None:
+        extra = self._live() - self.allowed
+        if extra:
+            raise RuntimeError(f"graph warmup left {len(extra)} live blocks ({sum(s for _, s in extra)} bytes) in the graph pool")
+
+    def _warm_backward(self, fn, amp: list) -> None:
+        held = [p.grad for p in self.params]
+        for p in self.params:
+            p.grad = None
+        try:
+            self._side(lambda: self._backward_body(fn, amp))
+        finally:
+            for p, gr in zip(self.params, held):
+                p.grad = gr
 
     def _forward_body(self, fn, amp: list):
         st = self.state
@@ -165,11 +194,15 @@ class SegmentGraphs:
             for k, t in zip(("g", "h", "n"), keep):
                 st[k].copy_(t)
         self._side(lambda: self._forward_body(fn, amp))
+        if self.allowed is None:
+            self._warm_backward(fn, amp)
+            self.allowed = self._live()
+        self._check_pool()
         with torch.no_grad():
             for k, t in zip(("g", "h", "n"), keep):
                 st[k].copy_(t)
         graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph, pool=self.pool, capture_error_mode="thread_local"):
+        with torch.cuda.graph(graph, pool=self.pool, stream=self.stream, capture_error_mode="thread_local"):
             loss, parts, g, h, n = self._forward_body(fn, amp)
             with torch.no_grad():
                 self.acc["loss"].add_(loss)
@@ -193,16 +226,10 @@ class SegmentGraphs:
         fn = self._fn(e)
         st = self.state
         keep = [st["dg"].clone(), st["dh"].clone()]
-        held = [p.grad for p in self.params]
-        for p in self.params:
-            p.grad = None
-        try:
-            self._side(lambda: self._backward_body(fn, amp))
-        finally:
-            for p, gr in zip(self.params, held):
-                p.grad = gr
+        self._warm_backward(fn, amp)
+        self._check_pool()
         graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph, pool=self.pool, capture_error_mode="thread_local"):
+        with torch.cuda.graph(graph, pool=self.pool, stream=self.stream, capture_error_mode="thread_local"):
             with torch.no_grad():
                 st["gb"].grad.zero_()
                 st["hb"].grad.zero_()
