@@ -385,7 +385,10 @@ def log_stats(path: Path, lanes: int, t: int, warmup: int) -> dict:
 def _open_run(path: Path):
     from uranium.diag.gate import report as gr
 
-    return gr.Run(path) if (path / "gate.json").exists() else None
+    p = path / gr.gm.STATE
+    if not p.exists() or not json.loads(p.read_text(encoding="utf-8")).get("done"):
+        return None
+    return gr.Run(path)
 
 
 class Results:

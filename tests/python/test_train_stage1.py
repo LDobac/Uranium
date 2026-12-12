@@ -268,8 +268,8 @@ def test_test_share_never_trained_k234_k321(tmp_path):
     assert {split.unit_of(it.meta) for it in sub} == set(units) and len(sub) < len(items)
     assert train.subset_path(train.DataCfg(), root) is None and train.read_subset(train.DataCfg(), root) is None
     assert train.subset_path(train.DataCfg(subset=str(root / "sub.txt")), tmp_path) == root / "sub.txt"
-    val = next(k for k, s in shares.items() if s == split.VAL)
-    write_hash_list(root / "bad.txt", units + [val[0]])
+    other = next(k for k, s in shares.items() if s != split.TRAIN)
+    write_hash_list(root / "bad.txt", units + [other[0]])
     with pytest.raises(ValueError, match="subset"):
         train.train_items([d], root, train.read_subset(train.DataCfg(subset="bad.txt"), root))
 
