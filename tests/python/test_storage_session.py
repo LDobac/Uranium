@@ -11,7 +11,7 @@ from storage_fake_train import FakeTrainer, kill_tree
 from uranium.storage import share_io, stop, status
 from uranium.storage.config import StorageConfig
 from uranium.storage.lock import peek_lock
-from uranium.storage.run import Run, ckpt_name
+from uranium.storage.run import Deferred, Run, ckpt_name
 from uranium.storage.session import EXIT_LOCK_BUSY, EXIT_YIELDED, TrainSession
 from uranium.storage.yields import request_yield
 
@@ -189,3 +189,87 @@ def test_stop_file_defaults_to_local_run_folder_k453(tmp_path):
     s.stop_file.write_text("")
     t = FakeTrainer()
     assert s.train(t) == 0 and t.step == 0 and peek_lock(c, "r") is None
+
+
+class HalfTrainer(FakeTrainer):
+    def __init__(self, half: int = 6, **kw):
+        super().__init__(**kw)
+        self.half = half
+
+    def keep_due(self):
+        if self.step <= 0 or self.step % self.half:
+            return None
+        return f"stage1-half{self.step // self.half}-ckpt-{self.step}"
+
+
+def kept(c: StorageConfig) -> dict:
+    d = c.shared / "checkpoints" / "r" / "half"
+    if not d.exists():
+        return {}
+    return {n: json.loads((d / n / "train_state.json").read_text())["digest"] for n in sorted(os.listdir(d))}
+
+
+def half_digests(*steps: int) -> dict:
+    return {f"stage1-half{s // 6}-ckpt-{s}": uninterrupted(s) for s in steps}
+
+
+def test_half_epoch_checkpoints_kept_never_pruned_041_r14_061_r6(tmp_path):
+    c = cfg(tmp_path, "pc-a", keep_latest=1)
+    assert session(c).train(HalfTrainer()) == 0
+    assert kept(c) == half_digests(6, 12, 18)
+    run_dir = c.shared / "checkpoints" / "r"
+    assert sorted(n for n in os.listdir(run_dir) if n.startswith("ckpt-")) == ["ckpt-20"]
+    ev = [l["step"] for l in status.read_devices(c, "r") if l["event"] == "checkpoint"]
+    assert ev == [5, 6, 10, 12, 15, 18, 20]
+
+
+def test_half_epoch_keep_waits_for_a_deferred_push_041_r14(tmp_path, monkeypatch):
+    c = cfg(tmp_path, "pc-a", keep_latest=1)
+    orig = Run.push
+    failed = []
+
+    def push(self, step, *a, **kw):
+        if step == 6 and not failed:
+            failed.append(step)
+            return Deferred("share down")
+        return orig(self, step, *a, **kw)
+
+    monkeypatch.setattr(Run, "push", push)
+    assert session(c).train(HalfTrainer()) == 0
+    assert failed == [6]
+    assert kept(c) == half_digests(6, 12, 18)
+
+
+def test_half_epoch_keep_after_restart_041_r14_041_r40(tmp_path, monkeypatch):
+    c = cfg(tmp_path, "pc-a", keep_latest=1)
+    orig = Run.keep_half
+    calls = []
+
+    def keep_half(self, step, name):
+        calls.append(step)
+        if step == 6 and calls.count(6) == 1:
+            raise OSError("share hiccup")
+        return orig(self, step, name)
+
+    monkeypatch.setattr(Run, "keep_half", keep_half)
+    t = HalfTrainer()
+    s = stop.StopState()
+    inner = t.train
+
+    def train():
+        ok = inner()
+        if t.step == 6:
+            s.press()
+        return ok
+
+    t.train = train
+    stop._state = s
+    assert session(c).train(t) == 0
+    stop._state = None
+    assert final_state(c)["step"] == 6 and kept(c) == {}
+    c2 = cfg(tmp_path, "pc-b", keep_latest=1)
+    t2 = HalfTrainer()
+    assert session(c2).train(t2) == 0
+    assert calls == [6, 6, 12, 18]
+    assert kept(c2) == half_digests(6, 12, 18)
+    assert final_state(c2)["digest"] == uninterrupted(20)

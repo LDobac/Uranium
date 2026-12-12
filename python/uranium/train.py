@@ -18,6 +18,7 @@ from uranium.shard import loader as ld
 from uranium.shard import trainfeed as tf
 from uranium.shard import wmtargets as wt
 from uranium.step import STEP_FRAMES
+from uranium.storage.status import ckpt_name
 
 VERSION = 3
 STATE = "train_state.json"
@@ -26,6 +27,7 @@ LANES = "lanes.safetensors"
 MODEL = "model.safetensors"
 BINS = "bins.json"
 EPS, BETAS = 1e-5, (0.9, 0.999)
+PHASE = "stage1"
 LOG_EVERY = 1
 ALLOC_CONF = "PYTORCH_CUDA_ALLOC_CONF"
 ALLOC_DEFAULT = "expandable_segments:True"
@@ -339,6 +341,8 @@ class Trainer:
         self.counters: dict = {"loss": [], "skipped": 0, "lane_resets": 0, "grad_terms": [], "labels": {}}
         self.lr_scale = 1.0
         self.epochs_cap = cfg.epochs
+        self.phase = PHASE
+        self.phase_start = 0
         self.on_save = None
         self.known_invalid: dict = {}
         self.feed = None
@@ -454,6 +458,16 @@ class Trainer:
 
     def _finish_window(self, win, main: Data, raw: dict):
         return win
+
+    def half_updates(self) -> int:
+        return max(1, math.ceil(self.per_epoch / 2))
+
+    def keep_due(self) -> str | None:
+        n = self.step - self.phase_start
+        h = self.half_updates()
+        if n <= 0 or n % h:
+            return None
+        return f"{self.phase}-half{n // h}-{ckpt_name(self.step)}"
 
     def extra_log(self, vals: dict) -> dict:
         return {}

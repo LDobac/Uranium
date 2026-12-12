@@ -268,6 +268,7 @@ def test_deferred_bc_label_scored_at_obs_row_041_r1(data, monkeypatch):
 def _phase_run(data, tmp_path, cuts: tuple):
     tr = make(data)
     marks = []
+    dues = []
     n = 0
     d = None
     try:
@@ -286,6 +287,7 @@ def _phase_run(data, tmp_path, cuts: tuple):
                     continue
                 break
             n += 1
+            dues.append(tr.keep_due())
             if n in cuts:
                 d = tmp_path / f"cut_{n}"
                 d.mkdir(parents=True)
@@ -293,32 +295,50 @@ def _phase_run(data, tmp_path, cuts: tuple):
                 tr.close()
                 tr = make(data)
                 tr.load(d)
+                assert tr.keep_due() == dues[-1]
                 marks.append(("cut", tr.step, tr.phase))
-        return list(tr.counters["loss"]), digest(tr), tr.counters["labels"], marks
+        return list(tr.counters["loss"]), digest(tr), tr.counters["labels"], marks, dues
     finally:
         tr.close()
+
+
+def _half_points(dues: list, start: int, h: int, phase: str) -> None:
+    got = [(start + i + 1, v) for i, v in enumerate(dues) if v is not None]
+    want = [(start + k * h, f"{phase}-half{k}-ckpt-{start + k * h}") for k in range(1, len(dues) // h + 1)]
+    assert got == want
 
 
 def test_resume_across_map_phase_boundary_041_r4_r40_ac10(data, tmp_path):
     tr = make(data)
     lrs = []
+    dues = []
     try:
-        assert run_out(tr) is False
+        while tr.train():
+            dues.append(tr.keep_due())
         n_all = tr.step
+        h_all = tr.half_updates()
         tr.to_target()
         assert tr.phase == "target" and tr.lr_scale == pytest.approx(0.1) and tr.epochs_cap == 1
+        assert tr.phase_start == n_all and tr.keep_due() is None
+        h_target = tr.half_updates()
         fams = {str(it.meta["map_family"]) for it in tr.feed.items}
         assert fams <= set(TARGET) and len(tr.feed.items) == 8
         while tr.train():
             lrs.append(tr.last["lr"])
+            dues.append(tr.keep_due())
         want = (list(tr.counters["loss"]), digest(tr), tr.counters["labels"])
     finally:
         tr.close()
     assert n_all >= 3 and len(want[0]) > n_all
     assert lrs and all(v == pytest.approx(0.1 * 3e-4) for v in lrs)
+    assert 1 <= h_target <= h_all
+    _half_points(dues[:n_all], 0, h_all, "all")
+    _half_points(dues[n_all:], n_all, h_target, "target")
+    assert sum(v is not None for v in dues[n_all:]) >= 1
     for cuts in ((1,), (n_all - 1, n_all + 1), (n_all,)):
         got = _phase_run(data, tmp_path / f"c{'_'.join(map(str, cuts))}", cuts)
         assert got[:3] == want, cuts
+        assert got[4] == dues, cuts
 
 
 def test_label_counts_logged_once_per_game_resume_safe_048_r10(data, tmp_path):
@@ -439,3 +459,19 @@ def test_select_sources_and_target_items():
     sel = train2.select_sources(items, ["community", "botgen"])
     assert [i.meta["src"] for i in sel] == ["community", "botgen", "community"]
     assert [i.meta["map_family"] for i in train2.target_items(sel)] == ["fighting_spirit", "circuit_breaker"]
+
+
+def test_half_epoch_names_stage1_041_r14():
+    from types import SimpleNamespace
+
+    from uranium import train
+
+    t = SimpleNamespace(step=0, phase_start=0, phase=train.PHASE, per_epoch=5)
+    t.half_updates = lambda: train.Trainer.half_updates(t)
+    got = []
+    for s in range(13):
+        t.step = s
+        got.append(train.Trainer.keep_due(t))
+    assert t.half_updates() == 3
+    assert [(s, v) for s, v in enumerate(got) if v] == [(3, "stage1-half1-ckpt-3"), (6, "stage1-half2-ckpt-6"), (9, "stage1-half3-ckpt-9"),
+                                                        (12, "stage1-half4-ckpt-12")]

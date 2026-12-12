@@ -42,6 +42,7 @@ class TrainSession:
         self.stop_file = Path(stop_file) if stop_file is not None else stop_path(cfg, run_id)
         self.run: Run | None = None
         self.sealed_at: int | None = None
+        self.keeps: dict[int, str] = {}
 
     def stop_file_seen(self) -> bool:
         return self.stop_file.exists()
@@ -71,9 +72,45 @@ class TrainSession:
                 self.log(f"could not remove this host's yield request on {self.run_id} ({e}); it expires after 30 min (061-R14)")
         return r
 
+    def keep_due(self, trainer: Trainer) -> str | None:
+        f = getattr(trainer, "keep_due", None)
+        return f() if f is not None else None
+
+    def flush_keeps(self) -> None:
+        r = self.run
+        for step in sorted(self.keeps):
+            name = self.keeps[step]
+            if r.half_kept(name):
+                self.log(f"{name} is already kept (041-R14, D32)")
+                del self.keeps[step]
+                continue
+            if not (r.shared_dir() / ckpt_name(step)).exists():
+                try:
+                    out = r.push(step)
+                except RuntimeError as e:
+                    self.log(f"WARNING: {ckpt_name(step)} is gone ({e}): half-epoch checkpoint {name} not kept (041-R14, D32)")
+                    del self.keeps[step]
+                    continue
+                if out != Pushed():
+                    self.log(f"half-epoch checkpoint {name} waits for its push ({out}): tried again at the next checkpoint (041-R14)")
+                    continue
+            try:
+                dst = r.keep_half(step, name)
+            except FileExistsError:
+                self.log(f"{name} is already kept (041-R14, D32)")
+            except (OSError, ValueError) as e:
+                self.log(f"WARNING: keeping {name} failed ({e}): tried again at the next checkpoint (041-R14, D32)")
+                continue
+            else:
+                self.log(f"half-epoch checkpoint {ckpt_name(step)} kept as {dst} (041-R14, D32)")
+            del self.keeps[step]
+
     def checkpoint(self, trainer: Trainer):
         r = self.run
         step = trainer.step
+        name = self.keep_due(trainer)
+        if name is not None:
+            self.keeps[step] = name
         if self.sealed_at == step:
             self.log(f"{ckpt_name(step)} is already written: pushing it again instead of writing it twice")
             out = r.push(step)
@@ -85,8 +122,9 @@ class TrainSession:
             out = r.push(step)
         self.log(f"checkpoint {ckpt_name(step)} {out}")
         if out == Pushed():
+            self.flush_keeps()
             try:
-                n = r.prune()
+                n = r.prune(protect=set(self.keeps))
                 if n:
                     self.log(f"prune: {n} checkpoint folder(s) not deleted, left for the next prune (061-R6)")
             except (OSError, ValueError) as e:
@@ -122,6 +160,10 @@ class TrainSession:
                 self.run.release()
                 raise RuntimeError(f"{res.dir} restored step {trainer.step}, the checkpoint is {ckpt_name(res.step)}")
             self.log(f"resumed from {res.dir} at step {res.step}{' (recovered unpushed, 061-R11-5)' if res.recovered else ''}")
+            name = self.keep_due(trainer)
+            if name is not None:
+                self.keeps[trainer.step] = name
+                self.flush_keeps()
         disk.warn_storage(self.tag, self.cfg)
         self.device({"event": "start", "step": trainer.step, **self.start_line})
         start_step = trainer.step
@@ -142,7 +184,8 @@ class TrainSession:
                     break
                 if isinstance(hb, Unreachable):
                     self.log(f"heartbeat: share unreachable ({hb.error}), continuing (061-R11-3)")
-            if trainer.step % self.every == 0 or (self.every_secs > 0 and self.clock() - last_ckpt >= self.every_secs):
+            due = self.keep_due(trainer) is not None
+            if due or trainer.step % self.every == 0 or (self.every_secs > 0 and self.clock() - last_ckpt >= self.every_secs):
                 out = self.checkpoint(trainer)
                 last_ckpt = self.clock()
                 if out == Pushed():

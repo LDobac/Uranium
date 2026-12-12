@@ -15,6 +15,7 @@ from uranium.storage.status import CKPT_PREFIX, ckpt_name
 LATEST_FILE = "LATEST"
 LINEAGE_FILE = "lineage.json"
 LINEAGE_KEEP = 256
+HALF_DIR = "half"
 
 
 @dataclass(frozen=True)
@@ -267,7 +268,7 @@ class Run(Lease):
                 return out
         return Pushed()
 
-    def prune(self) -> int:
+    def prune(self, protect=()) -> int:
         if self.heartbeat() != Held():
             return 0
         failed = 0
@@ -285,14 +286,14 @@ class Run(Lease):
             shared = ckpt_steps(self.shared_dir())
             keep_from = max(0, len(shared) - self.cfg.keep_latest)
             for i, step in enumerate(shared):
-                if i < keep_from and step != latest:
+                if i < keep_from and step != latest and step not in protect:
                     remove(self.shared_dir() / ckpt_name(step))
         if not self.cfg.shared_local:
             unpushed = self.unpushed()
             local = ckpt_steps(self.cache_dir())
             newest = local[-1] if local else None
             for step in local:
-                if step not in unpushed and step != newest:
+                if step not in unpushed and step != newest and step not in protect:
                     remove(self.cache_dir() / ckpt_name(step))
         return failed
 
@@ -321,3 +322,9 @@ class Run(Lease):
 
     def keep_gate(self, step: int, gate: str) -> Path:
         return self._publish_copy(step, "gate", gate)
+
+    def keep_half(self, step: int, name: str) -> Path:
+        return self._publish_copy(step, HALF_DIR, name)
+
+    def half_kept(self, name: str) -> bool:
+        return (self.shared_dir() / HALF_DIR / name).exists()

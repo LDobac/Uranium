@@ -120,7 +120,7 @@ class Stage2Trainer(train.Trainer):
 
     def extra_meta(self) -> dict:
         return {"stage": STAGE, "phase": self.phase, "stage2": asdict(self.s2), "sources": self.sources, "init_from": self.init_from,
-                "lr_scale": self.lr_scale}
+                "lr_scale": self.lr_scale, "phase_start": self.phase_start}
 
     def extra_load(self, meta: dict) -> None:
         if meta.get("stage") != STAGE:
@@ -129,6 +129,7 @@ class Stage2Trainer(train.Trainer):
         if meta["phase"] == PHASE_TARGET and self.phase != PHASE_TARGET:
             self._enter_target()
         self.lr_scale = float(meta["lr_scale"])
+        self.phase_start = int(meta["phase_start"])
 
     def init_weights(self, d: Path) -> None:
         d = Path(d)
@@ -162,6 +163,7 @@ class Stage2Trainer(train.Trainer):
         self.start()
         self.known_invalid.update(self.feed.known_invalid())
         self._enter_target()
+        self.phase_start = self.step
         self.epoch = 0
         self.held = None
         self.pos_before = None
