@@ -43,6 +43,7 @@ def cfg_of(tmp_path: Path, host: str = "hA", stale: float = 600.0) -> StorageCon
 
 
 def oss_round(tmp_path: Path, parts: int = 2) -> D.Round:
+    tmp_path.mkdir(parents=True, exist_ok=True)
     t = tmp_path / "oss.toml"
     t.write_text(OSS, encoding="utf-8")
     return D.prepare(tmp_path / "round", 2, CKPT, parts, t, check=False)
@@ -130,7 +131,7 @@ def test_041_r40_merge_maps_part_games_sessions_and_replays(tmp_path):
     assert (rd / "replays" / "g3.rep").read_bytes() == b"p1-2" and (rd / "replays" / "g4.rep").read_bytes() == b"p2-2"
     assert not (rd / "replays" / "g7.rep").exists()
     sessions = [json.loads(x) for x in (rd / "results.jsonl").read_text().splitlines()]
-    assert sorted(s["game_id"] for s in sessions) == [run.hostd_id(3, 1), run.hostd_id(4, 0)]
+    assert sorted(s["game_id"] for s in sessions) == sorted([run.hostd_id(3, 1), run.hostd_id(4, 0)])
     md = (rd / "summary.md").read_text(encoding="utf-8")
     assert "| hA | 2 | 3900 | - | 2300 | 1 |" in md and "6 of 7 games final" in md
     write_lines(p2 / "games.jsonl", [rec(1, 2, "Finished"), rec(2, 4, "Finished"), rec(3, 6, "Finished")])

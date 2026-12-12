@@ -598,7 +598,7 @@ def play(cfg, rnd: Round, order: list[int], o: PlayOpts) -> int:
 
             try:
                 lease = acquire(cfg, lock_name(rnd.round, k), o.take_over, o.wait)
-            except LockBusy as e:
+            except (LockBusy, ValueError) as e:
                 log(f"[dagger] part {k} skipped: {e}")
                 continue
             try:
@@ -639,10 +639,12 @@ def play(cfg, rnd: Round, order: list[int], o: PlayOpts) -> int:
             server.close()
         monitor.close()
         log(monitor.line())
+    if not all((part_dir(rd, k) / "DONE").exists() for k in range(1, len(rnd.parts) + 1)):
+        log("[dagger] " + status(rd, cfg).replace("\n", "; "))
+        return 130 if stopped else 1
     result = merge(rd)
-    log(f"[dagger] round {result['round']}: {result['final']} of {result['games']} games final, parts done {result['parts_done']}, "
-        f"{'DONE' if result['done'] else 'not done'}")
-    return 0 if result["done"] else (130 if stopped else 1)
+    log(f"[dagger] round {result['round']}: {result['final']} of {result['games']} games final, {'DONE' if result['done'] else 'not done'}")
+    return 0 if result["done"] else 1
 
 
 def status(rd: Path, cfg=None) -> str:

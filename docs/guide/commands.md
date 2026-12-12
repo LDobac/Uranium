@@ -289,7 +289,14 @@ URANIUM_BC_FEED_THREADS=2                # 공급 스레드 (이 호스트는 3�
   - build는 `--time-limit 86400`(작은 값으로 확인할 때는 plan `max_frames`와 같은 값) → 상한에서 끝난 판 `result` 0·`result_source` `none`.
 
 ### DAgger ([041-R22](../spec/2026_10_15_22_24_041-imitation-learning.md), 출처 `dagger`)
-- 라운드 plan 초안 `config/plans/dagger_round.toml`(900판, [리포트](../report/bench/2026_12_12_16_35_dagger_concurrency.md)): 라운드 R은 `seed_base = 41,000,000 + 1,000 × R`(초안 R = 1 → seed 41,001,001~41,001,900, `plan-check --purpose dagger`), `checkpoint` = 직전 라운드 체크포인트. 이 두 값은 라운드 도구(아직 없음)가 라운드마다 바꿔 넣음, 나머지 키는 그대로. **새 라운드 seed 기준은 이 `seed_base` 방식 하나**.
+- 라운드 plan 초안 `config/plans/dagger_round.toml`(900판, [리포트](../report/bench/2026_12_12_16_35_dagger_concurrency.md)): 라운드 R은 `seed_base = 41,000,000 + 1,000 × R`(초안 R = 1 → seed 41,001,001~41,001,900, `plan-check --purpose dagger`), `checkpoint` = 직전 라운드 체크포인트. 이 두 값은 라운드 도구가 라운드마다 바꿔 넣음, 나머지 키는 그대로. **새 라운드 seed 기준은 이 `seed_base` 방식 하나**.
+- 라운드 도구 `python -m uranium dagger-round`([041-R22](../spec/2026_10_15_22_24_041-imitation-learning.md) ①, [041-R40](../spec/2026_10_15_22_24_041-imitation-learning.md), [020-R23](../spec/2026_10_15_22_24_020-env-orchestration.md)):
+  - `plan --round R --checkpoint <ckpt> [--parts 2] [--dir <폴더>]`: 라운드 plan(R 1~5, 판마다 모델 p0 stochastic·붕괴 항복·리플레이·`host_games` 확인) + seed 검사(`plan-check --purpose dagger`와 같은 표) + 몫 plan(판 번호를 번갈아 나눈 `seeds` 목록, 몫마다 추론 장비 하나). 같은 폴더에 다른 R·체크포인트·몫 수면 거부.
+  - `play` (`plan` 인자 + `--host <이 장비 hostd> [--part k ...] [--backend rocm]`): 몫 하나씩 공용 드라이브 잠금 `locks/dagger-r<R>-p<k>.json`(heartbeat, [061-R5](../spec/2026_10_15_22_24_061-shared-storage.md))을 쥐고 이 장비 추론 서버(`--infer-listen` 127.0.0.1:7791, `--infer-control` 127.0.0.1:7792, 용량 `host_games`)를 띄워 `run`으로 둠. 판 단위 재개는 `run` 그대로(같은 몫 폴더). 몫이 끝나면 `DONE`, 모든 몫이 끝나면 합침. 이미 띄운 추론 서버는 `--agent`·`--agent-control`.
+  - 두 대: bc250_1 `--part 1 --part 2`, bc250_2 `--part 2 --part 1`. 다른 장비가 쥔 몫은 heartbeat를 10분 지켜보고 그대로면 넘겨받아 이어 둠(바뀌면 건너뜀, `--no-wait`는 바로 건너뜀, `--take-over`는 바로 넘겨받음). 넘겨진 쪽은 다음 heartbeat에서 기록 없이 끝남(종료 코드 3).
+  - 메모리 감시: `play` 중 2초마다 `<폴더>/memory/<장비>.tsv`(MemAvailable·GPU 남은 메모리(nvidia-smi 있을 때)·VRAM·GTT 사용·추론 서버 RSS), 4,096 MiB 아래면 경고(1분에 한 번), 끝에 최솟값. 따로 `dagger-round monitor --out <tsv> [--pid <추론 서버>]`.
+  - `merge`·`status --round R [--dir]`: 몫 기록 → 라운드 `games.jsonl`(라운드 판 번호, `part`·`part_game_id`)·`results.jsonl`·`replays/g<판>.rep`·`summary.md`(장비별 메모리 표), 모든 판 최종 기록·seed 집합 같으면 `DONE`.
+  - 폴더 기본값 `<URANIUM_SHARED_DIR>/dagger/r<R>/`([061](../spec/2026_10_15_22_24_061-shared-storage.md) 구조에 정해진 곳 없음). 공용 드라이브 맨 위가 쓰기 막혀 있으면 `dagger/`를 한 번 만들어 둠.
 - 옛 라운드 판 생성 plan(기록용: Checkpoint 1·모델 2 경로 옛 라운드 방식, `--dagger` 인자는 삭제됨, 아래 600 폭 seed는 새 라운드에 쓰지 않음): `python tools/eval/rush_check_plan.py --dagger --round R [--half] [--checkpoint <ckpt>]` → `config/plans/dagger_r<R>.toml`(기본 모델 `checkpoints/bc-mix-e10/ckpt-1053` stochastic, 10분 상한, 리플레이 저장).
   - 기본 러시 4상대 × 2맵 × 40 + 운영형 5상대 × 2맵 × 28 = 600판, `--half` × 20·× 14 = 300판.
   - seed 판 번호는 라운드마다 600 폭: 라운드 R은 n = (R − 1) × 600 + 1부터(2라운드 `--half` 601..900). 다른 plan(`--out-dir` 안 전부)과 겹침 검사.
