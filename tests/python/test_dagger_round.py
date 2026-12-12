@@ -304,3 +304,78 @@ def test_020_r23_run_guard_drops_records_and_starts_no_game_once_refused(tmp_pat
         assert len(run.read_records(out / "games.jsonl")) == 1 and not (out / "summary.md").exists()
     finally:
         srv.close()
+
+
+def fence_of(tmp_path, hold_s: float):
+    from uranium.storage.lock import Lease
+
+    cfg = cfg_of(tmp_path)
+    return D.Fence(Lease(cfg, D.lock_name(2, 1)), hold_s, pause=0.02)
+
+
+def test_041_r40_fence_holds_writes_while_the_lock_is_unreadable(tmp_path):
+    f = fence_of(tmp_path, 30.0)
+    path = f.lease.path()
+    away = path.with_name("away")
+    path.rename(away)
+    threading.Timer(0.3, lambda: away.rename(path)).start()
+    t0 = time.monotonic()
+    assert f() and time.monotonic() - t0 >= 0.25 and not f.lost.is_set()
+    assert f()
+
+
+def test_041_r40_fence_gives_up_like_a_lost_part_after_a_long_outage(tmp_path):
+    f = fence_of(tmp_path, 0.3)
+    path = f.lease.path()
+    path.rename(path.with_name("away"))
+    assert not f() and f.lost.is_set() and f.stop.is_set()
+    path.with_name("away").rename(path)
+    assert not f()
+
+
+def test_041_r40_fence_lost_only_on_another_owner(tmp_path):
+    f = fence_of(tmp_path, 30.0)
+    assert f()
+    write_durable(f.lease.path(), LockInfo(f.lease.me.host, f.lease.me.pid, f.lease.me.started, 99).pretty())
+    assert f() and not f.lost.is_set()
+    write_durable(f.lease.path(), LockInfo("hB", 1, 1, 1).pretty())
+    assert not f() and f.lost.is_set()
+
+
+def test_041_r40_take_over_applies_to_the_first_part_only(tmp_path):
+    srv, addr = start_hostd(tmp_path, 0.02)
+    try:
+        rnd = oss_round(tmp_path)
+        cfg = cfg_of(tmp_path)
+        for k in (1, 2):
+            lock_path(cfg, D.lock_name(2, k)).write_bytes(LockInfo("hB", 1, 1, 1).pretty())
+        assert play(cfg, rnd, [1, 2], addr, take_over=True, wait=False) == 1
+        assert (D.part_dir(rnd.dir, 1) / "DONE").exists() and not (D.part_dir(rnd.dir, 2) / "DONE").exists()
+        assert LockInfo.parse(lock_path(cfg, D.lock_name(2, 2)).read_bytes()).host == "hB"
+        assert not lock_path(cfg, D.lock_name(2, 1)).exists()
+    finally:
+        srv.close()
+
+
+def test_041_r22_round_games_end_at_ten_minutes():
+    text = D.TEMPLATE.read_text(encoding="utf-8").replace("max_frames = 14400", "max_frames = 28800")
+    with pytest.raises(D.RoundError, match="14400 frames"):
+        D.build(text, 1, CKPT, 2, RANGES)
+
+
+@pytest.mark.cpp
+def test_041_r40_inference_server_ready_line_parsed(tmp_path, monkeypatch):
+    from uranium.runner import agent as ag
+
+    monkeypatch.setenv("PYTHONPATH", str(Path(D.__file__).parents[2]))
+    cmd = [sys.executable, "-m", "uranium", "agent", "--listen", "127.0.0.1:0", "--control", "127.0.0.1:0", "--policy", "random", "--require-route"]
+    s = D.InferServer(cmd, tmp_path / "logs" / "a.log", ready_s=120)
+    try:
+        assert s.addr.startswith("127.0.0.1:") and s.addr != "127.0.0.1:0"
+        assert s.control.startswith("127.0.0.1:") and s.control != "127.0.0.1:0"
+        ag.RemoteAgent(s.addr, s.control).close()
+    finally:
+        s.close()
+    assert s.proc.returncode is not None
+    with pytest.raises(D.RoundError, match="did not start"):
+        D.InferServer([sys.executable, "-c", "import sys; sys.exit(3)", "--listen", "x"], tmp_path / "logs" / "b.log", ready_s=30)

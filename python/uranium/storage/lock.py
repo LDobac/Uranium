@@ -1,9 +1,10 @@
 import json
 import os
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 
-from uranium.fsutil import write_durable
+from uranium.fsutil import fsync_dir
 from uranium.storage import share_io
 from uranium.storage.config import StorageConfig, check_name, elog, now_secs
 from uranium.storage.manifest import write_atomic
@@ -79,6 +80,10 @@ class Unreachable:
 
 
 LockStatus = Held | Lost | Unreachable
+
+
+def _swap(tmp: Path, path: Path) -> None:
+    os.replace(tmp, path)
 
 
 def lock_path(cfg: StorageConfig, name: str) -> Path:
@@ -160,12 +165,27 @@ class Lease:
         if not self.owns(held):
             return Lost(held)
         me = LockInfo(self.me.host, self.me.pid, self.me.started, now_secs())
+        path = self.path()
+        tmp = path.with_name(f"{path.name}.{os.getpid()}.{uuid.uuid4().hex}.part")
         try:
-            write_durable(self.path(), me.pretty())
+            with open(tmp, "wb") as f:
+                f.write(me.pretty())
+                f.flush()
+                os.fsync(f.fileno())
+            again = self.read()
+            if not self.owns(again):
+                return Lost(again)
+            _swap(tmp, path)
+            fsync_dir(path.parent)
+            after = self.read()
         except PermissionError:
             raise
-        except OSError as e:
+        except (OSError, ValueError) as e:
             return Unreachable(str(e))
+        finally:
+            tmp.unlink(missing_ok=True)
+        if not self.owns(after):
+            return Lost(after)
         self.me = me
         return Held()
 

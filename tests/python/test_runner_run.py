@@ -388,7 +388,7 @@ def test_020_r13_missing_session_results_counted_after_wait(monkeypatch):
 
             return ag.wait_results(fetch, want)
 
-    sh = types.SimpleNamespace(agent=Agent(), results=Sink())
+    sh = types.SimpleNamespace(agent=Agent(), results=Sink(), owned=lambda: True)
     t = time.monotonic()
     assert run.session_results(sh, 5, 1, 2) == 1
     assert time.monotonic() - t >= 0.3 and polls.count(False) > 1 and polls[-1] is True
@@ -456,7 +456,7 @@ def test_020_r13_rejected_sessions_do_not_end_the_wait(monkeypatch):
         def results(self, game_id, want):
             return ag.wait_results(lambda pop: list(held), want)
 
-    sh = types.SimpleNamespace(agent=Agent(), results=Sink())
+    sh = types.SimpleNamespace(agent=Agent(), results=Sink(), owned=lambda: True)
     later.start()
     t = time.monotonic()
     assert run.session_results(sh, 9, 1, 1) == 0

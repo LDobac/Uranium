@@ -385,17 +385,17 @@ def test_heartbeat_retries_the_whole_read_check_write_061_r5(tmp_path, monkeypat
     from uranium.storage import lock as lockmod
 
     a = Run.acquire(cfg(tmp_path, "pc-a"), "run1")
-    real, calls = lockmod.write_durable, []
+    real, calls = lockmod._swap, []
 
-    def flaky(path, data):
+    def flaky(tmp, path):
         calls.append(path)
         if len(calls) == 1:
             if taken:
-                real(path, json.dumps({"host": "pc-b", "pid": 1, "started": 1, "heartbeat": 1}).encode())
+                path.write_bytes(json.dumps({"host": "pc-b", "pid": 1, "started": 1, "heartbeat": 1}).encode())
             raise PermissionError(5, "denied")
-        real(path, data)
+        real(tmp, path)
 
-    monkeypatch.setattr(lockmod, "write_durable", flaky)
+    monkeypatch.setattr(lockmod, "_swap", flaky)
     hb = a.heartbeat()
     if taken:
         assert isinstance(hb, Lost) and hb.holder.host == "pc-b" and len(calls) == 1
@@ -403,11 +403,11 @@ def test_heartbeat_retries_the_whole_read_check_write_061_r5(tmp_path, monkeypat
     else:
         assert hb == Held() and len(calls) == 2
     if not taken:
-        def denied(path, data):
+        def denied(tmp, path):
             raise PermissionError(5, "denied")
 
         monkeypatch.setattr(share_io, "DENIED_RETRY_SECS", 0.2)
-        monkeypatch.setattr(lockmod, "write_durable", denied)
+        monkeypatch.setattr(lockmod, "_swap", denied)
         assert isinstance(a.heartbeat(), Unreachable)
 
 
@@ -427,3 +427,24 @@ def test_prune_spares_protected_half_epoch_steps_041_r14_061_r6(tmp_path):
     run.prune()
     assert ckpt_names(run.shared_dir()) == ["ckpt-4"] and ckpt_names(run.cache_dir()) == ["ckpt-4"]
     assert run.half_kept("stage1-half1-ckpt-1")
+
+
+def test_heartbeat_does_not_overwrite_a_take_over_between_read_and_write_061_r5(tmp_path, monkeypatch):
+    from uranium.storage import lock as lockmod
+
+    a = Run.acquire(cfg(tmp_path, "pc-a"), "run1")
+    real, n = lockmod.Lease.read, [0]
+    taker = {"host": "pc-b", "pid": 7, "started": 9, "heartbeat": 9}
+
+    def read_then_taken(self):
+        held = real(self)
+        n[0] += 1
+        if n[0] == 1:
+            self.path().write_bytes(json.dumps(taker).encode())
+        return held
+
+    monkeypatch.setattr(lockmod.Lease, "read", read_then_taken)
+    hb = a.heartbeat()
+    assert isinstance(hb, Lost) and hb.holder.host == "pc-b"
+    assert json.loads(a.path().read_bytes()) == taker
+    assert not list(a.path().parent.glob("*.part"))

@@ -30,6 +30,7 @@ TEMPLATE = ROOT / "config" / "plans" / "dagger_round.toml"
 SEED_ORIGIN = 41_000_000
 SEED_STRIDE = 1_000
 ROUNDS = 5
+MAX_FRAMES = 14_400
 DEFAULT_PARTS = 2
 WARN_MB = 4096
 SAMPLE_S = 2.0
@@ -77,6 +78,8 @@ def check_round(d: dict, plan: Plan, r: int, ranges: list) -> list[str]:
             errors.append(f"matchup {i}: p1 must not be a model")
         if m.map not in ("fighting_spirit", "circuit_breaker") or m.p1_random_ratio:
             errors.append(f"matchup {i}: needs one fixed map and no p1_random_ratio to split into parts")
+    if plan.max_frames != MAX_FRAMES:
+        errors.append(f"round games end at {MAX_FRAMES} frames (10 min, 041-R22 ①), plan has {plan.max_frames}")
     if not plan.concede:
         errors.append("round plans concede collapsed games (020-R18, K285)")
     if not plan.save_replay:
@@ -500,38 +503,55 @@ def acquire(cfg, name: str, take_over: bool, wait: bool, poll: float = 30.0):
 
 
 class Fence:
-    def __init__(self, lease, tries: int = 3, pause: float = 1.0):
-        self.lease, self.tries, self.pause = lease, tries, pause
+    def __init__(self, lease, hold_s: float, pause: float = 1.0):
+        self.lease, self.hold_s, self.pause = lease, hold_s, pause
         self.token = (lease.me.host, lease.me.pid, lease.me.started)
         self.lost = threading.Event()
         self.stop = threading.Event()
+        self.mutex = threading.Lock()
+        self.since: float | None = None
+        self.said = -WARN_EVERY_S
 
-    def mark_lost(self, holder=None) -> None:
+    def mark_lost(self, holder=None, why: str | None = None) -> None:
         if not self.lost.is_set():
-            who = f" by {holder.host} (pid {holder.pid})" if holder is not None else ""
-            log(f"[dagger] lock {self.lease.id} taken{who}: no new games, records of running games dropped (061-R5)")
+            who = why or (f"taken by {holder.host} (pid {holder.pid})" if holder is not None else "taken")
+            log(f"[dagger] lock {self.lease.id} {who}: no new games, records of running games dropped (061-R5)")
         self.lost.set()
         self.stop.set()
+
+    def _unreadable(self, error) -> bool:
+        now = time.monotonic()
+        with self.mutex:
+            if self.since is None:
+                self.since = now
+            waited = now - self.since
+            say = now - self.said >= WARN_EVERY_S
+            if say:
+                self.said = now
+        if waited >= self.hold_s:
+            self.mark_lost(why=f"unreadable for {waited:.0f} s ({error}); another host may take the part")
+            return False
+        if say:
+            log(f"[dagger] lock {self.lease.id} unreadable ({error}): holding writes, retrying for up to {self.hold_s - waited:.0f} s")
+        return True
 
     def __call__(self) -> bool:
         from uranium.storage.lock import LockInfo
 
-        if self.lost.is_set():
-            return False
-        error = None
-        for i in range(self.tries):
+        while not self.lost.is_set():
             try:
                 held = LockInfo.parse(self.lease.path().read_bytes())
             except (OSError, ValueError) as e:
-                error = e
-                if i + 1 < self.tries:
-                    time.sleep(self.pause)
+                if not self._unreadable(e):
+                    return False
+                time.sleep(self.pause)
                 continue
+            with self.mutex:
+                self.since = None
             if (held.host, held.pid, held.started) != self.token:
                 self.mark_lost(held)
                 return False
             return True
-        log(f"[dagger] lock {self.lease.id} unreadable ({error}): not writing")
         return False
 
 
@@ -570,13 +590,17 @@ def die_with_parent(parent: int):
     return setup
 
 
+def infer_cmd(checkpoint: str, listen: str, control: str, backend: str, capacity: int) -> list[str]:
+    return [sys.executable, "-m", "uranium", "agent", "--listen", listen, "--control", control, "--checkpoint", checkpoint, "--backend", backend,
+            "--sample", "stochastic", "--require-route", "--capacity", str(capacity)]
+
+
 class InferServer:
-    def __init__(self, checkpoint: str, listen: str, control: str, backend: str, capacity: int, log_path: Path, ready_s: float = INFER_READY_S):
+    def __init__(self, cmd: list[str], log_path: Path, ready_s: float = INFER_READY_S):
         log_path.parent.mkdir(parents=True, exist_ok=True)
         self.log = open(log_path, "ab")
-        cmd = [sys.executable, "-m", "uranium", "agent", "--listen", listen, "--control", control, "--checkpoint", checkpoint, "--backend", backend,
-               "--sample", "stochastic", "--require-route", "--capacity", str(capacity)]
-        kw = {"stdout": subprocess.PIPE, "stderr": self.log, "stdin": subprocess.DEVNULL}
+        listen = cmd[cmd.index("--listen") + 1]
+        kw ={"stdout": subprocess.PIPE, "stderr": self.log, "stdin": subprocess.DEVNULL}
         self.job = None
         if sys.platform == "win32":
             from uranium import winjob
@@ -593,7 +617,7 @@ class InferServer:
             if self.proc.poll() is not None or time.monotonic() > end:
                 self.close()
                 raise RoundError(f"inference server did not start (exit {self.proc.returncode}); log {log_path}")
-        log(f"[dagger] inference server pid {self.proc.pid}: bridges {self.addr}, control {self.control}, checkpoint {checkpoint}")
+        log(f"[dagger] inference server pid {self.proc.pid}: bridges {self.addr}, control {self.control}")
 
     def _read(self) -> None:
         for line in self.proc.stdout:
@@ -638,8 +662,16 @@ class PlayOpts:
 
 def play(cfg, rnd: Round, order: list[int], o: PlayOpts) -> int:
     rd = rnd.dir
-    monitor = Monitor(rd / "memory" / f"{cfg.host}.tsv", o.every, o.warn_mb).start()
     server: InferServer | None = None
+    if o.agent is None and any(not (part_dir(rd, k) / "DONE").exists() for k in order):
+        server = InferServer(infer_cmd(rnd.checkpoint, o.infer.get("listen", "127.0.0.1:7791"), o.infer.get("control", "127.0.0.1:7792"),
+                                       o.infer.get("backend", "auto"), rnd.plan.host_games or 16),
+                             rd / "logs" / f"{cfg.host}-infer-{time.strftime('%Y%m%d_%H%M%S')}.log")
+    monitor = Monitor(rd / "memory" / f"{cfg.host}.tsv", o.every, o.warn_mb)
+    if server is not None:
+        monitor.pid = server.proc.pid
+    monitor.start()
+    agent = o.agent if server is None else {"addr": server.addr, "control": server.control}
     stopped = lost = False
     try:
         for k in order:
@@ -650,23 +682,14 @@ def play(cfg, rnd: Round, order: list[int], o: PlayOpts) -> int:
             from uranium.storage.lock import LockBusy
 
             try:
-                lease = acquire(cfg, lock_name(rnd.round, k), o.take_over, o.wait)
+                lease = acquire(cfg, lock_name(rnd.round, k), o.take_over and k == order[0], o.wait)
             except (LockBusy, ValueError) as e:
                 log(f"[dagger] part {k} skipped: {e}")
                 continue
-            fence = Fence(lease)
+            fence = Fence(lease, cfg.stale_after)
             try:
                 if (pd / "DONE").exists():
                     continue
-                agent = o.agent
-                if agent is None and server is None:
-                    server = InferServer(rnd.checkpoint, o.infer.get("listen", "127.0.0.1:7791"), o.infer.get("control", "127.0.0.1:7792"),
-                                         o.infer.get("backend", "auto"), rnd.plan.host_games or 16,
-                                         rd / "logs" / f"{cfg.host}-infer-{time.strftime('%Y%m%d_%H%M%S')}.log")
-                if agent is None:
-                    agent = {"addr": server.addr, "control": server.control}
-                    monitor.pid = server.proc.pid
-
                 beat = Heartbeat(lease, cfg.heartbeat_every, fence.mark_lost)
                 monitor.part = f"p{k}"
                 log(f"[dagger] round {rnd.round} part {k} on {cfg.host}: {len(rnd.parts[k - 1])} games, out {pd}")
