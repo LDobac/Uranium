@@ -8,13 +8,23 @@ import sys
 from pathlib import Path
 
 BINARIES = ("module.dll", "module.so")
+ROOT = Path(__file__).resolve().parents[2]
 
 
 def sha256(p: Path) -> str:
     return hashlib.sha256(p.read_bytes()).hexdigest()
 
 
+def load_env() -> None:
+    if str(ROOT / "python") not in sys.path:
+        sys.path.insert(0, str(ROOT / "python"))
+    from uranium import env
+
+    env.load()
+
+
 def main() -> int:
+    load_env()
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--bots", type=Path, default=None)
     ap.add_argument("--bot", required=True, help="original bot folder name, e.g. steamhammer")
@@ -31,7 +41,7 @@ def main() -> int:
         ap.error("--variant must be lowercase letters / digits (it is part of the folder name)")
     if a.lines is not None and a.text is None:
         ap.error("--lines needs --text")
-    bots = a.bots or Path(os.environ.get("URANIUM_OSS_BOTS_DIR") or Path(__file__).resolve().parents[2] / "build" / "oss_bots")
+    bots = a.bots or Path(os.environ.get("URANIUM_OSS_BOTS_DIR") or ROOT / "build" / "oss_bots")
     src = bots / a.bot
     dst = bots / f"{a.bot}{a.variant}"
     version = (src / "VERSION").read_text(encoding="utf-8").strip()

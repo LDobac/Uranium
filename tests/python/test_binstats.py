@@ -1,5 +1,3 @@
-import os
-
 import numpy as np
 import pytest
 
@@ -11,16 +9,6 @@ DIMS = {"privileged": 383, "self_scalar": 449, "self_visible": 134, "self_map": 
 def rows(seed, n, cols):
     g = np.random.default_rng(seed)
     return g.integers(0, 40, (n, cols)) * (g.random((n, cols)) < 0.3)
-
-
-def test_cli_loads_env_file_001_r9(tmp_path, monkeypatch):
-    f = tmp_path / "host.env"
-    f.write_text(f"URANIUM_SHARED_DIR={tmp_path / 'shared'}\n", encoding="utf-8")
-    monkeypatch.setenv("URANIUM_ENV_FILE", str(f))
-    monkeypatch.delenv("URANIUM_SHARED_DIR", raising=False)
-    with pytest.raises(SystemExit):
-        bs.main(["--help"])
-    assert os.environ["URANIUM_SHARED_DIR"] == str(tmp_path / "shared")
 
 
 def test_kinds_layout_035_r2():

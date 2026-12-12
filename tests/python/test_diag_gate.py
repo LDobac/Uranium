@@ -1,5 +1,4 @@
 import json
-import os
 
 import numpy as np
 import pytest
@@ -20,18 +19,6 @@ GAME_STEPS = 70
 BRANCH_GAMES = (5, 6)
 ZERG_GAMES = (1, 2, 3)
 PROBE_ROWS = 10
-
-
-def test_cli_loads_env_file_001_r9(tmp_path, monkeypatch):
-    from uranium.diag.gate import __main__ as gm
-
-    f = tmp_path / "host.env"
-    f.write_text(f"URANIUM_MAPS_DIR={tmp_path / 'maps'}\n", encoding="utf-8")
-    monkeypatch.setenv("URANIUM_ENV_FILE", str(f))
-    monkeypatch.delenv("URANIUM_MAPS_DIR", raising=False)
-    with pytest.raises(SystemExit):
-        gm.main(["--help"])
-    assert os.environ["URANIUM_MAPS_DIR"] == str(tmp_path / "maps")
 
 
 def test_stats_ap_auc_known_050_r11():

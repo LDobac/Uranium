@@ -612,6 +612,9 @@ def run(rows: list[Row], root: Path, out: Path, work: Path, cfg: PlayConfig, job
 
 
 def main(argv: list[str] | None = None) -> int:
+    from uranium import env
+
+    env.load()
     p = argparse.ArgumentParser(prog="python -m uranium.shard.relabel", description=__doc__)
     p.add_argument("--list", type=Path, required=True, help="build list TSV (048 Interfaces): src, path, sha256, player id, ..., teacher")
     p.add_argument("--root", type=Path, default=None, help="root of list paths (default URANIUM_SHARED_DIR)")

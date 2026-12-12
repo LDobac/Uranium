@@ -1,5 +1,8 @@
+import importlib
 import json
 import os
+import runpy
+import sys
 from pathlib import Path
 
 import pytest
@@ -161,3 +164,43 @@ def test_substitution_reads_the_process_environment_001_r9(tmp_path, monkeypatch
     f.write_bytes(b"URANIUMTESTENVEARLIER=file\nURANIUM_TEST_ENV_SUB_OUT=$URANIUMTESTENVSUB/${URANIUMTESTENVEARLIER}\n")
     env.load(f)
     assert os.environ["URANIUM_TEST_ENV_SUB_OUT"] == "process/file"
+
+
+ROOT = Path(__file__).resolve().parents[2]
+MAIN_ENTRIES = ("uranium.diag.gate.__main__", "uranium.diag.binstats", "uranium.shard.relabel", "uranium.shard.split")
+MALLOC_ENTRIES = ("uranium.diag.gate.__main__", "uranium.diag.binstats", "uranium.train")
+
+
+def _env_file(tmp_path, monkeypatch, text):
+    f = tmp_path / "host.env"
+    f.write_text(text, encoding="utf-8")
+    monkeypatch.setenv(env.ENV_FILE_KEY, str(f))
+
+
+def _run_help(entry, monkeypatch):
+    monkeypatch.setattr(sys, "path", list(sys.path))
+    monkeypatch.setattr(sys, "argv", [entry, "--help"])
+    with pytest.raises(SystemExit):
+        if entry == "uranium.train":
+            runpy.run_module(entry, run_name="__main__")
+        elif entry.endswith(".py"):
+            runpy.run_path(str(ROOT / entry), run_name="__main__")
+        else:
+            importlib.import_module(entry).main(["--help"])
+
+
+@pytest.mark.parametrize("entry", MAIN_ENTRIES + ("uranium.train", "tools/oss/make_variant.py"))
+def test_direct_entry_loads_env_file_001_r9(entry, tmp_path, monkeypatch):
+    _env_file(tmp_path, monkeypatch, f"{KEY}=entry\n")
+    monkeypatch.delenv(KEY, raising=False)
+    _run_help(entry, monkeypatch)
+    assert os.environ[KEY] == "entry"
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="glibc mallopt settings apply on Linux only")
+@pytest.mark.parametrize("entry", MALLOC_ENTRIES)
+def test_direct_entry_applies_malloc_settings_060_r3(entry, tmp_path, monkeypatch):
+    _env_file(tmp_path, monkeypatch, "URANIUM_MALLOC_ARENA_MAX=0\n")
+    monkeypatch.delenv("URANIUM_MALLOC_ARENA_MAX", raising=False)
+    with pytest.raises(ValueError, match="URANIUM_MALLOC_ARENA_MAX=0"):
+        _run_help(entry, monkeypatch)

@@ -890,4 +890,9 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
+    from uranium import env
+
+    env.load()
+    env.apply_malloc()
+    env.apply_malloc_arenas()
     sys.exit(main())

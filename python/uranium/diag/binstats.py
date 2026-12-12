@@ -471,6 +471,8 @@ def main(argv=None) -> None:
     from uranium import env
 
     env.load()
+    env.apply_malloc()
+    env.apply_malloc_arenas()
     ap = argparse.ArgumentParser(prog="python -m uranium.diag.binstats", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
     c = sub.add_parser("collect")

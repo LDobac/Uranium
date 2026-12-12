@@ -267,6 +267,8 @@ def main(argv=None) -> int:
     from uranium import env
 
     env.load()
+    env.apply_malloc()
+    env.apply_malloc_arenas()
     ap = argparse.ArgumentParser(prog="python -m uranium.diag.gate", description=__doc__)
     sub = ap.add_subparsers(dest="cmd", required=True)
     p = sub.add_parser("run", help="checkpoint pass over a data share, resumable")

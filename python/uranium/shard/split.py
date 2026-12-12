@@ -149,6 +149,9 @@ def _root(v: Path | None) -> Path:
 
 
 def main(argv: list[str] | None = None) -> int:
+    from uranium import env
+
+    env.load()
     p = argparse.ArgumentParser(prog="python -m uranium.shard.split", description=__doc__)
     sub = p.add_subparsers(dest="cmd", required=True)
     t = sub.add_parser("test-trunks", help=f"write {TEST_ONLY_PROBE_TRUNKS} from the listed test-only games (040-R5)")
