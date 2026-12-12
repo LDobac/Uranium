@@ -347,6 +347,7 @@ def test_041_r40_take_over_applies_to_the_first_part_only(tmp_path):
     try:
         rnd = oss_round(tmp_path)
         cfg = cfg_of(tmp_path)
+        (cfg.shared / "locks").mkdir()
         for k in (1, 2):
             lock_path(cfg, D.lock_name(2, k)).write_bytes(LockInfo("hB", 1, 1, 1).pretty())
         assert play(cfg, rnd, [1, 2], addr, take_over=True, wait=False) == 1
