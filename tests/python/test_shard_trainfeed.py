@@ -3,8 +3,8 @@ import hashlib
 import numpy as np
 import pytest
 
-from test_shard_feed import ARENA, _write_game
-from uranium import feat
+from test_shard_feed import ARENA, _write_game, teacher_blob, teacher_raws
+from uranium import feat, label
 from uranium import shard as sh
 from uranium.shard import feed, split, trainfeed
 from uranium.shard import loader as ld
@@ -28,7 +28,7 @@ def _reference(items, s, lanes=2, steps=4, **kw):
         for b in L:
             for _, _, r in fd.rows(b):
                 out[(r.item.key, r.step)] = (_obs_bytes(r.obs), r.label.tobytes(), _obs_bytes(r.enemy), r.privileged.tobytes(), r.obs_step,
-                                             r.bc_weight, r.train, bool(r.bc_excluded))
+                                             r.bc_weight, r.train, bool(r.bc_excluded), r.bc_label.tobytes(), r.bc_obs_step)
             b.release()
     fd.close()
     return out
@@ -51,7 +51,8 @@ def _rows(tf: TrainFeed, stop: int | None = None) -> tuple[list, dict | None]:
                 out.append(((it.key, int(row["step"])), (_chunk_obs(c.self_obs, r), c.label[lane, t].tobytes(), _chunk_obs(c.enemy_obs, r),
                                                           c.privileged[r][:priv_n].tobytes(), int(row["obs_step"]), int(row["bc_weight"]),
                                                           bool(int(row["flags"]) & trainfeed.ROW_TRAIN),
-                                                          bool(int(row["flags"]) & (trainfeed.ROW_BC_EXCLUDED | trainfeed.ROW_INVALID_RATIO))),
+                                                          bool(int(row["flags"]) & (trainfeed.ROW_BC_EXCLUDED | trainfeed.ROW_INVALID_RATIO)),
+                                                          c.bc_label[lane, t].tobytes(), int(row["bc_obs_step"])),
                             int(row["flags"]), int(row["loss_mask"]), int(row["frame"])))
         c.release()
         n += 1
@@ -78,6 +79,9 @@ def test_train_feed_equals_python_rows_048_r10_032_r19(tmp_path, s, threads):
     for g in (1, 2, 3):
         _write_game(tmp_path / "f", g, crowd=True)
     _write_game(tmp_path / "f", 4, sel=(999,))
+    _write_game(tmp_path / "f", 5, crowd=True, teacher_col=teacher_blob(teacher_raws()))
+    _write_game(tmp_path / "f", 6, teacher_col=teacher_blob(teacher_raws(sel=(999,))))
+    _write_game(tmp_path / "f", 7, sel=(999,), teacher_col=teacher_blob(teacher_raws()))
     items = ld.catalog([tmp_path / "f"])
     want = _reference(items, s)
     with TrainFeed.create(items, 2, 8, seed=5, opt=_opt(s, prepass_threads=threads)) as tf:
@@ -87,8 +91,9 @@ def test_train_feed_equals_python_rows_048_r10_032_r19(tmp_path, s, threads):
         assert vals == want[key], key
         assert frame == 1 + s * key[1]
         assert bool(flags & trainfeed.ROW_START) == (key[1] == 0)
-    bad = [k for k, v, *_ in got if v[7]]
-    assert bad and all(k[0] == items[3].key for k in bad)
+        assert (vals[8] != vals[1]) <= (key[0] in {items[i].key for i in (4, 5, 6)})
+    bad = {k[0] for k, v, *_ in got if v[7]}
+    assert bad == {items[3].key, items[5].key}
 
 
 def test_train_feed_resume_equals_unbroken_032_r19_k277(tmp_path):
@@ -220,15 +225,11 @@ def test_prepass_failure_reaches_the_consumer(tmp_path):
     import threading
     import time
 
-    for g in (1, 2, 3):
+    for g in (1, 2):
         _write_game(tmp_path / "f", g)
+    _write_game(tmp_path / "f", 3, teacher_col=teacher_blob(teacher_raws(frames=(20, 8))))
     items = ld.catalog([tmp_path / "f"])
-    bad = items[2].meta["rep_sha256"]
-
-    def drop(meta, n):
-        return np.zeros(n + (meta["rep_sha256"] == bad), np.uint8)
-
-    tf = TrainFeed.fixed(items, 1, 4, opt=_opt(prepass_threads=1, ahead=2, buffers=3, teacher_drop_of=drop))
+    tf = TrainFeed.fixed(items, 1, 4, opt=_opt(prepass_threads=1, ahead=2, buffers=3))
     out = []
 
     def consume():
@@ -247,7 +248,7 @@ def test_prepass_failure_reaches_the_consumer(tmp_path):
     t.start()
     t.join(60)
     assert not t.is_alive(), "next() hangs after a prepass failure"
-    assert isinstance(out[-1], Exception) and "teacher_drop" in str(out[-1])
+    assert isinstance(out[-1], Exception) and "teacher label steps" in str(out[-1])
     tf.close()
 
 
@@ -551,7 +552,7 @@ def _obs_of(arrays: dict, r: int, row, dims: dict, spatial=None, loc=None) -> fe
 def test_augmented_feed_equals_cpp_augment_of_plain_feed_030_ac4_035_r8(tmp_path, compact):
     torch = pytest.importorskip("torch")
     for g in range(1, 9):
-        _write_game(tmp_path / "f", g, crowd=True)
+        _write_game(tmp_path / "f", g, crowd=True, teacher_col=teacher_blob(teacher_raws()) if g % 2 else None)
     items = ld.catalog([tmp_path / "f"])
     dims = None
     fes: dict = {}
@@ -595,15 +596,16 @@ def test_augmented_feed_equals_cpp_augment_of_plain_feed_030_ac4_035_r8(tmp_path
                                                       "last_action_unknown": rb["enemy_last_action_unknown"]}, dims)
                         assert _obs_bytes(eb) == _obs_bytes(fe.augment(ea, sym) if sym else ea)
                         assert a.privileged[r].tobytes() == b.privileged[r].tobytes()
-                    la, lb = a.label[lane, t].copy(), b.label[lane, t].copy()
-                    if sym and int(la["target_loc"]) >= 0:
-                        try:
-                            loc = fs.augment_loc(int(la["action"]), int(la["target_loc"]), (int(ra["map_w"]), int(ra["map_h"])), sym)
-                        except Exception:
-                            loc = -1
-                        assert int(lb["target_loc"]) == loc
-                    la["target_loc"] = lb["target_loc"] = 0
-                    assert la.tobytes() == lb.tobytes()
+                    for name in ("label", "bc_label"):
+                        la, lb = getattr(a, name)[lane, t].copy(), getattr(b, name)[lane, t].copy()
+                        if sym and int(la["target_loc"]) >= 0:
+                            try:
+                                loc = fs.augment_loc(int(la["action"]), int(la["target_loc"]), (int(ra["map_w"]), int(ra["map_h"])), sym)
+                            except Exception:
+                                loc = -1
+                            assert int(lb["target_loc"]) == loc
+                        la["target_loc"] = lb["target_loc"] = 0
+                        assert la.tobytes() == lb.tobytes()
                     x, y = np.array(ra), np.array(rb)
                     x["sym"] = y["sym"] = 0
                     x["static_slot"] = y["static_slot"] = 0
@@ -630,3 +632,108 @@ def test_augment_state_checked_on_resume_035_r8(tmp_path):
     with pytest.raises(sh.ShardError, match="augmentation"):
         TrainFeed.resume(items, st, opt=_opt(6, augment=True, augment_seed=3))
     TrainFeed.resume(items, st, opt=_opt(6, augment=True, augment_seed=2)).close()
+
+
+def _feed_rows(folder, s=6, **kw):
+    items = ld.catalog([folder])
+    with TrainFeed.fixed(items, 1, 8, opt=_opt(s, **kw)) as tf:
+        got, _ = _rows(tf)
+    return {k: v for k, v, *_ in got}
+
+
+def _host(b: bytes):
+    return np.frombuffer(b, label.HOST)[0]
+
+
+def _without_weight(h) -> bytes:
+    h = h.copy()
+    h["weight"] = 0
+    return h.tobytes()
+
+
+@pytest.mark.parametrize("s", [6, 12])
+def test_teacher_column_is_bc_label_model_record_is_input_048_r7_041_ac5(tmp_path, s):
+    raws = teacher_raws()
+    _write_game(tmp_path / "dagger", 1, teacher_col=teacher_blob(raws, repeats=(19, 43)))
+    _write_game(tmp_path / "model", 1)
+    _write_game(tmp_path / "teacher", 1, cmds=raws)
+    d, m, t = (_feed_rows(tmp_path / n, s) for n in ("dagger", "model", "teacher"))
+    assert d.keys() == m.keys() == t.keys()
+    n = len(d)
+    drop = set(np.flatnonzero(sh.teacher_drop_steps([19, 43], n, s)).tolist())
+    assert drop == {(19 - 1) // s, (43 - 1) // s}
+    cmd_on_drop = False
+    for k in d:
+        step = k[1]
+        assert d[k][0] == m[k][0] and d[k][2] == m[k][2] and d[k][3] == m[k][3]
+        assert d[k][1] == m[k][1] and d[k][4] == m[k][4]
+        assert m[k][8] == m[k][1] and m[k][9] == m[k][4]
+        hb, ht = _host(d[k][8]), _host(t[k][1])
+        assert _without_weight(hb) == _without_weight(ht) and d[k][9] == t[k][4]
+        want = 0 if step in drop else int(ht["weight"])
+        assert int(hb["weight"]) == d[k][5] == want
+        cmd_on_drop |= step in drop and int(ht["action"]) != 0 and int(ht["weight"]) == 1
+    assert cmd_on_drop
+    assert any(d[k][8] != d[k][1] for k in d)
+    cut = _feed_rows(tmp_path / "dagger", s, cutoff_of=lambda meta: 37)
+    for k, v in cut.items():
+        frame = 1 + s * k[1]
+        assert v[5] == (0 if frame >= 37 or k[1] in drop else int(_host(t[k][1])["weight"]))
+        assert _without_weight(_host(v[1])) == _without_weight(_host(d[k][1]))
+
+
+def test_teacher_validity_decides_bc_exclusion_040_r19_048_r7(tmp_path):
+    _write_game(tmp_path / "a", 1, sel=(999,), teacher_col=teacher_blob(teacher_raws()))
+    _write_game(tmp_path / "b", 2, teacher_col=teacher_blob(teacher_raws(sel=(999,))))
+    a, b = _feed_rows(tmp_path / "a"), _feed_rows(tmp_path / "b")
+    assert not any(v[7] for v in a.values()) and any(v[5] for v in a.values())
+    assert all(v[7] and v[5] == 0 for v in b.values())
+
+
+def test_v1_folder_reads_like_v2_without_teacher_048_r8(tmp_path):
+    for g in (1, 2):
+        _write_game(tmp_path / "v1", g, crowd=True, v1=True)
+        _write_game(tmp_path / "v2", g, crowd=True)
+    assert [e.version for e in sh.Reader(tmp_path / "v1").entries] == [1, 1]
+    assert not (tmp_path / "v1" / sh.TEACHER).exists()
+    for s in (6, 8):
+        a, b = _feed_rows(tmp_path / "v1", s), _feed_rows(tmp_path / "v2", s)
+        assert a == b and all(v[8] == v[1] and v[9] == v[4] for v in a.values())
+    items = ld.catalog([tmp_path / "v1"])
+    assert trainfeed.fingerprint(items, 6) == trainfeed.fingerprint(ld.catalog([tmp_path / "v2"]), 6)
+
+
+def test_teacher_feed_resume_equals_unbroken_k277(tmp_path):
+    for g in (1, 2, 3):
+        _write_game(tmp_path / "f", g, crowd=True, teacher_col=teacher_blob(teacher_raws()) if g != 2 else None)
+        _write_game(tmp_path / "p", g, crowd=True)
+    items = ld.catalog([tmp_path / "f"])
+    assert trainfeed.fingerprint(items, 6) != trainfeed.fingerprint(ld.catalog([tmp_path / "p"]), 6)
+    with TrainFeed.create(items, 2, 4, seed=9, opt=_opt()) as tf:
+        full, _ = _rows(tf)
+    for stop in (1, 2, 3):
+        with TrainFeed.create(items, 2, 4, seed=9, opt=_opt()) as tf:
+            head, st = _rows(tf, stop=stop)
+        with TrainFeed.resume(items, st, opt=_opt()) as tf:
+            tail, _ = _rows(tf)
+        assert head + tail == full
+    with pytest.raises(sh.ShardError, match="fingerprint"):
+        TrainFeed.resume(ld.catalog([tmp_path / "p"]), st, opt=_opt())
+
+
+def test_train_data_bc_actions_are_teacher_labels_048_r7(tmp_path):
+    torch = pytest.importorskip("torch")
+    from uranium.train import Data
+
+    _write_game(tmp_path / "f", 1, teacher_col=teacher_blob(teacher_raws()))
+    _write_game(tmp_path / "f", 2)
+    items = ld.catalog([tmp_path / "f"])
+    with TrainFeed.fixed(items, 2, 8, opt=_opt(6, compact=True)) as tf:
+        c = tf.next()
+        lab, bc = c.label.copy(), c.bc_label.copy()
+        d = Data(c, torch.device("cpu"))
+        a, b = d.actions(0, 8), d.bc_actions(0, 8)
+    assert a.action.tolist() == lab["action"].astype(np.int64).reshape(-1).tolist()
+    assert b.action.tolist() == bc["action"].astype(np.int64).reshape(-1).tolist()
+    assert b.target_loc.tolist() == bc["target_loc"].astype(np.int64).reshape(-1).tolist()
+    assert a.target_loc.tolist() != b.target_loc.tolist()

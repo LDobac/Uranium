@@ -118,6 +118,7 @@ class Data:
             t = chunk.to(device, out=buf)
             self.rows = chunk.rows.copy()
             self.label = chunk.label.copy()
+            self.bc_label = chunk.bc_label.copy()
             chunk.release()
         else:
             t = chunk.to(torch.device("cpu"))
@@ -125,16 +126,12 @@ class Data:
             t = {k: (v.clone() if device.type == "cpu" else v.to(device)) for k, v in t.items()}
             self.rows = chunk.rows[:, :prefix].copy()
             self.label = chunk.label[:, :prefix].copy()
+            self.bc_label = chunk.bc_label[:, :prefix].copy()
         self.dev = t
         self.lanes, self.steps = self.rows.shape
         self.lau = torch.from_numpy(self.rows["last_action_unknown"].astype(np.bool_)).to(device)
-        lab = self.label
-        n_sel = lab["n_selected"].astype(np.int64)
-        sel = lab["selected"].astype(np.int64)
-        sel = np.where(np.arange(sel.shape[-1])[None, None] < n_sel[..., None], sel, feat.N_MAX)
-        self.labels = {"action": lab["action"].astype(np.int64), "queued": lab["queued"].astype(np.int64), "selected": sel,
-                       "target_unit": lab["target_unit"].astype(np.int64), "target_loc": lab["target_loc"].astype(np.int64)}
-        self.labels = {k: torch.from_numpy(v).to(device) for k, v in self.labels.items()}
+        self.labels = label_tensors(self.label, device)
+        self._bc_labels = None
 
     def spatial(self, a: int, b: int):
         return tf.expand(self.dev, slice(None), slice(a, b))
@@ -169,11 +166,31 @@ class Data:
                         is_building=f("is_building", True).bool(), last_action_unknown=self.lau[:, a:b].reshape(lead))
 
     def actions(self, a: int, b: int):
-        from uranium.model.batch import ActionBatch
+        return _action_batch(self.labels, self.lanes * (b - a), a, b)
 
-        lead = self.lanes * (b - a)
-        g = {k: v[:, a:b].reshape(lead, *v.shape[2:]) for k, v in self.labels.items()}
-        return ActionBatch(g["action"], g["queued"], g["selected"], g["target_unit"], g["target_loc"])
+    def bc_actions(self, a: int, b: int):
+        if self._bc_labels is None:
+            same = self.bc_label.tobytes() == self.label.tobytes()
+            self._bc_labels = self.labels if same else label_tensors(self.bc_label, self.device)
+        return _action_batch(self._bc_labels, self.lanes * (b - a), a, b)
+
+
+def label_tensors(lab: np.ndarray, device) -> dict:
+    import torch
+
+    n_sel = lab["n_selected"].astype(np.int64)
+    sel = lab["selected"].astype(np.int64)
+    sel = np.where(np.arange(sel.shape[-1])[None, None] < n_sel[..., None], sel, feat.N_MAX)
+    out = {"action": lab["action"].astype(np.int64), "queued": lab["queued"].astype(np.int64), "selected": sel,
+           "target_unit": lab["target_unit"].astype(np.int64), "target_loc": lab["target_loc"].astype(np.int64)}
+    return {k: torch.from_numpy(v).to(device) for k, v in out.items()}
+
+
+def _action_batch(labels: dict, lead: int, a: int, b: int):
+    from uranium.model.batch import ActionBatch
+
+    g = {k: v[:, a:b].reshape(lead, *v.shape[2:]) for k, v in labels.items()}
+    return ActionBatch(g["action"], g["queued"], g["selected"], g["target_unit"], g["target_loc"])
 
 
 def shift_rows(a: np.ndarray, k: int) -> np.ndarray:
@@ -216,7 +233,7 @@ def make_window(main: Data, la: Data | None, raw: dict, rows: np.ndarray, reach:
         return main.obs(0, b - a)
 
     unknown = T((flags[:, :t] & tf.ROW_ACTION_UNKNOWN) != 0)
-    return Window(main.lanes, t, obs_of, main.actions, T((flags & tf.ROW_START) != 0), unknown, tgt, acts, bel)
+    return Window(main.lanes, t, obs_of, main.actions, T((flags & tf.ROW_START) != 0), unknown, tgt, acts, bel, main.bc_actions)
 
 
 class Trainer:

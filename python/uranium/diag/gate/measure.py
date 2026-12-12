@@ -437,7 +437,7 @@ class GatePass:
         net = self.model.net
         R = w.size
         sp = net.skip(c["gr"].reshape(R, -1), c["u"].reshape(R, -1))
-        labels = win.labels_of(s0, s1)
+        labels = (win.bc_labels_of or win.labels_of)(s0, s1)
         out = net.heads(sp, c["enc"], c["obs"], labels, 1.0, None)
         nll = (-out["joint"]).double().cpu().numpy()
         greedy = net.heads(sp, c["enc"], c["obs"], None, 0.0, None)["chosen"]

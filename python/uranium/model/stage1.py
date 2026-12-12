@@ -52,6 +52,7 @@ class Window:
     tgt: WMTarget
     acts: WMActions
     belief: BeliefTarget
+    bc_labels_of: Callable | None = None
 
 
 def sub_target(t: WMTarget, a: int, b: int) -> WMTarget:

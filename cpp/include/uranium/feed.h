@@ -51,8 +51,9 @@ extern "C" {
 #define UR_FEED_F_MAP_AGE 32u
 #define UR_FEED_F_LOC_BITS 33u
 #define UR_FEED_F_STATIC 34u
+#define UR_FEED_F_BC_LABEL 35u
 #define UR_FEED_OBS_FIELDS 13u
-#define UR_FEED_FIELDS 35u
+#define UR_FEED_FIELDS 36u
 #define UR_FEED_OBS_SPATIAL 5u
 #define UR_FEED_OBS_LOC 10u
 
@@ -87,6 +88,7 @@ typedef struct UrFeedRow {
     uint8_t enemy_last_action_unknown;
     uint8_t sym;
     uint32_t static_slot;
+    uint32_t bc_obs_step;
 } UrFeedRow;
 
 typedef struct UrFeedConfig {
@@ -112,11 +114,14 @@ typedef struct UrFeedItem {
     uint64_t event_off;
     uint64_t event_len;
     uint64_t bundle_at;
+    uint64_t teacher_off;
+    uint64_t teacher_len;
     uint32_t lane;
     uint32_t grid_file;
     uint32_t mid_file;
     uint32_t cmd_file;
     uint32_t event_file;
+    uint32_t teacher_file;
     uint32_t n_grid;
     uint32_t n_steps;
     uint32_t n_bundles;
@@ -128,8 +133,6 @@ typedef struct UrFeedGame {
     const void* enemy_game_info;
     uint64_t enemy_game_info_len;
     const UrMapPre* pre;
-    const uint8_t* teacher_drop;
-    uint64_t teacher_drop_len;
     int32_t map_family;
     uint32_t cutoff_frame;
     uint32_t first_step;

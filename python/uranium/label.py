@@ -203,6 +203,15 @@ def steps(fe: "feat.Features", cmds: Commands, n_steps: int, cutoff_frame: int =
     return out[:n_steps], d
 
 
+def teacher_steps(fe: "feat.Features", blob: bytes, n_steps: int, cutoff_frame: int = 0,
+                  step_frames: int = STEP_FRAMES) -> tuple[np.ndarray, dict]:
+    cols = cpp.shard_unpack(blob)
+    if sh.TEACHER_REPEAT not in cols:
+        raise LabelError(f"teacher column has no {sh.TEACHER_REPEAT} (048 file table)")
+    drop = sh.teacher_drop_steps(np.frombuffer(cols[sh.TEACHER_REPEAT], "<u4"), n_steps, step_frames)
+    return steps(fe, Commands.from_columns(cols), n_steps, cutoff_frame, drop, step_frames)
+
+
 def resolve(fe: "feat.Features", obs: "feat.Obs", step: np.ndarray, raw_frame: bytes | None = None,
             step_frames: int = STEP_FRAMES) -> np.ndarray:
     step_frames = step_len.check(step_frames)
@@ -257,12 +266,17 @@ class Validity:
 
 
 class Labeler:
-    def __init__(self, fe: "feat.Features", labels: np.ndarray, validity: "Validity | None" = None, step_frames: int = STEP_FRAMES):
+    def __init__(self, fe: "feat.Features", labels: np.ndarray, validity: "Validity | None" = None, step_frames: int = STEP_FRAMES,
+                 bc_labels: np.ndarray | None = None):
         self.fe = fe
         self.step_frames = step_len.check(step_frames)
         self.labels = np.ascontiguousarray(np.asarray(labels, STEP).reshape(-1))
+        self.bc_labels = None if bc_labels is None else np.ascontiguousarray(np.asarray(bc_labels, STEP).reshape(-1))
+        if self.bc_labels is not None and self.bc_labels.size != self.labels.size:
+            raise LabelError("teacher label steps must equal record label steps (048-R7)")
         self.validity = validity
         self.step = 0
+        self.bc: tuple["feat.Obs", np.ndarray] | None = None
         self._ring = [(fe.obs(), None) for _ in range(MAX_DEFER + 1)]
 
     def obs_of(self, step: int) -> "feat.Obs":
@@ -286,9 +300,15 @@ class Labeler:
         s = self.labels[st]
         src = int(s["obs_step"])
         h = resolve(self.fe, self.obs_of(src), s, self._ring[src % (MAX_DEFER + 1)][1], self.step_frames)
+        bs, bh, bsrc = s, h, src
+        if self.bc_labels is not None:
+            bs = self.bc_labels[st]
+            bsrc = int(bs["obs_step"])
+            bh = resolve(self.fe, self.obs_of(bsrc), bs, self._ring[bsrc % (MAX_DEFER + 1)][1], self.step_frames)
         record(self.fe, h)
         if self.validity is not None:
-            self.validity.add(s, h)
+            self.validity.add(bs, bh)
+        self.bc = (self.obs_of(bsrc), bh)
         return self.obs_of(src), h
 
 

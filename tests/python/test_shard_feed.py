@@ -1,5 +1,6 @@
 import base64
 import hashlib
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -120,7 +121,20 @@ def test_event_window_live_order_048_r4():
     assert ev.window(1, 7, 13).size == 0
 
 
-def _write_game(folder, seed: int, sel=(2, 3), crowd: bool = False, **extra):
+def teacher_raws(sel=(3, 4), frames=(8, 20, 32, 44, 56)) -> list:
+    return [Raw(f, 0x14, MOVE, False, list(sel), -1, 1000 + 32 * k, 480, bytes(3)) for k, f in enumerate(frames)]
+
+
+def teacher_blob(raws, repeats=(19, 43)) -> bytes:
+    cols = cpp.shard_unpack(cmd_blob(raws))
+    cols[sh.TEACHER_REPEAT] = np.asarray(repeats, "<u4").tobytes()
+    return cpp.shard_pack(cols, 9)
+
+
+def _write_game(folder, seed: int, sel=(2, 3), crowd: bool = False, cmds=None, teacher_col=None, v1: bool = False, **extra):
+    if v1 and not (Path(folder) / sh.INDEX).exists():
+        Path(folder).mkdir(parents=True, exist_ok=True)
+        (Path(folder) / sh.INDEX).write_bytes(sh.index_header(1))
     gi = kit.game_info()
     sha = hashlib.sha256(bytes([seed])).hexdigest()
     obs = []
@@ -137,11 +151,13 @@ def _write_game(folder, seed: int, sel=(2, 3), crowd: bool = False, **extra):
     raws = [Raw(7 + 12 * k, 0x14, MOVE, False, list(sel), -1, 640 + 32 * k, 320, bytes(3)) for k in range(5)]
     if crowd:
         raws = sorted(raws + [Raw(8, 0x14, MOVE, False, [k + 2], -1, 100 + 64 * k, 320, bytes(3)) for k in range(3)], key=lambda r: r.frame)
+    if cmds is not None:
+        raws = list(cmds)
     ev = _event_blob([(41, 0, 1, 0, 0xFFFF, 6, -1, -1), (41, 1, 1, 0, 0xFFFF, 6, -1, -1)])
     meta = make_meta(bytes.fromhex(sha), 0, 1, STEPS, **_meta(gi, sha), observations=len(obs), last_frame=last, bc_apm_low=False, bc_short=False)
     meta.update(extra)
     with sh.BundleFolder(folder) as bf:
-        bf.append(sh.PerspectiveData(bytes.fromhex(sha), 0, 1, STEPS, bundles, cmd_blob(raws), ev, meta))
+        bf.append(sh.PerspectiveData(bytes.fromhex(sha), 0, 1, STEPS, bundles, cmd_blob(raws), ev, meta, teacher_col or b""))
 
 
 def _digest(rows) -> list:
@@ -258,8 +274,10 @@ def test_cutoff_and_teacher_drop_reach_rows_040_r21_048_r7_r10(tmp_path):
     assert all(w == 1 for _, _, w, _, _ in base)
     cut = _weights(tmp_path / "f", cutoff_of=lambda m: 37)
     assert [w for _, f, w, _, _ in cut] == [1 if f < 37 else 0 for _, f, _, _, _ in cut]
-    drop = _weights(tmp_path / "f", teacher_drop_of=lambda m, n: np.array([k == 3 for k in range(n)], np.uint8))
+    _write_game(tmp_path / "d", 3, teacher_col=teacher_blob(teacher_raws(), repeats=(19,)))
+    drop = _weights(tmp_path / "d")
     assert [w for s, _, w, _, _ in drop] == [0 if s == 3 else 1 for s, _, _, _, _ in drop]
+    assert all(lw == 1 for _, _, _, lw, _ in drop)
 
 
 def test_bc_exclusion_marks_every_row_040_r19_r30_048_r10(tmp_path):

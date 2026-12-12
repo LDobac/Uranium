@@ -10,7 +10,7 @@ import numpy as np
 from uranium import cpp, feat, label, maps
 from uranium.step import STEP_FRAMES
 
-from . import CMD, EVENT, GRID, MID, ShardError, needs_mid
+from . import CMD, EVENT, GRID, MID, TEACHER, ShardError, needs_mid
 from .feed import ENEMY, SELF, enemy_race_masked, game_info_msg
 from .loader import ALIGN, Item, _Buffers, bc_cutoff_frame, bc_excluded, branch_first_step, lanes_of
 
@@ -20,9 +20,9 @@ ENEMY_FLAG, PRIVILEGED_FLAG, PREPASS_FLAG, COMPACT_FLAG = 1, 2, 4, 8
 ROW_VALID, ROW_START, ROW_TRAIN, ROW_BC_EXCLUDED, ROW_INVALID_RATIO, ROW_ACTION_UNKNOWN = 1, 2, 4, 8, 16, 32
 INVALID_UNKNOWN, INVALID_NO, INVALID_YES = 0, 1, 2
 NO_FILE = NO_STATIC = 0xFFFFFFFF
-FIELDS = 35
+FIELDS = 36
 F_HEAD, F_ROWS, F_LABEL, F_SELF, F_ENEMY, F_PRIVILEGED = 0, 1, 2, 3, 16, 29
-F_MAP_BITS, F_MAP_COUNT, F_MAP_AGE, F_LOC_BITS, F_STATIC = 30, 31, 32, 33, 34
+F_MAP_BITS, F_MAP_COUNT, F_MAP_AGE, F_LOC_BITS, F_STATIC, F_BC_LABEL = 30, 31, 32, 33, 34, 35
 STATIC_CHANNELS, BIT_CHANNELS, COUNT_CHANNELS, COUNT_MAX, PLANE_BYTES = 10, 11, 4, 255, 2048
 COMPACT_DROPS = ("spatial", "loc_class_mask")
 WAIT_MS = 5
@@ -54,14 +54,16 @@ UNKNOWN_UNITS = ("step",)
 HEAD = np.dtype([("chunk", "<u8"), ("lanes", "<u4"), ("steps", "<u4"), ("valid_rows", "<u4"), ("n_static", "<u4")], align=True)
 ROW = np.dtype([("item", "<u8"), ("step", "<u4"), ("frame", "<u4"), ("obs_step", "<u4"), ("flags", "<u4"), ("loss_mask", "<u4"),
                 ("n_self", "<u4"), ("n_enemy", "<u4"), ("source", "<u4"), ("map_w", "<u2"), ("map_h", "<u2"), ("bc_weight", "u1"),
-                ("last_action_unknown", "u1"), ("enemy_last_action_unknown", "u1"), ("sym", "u1"), ("static_slot", "<u4")], align=True)
+                ("last_action_unknown", "u1"), ("enemy_last_action_unknown", "u1"), ("sym", "u1"), ("static_slot", "<u4"),
+                ("bc_obs_step", "<u4")], align=True)
 CONFIG = np.dtype([(n, "<u4") for n in ("lanes", "steps", "step_frames", "n_buffers", "prepass_threads", "ahead", "flags", "n_cap", "read_tries",
                                         "retry_ms")] +
                   [("buffer_bytes", "<u8"), ("offset", "<u8", (FIELDS,)), ("row_bytes", "<u8", (FIELDS,))], align=True)
-ITEM = np.dtype([(n, "<u8") for n in ("id", "cmd_off", "cmd_len", "event_off", "event_len", "bundle_at")] +
-                [(n, "<u4") for n in ("lane", "grid_file", "mid_file", "cmd_file", "event_file", "n_grid", "n_steps", "n_bundles")], align=True)
+ITEM = np.dtype([(n, "<u8") for n in ("id", "cmd_off", "cmd_len", "event_off", "event_len", "bundle_at", "teacher_off", "teacher_len")] +
+                [(n, "<u4") for n in ("lane", "grid_file", "mid_file", "cmd_file", "event_file", "teacher_file", "n_grid", "n_steps", "n_bundles")],
+                align=True)
 GAME = np.dtype([("game_info", "<u8"), ("game_info_len", "<u8"), ("enemy_game_info", "<u8"), ("enemy_game_info_len", "<u8"), ("pre", "<u8"),
-                 ("teacher_drop", "<u8"), ("teacher_drop_len", "<u8"), ("map_family", "<i4"), ("cutoff_frame", "<u4"), ("first_step", "<u4"),
+                 ("map_family", "<i4"), ("cutoff_frame", "<u4"), ("first_step", "<u4"),
                  ("loss_mask", "<u4"), ("source", "<u4"), ("race_masked", "u1"), ("bc_excluded", "u1"), ("invalid", "u1"), ("unknown_all", "u1"),
                  ("sym", "u1"), ("reserved", "u1", (3,)),
                  ("unknown_threshold", "<u4"), ("unknown_key", "<u8")],
@@ -116,7 +118,8 @@ def layout(dims: dict, lanes: int, steps: int, n_cap: int = feat.N_MAX, enemy: b
         raise ValueError("compact rows carry no enemy-view features (K455: targets read the enemy view from the shard)")
     rows = lanes * steps
     M, u8 = feat.MAP, np.dtype("u1")
-    spec = [("head", F_HEAD, HEAD, (), 1), ("rows", F_ROWS, ROW, (), rows), ("label", F_LABEL, label.HOST, (), rows)]
+    spec = [("head", F_HEAD, HEAD, (), 1), ("rows", F_ROWS, ROW, (), rows), ("label", F_LABEL, label.HOST, (), rows),
+            ("bc_label", F_BC_LABEL, label.HOST, (), rows)]
     for i, (name, dt, shape) in enumerate(obs_fields(dims, n_cap)):
         if not (compact and name in COMPACT_DROPS):
             spec.append((f"self.{name}", F_SELF + i, dt, shape, rows))
@@ -175,7 +178,8 @@ def order(items: list[Item], seed: int, epoch: int) -> list[Item]:
 def fingerprint(items: list[Item], step_frames: int) -> str:
     h = hashlib.sha256()
     for it in items:
-        h.update(f"{it.key[0]}:{it.key[1]}:{it.entry.n_steps}:{it.steps(step_frames)}\n".encode())
+        t = f":t{it.entry.teacher[1]}" if it.entry.teacher[1] else ""
+        h.update(f"{it.key[0]}:{it.key[1]}:{it.entry.n_steps}:{it.steps(step_frames)}{t}\n".encode())
     return h.hexdigest()
 
 
@@ -260,7 +264,6 @@ class Options:
     privileged: bool = False
     prepass: bool = True
     cutoff_of: object = bc_cutoff_frame
-    teacher_drop_of: object = None
     race_mask: float = 0.0
     race_seed: int = 0
     n_cap: int = feat.N_MAX
@@ -303,6 +306,7 @@ class Chunk:
         self.head = self._view("head", 1)[0]
         self.rows = self._view("rows").reshape(lay.lanes, lay.steps)
         self.label = self._view("label").reshape(lay.lanes, lay.steps)
+        self.bc_label = self._view("bc_label").reshape(lay.lanes, lay.steps)
         self.self_obs = {n: self._view(f"self.{n}") for n in OBS_FIELDS if f"self.{n}" in lay.fields}
         self.enemy_obs = {n: self._view(f"enemy.{n}") for n in OBS_FIELDS} if feed.opt.enemy else None
         self.privileged = self._view("privileged") if feed.opt.privileged else None
@@ -454,6 +458,7 @@ class TrainFeed:
             r["mid_file"] = fid(it.folder / MID) if mid else NO_FILE
             r["cmd_file"], r["cmd_off"], r["cmd_len"] = fid(it.folder / CMD), e.cmd[0], e.cmd[1]
             r["event_file"], r["event_off"], r["event_len"] = fid(it.folder / EVENT), e.event[0], e.event[1]
+            r["teacher_file"], r["teacher_off"], r["teacher_len"] = (fid(it.folder / TEACHER), *e.teacher) if e.teacher[1] else (NO_FILE, 0, 0)
             for b in e.bundles:
                 words += [b.first_step, b.n_steps, b.grid_off, b.grid_len, b.mid_off, b.mid_len]
             at += 6 * len(e.bundles)
@@ -516,10 +521,6 @@ class TrainFeed:
             keep.append(ge)
             r["enemy_game_info"], r["enemy_game_info_len"] = ge.ctypes.data, ge.size
         r["pre"] = _pre_rec(self.pre_of(meta) if self.pre_of is not None else None, keep)
-        if self.opt.teacher_drop_of is not None:
-            d = np.ascontiguousarray(np.asarray(self.opt.teacher_drop_of(meta, it.steps(self.step_frames)), np.uint8))
-            keep.append(d)
-            r["teacher_drop"], r["teacher_drop_len"] = d.ctypes.data, d.size
         r["map_family"] = maps.family_index(str(meta.get("map_family", "")))
         r["cutoff_frame"] = int(self.opt.cutoff_of(meta)) if self.opt.cutoff_of is not None else 0
         r["first_step"] = branch_first_step(meta, self.step_frames)

@@ -7,6 +7,7 @@
 #include <exception>
 #include <filesystem>
 #include <fstream>
+#include <initializer_list>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -125,12 +126,15 @@ struct Item {
     uint32_t mid_file = UR_FEED_NO_FILE;
     uint32_t cmd_file = 0;
     uint32_t event_file = 0;
+    uint32_t teacher_file = UR_FEED_NO_FILE;
     uint32_t n_grid = 0;
     uint32_t n_steps = 0;
     uint64_t cmd_off = 0;
     uint64_t cmd_len = 0;
     uint64_t event_off = 0;
     uint64_t event_len = 0;
+    uint64_t teacher_off = 0;
+    uint64_t teacher_len = 0;
     std::vector<BundleRef> bundles;
 };
 
@@ -139,8 +143,6 @@ struct Game {
     bool has_pre = false;
     std::vector<UrTile> base, chokes, walls;
     std::vector<UrMapResource> res;
-    bool has_drop = false;
-    std::vector<uint8_t> drop;
     int32_t family = 0;
     uint32_t cutoff = 0;
     uint32_t first_step = 0;
@@ -347,15 +349,29 @@ public:
                               UR_FEAT_BEGIN_REPLAY_LABELS);
             if (r != UR_FEAT_OK) throw Fail{UR_FEED_ERR_FEAT, who_ + ": enemy feature begin " + std::to_string(r)};
         }
-        load_cmds(tile_ops);
+        load_cmds(tile_ops, it_.cmd_file, it_.cmd_off, it_.cmd_len, cmds_, "commands", nullptr);
         load_events();
-        labels_.resize(std::max<uint32_t>(it_.n_steps, 1));
+        const uint32_t n = std::max<uint32_t>(it_.n_steps, 1);
+        labels_.resize(n);
         UrLabelCounts counts{};
         UrLabelCmds c = cmds_.rec();
-        if (g_->has_drop && g_->drop.size() != it_.n_steps) throw Fail{UR_FEED_ERR_ARG, who_ + ": teacher_drop length must equal n_steps"};
-        r = ur_label_steps(w_.fe[SELF], &c, it_.n_steps, sf_, g_->cutoff, g_->has_drop && !g_->drop.empty() ? g_->drop.data() : nullptr,
-                           labels_.data(), &counts);
+        r = ur_label_steps(w_.fe[SELF], &c, it_.n_steps, sf_, g_->cutoff, nullptr, labels_.data(), &counts);
         if (r < 0) throw Fail{UR_FEED_ERR_LABEL, who_ + ": label steps " + std::to_string(r)};
+        if (it_.teacher_len) {
+            std::vector<uint32_t> repeat;
+            load_cmds(tile_ops, it_.teacher_file, it_.teacher_off, it_.teacher_len, tcmds_, "teacher commands", &repeat);
+            std::vector<uint8_t> drop(n, 0);
+            for (uint32_t f : repeat) {
+                const uint32_t k = (f ? f - 1 : 0) / sf_;
+                if (k < it_.n_steps) drop[k] = 1;
+            }
+            bc_labels_.resize(n);
+            UrLabelCmds tc = tcmds_.rec();
+            UrLabelCounts tcounts{};
+            r = ur_label_steps(w_.fe[SELF], &tc, it_.n_steps, sf_, g_->cutoff, drop.data(), bc_labels_.data(), &tcounts);
+            if (r < 0) throw Fail{UR_FEED_ERR_LABEL, who_ + ": teacher label steps " + std::to_string(r) + " (048-R7)"};
+            teacher_ = true;
+        }
     }
 
     uint32_t next() const { return next_; }
@@ -363,7 +379,7 @@ public:
     const UrLabelValidity& validity() const { return validity_; }
 
     void step(uint32_t s, UrFeatObs* self_out, UrFeatObs* enemy_out, float* priv, uint32_t priv_cap, UrLabelHost* host, uint32_t* obs_step,
-              bool* unknown = nullptr) {
+              bool* unknown = nullptr, UrLabelHost* bc = nullptr, uint32_t* bc_obs_step = nullptr) {
         if (s != next_ || s >= it_.n_steps) throw Fail{UR_FEED_ERR_STATE, who_ + ": step " + std::to_string(s) + " after " + std::to_string(next_)};
         const uint32_t frame = 1 + sf_ * s;
         const ur::shard::Obs* o[2];
@@ -379,19 +395,16 @@ public:
         ring_step_[slot] = s;
         const UrLabelStep& ls = labels_[s];
         const uint32_t src = ls.obs_step;
-        if (src > s || s - src > UR_LABEL_MAX_DEFER || ring_step_[src % kRing] != src)
-            throw Fail{UR_FEED_ERR_LABEL, who_ + ": observation of step " + std::to_string(src) + " is not kept"};
-        const UrFeatObs* lab = &ring_[src % kRing];
-        if (lab->frame != 1 + sf_ * src) throw Fail{UR_FEED_ERR_LABEL, who_ + ": observation of step " + std::to_string(src) + " is not kept"};
         UrLabelHost h{};
-        const std::vector<uint8_t>& raw = ring_raw_[src % kRing];
-        r = ur_label_resolve(w_.fe[SELF], lab, raw.data(), raw.size(), &ls, sf_, &h);
-        if (r < 0) throw Fail{UR_FEED_ERR_LABEL, who_ + ": label resolve " + std::to_string(r) + " at step " + std::to_string(s)};
+        resolve(s, ls, h, "label");
+        UrLabelHost th{};
+        const UrLabelStep& bs = teacher_ ? bc_labels_[s] : ls;
+        if (teacher_) resolve(s, bs, th, "teacher label");
         const bool unk = g_->action_unknown(s);
         r = unk ? ur_feat_record_unknown(w_.fe[SELF]) : ur_feat_record(w_.fe[SELF], h.record_action, h.n_acting ? h.acting : nullptr, h.n_acting);
         if (r != UR_FEAT_OK) throw Fail{UR_FEED_ERR_FEAT, who_ + ": record " + std::to_string(r)};
         if (unknown) *unknown = unk;
-        r = ur_label_tally(&validity_, &ls, &h);
+        r = ur_label_tally(&validity_, &bs, teacher_ ? &th : &h);
         if (r < 0) throw Fail{UR_FEED_ERR_LABEL, who_ + ": tally " + std::to_string(r)};
         if (enemy_) {
             const std::vector<uint8_t>& m = raw_frame(*o[ENEMY], ENEMY, lo, frame);
@@ -410,34 +423,50 @@ public:
         }
         if (host) *host = h;
         if (obs_step) *obs_step = src;
+        if (bc) *bc = teacher_ ? th : h;
+        if (bc_obs_step) *bc_obs_step = bs.obs_step;
         ++next_;
     }
 
 private:
-    void load_cmds(const std::vector<uint8_t>& tile_ops) {
-        w_.files->read(it_.cmd_file, it_.cmd_off, it_.cmd_len, w_.blob);
+    void resolve(uint32_t s, const UrLabelStep& ls, UrLabelHost& h, const char* what) {
+        const uint32_t src = ls.obs_step;
+        if (src > s || s - src > UR_LABEL_MAX_DEFER || ring_step_[src % kRing] != src)
+            throw Fail{UR_FEED_ERR_LABEL, who_ + ": observation of step " + std::to_string(src) + " is not kept"};
+        const UrFeatObs* lab = &ring_[src % kRing];
+        if (lab->frame != 1 + sf_ * src) throw Fail{UR_FEED_ERR_LABEL, who_ + ": observation of step " + std::to_string(src) + " is not kept"};
+        const std::vector<uint8_t>& raw = ring_raw_[src % kRing];
+        int32_t r = ur_label_resolve(w_.fe[SELF], lab, raw.data(), raw.size(), &ls, sf_, &h);
+        if (r < 0) throw Fail{UR_FEED_ERR_LABEL, who_ + ": " + what + " resolve " + std::to_string(r) + " at step " + std::to_string(s)};
+    }
+
+    void load_cmds(const std::vector<uint8_t>& tile_ops, uint32_t file, uint64_t off, uint64_t len, Cmds& out, const char* what,
+                   std::vector<uint32_t>* repeat) {
+        w_.files->read(file, off, len, w_.blob);
         std::vector<ur::shard::Column> cols;
         std::string err;
-        if (!ur::shard::unpack(w_.blob.data(), w_.blob.size(), cols, &err)) throw Fail{UR_FEED_ERR_FORMAT, who_ + ": commands " + err};
-        cmds_.frame = col_as<uint32_t>(cols, "c.frame", who_);
-        cmds_.op = col_as<uint8_t>(cols, "c.op", who_);
-        cmds_.action = col_as<uint16_t>(cols, "c.action", who_);
-        cmds_.n_sel = col_as<uint16_t>(cols, "c.n_sel", who_);
-        cmds_.sel = col_as<int32_t>(cols, "c.sel", who_);
-        cmds_.target = col_as<int32_t>(cols, "c.target", who_);
-        cmds_.x = col_as<uint16_t>(cols, "c.x", who_);
-        cmds_.y = col_as<uint16_t>(cols, "c.y", who_);
-        cmds_.queued = col_as<uint8_t>(cols, "c.queued", who_);
-        cmds_.unknown = col_as<uint8_t>(cols, "c.unknown", who_);
-        const size_t n = cmds_.frame.size();
-        if (cmds_.op.size() != n || cmds_.action.size() != n || cmds_.n_sel.size() != n || cmds_.target.size() != n || cmds_.x.size() != n ||
-            cmds_.y.size() != n || cmds_.queued.size() != n || cmds_.unknown.size() != n)
-            throw Fail{UR_FEED_ERR_FORMAT, who_ + ": command columns differ in length"};
+        if (!ur::shard::unpack(w_.blob.data(), w_.blob.size(), cols, &err)) throw Fail{UR_FEED_ERR_FORMAT, who_ + ": " + what + " " + err};
+        const std::string who = who_ + " " + what;
+        out.frame = col_as<uint32_t>(cols, "c.frame", who);
+        out.op = col_as<uint8_t>(cols, "c.op", who);
+        out.action = col_as<uint16_t>(cols, "c.action", who);
+        out.n_sel = col_as<uint16_t>(cols, "c.n_sel", who);
+        out.sel = col_as<int32_t>(cols, "c.sel", who);
+        out.target = col_as<int32_t>(cols, "c.target", who);
+        out.x = col_as<uint16_t>(cols, "c.x", who);
+        out.y = col_as<uint16_t>(cols, "c.y", who);
+        out.queued = col_as<uint8_t>(cols, "c.queued", who);
+        out.unknown = col_as<uint8_t>(cols, "c.unknown", who);
+        if (repeat) *repeat = col_as<uint32_t>(cols, "t.repeat_frame", who);
+        const size_t n = out.frame.size();
+        if (out.op.size() != n || out.action.size() != n || out.n_sel.size() != n || out.target.size() != n || out.x.size() != n ||
+            out.y.size() != n || out.queued.size() != n || out.unknown.size() != n)
+            throw Fail{UR_FEED_ERR_FORMAT, who + ": command columns differ in length"};
         uint64_t total = 0;
-        for (uint16_t k : cmds_.n_sel) total += k;
-        if (total != cmds_.sel.size()) throw Fail{UR_FEED_ERR_FORMAT, who_ + ": c.sel length does not match c.n_sel"};
-        cmds_.tile.resize(n);
-        for (size_t i = 0; i < n; ++i) cmds_.tile[i] = std::find(tile_ops.begin(), tile_ops.end(), cmds_.op[i]) != tile_ops.end() ? 1 : 0;
+        for (uint16_t k : out.n_sel) total += k;
+        if (total != out.sel.size()) throw Fail{UR_FEED_ERR_FORMAT, who + ": c.sel length does not match c.n_sel"};
+        out.tile.resize(n);
+        for (size_t i = 0; i < n; ++i) out.tile[i] = std::find(tile_ops.begin(), tile_ops.end(), out.op[i]) != tile_ops.end() ? 1 : 0;
     }
 
     void load_events() {
@@ -552,9 +581,12 @@ private:
     bool enemy_;
     std::string who_;
     Cmds cmds_;
+    Cmds tcmds_;
     Events events_[2];
     std::vector<UrEventRec> win_;
     std::vector<UrLabelStep> labels_;
+    std::vector<UrLabelStep> bc_labels_;
+    bool teacher_ = false;
     std::vector<ur::shard::Obs> dec_[2];
     uint32_t bundle_ = UINT32_MAX;
     size_t at_ = 0;
@@ -604,6 +636,7 @@ public:
         need(UR_FEED_F_HEAD, sizeof(UrFeedHead), 1);
         need(UR_FEED_F_ROWS, sizeof(UrFeedRow), rows);
         need(UR_FEED_F_LABEL, sizeof(UrLabelHost), rows);
+        need(UR_FEED_F_BC_LABEL, sizeof(UrLabelHost), rows);
         if (compact() && (c_.flags & UR_FEED_ENEMY))
             throw Fail{UR_FEED_ERR_ARG, "compact rows carry no enemy-view features: the world model and belief targets read the enemy view from the shard (K455)"};
         for (uint32_t i = 0; i < UR_FEED_OBS_FIELDS; ++i)
@@ -653,6 +686,8 @@ public:
                 return fail(UR_FEED_ERR_ARG, "bad item arguments");
             if (mid ? q.mid_file >= files_.size() : q.mid_file != UR_FEED_NO_FILE)
                 return fail(UR_FEED_ERR_ARG, "mid file needed exactly when the step length is not a multiple of the grid");
+            if (q.teacher_len ? q.teacher_file >= files_.size() : q.teacher_file != UR_FEED_NO_FILE)
+                return fail(UR_FEED_ERR_ARG, "teacher file needed exactly when the item has a teacher column (048-R7)");
             if (q.bundle_at + 6 * uint64_t(q.n_bundles) > n_words) return fail(UR_FEED_ERR_ARG, "bundle words out of range");
             uint64_t lo = q.n_grid ? (uint64_t(ur::shard::kGridFrames) * (q.n_grid - 1)) / c_.step_frames + 1 : 0;
             uint64_t hi = q.n_grid ? (uint64_t(ur::shard::kGridFrames) * (q.n_grid - 1) + (mid ? ur::shard::kGridFrames - 2 : 0)) / c_.step_frames + 1 : 0;
@@ -670,6 +705,9 @@ public:
             it.cmd_len = q.cmd_len;
             it.event_off = q.event_off;
             it.event_len = q.event_len;
+            it.teacher_file = q.teacher_file;
+            it.teacher_off = q.teacher_off;
+            it.teacher_len = q.teacher_len;
             uint32_t next = 0;
             for (uint32_t b = 0; b < q.n_bundles; ++b) {
                 const uint64_t* r = refs + q.bundle_at + 6 * uint64_t(b);
@@ -765,10 +803,6 @@ public:
             g->chokes.assign(p.chokes, p.chokes + p.n_chokes);
             g->walls.assign(p.wall_candidates, p.wall_candidates + p.n_walls);
             g->res.assign(p.resources, p.resources + p.n_resources);
-        }
-        if (in.teacher_drop) {
-            g->has_drop = true;
-            g->drop.assign(in.teacher_drop, in.teacher_drop + in.teacher_drop_len);
         }
         g->family = in.map_family;
         g->cutoff = in.cutoff_frame;
@@ -1014,7 +1048,7 @@ private:
         return o;
     }
 
-    void augment_row(Worker& w, const UrFeatObs& src, UrFeatObs& so, UrFeatObs* eo, UrLabelHost& h, uint8_t sym) const {
+    void augment_row(Worker& w, const UrFeatObs& src, UrFeatObs& so, UrFeatObs* eo, UrLabelHost& h, UrLabelHost& bh, uint8_t sym) const {
         if (compact()) {
             so.spatial = w.aug.spatial.data();
             so.loc_class_mask = w.aug.loc.data();
@@ -1025,9 +1059,11 @@ private:
             r = ur_feat_augment(w.fe[ENEMY], eo, eo, sym);
             if (r != UR_FEAT_OK) throw Fail{UR_FEED_ERR_FEAT, "enemy augment " + std::to_string(r)};
         }
-        if (h.target_loc >= 0) {
-            int32_t t = ur_feat_augment_loc(w.fe[SELF], h.action, h.target_loc, so.map_w, so.map_h, sym);
-            h.target_loc = t >= 0 ? t : -1;
+        for (UrLabelHost* x : {&h, &bh}) {
+            if (x->target_loc >= 0) {
+                int32_t t = ur_feat_augment_loc(w.fe[SELF], x->action, x->target_loc, so.map_w, so.map_h, sym);
+                x->target_loc = t >= 0 ? t : -1;
+            }
         }
     }
 
@@ -1040,6 +1076,7 @@ private:
     bool compact() const { return (c_.flags & UR_FEED_COMPACT) != 0; }
 
     bool present(uint32_t f) const {
+        if (f == UR_FEED_F_BC_LABEL) return true;
         if (f >= UR_FEED_F_MAP_BITS) return compact() && f != UR_FEED_F_STATIC;
         if (f == UR_FEED_F_PRIVILEGED) return (c_.flags & UR_FEED_PRIVILEGED) != 0;
         if (f >= UR_FEED_F_ENEMY) return (c_.flags & UR_FEED_ENEMY) != 0;
@@ -1106,6 +1143,7 @@ private:
         const bool priv = (c_.flags & UR_FEED_PRIVILEGED) != 0;
         auto* rows = reinterpret_cast<UrFeedRow*>(p + c_.offset[UR_FEED_F_ROWS]);
         auto* hosts = reinterpret_cast<UrLabelHost*>(p + c_.offset[UR_FEED_F_LABEL]);
+        auto* bc_hosts = reinterpret_cast<UrLabelHost*>(p + c_.offset[UR_FEED_F_BC_LABEL]);
         uint32_t valid = 0;
         uint64_t static_item = UINT64_MAX;
         n_static = 0;
@@ -1157,16 +1195,17 @@ private:
             UrFeatObs eo{};
             if (enemy) eo = row_obs(p, UR_FEED_F_ENEMY, r);
             float* pv = priv ? reinterpret_cast<float*>(p + c_.offset[UR_FEED_F_PRIVILEGED] + r * c_.row_bytes[UR_FEED_F_PRIVILEGED]) : nullptr;
-            uint32_t src = 0;
+            uint32_t src = 0, bc_src = 0;
             bool unk = false;
-            cur.pass->step(s, step_out, enemy ? &eo : nullptr, pv, dims_.privileged, &hosts[r], &src, &unk);
-            if (sym) augment_row(w, *step_out, so, enemy ? &eo : nullptr, hosts[r], sym);
+            cur.pass->step(s, step_out, enemy ? &eo : nullptr, pv, dims_.privileged, &hosts[r], &src, &unk, &bc_hosts[r], &bc_src);
+            if (sym) augment_row(w, *step_out, so, enemy ? &eo : nullptr, hosts[r], bc_hosts[r], sym);
             UrFeedRow& row = rows[r];
             row = UrFeedRow{};
             row.item = id;
             row.step = s;
             row.frame = so.frame;
             row.obs_step = src;
+            row.bc_obs_step = bc_src;
             const bool train = s >= cur.game->first_step;
             row.flags = UR_FEED_ROW_VALID | (s == 0 ? UR_FEED_ROW_START : 0u) | (train ? UR_FEED_ROW_TRAIN : 0u) |
                         (cur.game->bc_excluded ? UR_FEED_ROW_BC_EXCLUDED : 0u) | (cur.invalid ? UR_FEED_ROW_INVALID_RATIO : 0u) |
@@ -1177,7 +1216,7 @@ private:
             row.n_enemy = enemy ? eo.n : 0;
             row.map_w = so.map_w;
             row.map_h = so.map_h;
-            row.bc_weight = cur.excluded || !train ? 0 : hosts[r].weight;
+            row.bc_weight = cur.excluded || !train ? 0 : bc_hosts[r].weight;
             row.last_action_unknown = so.last_action_unknown;
             row.enemy_last_action_unknown = enemy ? eo.last_action_unknown : 0;
             row.sym = sym;
@@ -1308,10 +1347,10 @@ private:
 
 const UrLayoutEntry kFeedLayouts[] = {
     UR_LAYOUT(UrFeedHead, chunk), UR_LAYOUT(UrFeedHead, lanes), UR_LAYOUT(UrFeedHead, steps), UR_LAYOUT(UrFeedHead, valid_rows), UR_LAYOUT(UrFeedHead, n_static),
-    UR_LAYOUT(UrFeedRow, item), UR_LAYOUT(UrFeedRow, step), UR_LAYOUT(UrFeedRow, frame), UR_LAYOUT(UrFeedRow, obs_step), UR_LAYOUT(UrFeedRow, flags), UR_LAYOUT(UrFeedRow, loss_mask), UR_LAYOUT(UrFeedRow, n_self), UR_LAYOUT(UrFeedRow, n_enemy), UR_LAYOUT(UrFeedRow, source), UR_LAYOUT(UrFeedRow, map_w), UR_LAYOUT(UrFeedRow, map_h), UR_LAYOUT(UrFeedRow, bc_weight), UR_LAYOUT(UrFeedRow, last_action_unknown), UR_LAYOUT(UrFeedRow, enemy_last_action_unknown), UR_LAYOUT(UrFeedRow, sym), UR_LAYOUT(UrFeedRow, static_slot),
+    UR_LAYOUT(UrFeedRow, item), UR_LAYOUT(UrFeedRow, step), UR_LAYOUT(UrFeedRow, frame), UR_LAYOUT(UrFeedRow, obs_step), UR_LAYOUT(UrFeedRow, flags), UR_LAYOUT(UrFeedRow, loss_mask), UR_LAYOUT(UrFeedRow, n_self), UR_LAYOUT(UrFeedRow, n_enemy), UR_LAYOUT(UrFeedRow, source), UR_LAYOUT(UrFeedRow, map_w), UR_LAYOUT(UrFeedRow, map_h), UR_LAYOUT(UrFeedRow, bc_weight), UR_LAYOUT(UrFeedRow, last_action_unknown), UR_LAYOUT(UrFeedRow, enemy_last_action_unknown), UR_LAYOUT(UrFeedRow, sym), UR_LAYOUT(UrFeedRow, static_slot), UR_LAYOUT(UrFeedRow, bc_obs_step),
     UR_LAYOUT(UrFeedConfig, lanes), UR_LAYOUT(UrFeedConfig, steps), UR_LAYOUT(UrFeedConfig, step_frames), UR_LAYOUT(UrFeedConfig, n_buffers), UR_LAYOUT(UrFeedConfig, prepass_threads), UR_LAYOUT(UrFeedConfig, ahead), UR_LAYOUT(UrFeedConfig, flags), UR_LAYOUT(UrFeedConfig, n_cap), UR_LAYOUT(UrFeedConfig, read_tries), UR_LAYOUT(UrFeedConfig, retry_ms), UR_LAYOUT(UrFeedConfig, buffer_bytes), UR_LAYOUT(UrFeedConfig, offset), UR_LAYOUT(UrFeedConfig, row_bytes),
-    UR_LAYOUT(UrFeedItem, id), UR_LAYOUT(UrFeedItem, cmd_off), UR_LAYOUT(UrFeedItem, cmd_len), UR_LAYOUT(UrFeedItem, event_off), UR_LAYOUT(UrFeedItem, event_len), UR_LAYOUT(UrFeedItem, bundle_at), UR_LAYOUT(UrFeedItem, lane), UR_LAYOUT(UrFeedItem, grid_file), UR_LAYOUT(UrFeedItem, mid_file), UR_LAYOUT(UrFeedItem, cmd_file), UR_LAYOUT(UrFeedItem, event_file), UR_LAYOUT(UrFeedItem, n_grid), UR_LAYOUT(UrFeedItem, n_steps), UR_LAYOUT(UrFeedItem, n_bundles),
-    UR_LAYOUT(UrFeedGame, game_info), UR_LAYOUT(UrFeedGame, game_info_len), UR_LAYOUT(UrFeedGame, enemy_game_info), UR_LAYOUT(UrFeedGame, enemy_game_info_len), UR_LAYOUT(UrFeedGame, pre), UR_LAYOUT(UrFeedGame, teacher_drop), UR_LAYOUT(UrFeedGame, teacher_drop_len), UR_LAYOUT(UrFeedGame, map_family), UR_LAYOUT(UrFeedGame, cutoff_frame), UR_LAYOUT(UrFeedGame, first_step), UR_LAYOUT(UrFeedGame, loss_mask), UR_LAYOUT(UrFeedGame, source), UR_LAYOUT(UrFeedGame, race_masked), UR_LAYOUT(UrFeedGame, bc_excluded), UR_LAYOUT(UrFeedGame, invalid), UR_LAYOUT(UrFeedGame, unknown_all), UR_LAYOUT(UrFeedGame, sym), UR_LAYOUT(UrFeedGame, reserved), UR_LAYOUT(UrFeedGame, unknown_threshold), UR_LAYOUT(UrFeedGame, unknown_key),
+    UR_LAYOUT(UrFeedItem, id), UR_LAYOUT(UrFeedItem, cmd_off), UR_LAYOUT(UrFeedItem, cmd_len), UR_LAYOUT(UrFeedItem, event_off), UR_LAYOUT(UrFeedItem, event_len), UR_LAYOUT(UrFeedItem, bundle_at), UR_LAYOUT(UrFeedItem, teacher_off), UR_LAYOUT(UrFeedItem, teacher_len), UR_LAYOUT(UrFeedItem, lane), UR_LAYOUT(UrFeedItem, grid_file), UR_LAYOUT(UrFeedItem, mid_file), UR_LAYOUT(UrFeedItem, cmd_file), UR_LAYOUT(UrFeedItem, event_file), UR_LAYOUT(UrFeedItem, teacher_file), UR_LAYOUT(UrFeedItem, n_grid), UR_LAYOUT(UrFeedItem, n_steps), UR_LAYOUT(UrFeedItem, n_bundles),
+    UR_LAYOUT(UrFeedGame, game_info), UR_LAYOUT(UrFeedGame, game_info_len), UR_LAYOUT(UrFeedGame, enemy_game_info), UR_LAYOUT(UrFeedGame, enemy_game_info_len), UR_LAYOUT(UrFeedGame, pre), UR_LAYOUT(UrFeedGame, map_family), UR_LAYOUT(UrFeedGame, cutoff_frame), UR_LAYOUT(UrFeedGame, first_step), UR_LAYOUT(UrFeedGame, loss_mask), UR_LAYOUT(UrFeedGame, source), UR_LAYOUT(UrFeedGame, race_masked), UR_LAYOUT(UrFeedGame, bc_excluded), UR_LAYOUT(UrFeedGame, invalid), UR_LAYOUT(UrFeedGame, unknown_all), UR_LAYOUT(UrFeedGame, sym), UR_LAYOUT(UrFeedGame, reserved), UR_LAYOUT(UrFeedGame, unknown_threshold), UR_LAYOUT(UrFeedGame, unknown_key),
     UR_LAYOUT(UrFeedStats, chunks), UR_LAYOUT(UrFeedStats, rows), UR_LAYOUT(UrFeedStats, items), UR_LAYOUT(UrFeedStats, prepass_items), UR_LAYOUT(UrFeedStats, prepass_steps), UR_LAYOUT(UrFeedStats, catch_up_steps), UR_LAYOUT(UrFeedStats, lane_game_wait_ns), UR_LAYOUT(UrFeedStats, lane_buffer_wait_ns), UR_LAYOUT(UrFeedStats, consumer_wait_ns), UR_LAYOUT(UrFeedStats, read_retries),
     UR_LAYOUT(UrFeedMapSpec, static_channels), UR_LAYOUT(UrFeedMapSpec, bit_channels), UR_LAYOUT(UrFeedMapSpec, count_channels), UR_LAYOUT(UrFeedMapSpec, age_channel), UR_LAYOUT(UrFeedMapSpec, reserved), UR_LAYOUT(UrFeedMapSpec, count_table),
 };

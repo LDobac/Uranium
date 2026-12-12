@@ -136,6 +136,8 @@ class Row:
     bc_excluded: tuple
     enemy: feat.Obs | None
     privileged: np.ndarray | None
+    bc_label: np.ndarray
+    bc_obs_step: int
 
 
 @dataclass
@@ -144,7 +146,6 @@ class Options:
     enemy: bool = False
     privileged: bool = False
     cutoff_of: object = bc_cutoff_frame
-    teacher_drop_of: object = None
     validity_prepass: bool = True
     race_mask: float = 0.0
     race_seed: int = 0
@@ -167,7 +168,6 @@ class ViewFeed:
         self.masked = enemy_race_masked(str(meta["rep_sha256"]), opt.race_seed, opt.race_mask)
         self.cutoff = int(opt.cutoff_of(meta)) if opt.cutoff_of is not None else 0
         self.first_step = branch_first_step(meta, self.step_frames)
-        self.drop = opt.teacher_drop_of(meta, self.n_steps) if opt.teacher_drop_of is not None else None
         self.fe, self.labeler, self.validity, self.counts = self._start()
         if excluded is None:
             excluded = bc_excluded(item.meta)
@@ -185,9 +185,13 @@ class ViewFeed:
         fe = feat.Features()
         fe.begin(game_info_msg(self.item.meta, SELF), self.pre, self.family, enemy_race_masked=self.masked, replay_labels=True)
         cmds = label.Commands.from_blob(self.reader.cmd(self.item.entry))
-        labels, counts = label.steps(fe, cmds, self.n_steps, self.cutoff, self.drop, self.step_frames)
+        labels, counts = label.steps(fe, cmds, self.n_steps, self.cutoff, None, self.step_frames)
+        blob = self.reader.teacher(self.item.entry)
+        bc = None
+        if blob is not None:
+            bc, _ = label.teacher_steps(fe, blob, self.n_steps, self.cutoff, self.step_frames)
         validity = label.Validity()
-        return fe, label.Labeler(fe, labels, validity, self.step_frames), validity, counts
+        return fe, label.Labeler(fe, labels, validity, self.step_frames, bc), validity, counts
 
     def _invalid_excluded(self) -> bool:
         fe, labeler, validity, _ = self._start()
@@ -224,9 +228,11 @@ class ViewFeed:
         p = self.fe.privileged(privileged_msg(own)).copy() if self.opt.privileged else None
         self.next_step = step + 1
         h = h.copy()
+        bh = self.labeler.bc[1].copy()
+        bsrc = int(self.labeler.bc_labels[step]["obs_step"]) if self.labeler.bc_labels is not None else src
         train = step >= self.first_step
-        w = 0 if self.excluded or not train else int(h["weight"])
-        return Row(self.item, step, frame, cur, src, lab, h, train, w, self.excluded, e, p)
+        w = 0 if self.excluded or not train else int(bh["weight"])
+        return Row(self.item, step, frame, cur, src, lab, h, train, w, self.excluded, e, p, bh, bsrc)
 
     def _observations(self, start: int, stop: int):
         e = self.item.entry
