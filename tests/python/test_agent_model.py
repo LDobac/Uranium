@@ -456,8 +456,20 @@ def test_cuda_bf16_within_ac1_limits_032_ac1_032_r8(tmp_path):
 
 
 @pytest.mark.gpu
-def test_graph_replay_matches_eager_pads_batch_and_resets_on_swap_032_r19(tmp_path):
+@pytest.mark.parametrize("expandable", [False, True])
+def test_graph_replay_matches_eager_pads_batch_and_resets_on_swap_032_r19(tmp_path, expandable):
+    import os
+
     gpu_or_skip()
+    before = "expandable_segments:True" in os.environ.get("PYTORCH_CUDA_ALLOC_CONF", "")
+    torch._C._accelerator_setAllocatorSettings(f"expandable_segments:{expandable}")
+    try:
+        _graph_swap_run(tmp_path)
+    finally:
+        torch._C._accelerator_setAllocatorSettings(f"expandable_segments:{before}")
+
+
+def _graph_swap_run(tmp_path):
     a = save_ckpt(tmp_path / "a", tiny(9))
     b = save_ckpt(tmp_path / "b", tiny(10))
     eager = ModelPolicy(str(a), "cuda", "f32", sample="argmax", graph=False)

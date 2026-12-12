@@ -189,6 +189,7 @@ class GraphedAct:
         for g in self.graphs.values():
             g["graph"].reset()
         self.graphs.clear()
+        self.pool = torch.cuda.graph_pool_handle()
 
     def _capture(self, obs: ObsBatch, state: State, temp: float) -> dict:
         g = {"obs": ObsBatch(**{f.name: getattr(obs, f.name).clone() for f in fields(ObsBatch)}),
