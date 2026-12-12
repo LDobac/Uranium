@@ -7,7 +7,7 @@ import torch
 import torch.nn as nn
 from torch.utils.checkpoint import checkpoint
 
-from uranium.device import train_compiled, train_parts
+from uranium.device import train_parts
 from uranium.model.batch import ActionBatch, ObsBatch
 from uranium.model.belief import Belief, BeliefConfig, BeliefTarget
 from uranium.model.config import UraniumNetConfig
@@ -97,15 +97,6 @@ def shared_casts(model: Stage1, g):
     return bf16_linears(model.net.core, model.wm.heads_k) if on else contextlib.nullcontext()
 
 
-def _encode(encoder, obs: ObsBatch):
-    return encoder(obs)
-
-
-def encode(net: UraniumNet, obs: ObsBatch):
-    fn = train_compiled("encoder", _encode) if obs.spatial.is_cuda and torch.is_grad_enabled() else None
-    return net.encode(obs) if fn is None else fn(net.encoder, obs)
-
-
 def _segment(model: Stage1, win: Window, x_target, counts: dict, bel_count, drop, s0: int, seg: int, w: LossWeights, g, h, n):
     with shared_casts(model, g):
         return _segment_body(model, win, x_target, counts, bel_count, drop, s0, seg, w, g, h, n)
@@ -116,7 +107,7 @@ def _segment_body(model: Stage1, win: Window, x_target, counts: dict, bel_count,
     lanes, s1, r = win.lanes, s0 + seg, wm.cfg.reach()
     rows = lanes * seg
     obs: ObsBatch = win.obs_of(s0, s1)
-    enc = encode(net, obs)
+    enc = net.encode(obs)
     x = enc.x.view(lanes, seg, -1)
     st = State(g, h, h.new_empty(0), h.new_empty(0), n)
     gr, _, out, bank = net.core.seq_bank(x, st, win.first[:, s0:s1], detach=False)

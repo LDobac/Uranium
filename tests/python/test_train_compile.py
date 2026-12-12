@@ -14,7 +14,7 @@ def test_train_compile_off_by_default_and_parts_checked_032_r19(monkeypatch):
     assert dv.train_parts() == ()
     assert dv.train_compiled("core", lambda: 0) is None
     monkeypatch.setenv(dv.TRAIN_COMPILE, "default")
-    assert dv.train_parts() == dv.TRAIN_DEFAULT_PARTS
+    assert dv.train_parts() == dv.TRAIN_PARTS
     monkeypatch.setenv(dv.TRAIN_COMPILE_PARTS, "core,head")
     assert dv.train_parts() == ("core", "head")
     monkeypatch.setenv(dv.TRAIN_COMPILE_PARTS, "core,bogus")
@@ -97,15 +97,15 @@ def test_shared_bf16_casts_equal_autocast_casts_032_r19_r8():
         torch.testing.assert_close(res[1][1][k], v, rtol=1e-6, atol=1e-7)
 
 
-def _wm_run(net, model, d, dev, mode, parts, amp, monkeypatch):
-
-
+def _wm_run(net, model, d, dev, mode, parts, amp, monkeypatch, attn="torch"):
+    from uranium.kernels import ENTITY_ATTN
     from uranium.model.stage1 import bf16_linears
     from uranium.model.world import wm_loss
 
     lanes, steps = d["lanes"], d["steps"]
     monkeypatch.setenv(dv.TRAIN_COMPILE, mode)
     monkeypatch.setenv(dv.TRAIN_COMPILE_PARTS, parts)
+    monkeypatch.setenv(ENTITY_ATTN, attn)
     net.zero_grad(set_to_none=True)
     model.zero_grad(set_to_none=True)
     obs, sub = d["obs"].to(dev), d["obs"].index(d["seg_rows"]).to(dev)
@@ -160,7 +160,96 @@ def test_compiled_parts_match_eager_window_loss_032_r19_ac8(monkeypatch, parts, 
     assert sorted(rel)[len(rel) // 2] <= 0.03
 
 
+@pytest.mark.gpu
+@pytest.mark.parametrize("amp", [False, True])
+def test_fused_entity_attention_matches_torch_in_window_loss_060_r1_032_r19(monkeypatch, amp):
+    if not torch.cuda.is_available() or torch.version.hip:
+        pytest.skip("CUDA training host check")
+    from test_model_world import NET_SMALL, SELF_BINS, WM_SMALL, segment
+    from uranium.kernels import entity_attn_unsupported
+    from uranium.kernels.attention import HEAD_DIM, available
+    from uranium.model.bins import priv_bins
+    from uranium.model.world import WMConfig, WorldModel
+
+    if not available("cuda"):
+        pytest.skip("attn_bias kernel not built on this host")
+    torch.backends.cuda.matmul.allow_tf32 = False
+    torch.backends.cudnn.allow_tf32 = False
+    net = kit.tiny_net(7, **NET_SMALL, entity={"d_model": HEAD_DIM * 2, "heads": 2})
+    torch.manual_seed(107)
+    model = WorldModel(net.cfg, net.table, SELF_BINS, priv_bins([3] * 268), WMConfig(**WM_SMALL)).make_ema(net.encoder)
+    assert entity_attn_unsupported(net) is None
+    lanes, steps = 2, 16
+    first = torch.zeros(lanes, steps + 32, dtype=torch.bool)
+    first[1, 5] = True
+    d = segment(net, model, lanes=lanes, steps=steps, n=5, seed=7, first=first)
+    net, model = net.cuda(), model.cuda()
+    dev = torch.device("cuda")
+    ref = _wm_run(net, model, d, dev, "off", "core", amp, monkeypatch, "torch")
+    got = _wm_run(net, model, d, dev, "off", "core", amp, monkeypatch, "fused")
+    assert got[2].keys() == ref[2].keys()
+    if not amp:
+        torch.testing.assert_close(got[0], ref[0], rtol=1e-4, atol=1e-5)
+        for k, v in ref[2].items():
+            assert float((got[2][k] - v).abs().max() / v.abs().max().clamp_min(1e-6)) < 1e-3, k
+        return
+    assert float((got[0] - ref[0]).abs() / ref[0].abs()) <= 1e-3
+    top = max(float(v.norm()) for v in ref[2].values())
+    rel = [float((got[2][k] - v).norm() / max(float(v.norm()), 1e-3 * top)) for k, v in ref[2].items()]
+    assert sorted(rel)[len(rel) // 2] <= 0.03
+
+
 def _cuda(v):
     if isinstance(v, torch.Tensor):
         return v.cuda()
     return type(v)(*(_cuda(getattr(v, f)) for f in v.__dataclass_fields__))
+
+
+@pytest.mark.gpu
+@pytest.mark.cpp
+def test_feed_host_slices_equal_device_buffer_041_r16(monkeypatch, tmp_path_factory):
+    if not torch.cuda.is_available() or torch.version.hip:
+        pytest.skip("CUDA training host check")
+    from test_shard_feed import _write_game
+    from test_train_stage1 import BELIEF, SOURCES, TINY
+    from uranium import train
+    from uranium.model.core import State
+    from uranium.model.stage1 import window_loss
+    from uranium.model.world import WMConfig
+    from uranium.shard import loader as ld
+
+    d = tmp_path_factory.mktemp("host") / "data"
+    for g in range(1, 5):
+        _write_game(d, g, crowd=True)
+    res = []
+    for mode in ("off", "on"):
+        monkeypatch.setenv(train.FEED_HOST, mode)
+        cfg = train.TrainCfg(lanes=2, steps=32, segment=16, warmup=2, epochs=3, seed=5, game_workers=2, label_threads=2)
+        tr = train.Trainer(cfg, ld.catalog([d]), "cuda", net_sizes=TINY, wm_cfg=WMConfig(action=16, sample=16), belief_kw=BELIEF,
+                           feed_opt={"sources": SOURCES}, provisional=True)
+        try:
+            assert tr.host == (mode == "on")
+            outs = []
+            for _ in range(2):
+                win = tr._window()
+                obs = [win.obs_of(a, a + 16) for a in (0, 16, 32)]
+                outs.append([{k: getattr(o, k).cpu() for k in o.__dataclass_fields__} for o in obs])
+                m = tr.model
+                m.eval()
+                drop = torch.zeros(2, 32, dtype=torch.bool, device="cuda")
+                g, h, n = tr._zero_state()
+                loss, _, _ = window_loss(m, win, State(g, h, h.new_empty(0), h.new_empty(0), n), drop, tr.weights, 16, True)
+                outs.append(float(loss.detach()))
+                torch.cuda.synchronize()
+                tr.release_hosted()
+            assert tr.buf is None if mode == "on" else tr.buf is not None
+            res.append(outs)
+        finally:
+            tr.close()
+    for a, b in zip(*res):
+        if isinstance(a, float):
+            assert a == b
+            continue
+        for x, y in zip(a, b):
+            for k in x:
+                assert torch.equal(x[k], y[k]), k

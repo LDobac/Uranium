@@ -14,6 +14,7 @@ from pathlib import Path
 import numpy as np
 
 from uranium import ckpt, feat, wmlabel
+from uranium.env import env_choice
 from uranium.shard import loader as ld
 from uranium.shard import trainfeed as tf
 from uranium.shard import wmtargets as wt
@@ -29,6 +30,7 @@ EPS, BETAS = 1e-5, (0.9, 0.999)
 LOG_EVERY = 1
 ALLOC_CONF = "PYTORCH_CUDA_ALLOC_CONF"
 ALLOC_DEFAULT = "expandable_segments:True"
+FEED_HOST = "URANIUM_FEED_HOST"
 
 
 @dataclass
@@ -110,11 +112,20 @@ def fingerprint(c: TrainCfg, net: dict, bins: dict) -> str:
 
 
 class Data:
-    def __init__(self, chunk: tf.Chunk, device, buf=None, prefix: int | None = None):
+    def __init__(self, chunk: tf.Chunk, device, buf=None, prefix: int | None = None, host: bool = False):
         import torch
 
         self.device = device
-        if prefix is None:
+        self.chunk = None
+        self.host = None
+        if host and prefix is None:
+            h = chunk.to(torch.device("cpu"))
+            self.host = h
+            self.chunk = chunk
+            t = {"static": h["static"].to(device, non_blocking=True), "static_slot": h["static_slot"].to(device, non_blocking=True)}
+            self.rows = chunk.rows.copy()
+            self.label = chunk.label.copy()
+        elif prefix is None:
             t = chunk.to(device, out=buf)
             self.rows = chunk.rows.copy()
             self.label = chunk.label.copy()
@@ -133,8 +144,35 @@ class Data:
         self.labels = label_tensors(self.label, device)
         self._bc_labels = None
 
+    def _slices(self, names, a: int, b: int) -> dict:
+        import torch
+
+        out = {}
+        for k in names:
+            src = self.host[k]
+            dst = torch.empty((src.shape[0], b - a) + tuple(src.shape[2:]), dtype=src.dtype, device=self.device)
+            for lane in range(src.shape[0]):
+                dst[lane].copy_(src[lane, a:b], non_blocking=True)
+            out[k] = dst
+        return out
+
+    def view(self, names, a: int, b: int) -> dict:
+        if self.host is None:
+            return {k: self.dev[k][:, a:b] for k in names}
+        return self._slices(names, a, b)
+
     def spatial(self, a: int, b: int):
-        return tf.expand(self.dev, slice(None), slice(a, b))
+        if self.host is None:
+            return tf.expand(self.dev, slice(None), slice(a, b))
+        d = self._slices(("self.map_bits", "self.map_count", "self.map_age", "self.loc_bits"), a, b)
+        d["static"] = self.dev["static"]
+        d["static_slot"] = self.dev["static_slot"][:, a:b]
+        return tf.expand(d)
+
+    def release(self) -> None:
+        if self.chunk is not None:
+            self.chunk.release()
+            self.chunk = None
 
     def map_summary(self, a: int, b: int):
         sp = self.spatial(a, b)["spatial"]
@@ -147,12 +185,13 @@ class Data:
     def obs(self, a: int, b: int):
         from uranium.model.batch import ObsBatch
 
-        d = self.dev
         n = max(1, int(self.rows["n_self"][:, a:b].max()))
         lead = self.lanes * (b - a)
+        keys = ("entity_cat", "entity_cont", "entity_mask", "entity_cell", "entity_pos", "scalar", "scalar_cat", "type_mask", "unit_cap", "is_building")
+        d = self.view([f"self.{k}" for k in keys], a, b)
 
         def f(k, ent=False):
-            v = d[f"self.{k}"][:, a:b]
+            v = d[f"self.{k}"]
             if ent:
                 v = v[:, :, :n]
             return v.reshape(lead, *v.shape[2:])
@@ -265,6 +304,13 @@ class Trainer:
         self.belief_kw = dict(belief_kw or {})
         self.model = Stage1.build(net_cfg, cols, self.bins.self_bins(), self.bins.priv_bins(), self.bins.belief_bins(), self.bins.belief_nrep(),
                                   wm_cfg or WMConfig(), belief_kw).to(self.device)
+        from uranium import kernels
+
+        try:
+            self.kernels = kernels.meta(self.model.net, self.device)
+        except kernels.KernelError:
+            self.ctx.close()
+            raise
         self.weights = LossWeights(cfg.belief, cfg.recon)
         self.reach = self.model.wm.cfg.reach()
         if self.model.wm.act.cells != wmlabel.COARSE:
@@ -289,6 +335,8 @@ class Trainer:
         self.feed = None
         self.held: tf.Chunk | None = None
         self.buf = None
+        self.host = self.device.type == "cuda" and env_choice(FEED_HOST, ("off", "on"), "off") == "on"
+        self.hosted: list = []
         self.n_map = self.ctx.dims["self_map"]
         self.map_bins = self.bins.map_table(self.n_map)
         self.pos_before = None
@@ -322,7 +370,7 @@ class Trainer:
         sf = self.feed.step_frames
         self.lanes_of = ld.lanes_of([it.steps(sf) for it in self.feed.items], self.cfg.lanes)
         self.ended = False
-        if self.buf is None or self.buf.numel() < self.feed.layout.bytes:
+        if not self.host and (self.buf is None or self.buf.numel() < self.feed.layout.bytes):
             import torch
 
             self.buf = torch.empty(self.feed.layout.bytes, dtype=torch.uint8, device=self.device)
@@ -333,13 +381,13 @@ class Trainer:
 
     def _fetch(self) -> Data | None:
         c = self.feed.next()
-        return None if c is None else Data(c, self.device, self.buf)
+        return None if c is None else self._data(c)
 
     def _main(self) -> Data | None:
         self.start()
         if self.held is not None:
             c, self.held = self.held, None
-            return Data(c, self.device, self.buf)
+            return self._data(c)
         while True:
             if not self.ended:
                 d = self._fetch()
@@ -350,6 +398,16 @@ class Trainer:
                 return None
             self.epoch += 1
             self._open(None)
+
+    def _data(self, c) -> Data:
+        d = Data(c, self.device, self.buf, host=self.host)
+        if self.host:
+            self.hosted.append(d)
+        return d
+
+    def release_hosted(self) -> None:
+        while self.hosted:
+            self.hosted.pop().release()
 
     def _lookahead(self) -> Data | None:
         self.pos_before = self.feed.position()
@@ -512,6 +570,7 @@ class Trainer:
         self.step += 1
         if self.device.type == "cuda":
             torch.cuda.synchronize()
+        self.release_hosted()
         t2 = time.perf_counter()
         self.counters["loss"].append(float(loss.detach()) if finite else None)
         self.last = {"update": self.step, "epoch": self.epoch, "loss": float(loss.detach()), "wm": vals.get("wm"), "belief": vals.get("belief"),
@@ -551,7 +610,7 @@ class Trainer:
                 "feature_schema": feat.SCHEMA_VERSION, "action_schema": feat.ACTION_SCHEMA_VERSION, "bins_source": self.bins.source,
                 "precision": "bf16-mixed" if self.device.type == "cuda" else "f32", "recompute": f"segment {self.cfg.segment}" if self.recompute else "none",
                 "optimizer_groups": groups, "drop_gen": rng_json(self.drop_gen.get_state()), "rng": rng_to_json(ckpt.rng_state()),
-                **model_meta(self.model, self.belief_kw), "bins_sha256": bins_digest(self.bins)}
+                **model_meta(self.model, self.belief_kw), "bins_sha256": bins_digest(self.bins), "kernels": self.kernels}
         (d / BINS).write_text(json.dumps(self.bins.to_dict()), encoding="utf-8")
         (d / STATE).write_text(json.dumps(meta, sort_keys=True), encoding="utf-8")
 
@@ -588,6 +647,11 @@ class Trainer:
         ckpt.set_rng_state(rng_from_json(meta["rng"]))
 
     def close(self) -> None:
+        if self.device.type == "cuda":
+            import torch
+
+            torch.cuda.synchronize()
+        self.release_hosted()
         self.held = None
         if self.feed is not None:
             self.feed.close()
@@ -857,6 +921,7 @@ def main(argv: list[str] | None = None) -> int:
         alloc_default()
     import torch
 
+    from uranium.device import configure
     from uranium.storage import stop
     from uranium.storage.config import StorageConfig, elog
     from uranium.storage.lock import NO_TAKE_OVER, TakeOver
@@ -876,8 +941,7 @@ def main(argv: list[str] | None = None) -> int:
             return 2
     if bins is None:
         elog("[train] WARNING: provisional bin table, smoke run only (K463)")
-    if a.backend == "cuda":
-        torch.backends.cudnn.benchmark = True
+    configure(a.backend)
     root = a.data_root or sc.shared
     items = train_items(data_folders(data, root), root)
     elog(f"[train] {len(items)} train-share games from {data.root}")
@@ -898,7 +962,7 @@ def main(argv: list[str] | None = None) -> int:
     tr.train = logged
     big = total if total > 0 else 1 << 62
     s = TrainSession(sc, a.run, big, cfg.checkpoint_every, cfg.checkpoint_minutes,
-                     {"backend": a.backend, "precision": "bf16-mixed" if a.backend == "cuda" else "f32", "bins": tr.bins.source},
+                     {"backend": a.backend, "precision": "bf16-mixed" if a.backend == "cuda" else "f32", "bins": tr.bins.source, "kernels": tr.kernels},
                      take=TakeOver.force() if a.take_over else NO_TAKE_OVER, tag="train")
     try:
         return s.train(tr)

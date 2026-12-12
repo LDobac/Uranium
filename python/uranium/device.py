@@ -49,7 +49,7 @@ IMPL_SWITCHES = (
     "URANIUM_ENTITY_ATTN", "URANIUM_ADAM", "URANIUM_COMPILE", "URANIUM_COMPILE_DYNAMIC", "URANIUM_COMPILE_RNG", "URANIUM_INFER_GRAPH",
     "URANIUM_INFER_GRAPH_MAX_BATCH", "URANIUM_CHANNELS_LAST", "URANIUM_SPATIAL_BF16", "URANIUM_STEM_PAD",
     "URANIUM_BC_PAD_ENTITIES", "URANIUM_RL_COMPILE", "URANIUM_RL_CHANNELS_LAST", "URANIUM_BIN_CE", "URANIUM_TRAIN_COMPILE",
-    "URANIUM_TRAIN_COMPILE_PARTS",
+    "URANIUM_TRAIN_COMPILE_PARTS", "URANIUM_FEED_HOST",
 )
 
 
@@ -84,15 +84,14 @@ def compiled(fn, key: str = "URANIUM_COMPILE"):
 
 TRAIN_COMPILE = "URANIUM_TRAIN_COMPILE"
 TRAIN_COMPILE_PARTS = "URANIUM_TRAIN_COMPILE_PARTS"
-TRAIN_PARTS = ("core", "imagine", "head", "encoder")
-TRAIN_DEFAULT_PARTS = ("core", "imagine", "head")
+TRAIN_PARTS = ("core", "imagine", "head")
 _train_fns: dict = {}
 
 
 def train_parts() -> tuple:
     if env_choice(TRAIN_COMPILE, COMPILE_MODES, "off") == "off":
         return ()
-    raw = os.environ.get(TRAIN_COMPILE_PARTS, "") or ",".join(TRAIN_DEFAULT_PARTS)
+    raw = os.environ.get(TRAIN_COMPILE_PARTS, "") or ",".join(TRAIN_PARTS)
     parts = tuple(p for p in raw.split(",") if p)
     bad = [p for p in parts if p not in TRAIN_PARTS]
     if bad:
