@@ -52,7 +52,7 @@ def test_fused_ce_matches_groups_shapes_dtypes_032_r19(dtype, lead):
     torch.testing.assert_close(gout.float(), gref.float(), rtol=1e-5, atol=1e-7)
 
 
-def test_bin_ce_switch_032_r19(monkeypatch):
+def test_bin_ce_switch_default_fused_032_r19(monkeypatch):
     lay = BinLayout([3, 2, 3, 16])
     logits, idx, frac = pair(lay, (4,), torch.float32, 3)
     monkeypatch.setenv(BIN_CE, "fused")
@@ -60,7 +60,7 @@ def test_bin_ce_switch_032_r19(monkeypatch):
     monkeypatch.setenv(BIN_CE, "groups")
     torch.testing.assert_close(lay.ce(logits, idx, frac), lay.ce_groups(logits, idx, frac), rtol=0, atol=0)
     monkeypatch.delenv(BIN_CE)
-    torch.testing.assert_close(lay.ce(logits, idx, frac), lay.ce_groups(logits, idx, frac), rtol=0, atol=0)
+    torch.testing.assert_close(lay.ce(logits, idx, frac), lay.ce_fused(logits, idx, frac), rtol=0, atol=0)
     monkeypatch.setenv(BIN_CE, "bogus")
     with pytest.raises(ValueError):
         lay.ce(logits, idx, frac)

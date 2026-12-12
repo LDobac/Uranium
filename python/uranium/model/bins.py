@@ -41,7 +41,7 @@ def belief_kinds() -> list[int]:
 
 
 def bin_ce_mode() -> str:
-    return env_choice(BIN_CE, BIN_CE_MODES, "groups")
+    return env_choice(BIN_CE, BIN_CE_MODES, "fused")
 
 
 def pad_buckets(bins: list[int], most: int) -> list[int]:
