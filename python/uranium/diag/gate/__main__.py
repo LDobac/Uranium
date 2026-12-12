@@ -147,6 +147,26 @@ def cmd_dagger(a) -> int:
     return 0
 
 
+def cmd_round_report(a) -> int:
+    from uranium.diag.gate import round_eval
+    from uranium.fsutil import write_durable
+
+    current = round_eval.read_stage(a.stage)
+    previous = round_eval.read_stage(a.prev_stage) if a.prev_stage else None
+    stage_two = round_eval.read_stage(a.stage_two) if a.stage_two else None
+    agreement = json.loads(a.agreement.read_text(encoding="utf-8"))
+    if a.prev_stage:
+        comparison = agreement.get("vs_prev", {})
+        if not all(comparison.get(k, {}).get("paired") for k in ("agree", "agree_full")):
+            raise ValueError("compare teacher agreement using dagger --prev on the same validation games")
+    text = round_eval.markdown(current, previous, stage_two, agreement)
+    if a.out:
+        write_durable(a.out, text.encode("utf-8"))
+    else:
+        sys.stdout.write(text)
+    return 0
+
+
 def cmd_self_ratio(a) -> int:
     from uranium.diag.gate import report as gr
 
@@ -318,6 +338,13 @@ def main(argv=None) -> int:
     p.add_argument("--prev", type=Path)
     _boot_args(p)
     p.set_defaults(fn=cmd_dagger)
+    p = sub.add_parser("round-report", help="DAgger round table A and teacher agreement (050-R11)")
+    p.add_argument("--stage", type=Path, required=True, help="current gate_oss stage directory after eval-status")
+    p.add_argument("--prev-stage", type=Path, help="previous round's gate_oss stage directory")
+    p.add_argument("--stage-two", type=Path, help="stage ② final gate_oss stage directory, when available")
+    p.add_argument("--agreement", type=Path, required=True, help="JSON from the dagger command on validation games")
+    p.add_argument("--out", type=Path, help="Markdown output, stdout by default")
+    p.set_defaults(fn=cmd_round_report)
     p = sub.add_parser("self-ratio")
     p.add_argument("--self-run", type=Path, required=True)
     p.add_argument("--corpus", type=Path, required=True)

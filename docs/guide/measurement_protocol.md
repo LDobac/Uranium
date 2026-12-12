@@ -35,6 +35,22 @@
   - `tables.py --ops live`(기본) = 세션 행 라이브 값, `--ops off` = 표 뺌.
 - DAgger 판 생성 plan은 프로토콜 밖: `tools/eval/rush_check_plan.py --dagger`([commands]).
 
+## DAgger 라운드 평가
+
+[평가 명세 050-R11·R12][s050], [관문 지표 정의서 ②-6·표 A](../report/plan/2026_12_05_01_44_gate_metrics.md).
+
+1. 관문 plan 사본 생성. 기존 T1 300판 상대·종족·맵 구성, 평가 전용 seed 10,000,000~10,000,299, 확률 표본, 탐색·붕괴 항복 끔, 60분 상한.
+   `python tools/eval/protocol.py render --plan gate_oss --name <stage> --checkpoint <ckpt> --out <job>/plans/gate_oss.toml`
+2. 이 사본을 `job.toml`의 `stages`에 등록. 같은 봇 바이너리·호스트별 동시 판 수로 [평가 작업][commands] 실행·재개. 완료 후 `eval-status`로 단계별 판·세션 기록 생성.
+3. 같은 체크포인트의 DAgger 검증 판 채점. 두 체크포인트 비교는 같은 검증 판 목록 사용.
+   `python -m uranium.diag.gate run --ckpt <ckpt> --policy --data val --folders <DAgger-shard-part> ... --out <score-dir>`
+   `python -m uranium.diag.gate dagger --run <score-dir> --prev <previous-score-dir> --out <agreement.json>`
+4. 표 A와 교사 일치율 표. 진행·중단 판정은 사용자. 결과 문서 위치와 이름은 [050-R4][s050].
+   `python -m uranium.diag.gate round-report --stage <job>/<stage> --prev-stage <previous-job>/<stage> --agreement <agreement.json> --out <report.md>`
+   직전 비교 자료가 없으면 두 명령의 `--prev`·`--prev-stage` 생략. 단계 ② 최종 관문 기록이 있으면 `--stage-two <job>/<stage>` 추가.
+
+시작 위치는 판 seed의 시작 슬롯(020-R21) 기준. 투혼 1.3·서킷브레이커 1.0 모두 슬롯 0–2, 1–3이 대각. 일반 무승부와 60분 상한 무승부는 표 아래 따로 집계, 벽시계 초과는 무효.
+
 ## 지점과 지표
 
 - 지점: `s1e1`, `s1e2`, `s2e2`(BC 기준선), `mix-e1` … `mix-e10`, `r1`(Checkpoint 1), `r2`, `rl-s1`(Checkpoint 1 RL) … `rl-s3`. 목록 `python tools/eval/protocol.py list`.

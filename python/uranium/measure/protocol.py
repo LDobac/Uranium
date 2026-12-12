@@ -374,7 +374,7 @@ def verify_job(lin: dict, job: Path, lineage: str, pt: dict) -> list[str]:
                 problems.append(f"stage {k}: {e}")
         mr = ec.model_rows(rows, k)
         zlf = {r["model"].get("zero_last_failed") for r in mr.values()} - {None}
-        rec_zlf = lin["plan"][pid]["recorded_zero_last_failed"]
+        rec_zlf = lin["plan"][pid].get("recorded_zero_last_failed")
         if zlf - {rec_zlf}:
             problems.append(f"stage {k}: rows ran with zero_last_failed {sorted(zlf)}, recorded {rec_zlf}")
         ids = {r["model"].get("checkpoint") for r in mr.values()}

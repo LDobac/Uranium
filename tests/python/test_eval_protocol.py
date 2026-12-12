@@ -58,13 +58,14 @@ def with_legacy_key(pid: str) -> dict:
 
 
 def test_conditions_frozen_050_ac5():
-    assert {p: s["legacy_conditions_sha256"] for p, s in LIN["plan"].items()} == FROZEN
+    assert {p: s["legacy_conditions_sha256"] for p, s in LIN["plan"].items() if "legacy_conditions_sha256" in s} == FROZEN
     for pid in LIN["plan"]:
         plan = lineage.check_template(LIN, pid)
         assert plan["name"] == lineage.NAME and lineage.conditions_sha256(plan) == LIN["plan"][pid]["conditions_sha256"]
         assert "zero_last_failed" not in plan
+    for pid, expected in FROZEN.items():
         old = with_legacy_key(pid)
-        assert lineage.conditions_sha256(old) == FROZEN[pid] and lineage.identify_all(LIN, old) == [pid], "old jobs stay identified"
+        assert lineage.conditions_sha256(old) == expected and lineage.identify_all(LIN, old) == [pid], "old jobs stay identified"
 
 
 def test_removed_key_pairs_share_conditions_050_r9():
@@ -90,7 +91,7 @@ def test_shared_drive_plans_050_ac5():
 
 def test_zero_last_failed_recorded_per_plan_050_r9():
     assert all("zero_last_failed" not in tomllib.loads(protocol.render(LIN, pid, "c", "n")) for pid in LIN["plan"])
-    zlf = {pid: s["recorded_zero_last_failed"] for pid, s in LIN["plan"].items()}
+    zlf = {pid: LIN["plan"][pid]["recorded_zero_last_failed"] for pid in FROZEN}
     assert zlf["rush_check"] is False and zlf["macro"] is False
     assert zlf["tvz_bc"] and zlf["t1_bc"] and zlf["t0_100"] and zlf["t0_300"] and zlf["t0_600"] and zlf["ac1_stoch_lf0"]
     assert not zlf["tvz_rl"] and not zlf["t1_rl"] and not zlf["ac1_stoch_real"] and not zlf["ac1_argmax_real"]

@@ -35,11 +35,14 @@ def tally(games: list[dict]) -> dict:
     return c
 
 
-def _rows(games: list[dict]) -> list[tuple[str, list[dict]]]:
+def _rows(games: list[dict], by_race: bool) -> list[tuple[str, list[dict]]]:
     rows = [("전체", games)]
     for rk, rn in RACES:
+        race_games = [g for g in games if str(g.get("race", "")).lower() == rk]
+        if by_race:
+            rows.append((rn, race_games))
         for mk, mn in MAPS:
-            rows.append((f"{rn} × {mn}", [g for g in games if str(g.get("race", "")).lower() == rk and g.get("map") == mk]))
+            rows.append((f"{rn} × {mn}", [g for g in race_games if g.get("map") == mk]))
     for sk, sn in STARTS:
         rows.append((sn, [g for g in games if g.get("start") == sk]))
     for b in BOTS:
@@ -54,11 +57,11 @@ def _cell(cur: dict, ref) -> dict:
             "p": ec.fisher_p(cur[WON], cur["n"], ref[WON], ref["n"])}
 
 
-def table_a(games: list[dict], refs: dict[str, object]) -> dict:
+def table_a(games: list[dict], refs: dict[str, object], *, by_race: bool = False) -> dict:
     ref_rows = {}
     for name, ref in refs.items():
         if isinstance(ref, list):
-            ref_rows[name] = {label: tally(g) for label, g in _rows(ref)}
+            ref_rows[name] = {label: tally(g) for label, g in _rows(ref, by_race)}
         elif isinstance(ref, dict):
             ref_rows[name] = {BOT_LABEL.get(k, k): {WON: int(w), "n": int(n)} for k, (w, n) in ref.items()}
         elif ref is not None:
@@ -66,7 +69,7 @@ def table_a(games: list[dict], refs: dict[str, object]) -> dict:
         else:
             ref_rows[name] = {}
     rows = []
-    for label, g in _rows(games):
+    for label, g in _rows(games, by_race):
         c = tally(g)
         lo, hi = ec.wilson(c[WON], c["n"])
         row = {"row": label, "won": c[WON], "n": c["n"], "rate": c[WON] / c["n"] if c["n"] else None, "wilson": [lo, hi]}

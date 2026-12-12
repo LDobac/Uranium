@@ -323,7 +323,7 @@ def subset_tables(job: Path, plan_id: str, lin: dict | None = None, cache: Path 
             continue
         if lineage.normalize(plan)["max_frames"] != lineage.normalize(target)["max_frames"]:
             raise lineage.Refused(f"{job.name} stage {plan['name']}: max_frames differs from plan {plan_id}")
-        rec_zlf = lin["plan"][plan_id]["recorded_zero_last_failed"]
+        rec_zlf = lin["plan"][plan_id].get("recorded_zero_last_failed")
         if plan.get(lineage.LEGACY_KEY, rec_zlf) != rec_zlf:
             raise lineage.Refused(f"{job.name} stage {plan['name']}: zero_last_failed differs from plan {plan_id} (recorded {rec_zlf})")
         src = ec.model_rows(rows_all, k)

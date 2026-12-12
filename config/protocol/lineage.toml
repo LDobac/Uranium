@@ -188,6 +188,15 @@ source = "config/plans/protocol/t0_tp.toml (zero_last_failed false)"
 conditions_sha256 = "dba418e0c166229e031311b0dffb38d1be3b8b6932b50fa20b6942982f3ad137"
 legacy_conditions_sha256 = "a176734c88b906a0852d474f1a2ca1fe2c92ccbee078ed4ea93daae68ff4bf98"
 
+[plan.gate_oss]
+template = "config/plans/protocol/gate_oss.toml"
+kind = "t1"
+families = ["bc"]
+games = 300
+sample = ["stochastic"]
+max_frames = 86400
+conditions_sha256 = "279bc129115bbafca1c168860b5440ca8b2710aa51a881f36e15b3a456257a82"
+
 [plan.t1_bc]
 template = "config/plans/protocol/t1_bc.toml"
 kind = "t1"
