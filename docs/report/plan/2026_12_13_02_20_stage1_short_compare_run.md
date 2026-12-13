@@ -13,7 +13,7 @@
 | 구성 | 레인 4·T 1,024·재계산 구간 16(본 학습과 같음). 큰 인코더 칸이 메모리에 안 들어가면 구간 8부터 줄이고 칸 시간 따로 보고 | K217, K324 |
 | 가중 | belief/세계 모델 1, 복원 0.5(가중 칸만 다름) | K203, 035 §4 |
 | 데이터 | 학습 몫 고정 부분집합 `datasets/replays/build/hashes/compare_subset.txt`(출처별 step 비례, 모든 칸 같음). 크기 = 칸 한 번 분량 10,002,432 step(반복 없음), seed 20261213(작업자 지정 의미 없는 값, 목록 파일로 고정). 학습 지문에 목록이 들어가 목록이 바뀌면 재개 거부 | K175, K203, K402 선례 |
-| 검증 | 검증 몫(시험 몫 안 씀), 관점 단위 | K234, K261, 정의서 1절 |
+| 검증 | 검증 몫 고정 부분집합 `datasets/replays/build/hashes/compare_val_subset.txt`(`cells.toml` `common.val_list`, 공용 루트 기준 경로). 400만 step, 출처별 step 비례, 판 단위, seed 20261213(학습 부분집합과 같은 값, 목록 파일로 고정), 모든 칸 같음. 시험 몫 안 씀, 관점 단위. 판정 도구는 이 목록의 `val-list:` 태그(목록 sha256)인 gate pass만 받음 | K234, K261, K521(사용자 12-13), 정의서 1절 |
 | seed | 기준 1·2, 대안 1, 채택 후보 재실행 2 | K203, K262 |
 | 체크포인트 | 407 update마다(시간 체크포인트 끔). 1,221 update(500만 step) = 중간 판정 지점. 공용 드라이브 최근 5개 유지 규칙에서 끝까지 1,221이 남음 | K497, 061 |
 | 항별 기울기 기록 | 500 update마다(모든 칸 같음, ms/step 집계에서 그 update 제외) | K254, D14 |
@@ -50,12 +50,13 @@
 | 단계 | 장비 | 명령 |
 |---|---|---|
 | 0. 부분집합(한 번만) | CPU 장비 | `python -m uranium compare subset --steps 10002432 --seed 20261213 --out datasets/replays/build/hashes/compare_subset.txt` |
-| 0. 표본 품질 시작점(한 번만) | CPU 장비 | `python -m uranium.diag.gate starts --data val --sets human public_bot --out <R>/starts_val.jsonl`(①-9 규칙: 촉발 5,000 + 간격 40 step 5,000, 묶음마다) |
+| 0. 검증 부분집합(한 번만) | CPU 장비 | `python -m uranium compare subset --share val --steps 4000000 --seed 20261213 --out datasets/replays/build/hashes/compare_val_subset.txt`(출력 `data` = gate 기록에 남을 `val-list:` 태그, 검증 몫 밖 판은 거부) |
+| 0. 표본 품질 시작점(한 번만) | CPU 장비 | `python -m uranium.diag.gate starts --val-list <S>/datasets/replays/build/hashes/compare_val_subset.txt --sets all human public_bot --out <R>/starts_val.jsonl`(①-9 규칙: 촉발 5,000 + 간격 40 step 5,000, 묶음마다. 부분집합 판에서만 뽑음: 밖 시작점은 gate pass가 버림. `all`은 도구가 요구) |
 | 0. 설정 검사 | 아무 곳 | `python -m uranium compare check`(실패하면 칸 시작 안 함) |
 | 1. 학습 | Windows CUDA 학습 호스트 | `python -m uranium train --run cmp-<칸> --config config/compare/<칸>.toml --log <R>/<칸>/train.jsonl` |
-| 2. 중간 검증 | Linux ROCm 호스트(학습과 병행) | ckpt-1221이 push되면 로컬로 복사 뒤 `python -m uranium.diag.gate run --ckpt <복사본> --data val --lanes 8 --steps 256 --device cuda --out <R>/<칸>/gate_mid` |
+| 2. 중간 검증 | Linux ROCm 호스트(학습과 병행) | ckpt-1221이 push되면 로컬로 복사 뒤 `python -m uranium.diag.gate run --ckpt <복사본> --val-list <V> --device cuda --out <R>/<칸>/gate_mid`(`<V>` = `<S>/datasets/replays/build/hashes/compare_val_subset.txt`) |
 | 3. 중간 멈춤 판정 | 아무 곳 | `python -m uranium compare mid --base <R>/base_s1/gate_mid <R>/base_s2/gate_mid --cell <R>/<칸>/gate_mid --update 1221` → `"stop": true`이면 그 칸 run 폴더에 `STOP` 파일(041-R40) |
-| 4. 끝 검증 | Linux ROCm 호스트 | `... gate run --ckpt <S>/checkpoints/cmp-<칸>/ckpt-2442 --data val --lanes 8 --steps 256 --latent --device cuda --out <R>/<칸>/gate_end`. 기준 두 칸·belief 축 칸(belief_s·belief_l·belief_prepend·belief_cross5·그 seed 2)은 + `--starts <R>/starts_val.jsonl`(①-9 표본 품질) |
+| 4. 끝 검증 | Linux ROCm 호스트 | `... gate run --ckpt <S>/checkpoints/cmp-<칸>/ckpt-2442 --val-list <V> --latent --device cuda --out <R>/<칸>/gate_end`. 기준 두 칸·belief 축 칸(belief_s·belief_l·belief_prepend·belief_cross5·그 seed 2)은 + `--starts <R>/starts_val.jsonl`(①-9 표본 품질) |
 | 4'. 표본 조건 | Linux ROCm 호스트 | 기준 두 칸·표본 섞기 칸만: 4의 명령(`--starts` 없이) + `--cond sample`, `--out <R>/<칸>/gate_end_sample` |
 | 5. 판정 표 | 아무 곳 | `python -m uranium compare table --root <R> --k480 same\|changed\|unknown [--extra <bc250 표본 지연 JSON>] --out-md <R>/table.md --out-json <R>/table.json` |
 | 6. 조합 칸 설정 | 아무 곳 | 표의 "다음 칸"에 combo가 나오면 `python -m uranium compare combine --base config/compare/base_s1.toml --table <R>/table.json --out <R>/combo/config.toml` → 1~5를 `--config <R>/combo/config.toml`, 칸 이름 combo로. 다른 칸(재실행·조건부 칸·판정 대기 칸)이 남아 있으면 combo를 내놓지 않음("대기"로 표시). 승자가 바뀌어 설정이 어긋나거나, combo gate pass의 체크포인트 학습 설정(gate 기록 `train_config`) 지문이 지금 combo 설정과 다르면 `compare table`이 멈춤 |
@@ -63,10 +64,30 @@
 - 학습 중 검증: 학습 루프에는 검증 평가가 없다(확인). 중간·끝 검증은 체크포인트 위 gate pass로만, 학습 호스트와 다른 장비에서.
 - 기준 두 칸의 gate_mid가 있어야 다른 칸의 중간 판정 가능 → 기준 두 칸을 먼저.
 - gate pass·학습 모두 중단 뒤 재개(gate는 `--out` 폴더 그대로 다시 실행).
-- 판정 도구(`compare table`·`compare mid`)가 gate 결과 기록을 확인하고 어긋나면 멈춤: 데이터 = 검증 몫(`--data val`, 시험 몫이면 거부), gate_mid·gate_end = 정답 조건, gate_end = `--latent`, gate_end_sample = `--cond sample`, 체크포인트 update = 중간 1,221·끝 2,442(gate 기록의 `train_step`), belief 축 칸·기준 칸의 시작점 파일이 같음.
-- bc250 gate pass는 레인 2: 레인 4(기본값)는 공유 메모리 14.85 GiB를 넘어 OOM [확인: 2026-12-13 측정]. 레인 수는 게임별 계산을 바꾸지 않음 [추정].
+- 판정 도구(`compare table`·`compare mid`)가 gate 결과 기록을 확인하고 어긋나면 멈춤: 데이터 = `common.val_list` 목록의 `val-list:` 태그(`--data val` 전체·`--list`·시험 몫·다른 목록이면 거부, 목록 파일은 공용 루트 또는 `--data-root` 기준), gate_mid·gate_end = 정답 조건, gate_end = `--latent`, gate_end_sample = `--cond sample`, 체크포인트 update = 중간 1,221·끝 2,442(gate 기록의 `train_step`), belief 축 칸·기준 칸의 시작점 파일이 같음.
+- bc250 gate pass 레인: 검증 속도 개선(브랜치 area2-gate-speed) 반영 뒤 기본값 8(명령에 `--lanes` 없음). 반영 전 코드는 `--lanes 2`(레인 4는 공유 메모리 14.85 GiB를 넘어 OOM [확인: 2026-12-13 측정]). 레인 수는 게임별 계산을 바꾸지 않음 [추정].
 
-### gate pass 시간 (검증 몫 전체, bc250 한 대, 기준 크기 무작위 체크포인트)
+### gate pass 시간 (검증 부분집합 400만 step, bc250 한 대, 레인 8)
+
+근거: [검증 속도 리포트](../bench/2026_12_13_07_18_gate_speed.md) 7절(브랜치 area2-gate-speed, master 반영 전). 시간은 step에 비례 [계산].
+
+| 방식 | 쓰임 | 한 번 |
+|---|---|---|
+| 정답 조건 | 2. 중간 | 약 3.9시간 [계산: 64판 표본 3.53 ms/칸] |
+| 정답 조건 + x 손실 | 4. 끝 | 약 3.9~5시간 [추정] |
+| 표본 조건 + x 손실 | 4'. 표본 조건 | 약 7~10시간 [추정], 최적화가 안 걸리면 약 16시간 |
+| 시작점(`--starts`) | 4. 기준 두 칸·belief 축 칸 | 끝 검증마다 + 약 1.2시간(2만 개 기준, 부분집합 크기와 무관). `all` 묶음까지 최대 3만 개면 더 김 [추정] |
+
+| 칸 종류 | gate pass | bc250 한 대 시간 |
+|---|---|---|
+| 대안 칸(중간 + 끝) | 2번 | 약 8~9시간 |
+| 기준 두 칸·표본 섞기 칸(+ 표본 조건) | 3번 | 약 15~19시간 |
+| 11~21칸 합(3번 칸 3~5개, 시작점 포함) | — | 약 120~250시간 = bc250 두 대로 약 2.5~5일 [계산] |
+
+- 학습 한 칸(약 18.9시간, 2절)보다 짧거나 비슷 → 검증이 비교 일정을 막지 않음.
+- 정밀도: 부트스트랩 구간 폭은 검증 몫 전체 대비 약 2배 [추정: 관점 독립 가정, 리포트 7절]. 기준 두 칸 gate_end가 나오면 그 결과 안에서 부분집합을 100만·200만·400만 step으로(출처별 step 비례, 판 단위, seed 여러 개) 다시 뽑아 크기별 부트스트랩 구간 폭·기준 두 seed 차를 계산해 보고(K521, 도구 없음: 그때 작성).
+
+### 옛 측정 (검증 몫 전체, 레인 2, 속도 개선 전, 기준 크기 무작위 체크포인트)
 
 검증 몫: 4,464판, 16,830,896 step [확인]. 창 = 레인 2 × T 1,024 = 2,048 step, 8,219창.
 
@@ -84,9 +105,7 @@
 | 기준 두 칸·표본 섞기 칸(+ 표본 조건) | 3번 | 약 150시간 |
 | 11~21칸 합 | — | 약 1,100~2,000시간 = bc250 두 대로 약 23~42일 |
 
-- 위 시간은 최적화 전(레인 2). 최적화 뒤 레인 8·T 256(위 절차 명령): 정답 약 16.5 h·끝 약 27 h·표본 약 39 h, 비교 전체 bc250 두 대로 약 12~23일 [추정, [gate_speed](../bench/2026_12_13_07_18_gate_speed.md) 7절].
-- 학습 한 칸(어림 18.6시간 ~ 2절 실측 어림 41시간)보다 2~8배 → 6절 2번.
-- `--starts`(①-9) 붙인 끝 검증은 시작점 약 2만 개 몫이 더해짐: 정의서 어림 bc250 약 1시간 [추정, 미측정].
+- 학습 한 칸(어림 18.6시간 ~ 2절 실측 어림 41시간)보다 2~8배 → 6절 2번(검증 부분집합)으로 해결.
 
 ## 4. 판정 규칙 (`compare table`)
 
@@ -125,7 +144,7 @@
 | 번호 | 항목 | 상태 |
 |---|---|---|
 | 1 | 표본 섞기(R5) 학습 구현: 묶음 전체를 한 번에 뽑고 기울기 끊음, 가치 머리도 같은 섞기(036 §4, K260). 구간 재계산은 첫 순전파의 표본·고른 행·난수 상태를 재사용. 비율 0이면 지금 경로·지문 그대로. 속도(Windows CUDA 학습 호스트, base_s1 설정, 30 update, 첫 update 제외 29개, 1차 최적화 전 코드): update 중앙값 비율 0 = 60.4초, 0.5 = 77.6초(+17.4초, +30%), 최대 할당 같음 [확인: 로그 `local/work/area2/cmpprep/speed/`]. 1차 최적화 뒤·재계산 표본 재사용 코드(bb84bc55 기점): 비율 0 = 27.9초, 0.5 = 38.4초(+10.5초, +37%), 최대 할당 같음(10.3 GiB) [확인: 로그 `local/work/area2/cmpprep/speed3/`]. 표본은 비율과 무관하게 구간마다 묶음 전체를 뽑으므로 25%도 같은 비용 [추정]. 표본 섞기 칸 학습 시간 약 1.37배 [계산] | 구현됨 |
-| 2 | 검증 데이터 크기: 정의서·K261은 "검증 몫 전체"(4,464판, 1,683만 step). 3절 측정으로 gate pass 한 번 bc250 37~68시간, 칸당 80~150시간 → 비교 전체 약 23~42일. 기본안(미확정) = 검증 몫에서 고정 부분집합(출처별 step 비례, 모든 칸 같음)만 잼. 예: 100만 step이면 정답 조건 한 번 약 2.2~2.7시간, 표본 조건 약 4.1시간, 칸당 약 5~9시간 [계산]. 작을수록 빠르지만 잡음 폭·부트스트랩 구간이 넓어짐. 고르면 `compare subset`에 검증 몫 뽑기 추가 + gate `--val-list`로 실행(판정 도구는 `val-list:` 태그만 받음. `--list`는 시험 몫 판도 담을 수 있어 거부, K234) | 사용자 판단(크기) |
+| 2 | 검증 데이터: 검증 몫 전체(4,464판, 1,683만 step)는 비교 전체 약 23~42일(옛 측정, 3절). → 검증 몫에서 고정 부분집합 400만 step(출처별 step 비례, 판 단위, 모든 칸 같음, seed 20261213 목록 파일 `compare_val_subset.txt`)만 잼 → 1·3절. 구현: `compare subset --share val`(검증 몫 밖 판 거부, `val-list:` 태그 출력), `cells.toml` `common.val_list`, gate `run`·`starts` `--val-list`, 판정 도구(`compare table`·`compare mid`)는 그 목록 태그만 받음(`--data val`·`--list` 거부, K234). 기준 두 칸 뒤 크기별 실제 정밀도 다시 계산(3절) | 확정(사용자 12-13 결정, K521). seed 값은 작업자 지정(K402 선례) |
 | 3 | 부분집합 크기·seed: 칸 한 번 분량(10,002,432 step, 반복 없음), seed 20261213(K402 선례, 목록 파일로 고정) → 1절 | 코디네이터 해석(K203 "고정 부분집합" 문구, seed는 K402 선례) |
 | 4 | x 예측 손실: 같은 인코더 칸끼리 채택 판정에 넣음, 잡음 폭보다 나빠지면 채택 안 함(옵션 없이 늘 켬, 인코더 칸은 보고에서도 뺌) → 4절. x만 나은 칸은 채택 근거로 안 셈("나빠지면 채택 안 함" 문구 그대로, K517 코디네이터 해석) | 확정(사용자 12-13 결정, K502). 세부는 K517 코디네이터 해석 |
 | 5 | seed 재실행 판정: seed 1·2 각각 채택 규칙 통과(K262 "다시 판정") → 4절 | 코디네이터 해석(K262 문구) |

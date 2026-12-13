@@ -141,7 +141,8 @@ cp -n <shared>/datasets/replays/build/maps/*.toml <URANIUM_MAPS_DIR>/     # Wind
 ### 단계 ① 짧은 비교 ([실행 표](../report/plan/2026_12_13_02_20_stage1_short_compare_run.md))
 - 칸 설정 `config/compare/<칸>.toml`, 칸 목록·조건 `config/compare/cells.toml`. `python -m uranium compare check`: 칸 설정 규칙 검사(길이·warmup·감쇠·중간 체크포인트·부분집합·한 칸 한 축).
 - 부분집합(한 번): `python -m uranium compare subset --steps <N> --seed <S> --out datasets/replays/build/hashes/compare_subset.txt`(학습 몫, 출처별 step 비례). 학습 설정 `[data] subset`(공용 루트 기준 경로).
-- 검증: `python -m uranium.diag.gate run --ckpt <ckpt> --data val --lanes 8 --steps 256 [--latent] [--cond sample] [--starts <R>/starts_val.jsonl] --out <R>/<칸>/gate_end`(`--latent` = x 예측 손실, `--cond sample` = belief 표본 조건 세계 모델 손실, `--starts` = ①-9 표본 품질, 레인 8·T 256 = 기본값, [gate_speed](../report/bench/2026_12_13_07_18_gate_speed.md) 10절). 판정 도구가 gate 기록(검증 몫·조건·update)을 확인.
+- 검증 부분집합(한 번): `... compare subset --share val --steps 4000000 --seed 20261213 --out datasets/replays/build/hashes/compare_val_subset.txt`(검증 몫만, 판 단위, 출력 `data` = `val-list:` 태그). `cells.toml` `common.val_list`가 이 목록.
+- 검증: `python -m uranium.diag.gate run --ckpt <ckpt> --val-list <공용 루트>/datasets/replays/build/hashes/compare_val_subset.txt [--latent] [--cond sample] [--starts <R>/starts_val.jsonl] --out <R>/<칸>/gate_end`(`--latent` = x 예측 손실, `--cond sample` = belief 표본 조건 세계 모델 손실, `--starts` = ①-9 표본 품질, 시작점은 `gate starts --val-list`로 같은 목록에서, 레인 8·T 256 = 기본값이고 칸마다 바꾸지 않음, [gate_speed](../report/bench/2026_12_13_07_18_gate_speed.md) 10절). 판정 도구가 gate 기록(`common.val_list` 목록 태그·조건·update)을 확인, `--data val` 전체·`--list`는 거부. 목록 파일 위치 기준은 공용 루트(`--data-root`로 바꿈).
 - 중간 멈춤 `compare mid`, 판정 표 `compare table --root <R>`, 재개 시험 `compare resume`, seed 재실행 설정 `compare derive`, 조합 설정 `compare combine`(`--help`).
 
 ### 호스트 메모리 설정 (`.env`)
