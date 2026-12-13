@@ -1299,6 +1299,8 @@ def test_gate_gpu_switches_same_032_r19_060_r1(tiny, monkeypatch):
 
     if not torch.cuda.is_available():
         pytest.skip("no GPU")
+    monkeypatch.setattr(torch.backends.cuda.matmul, "allow_tf32", False)
+    monkeypatch.setattr(torch.backends.cudnn, "allow_tf32", False)
     loaded = gl.load(tiny["base"] / "ckpt", "cuda", WMConfig(action=16, sample=16), BELIEF)
     cfg = gm.GateCfg(lanes=2, steps=32, segment=16, save_every=2, label_threads=2, game_workers=2, probe_rows=PROBE_ROWS)
 
@@ -1317,7 +1319,7 @@ def test_gate_gpu_switches_same_032_r19_060_r1(tiny, monkeypatch):
     host = run("gpu_host", {FEED_HOST: "on"})
     _assert_same_run(ref, host, rtol=1e-6, atol=1e-6)
     fast = run("gpu_fast", {GATE_FAST: "on"})
-    _assert_same_run(ref, fast, rtol=1e-4, atol=1e-5)
+    _assert_same_run(ref, fast, rtol=1e-5, atol=1e-6)
     impl = json.loads((fast / "gate.json").read_text(encoding="utf-8"))["impl"]
     assert "URANIUM_FEED_HOST=on" in impl and "URANIUM_GATE_FAST=on" in impl
 
