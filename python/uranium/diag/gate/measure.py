@@ -791,6 +791,8 @@ class GatePass:
 
         from uranium.model.core import State
 
+        from uranium.device import gate_fast
+
         core = self.model.net.core
         base = c["base"]
         cur = base.index(lanes)
@@ -798,8 +800,13 @@ class GatePass:
         s0 = c["s0"]
         hi = int(ts.max())
         gr = None
+        fast = gate_fast()
         for i in range(s0, hi + 1):
             fi = self._first[lanes, i]
+            if fast:
+                out, _, cur = self._bank_step(x[lanes, i - s0], cur, fi, ts >= i)
+                gr = out if gr is None else torch.where((ts >= i)[:, None], out.to(gr.dtype), gr)
+                continue
             out, _, nxt = core.step(x[lanes, i - s0], cur, fi)
             live = ts >= i
             merged = []
@@ -810,6 +817,25 @@ class GatePass:
             cur = State(*merged)
             gr = out if gr is None else torch.where((ts >= i)[:, None], out.to(gr.dtype), gr)
         return cur, gr
+
+    def _bank_step(self, x, st, first=None, live=None):
+        import torch
+
+        from uranium.model.core import Ext, State
+
+        core = self.model.net.core
+        pk, pv = core.pos_kv_cached()
+        alive = torch.ones_like(st.n, dtype=torch.bool)
+        out, u, g, n, _, ext = core.step_in_block(x, first, st.g, st.n, alive, core.empty_ext(st), st, pk, pv)
+        w = ext.ok if live is None else ext.ok & live
+        idx = w.nonzero().squeeze(1)
+        if idx.numel():
+            sub = core.merge(st.index(idx), g[idx], n[idx], Ext(ext.h[idx], ext.k[idx], ext.v[idx], ext.slot[idx], ext.ok[idx]))
+            st.h[idx], st.k[idx], st.v[idx] = sub.h, sub.k, sub.v
+        if live is not None:
+            g = torch.where(live[:, None], g.to(st.g.dtype), st.g)
+            n = torch.where(live, n, st.n)
+        return out, u, State(g, st.h, st.k, st.v, n)
 
     def _open_loop(self, win, c, starts) -> None:
         import torch
@@ -863,6 +889,9 @@ class GatePass:
     def _roll(self, win, c, starts, lanes, ts, state, gr_t, z):
         import torch
 
+        from uranium.device import gate_fast
+
+        fast = gate_fast()
         m = self.model
         net, wm, bel = m.net, m.wm, m.belief
         dev = c["gr"].device
@@ -910,7 +939,7 @@ class GatePass:
         x_hat = out.x
         for j in range(1, J + 1):
             if j > 1:
-                gr, _, st = net.core_step(x_hat.to(gr.dtype), st)
+                gr, _, st = self._bank_step(x_hat.to(gr.dtype), st) if fast else net.core_step(x_hat.to(gr.dtype), st)
                 kind = win.acts.kind[lanes, ts + j - 1][rep]
                 cell = win.acts.cell[lanes, ts + j - 1][rep]
                 out = wm.heads(gr, wm.unknown(wm.action_coarse(kind, cell), unknown), b_rows, 1)

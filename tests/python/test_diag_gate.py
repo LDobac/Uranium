@@ -1026,6 +1026,34 @@ def test_head_event_is_event_columns_032_r19(tiny):
             torch.testing.assert_close(wm.head_event(gr, a, b, k), wm.heads(gr, a, b, k).event, rtol=1e-6, atol=1e-6)
 
 
+def test_bank_step_same_as_core_step_032_r19(tiny):
+    from uranium.diag.gate import measure as gm
+    from uranium.model.core import State
+
+    model = tiny["loaded"].model
+    core = model.net.core
+    g = torch.Generator().manual_seed(6)
+    rows = 6
+    st = core.zero_state(rows, "cpu")
+    st = State(torch.randn(st.g.shape, generator=g), torch.randn(st.h.shape, generator=g), torch.randn(st.k.shape, generator=g),
+               torch.randn(st.v.shape, generator=g), torch.tensor([core.every - 1, 0, 2 * core.every - 1, 5, core.every - 1, 3 * core.every]))
+    x = torch.randn(rows, core.inp.in_features - core.read_o.out_features, generator=g)
+    first = torch.tensor([False, False, True, False, False, False])
+    live = torch.tensor([True, True, True, False, True, True])
+    me = SimpleNamespace(model=model)
+    with torch.no_grad():
+        out, _, nxt = core.step(x, st, first)
+        ref = State(*(torch.where(live.view(-1, *([1] * (getattr(st, f).dim() - 1))), getattr(nxt, f), getattr(st, f)) for f in ("g", "h", "k", "v", "n")))
+        fo, _, got = gm.GatePass._bank_step(me, x, st.index(torch.arange(rows)), first, live)
+        o2, _, nxt2 = core.step(x, st)
+        _, _, got2 = gm.GatePass._bank_step(me, x, st.index(torch.arange(rows)))
+    assert bool((nxt.n % core.every == 0).any())
+    torch.testing.assert_close(fo, out, rtol=0, atol=0)
+    for f in ("g", "h", "k", "v", "n"):
+        torch.testing.assert_close(getattr(got, f), getattr(ref, f), rtol=0, atol=0)
+        torch.testing.assert_close(getattr(got2, f), getattr(nxt2, f), rtol=0, atol=0)
+
+
 def test_belief_sample_generators_same_032_r19(tiny):
     bel = tiny["loaded"].model.belief
     gr = torch.randn(5, tiny["loaded"].model.wm.state_width, generator=torch.Generator().manual_seed(4))
