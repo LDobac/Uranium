@@ -205,6 +205,28 @@ def test_graph_refuses_changed_trainable_params_gpu_032_r19(data, monkeypatch):
         tr.close()
 
 
+@pytest.mark.gpu
+def test_graph_host_state_same_as_device_gpu_032_r19(data, monkeypatch):
+    if not torch.cuda.is_available() or torch.version.hip:
+        pytest.skip("CUDA training host check")
+    from uranium.model import seggraph, stage1
+
+    monkeypatch.setenv(stage1.TRAIN_GRAPH, "on")
+    out = {}
+    for mode in ("off", "on"):
+        monkeypatch.setenv(seggraph.HOST_STATE, mode)
+        tr = make(data, "cuda", grad_terms_every=0)
+        try:
+            loss = run(tr, 3)[0]
+            out[mode] = (loss, {k: v.float().cpu() for k, v in tr.model.state_dict().items()}, len(seggraph._RUNNERS[tr.model].host))
+        finally:
+            tr.close()
+    assert out["off"][2] == 0 and out["on"][2] > 0
+    assert out["on"][0] == out["off"][0]
+    for k, v in out["off"][1].items():
+        assert float((out["on"][1][k] - v).abs().max()) <= 1e-6 * max(float(v.abs().max()), 1e-12), k
+
+
 def test_resume_refuses_other_config_041_r40(data, tmp_path):
     a = make(data)
     try:

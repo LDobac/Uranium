@@ -5,11 +5,14 @@ from functools import partial
 
 import torch
 
+from uranium.env import env_choice
+from uranium.feat import N_MAX
 from uranium.model.belief import BeliefTarget
 from uranium.model.core import State
 from uranium.model.rollout import plain_chunks
 
 _RUNNERS: "weakref.WeakKeyDictionary" = weakref.WeakKeyDictionary()
+HOST_STATE = "URANIUM_TRAIN_GRAPH_HOST_STATE"
 
 
 def _pack_nothing(t):
@@ -71,15 +74,21 @@ class _StaticWindow:
         return self._labels
 
 
+def _view(shared: dict, i: int, t: torch.Tensor, scale: int) -> torch.Tensor:
+    k = (i, t.dtype)
+    store = shared.get(k)
+    if store is None:
+        store = shared[k] = torch.empty(t.numel(), dtype=t.dtype, device=t.device)
+    elif store.numel() < t.numel():
+        store = shared[k] = torch.empty(t.numel() * scale, dtype=t.dtype, device=t.device)
+    return store[:t.numel()].view(t.shape)
+
+
 class _Entry:
-    def __init__(self, spec, flat: list, shared: dict):
+    def __init__(self, spec, flat: list, shared: dict, n: int):
         self.spec = spec
-        self.flat = []
-        for i, t in enumerate(flat):
-            k = (i, tuple(t.shape), t.dtype)
-            if k not in shared:
-                shared[k] = t.detach().clone()
-            self.flat.append(shared[k])
+        scale = max(1, -(-N_MAX // max(1, n)))
+        self.flat = [_view(shared, i, t, scale) for i, t in enumerate(flat)]
         with torch.no_grad():
             torch._foreach_copy_(self.flat, [t.detach() for t in flat])
         self.fwd = None
@@ -109,6 +118,7 @@ class SegmentGraphs:
         self.acc = None
         self.captures = 0
         self.trainable: list = []
+        self.host: list = []
 
     def _amp(self, amp: list):
         from uranium.model.stage1 import _autocast
@@ -128,7 +138,7 @@ class SegmentGraphs:
         key = _key(spec, flat)
         e = self.entries.get(key)
         if e is None:
-            e = self.entries[key] = _Entry(spec, flat, self.shared)
+            e = self.entries[key] = _Entry(spec, flat, self.shared, inp["obs"].entity_mask.shape[1])
         else:
             e.load(flat)
         return e
@@ -273,7 +283,7 @@ class SegmentGraphs:
         for s0 in range(0, t, seg):
             e = self._entry(segment_inputs(win, x_target, counts, bel_count, drop, s0, seg, r))
             rng = torch.cuda.get_rng_state(dev)
-            saved.append((s0, st["g"].clone(), st["h"].clone(), st["n"].clone(), rng))
+            saved.append((s0, *self._keep(len(saved)), rng))
             if e.fwd is None:
                 fresh = self.acc is None
                 self._capture_forward(e, amp)
@@ -285,6 +295,17 @@ class SegmentGraphs:
         parts = {k: v.clone() for k, v in self.acc.items() if k != "loss"}
         out = State(st["g"].clone(), st["h"].clone(), st["h"].new_empty(0), st["h"].new_empty(0), st["n"].clone())
         return total, parts, out, partial(self.backward, win, x_target, counts, bel_count, drop, saved, amp)
+
+    def _keep(self, i: int) -> tuple:
+        st = self.state
+        if env_choice(HOST_STATE, ("on", "off"), "on") == "off":
+            return st["g"].clone(), st["h"].clone(), st["n"].clone()
+        if i == len(self.host):
+            self.host.append(tuple(torch.empty(st[k].shape, dtype=st[k].dtype, pin_memory=True) for k in ("g", "h", "n")))
+        out = self.host[i]
+        for t, k in zip(out, ("g", "h", "n")):
+            t.copy_(st[k], non_blocking=True)
+        return out
 
     def backward(self, win, x_target, counts: dict, bel_count, drop, saved: list, amp: list) -> None:
         seg, dev = self.seg, self.device
@@ -298,9 +319,9 @@ class SegmentGraphs:
             for s0, g, h, n, rng in reversed(saved):
                 e = self._entry(segment_inputs(win, x_target, counts, bel_count, drop, s0, seg, r))
                 with torch.no_grad():
-                    st["gb"].copy_(g)
-                    st["hb"].copy_(h)
-                    st["nb"].copy_(n)
+                    st["gb"].copy_(g, non_blocking=True)
+                    st["hb"].copy_(h, non_blocking=True)
+                    st["nb"].copy_(n, non_blocking=True)
                 if e.bwd is None:
                     self._capture_backward(e, amp)
                 torch.cuda.set_rng_state(rng, dev)
