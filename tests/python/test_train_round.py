@@ -11,7 +11,7 @@ pytestmark = pytest.mark.cpp
 
 torch = pytest.importorskip("torch")
 
-ROUND_SEEDS = {"r1": (101, 102, 103), "r2": (111, 112, 113), "r3": (121, 122)}
+ROUND_SEEDS = {"r1": (101, 102, 103), "r2": (111, 112, 113), "r3": (121, 122), "nc": (131,), "nn": (141,)}
 
 
 @pytest.fixture(scope="module")
@@ -26,8 +26,10 @@ def rounddata(tmp_path_factory):
         for s in seeds:
             kw = _meta_of(s - 100)
             kw.update(src="dagger", enemy_race="TPZ"[s % 3])
-            if s % 2:
+            if name != "nc":
                 kw["teacher_col"] = teacher_blob(teacher_raws())
+            if name != "nn":
+                kw["teacher"] = "terran_react"
             _write_game(root / name, s, crowd=True, **kw)
     return root
 
@@ -142,7 +144,8 @@ def test_round_data_whole_teacher_dagger_and_human_subsample_041_r22_r26(roundda
         assert human and {it.meta["map_family"] for it in human} <= {"fighting_spirit", "circuit_breaker"}
         info = tr.mix
         d_steps = sum(train2.bc_steps(it, sf) for it in dagger)
-        assert info["dagger_steps"] == d_steps > 0 and info["teacher_share"] == 0.75
+        assert info["dagger_steps"] == d_steps > 0 and info["round_share"] == 0.75 and "teacher_share" not in info
+        assert all(it.entry.teacher[1] and it.meta["teacher"] for it in dagger)
         assert info["teacher_steps"] == d_steps + sum(train2.bc_steps(it, sf) for it in teacher)
         assert info["human_kept_steps"] == sum(train2.bc_steps(it, sf) for it in human)
         assert info["dagger_games"] == {"r1": len(dagger)}
@@ -189,6 +192,63 @@ def test_round_1_from_a_teacher_mix_epoch_end_before_the_last_epoch_041_r22_k526
         assert tr.phase == "round" and tr.train() and tr.last["epoch_end"] == tr.phase_start + tr.epoch_len
     finally:
         tr.close()
+
+
+def test_round_refuses_unrelabelled_dagger_games_041_r22_ac5(rounddata, mix_end):
+    end, _ = mix_end
+    for name in ("nc", "nn"):
+        tr = make_round(rounddata, [name])
+        try:
+            tr.load(end)
+            with pytest.raises(RuntimeError, match="relabel them first"):
+                tr.to_round(end)
+            assert tr.phase == "mix"
+        finally:
+            tr.close()
+
+
+def test_resume_past_total_refused_041_r40(rounddata, mix_end):
+    from uranium import train, train2
+
+    _, mid = mix_end
+    step = json.loads((mid / train.STATE).read_text(encoding="utf-8"))["step"]
+    tr = make_round(rounddata)
+    try:
+        tr.limit = step - 1
+        with pytest.raises(train2.PastTotal, match="past --total"):
+            tr.load(mid)
+        assert tr.step == 0 and tr.phase == "all"
+        tr.limit = step
+        tr.load(mid)
+        assert tr.step == step
+    finally:
+        tr.close()
+
+
+def test_dagger_items_train_share_only_041_r22(tmp_path):
+    import hashlib
+
+    from uranium import train2
+    from uranium.shard import split
+    from uranium.shard.hashlist import write_hash_list
+
+    root = tmp_path / "root"
+    hd = root / split.HASHES
+    hd.mkdir(parents=True)
+    (hd / split.HALF_ROUND_SEED.name).write_text("7\n")
+    listed = hashlib.sha256(bytes([201])).hexdigest()
+    write_hash_list(root / split.TEST_ONLY_GAMES, [listed])
+    write_hash_list(root / split.TEST_ONLY_PROBE_TRUNKS, [])
+    write_hash_list(root / split.TEST_ONLY_B1_TRUNKS, [])
+    for g in range(201, 241):
+        _write_game(root / "dagger" / "r1", g, src="dagger", teacher="terran_react", teacher_col=teacher_blob(teacher_raws()))
+    got = train2.dagger_items(["dagger/r1"], root)
+    rules = split.load_rules(root)
+    shares = {it.key: split.share(it.meta, rules) for it in ld.catalog([root / "dagger" / "r1"])}
+    assert list(got) == ["dagger/r1"] and got["dagger/r1"]
+    assert {it.key for it in got["dagger/r1"]} == {k for k, s in shares.items() if s == split.TRAIN}
+    assert shares[(listed, 0)] == split.TEST and split.VAL in shares.values()
+    assert len(got["dagger/r1"]) < len(shares)
 
 
 def test_round_share_counts_teacher_and_dagger_bc_steps_041_r26():

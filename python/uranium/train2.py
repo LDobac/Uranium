@@ -297,6 +297,10 @@ def stage1_meta(d: Path, tr: train.Trainer) -> dict:
     return meta
 
 
+class PastTotal(RuntimeError):
+    pass
+
+
 class Stage2Trainer(train.Trainer):
     def __init__(self, cfg: train.TrainCfg, items: list, device, s2: Stage2Cfg, sources: list, dagger: dict | None = None, **kw):
         s2.check()
@@ -320,6 +324,7 @@ class Stage2Trainer(train.Trainer):
         self.dagger = {k: list(v) for k, v in dagger.items()}
         self.round: dict | None = None
         self.round_from: dict | None = None
+        self.limit: int | None = None
         self.epoch_start = 0
         self.epoch_len = 0
         self.last_sw = None
@@ -351,6 +356,9 @@ class Stage2Trainer(train.Trainer):
 
     def load(self, d: Path) -> None:
         meta = json.loads((Path(d) / train.STATE).read_text(encoding="utf-8"))
+        if self.limit is not None and int(meta["step"]) > self.limit:
+            raise PastTotal(f"{d}: update {meta['step']} is past --total {self.limit}: training to {self.limit} would mark the run done "
+                            f"without an update; give a later --total or 0 (041-R40)")
         phase, got = meta.get("phase"), meta.get("round")
         if self.phase == PHASE_ROUND:
             if phase != PHASE_ROUND:
@@ -406,8 +414,13 @@ class Stage2Trainer(train.Trainer):
             raise RuntimeError(f"no train-share DAgger games in {names} (041-R22 ④)")
         if len({it.key for it in dagger}) != len(dagger):
             raise RuntimeError(f"a DAgger game is in two of {names} (041-R13)")
+        bare = [n for n in names for it in self.dagger[n] if not it.entry.teacher[1] or not it.meta.get("teacher")]
+        if bare:
+            raise RuntimeError(f"{len(bare)} DAgger games of {sorted(set(bare))} have no teacher column or teacher name: relabel them first, "
+                               "a round never trains on the model's own commands (041-R22 ②, R28)")
         sf = int(self.feed_opt.get("step_frames", train.STEP_FRAMES))
         items, mix = mix_items(self.all_items, self.s2.teacher_sources, float(info["round_share"]), self.cfg.seed, sf, self.s2.race_share, dagger)
+        mix["round_share"] = mix.pop("teacher_share")
         mix["dagger_games"] = {n: len(self.dagger[n]) for n in names}
         return items, mix
 
@@ -657,8 +670,14 @@ def main(argv: list[str] | None = None) -> int:
                      {"backend": a.backend, "precision": "bf16-mixed" if a.backend == "cuda" else "f32", "bins": tr.bins.source, "phase": tr.phase,
                       "kernels": tr.kernels},
                      take=TakeOver.force() if a.take_over else NO_TAKE_OVER, tag="train2")
+    tr.limit = total if total > 0 else None
     try:
         return s.train(tr)
+    except PastTotal as e:
+        elog(f"[train2] {e}")
+        if s.run is not None:
+            s.run.release()
+        return 2
     finally:
         tr.close()
 
