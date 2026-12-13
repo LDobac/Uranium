@@ -346,13 +346,11 @@ class Trainer:
             raise ValueError(f"world model distances {self.model.wm.cfg.distances}, the C++ targets use {list(wmlabel.DISTANCES)} (035 §1)")
         if self.reach > cfg.steps:
             raise ValueError(f"T {cfg.steps} shorter than the world model reach {self.reach} (035 §7)")
-        params = self.model.trained()
-        kw = {"fused": True} if self.device.type == "cuda" else {}
+        self.params = self.model.trained()
         sf = int(self.feed_opt.get("step_frames", STEP_FRAMES))
         self.per_epoch = epoch_updates([it.steps(sf) for it in items], cfg.lanes, cfg.steps)
         self.decay = decay_len(cfg, self.per_epoch)
-        self.opt = torch.optim.AdamW(params, lr=lr_at(cfg, 0, self.decay), betas=BETAS, eps=EPS, weight_decay=cfg.weight_decay, **kw)
-        self.params = params
+        self.opt = self.new_optimizer()
         self.drop_gen = torch.Generator().manual_seed(cfg.seed * 1000003 + 7)
         self.state = self._zero_state()
         self.step = 0
@@ -377,6 +375,15 @@ class Trainer:
         self.lanes_of = None
         self.fp = fingerprint(cfg, self.net_sizes, self.bins.to_dict(), subset)
         self.last = {}
+
+    def new_optimizer(self):
+        import torch
+
+        kw = {"fused": True} if self.device.type == "cuda" else {}
+        return torch.optim.AdamW(self.params, lr=lr_at(self.cfg, 0, self.decay), betas=BETAS, eps=EPS, weight_decay=self.cfg.weight_decay, **kw)
+
+    def lr_now(self) -> float:
+        return lr_at(self.cfg, self.step, self.decay) * self.lr_scale
 
     def _zero_state(self):
         z = self.model.net.zero_state(self.cfg.lanes, self.device)
@@ -595,7 +602,7 @@ class Trainer:
             loss, parts, out = window_loss(m, win, st, drop, self.weights, self.cfg.segment, self.recompute)
         vals = {k: float(v) for k, v in parts.items()}
         finite = math.isfinite(float(loss.detach())) and all(math.isfinite(v) for v in vals.values())
-        lr = lr_at(self.cfg, self.step, self.decay) * self.lr_scale
+        lr = self.lr_now()
         norm = float("nan")
         if finite:
             self.opt.zero_grad(set_to_none=True)

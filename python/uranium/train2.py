@@ -5,15 +5,17 @@ import hashlib
 import json
 import sys
 import tomllib
-from dataclasses import asdict, dataclass, field, fields
+from dataclasses import asdict, dataclass, field, fields, replace
 from pathlib import Path
 
 from uranium import maps, train
 from uranium.model.stage2 import CRITIC_WEIGHT, HEAD_WEIGHTS, IMAGINE_WEIGHTS, Stage2Weights, bind, make_stage2_window
 from uranium.shard import trainfeed as tf
 
-PHASE_ALL, PHASE_TARGET = "all", "target"
+PHASE_ALL, PHASE_TARGET, PHASE_MIX = "all", "target", "mix"
+PREVIOUS = {PHASE_TARGET: PHASE_ALL, PHASE_MIX: PHASE_TARGET}
 STAGE = 2
+MIX_SALT = "teacher-mix"
 
 
 @dataclass
@@ -24,17 +26,32 @@ class Stage2Cfg:
     imagine: dict = field(default_factory=lambda: dict(IMAGINE_WEIGHTS))
     target_lr_scale: float = 0.1
     target_epochs: int = 1
+    teacher_sources: list = field(default_factory=list)
+    teacher_share: float | None = None
+    mix_epochs: int = 7
 
     def check(self) -> "Stage2Cfg":
         if self.world is None:
-            raise ValueError("[stage2] world (BC vs world model + belief weight, 041-R36 R1) is TBD(M9, 041-R37): set it in the config")
+            raise ValueError("[stage2] world (BC vs world model + belief + recon weight, 041-R36 R1) is TBD(M9, 041-R37): set it in the config")
         if set(self.heads) != set(HEAD_WEIGHTS):
             raise ValueError(f"[stage2] heads must name {sorted(HEAD_WEIGHTS)} (041-R1)")
         if set(self.imagine) != set(IMAGINE_WEIGHTS):
             raise ValueError(f"[stage2] imagine must name {sorted(IMAGINE_WEIGHTS)} (041-R1)")
         if self.target_epochs < 1 or self.target_lr_scale <= 0:
             raise ValueError("[stage2] target_epochs >= 1 and target_lr_scale > 0 (041-R4)")
+        if len(set(self.teacher_sources)) != len(self.teacher_sources):
+            raise ValueError("[stage2] teacher_sources names a source twice (041-R34)")
+        if self.teacher_share is not None and not 0.0 < self.teacher_share < 1.0:
+            raise ValueError("[stage2] teacher_share must be in (0, 1) (041-R26)")
+        if self.mix_epochs < 1:
+            raise ValueError("[stage2] mix_epochs >= 1 (041-R14)")
         return self
+
+    def check_mix(self) -> None:
+        if not self.teacher_sources:
+            raise ValueError("[stage2] teacher_sources: list the teacher sources of the teacher mix (041-R34)")
+        if self.teacher_share is None:
+            raise ValueError("[stage2] teacher_share (teacher step share of the teacher mix, 041-R26) is TBD(M9, 041-R37): set it in the config")
 
 
 @dataclass
@@ -72,8 +89,13 @@ def load_config(path: Path) -> tuple[train.TrainCfg, DataCfg2, dict, Stage2Cfg]:
             raise ValueError(f"{path}: unknown keys {sorted(bad)} in [{cls.__name__}]")
         return cls(**d)
 
-    return (make(train.TrainCfg, t.get("train", {})), make(DataCfg2, t.get("data", {})).check(), net_sizes_from_table(t.get("net")),
-            make(Stage2Cfg, t.get("stage2", {})).check())
+    data, s2 = make(DataCfg2, t.get("data", {})).check(), make(Stage2Cfg, t.get("stage2", {})).check()
+    bad = sorted(set(s2.teacher_sources) - set(data.sources))
+    if bad:
+        raise ValueError(f"{path}: [stage2] teacher_sources {bad} not in [data] sources (041-R34)")
+    if s2.teacher_sources and not set(data.sources) - set(s2.teacher_sources):
+        raise ValueError(f"{path}: [data] sources has no human source besides the teacher sources (041-R34)")
+    return make(train.TrainCfg, t.get("train", {})), data, net_sizes_from_table(t.get("net")), s2
 
 
 def select_sources(items: list, sources: list) -> list:
@@ -103,6 +125,50 @@ def stage1_mix(d: Path, meta: dict, cfg: train.TrainCfg) -> None:
 
 def target_items(items: list) -> list:
     return [it for it in items if str(it.meta.get("map_family", "")) in maps.TARGET_FAMILIES]
+
+
+def human_items(items: list, teacher_sources: list) -> list:
+    want = set(teacher_sources)
+    return [it for it in items if str(it.meta.get("src", "")) not in want]
+
+
+def mix_items(items: list, teacher_sources: list, share: float, seed: int, step_frames: int) -> tuple[list, dict]:
+    want = set(teacher_sources)
+    teacher = [it for it in items if str(it.meta.get("src", "")) in want]
+    human = [it for it in items if str(it.meta.get("src", "")) not in want]
+    if not teacher:
+        raise RuntimeError(f"no teacher games of {sorted(want)} in the data (041-R34)")
+    if not human:
+        raise RuntimeError("no human games in the data for the teacher mix (041-R34)")
+    games: dict = {}
+    for it in human:
+        g = games.setdefault(it.key[0], {"steps": 0, "src": set(), "race": set()})
+        g["steps"] += it.steps(step_frames)
+        g["src"].add(str(it.meta.get("src", "")))
+        g["race"].add(str(it.meta.get("enemy_race", "?")))
+    strata: dict = {}
+    for h, g in games.items():
+        strata.setdefault((tuple(sorted(g["src"])), tuple(sorted(g["race"]))), []).append((h, g["steps"]))
+    t_steps = sum(it.steps(step_frames) for it in teacher)
+    h_steps = sum(g["steps"] for g in games.values())
+    frac = min(1.0, t_steps * (1.0 - share) / share / h_steps)
+    keep, by = set(), {}
+    for key in sorted(strata):
+        gs = sorted(strata[key], key=lambda g: (hashlib.sha256(f"{int(seed)}:{MIX_SALT}:{g[0]}".encode()).digest(), g[0]))
+        target = frac * sum(n for _, n in gs)
+        got = 0
+        for h, n in gs:
+            if got + n / 2 > target:
+                break
+            keep.add(h)
+            got += n
+        by["/".join(key[0]) + ":" + "".join(key[1])] = {"games": len(gs), "kept_games": sum(h in keep for h, _ in gs), "steps": sum(n for _, n in gs),
+                                                        "kept_steps": got}
+    kept = sum(v["kept_steps"] for v in by.values())
+    out = [it for it in items if str(it.meta.get("src", "")) in want or it.key[0] in keep]
+    info = {"teacher_share": share, "fraction": frac, "teacher_steps": t_steps, "human_steps": h_steps, "human_kept_steps": kept,
+            "share_got": t_steps / max(1, t_steps + kept), "strata": by}
+    return out, info
 
 
 def stage2_fingerprint(base: str, s2: Stage2Cfg, sources: list) -> str:
@@ -140,13 +206,18 @@ class Stage2Trainer(train.Trainer):
         s2.check()
         opt = dict(kw.pop("feed_opt", None) or {})
         opt["privileged"] = True
-        super().__init__(cfg, items, device, feed_opt=opt, **kw)
+        human = human_items(items, s2.teacher_sources)
+        if not human:
+            raise RuntimeError("no human BC games in the data: the all-map phase leaves the teacher sources out (041-R34)")
+        super().__init__(cfg, human, device, feed_opt=opt, **kw)
         self.s2 = s2
         self.sources = list(sources)
         self.all_items = list(items)
         self.phase = PHASE_ALL
         self.init_from: dict | None = None
         self.target_from: dict | None = None
+        self.mix_from: dict | None = None
+        self.mix: dict | None = None
         self.last_sw = None
         self.weights.world = float(s2.world)
         self.s2w = Stage2Weights(dict(s2.heads), dict(s2.imagine), float(s2.critic))
@@ -168,17 +239,18 @@ class Stage2Trainer(train.Trainer):
 
     def extra_meta(self) -> dict:
         return {"stage": STAGE, "phase": self.phase, "stage2": asdict(self.s2), "sources": self.sources, "init_from": self.init_from,
-                "lr_scale": self.lr_scale, "phase_start": self.phase_start, "target_from": self.target_from}
+                "lr_scale": self.lr_scale, "phase_start": self.phase_start, "target_from": self.target_from, "mix_from": self.mix_from, "mix": self.mix}
 
     def extra_load(self, meta: dict) -> None:
         if meta.get("stage") != STAGE:
             raise RuntimeError(f"stage {meta.get('stage')} checkpoint: resume takes stage 2 checkpoints, a stage 1 one goes to --init (041-R33)")
         self.init_from = meta.get("init_from")
-        if meta["phase"] == PHASE_TARGET and self.phase != PHASE_TARGET:
-            self._enter_target()
+        if meta["phase"] != self.phase:
+            self._enter(meta["phase"])
         self.lr_scale = float(meta["lr_scale"])
         self.phase_start = int(meta["phase_start"])
         self.target_from = meta["target_from"]
+        self.mix_from = meta.get("mix_from")
 
     def init_weights(self, d: Path) -> None:
         d = Path(d)
@@ -187,38 +259,75 @@ class Stage2Trainer(train.Trainer):
         train.load_model(self.model, d / train.MODEL)
         self.init_from = {"dir": d.name, "step": int(meta["step"]), "fingerprint": meta["fingerprint"]}
 
-    def _enter_target(self) -> None:
-        items = target_items(self.all_items)
-        if not items:
-            raise RuntimeError("no target map games (fighting_spirit, circuit_breaker) in the data (041-R4)")
-        self.phase = PHASE_TARGET
-        self.items = items
+    def _enter(self, phase: str) -> None:
         sf = int(self.feed_opt.get("step_frames", train.STEP_FRAMES))
+        if phase == PHASE_ALL:
+            items = human_items(self.all_items, self.s2.teacher_sources)
+            self.lr_scale, self.epochs_cap = 1.0, self.cfg.epochs
+        elif phase == PHASE_TARGET:
+            items = target_items(human_items(self.all_items, self.s2.teacher_sources))
+            if not items:
+                raise RuntimeError("no target map games (fighting_spirit, circuit_breaker) in the data (041-R4)")
+            self.lr_scale, self.epochs_cap = float(self.s2.target_lr_scale), int(self.s2.target_epochs)
+        elif phase == PHASE_MIX:
+            self.s2.check_mix()
+            items, self.mix = mix_items(self.all_items, self.s2.teacher_sources, float(self.s2.teacher_share), self.cfg.seed, sf)
+            self.lr_scale, self.epochs_cap = 1.0, int(self.s2.mix_epochs)
+        else:
+            raise RuntimeError(f"stage 2 phase {phase!r} unknown (041-R33)")
+        self.phase = phase
+        self.items = items
         self.per_epoch = train.epoch_updates([it.steps(sf) for it in items], self.cfg.lanes, self.cfg.steps)
         self.decay = train.decay_len(self.cfg, self.per_epoch)
-        self.lr_scale = float(self.s2.target_lr_scale)
-        self.epochs_cap = int(self.s2.target_epochs)
 
-    def to_target(self, src: Path | None = None) -> None:
-        if self.phase == PHASE_TARGET:
-            raise RuntimeError("the checkpoint is already in the target map phase: --target-from takes the all-map phase end (041-R4)")
+    def _to_phase(self, phase: str) -> None:
+        if self.phase != PREVIOUS[phase]:
+            raise RuntimeError(f"the checkpoint is in the {self.phase} phase: the {phase} phase starts from the {PREVIOUS[phase]} phase end (041-R33)")
         self.start()
         self.known_invalid.update(self.feed.known_invalid())
-        self._enter_target()
+        self._enter(phase)
         self.phase_start = self.step
-        self.target_from = None if src is None else {"dir": Path(src).name, "step": self.step, "fingerprint": self.fp}
+        self.opt = self.new_optimizer()
         self.epoch = 0
         self.held = None
         self.pos_before = None
         self._open(None)
 
-    def check_target_schedule(self, total: int) -> None:
-        s = self.phase_start
-        if self.cfg.decay_start >= 0 and self.cfg.decay_start <= s:
-            raise ValueError(f"[train] decay_start {self.cfg.decay_start} is an absolute update at or before the target map phase start {s}: "
-                             f"lr would start decayed; set it past {s} or -1 (041-R4)")
+    def to_target(self, src: Path | None = None) -> None:
+        if self.phase == PHASE_TARGET:
+            raise RuntimeError("the checkpoint is already in the target map phase: --target-from takes the all-map phase end (041-R4)")
+        self._to_phase(PHASE_TARGET)
+        self.target_from = None if src is None else {"dir": Path(src).name, "step": self.step, "fingerprint": self.fp}
+
+    def to_mix(self, src: Path | None = None) -> None:
+        if self.phase == PHASE_TARGET and not (self.ended and self.epoch + 1 >= self.epochs_cap):
+            raise RuntimeError(f"the target map phase stopped at update {self.step} before its {self.epochs_cap} epoch(s) ended: "
+                               "--mix-from takes the target map phase end (041-R4, R34)")
+        self._to_phase(PHASE_MIX)
+        self.mix_from = None if src is None else {"dir": Path(src).name, "step": self.step, "fingerprint": self.fp}
+
+    def decay_at(self) -> int | None:
+        if self.phase == PHASE_TARGET:
+            return self.phase_start + max(0, self.epochs_cap * self.per_epoch - 1 - self.decay)
+        if self.phase == PHASE_MIX and self.cfg.decay_start >= 0:
+            return self.cfg.decay_start
+        return None
+
+    def lr_now(self) -> float:
+        d = self.decay_at()
+        c = replace(self.cfg, decay_start=-1 if d is None else d - self.phase_start)
+        return train.lr_at(c, self.step - self.phase_start, self.decay) * self.lr_scale
+
+    def check_schedule(self, total: int) -> None:
+        s, ds = self.phase_start, self.cfg.decay_start
+        if ds >= 0 and self.phase != PHASE_MIX:
+            raise ValueError(f"[train] decay_start {ds}: the {self.phase} phase takes no decay_start; no decay in the all-map phase, "
+                             f"the target map phase decays by itself over its last {self.decay} updates (041-R3): set it to -1")
+        if 0 <= ds <= s:
+            raise ValueError(f"[train] decay_start {ds} is an absolute update at or before the {self.phase} phase start {s}: "
+                             f"lr would start decayed; set it past {s} or -1 (041-R3)")
         if 0 < total <= s:
-            raise ValueError(f"total {total} is an absolute update at or before the target map phase start {s}: set it past {s} or 0 (041-R4)")
+            raise ValueError(f"total {total} is an absolute update at or before the {self.phase} phase start {s}: set it past {s} or 0 (041-R4)")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -228,6 +337,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--init", type=Path, default=None, help="stage 1 checkpoint folder: start weights of a new run (041-R33)")
     p.add_argument("--target-from", type=Path, default=None,
                    help="all-map phase checkpoint folder (kept as is): this run goes on from it on the target maps, lr x target_lr_scale (041-R4)")
+    p.add_argument("--mix-from", type=Path, default=None,
+                   help="target map phase end checkpoint folder (kept as is): this run goes on from it with the teacher mix (041-R34)")
     p.add_argument("--backend", choices=["cuda", "cpu"], default="cuda")
     p.add_argument("--total", type=int, default=None, help="updates to train (default [train] total; 0 = until the epochs end)")
     p.add_argument("--bins", type=Path, default=None, help="bin table: the stage 1 checkpoint bins.json or a TOML (035 §2.1)")
@@ -236,8 +347,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--data-root", type=Path, default=None, help="shared root holding the shards and split lists (default URANIUM_SHARED_DIR)")
     p.add_argument("--log", type=Path, default=None, help="append one JSON line per update and one label count line per checkpoint")
     a = p.parse_args(argv)
-    if (a.init is None) == (a.target_from is None):
-        p.error("give exactly one of --init (all-map phase start) or --target-from (target map phase start)")
+    if sum(x is not None for x in (a.init, a.target_from, a.mix_from)) != 1:
+        p.error("give exactly one of --init (all-map phase start), --target-from (target map phase start) or --mix-from (teacher mix start)")
     if a.backend == "cuda":
         train.alloc_default()
         train.train_defaults()
@@ -263,9 +374,10 @@ def main(argv: list[str] | None = None) -> int:
             elog(f"[train2] no bin table {e.filename}: give --bins (035 §2.1), or --provisional for smoke runs only (K463)")
             return 2
     configure(a.backend)
-    if a.target_from is not None:
+    src = a.target_from if a.target_from is not None else a.mix_from
+    if src is not None:
         try:
-            check_target_run(a.target_from, a.run)
+            check_target_run(src, a.run)
         except ValueError as e:
             elog(f"[train2] {e}")
             return 2
@@ -275,17 +387,21 @@ def main(argv: list[str] | None = None) -> int:
     stop.install_stop_handler("train2")
     tr = Stage2Trainer(cfg, items, torch.device(a.backend), s2, data.sources, net_sizes=net_sizes, bins=bins, pre_of=train.map_pre_of(),
                        provisional=a.provisional, subset=train.subset_digest(units))
-    if a.init is not None:
-        tr.init_weights(a.init)
-    else:
-        try:
-            tr.load(a.target_from)
-            tr.to_target(a.target_from)
-            tr.check_target_schedule(total)
-        except (RuntimeError, ValueError) as e:
-            elog(f"[train2] {a.target_from}: {e}")
-            tr.close()
-            return 2
+    try:
+        if a.init is not None:
+            tr.init_weights(a.init)
+        else:
+            tr.load(src)
+            if a.target_from is not None:
+                tr.to_target(src)
+            else:
+                tr.to_mix(src)
+                elog("[train2] teacher mix " + json.dumps(tr.mix))
+        tr.check_schedule(total)
+    except (RuntimeError, ValueError) as e:
+        elog(f"[train2] {src or a.init}: {e}")
+        tr.close()
+        return 2
     inner = tr.train
 
     def logged() -> bool:

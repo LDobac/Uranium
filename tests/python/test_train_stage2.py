@@ -46,7 +46,7 @@ def s2cfg(**over):
     return train2.Stage2Cfg(**kw)
 
 
-def make(data, s2=None, **over):
+def make(data, s2=None, sources=("test",), **over):
     from uranium import train, train2
     from uranium.model.world import WMConfig
 
@@ -55,8 +55,8 @@ def make(data, s2=None, **over):
     kw.update(over)
     cfg = train.TrainCfg(**kw)
     items = ld.catalog([data])
-    return train2.Stage2Trainer(cfg, items, "cpu", s2 or s2cfg(), ["test"], net_sizes=TINY, wm_cfg=WMConfig(action=16, sample=16), belief_kw=BELIEF,
-                                feed_opt={"sources": SOURCES}, provisional=True)
+    return train2.Stage2Trainer(cfg, items, "cpu", s2 or s2cfg(), list(sources), net_sizes=TINY, wm_cfg=WMConfig(action=16, sample=16),
+                                belief_kw=BELIEF, feed_opt={"sources": SOURCES}, provisional=True)
 
 
 def digest(tr) -> str:
@@ -108,6 +108,7 @@ def test_world_weight_scales_stage1_loss_only_041_r36(data):
         a, pa = _window_loss(tr, win, base)
         b, pb = _window_loss(tr, win, replace(base, world=0.25))
         extra = lambda p: float(p["bc"] + p["imagine"] + tr.s2w.critic * p["critic"])  # noqa: E731
+        assert base.recon * float(pa["recon"]) > 1e-3 * (float(a.detach()) - extra(pa))
         assert extra(pa) == pytest.approx(extra(pb), rel=1e-6)
         assert float(b.detach()) - extra(pb) == pytest.approx(0.25 * (float(a.detach()) - extra(pa)), rel=1e-5)
         assert float(pa["wm"]) == pytest.approx(float(pb["wm"]), rel=1e-6)
@@ -317,20 +318,24 @@ def test_resume_across_map_phase_boundary_041_r4_r40_ac10(data, tmp_path):
             dues.append(tr.keep_due())
         n_all = tr.step
         h_all = tr.half_updates()
+        old_opt = tr.opt
         tr.to_target()
         assert tr.phase == "target" and tr.lr_scale == pytest.approx(0.1) and tr.epochs_cap == 1
         assert tr.phase_start == n_all and tr.keep_due() is None
+        assert tr.opt is not old_opt and len(tr.opt.state) == 0
         h_target = tr.half_updates()
         fams = {str(it.meta["map_family"]) for it in tr.feed.items}
         assert fams <= set(TARGET) and len(tr.feed.items) == 8
         while tr.train():
             lrs.append(tr.last["lr"])
             dues.append(tr.keep_due())
+            if len(lrs) == 1:
+                assert {float(s["step"]) for s in tr.opt.state.values()} == {1.0}
         want = (list(tr.counters["loss"]), digest(tr), tr.counters["labels"])
     finally:
         tr.close()
     assert n_all >= 3 and len(want[0]) > n_all
-    assert lrs and all(v == pytest.approx(0.1 * 3e-4) for v in lrs)
+    assert lrs and lrs[-1] == pytest.approx(0.1 * 3e-6) and all(0.1 * 3e-6 - 1e-12 <= v <= 0.1 * 3e-4 + 1e-12 for v in lrs)
     assert 1 <= h_target <= h_all
     _half_points(dues[:n_all], 0, h_all, "all")
     _half_points(dues[n_all:], n_all, h_target, "target")
@@ -573,26 +578,26 @@ def test_target_from_recorded_refused_and_schedule_checked_041_r4(data, tmp_path
         tr.load(d_all)
         tr.to_target(d_all)
         assert tr.target_from == {"dir": "all", "step": n_all, "fingerprint": fp}
-        tr.check_target_schedule(0)
-        tr.check_target_schedule(n_all + 3)
+        tr.check_schedule(0)
+        tr.check_schedule(n_all + 3)
         with pytest.raises(ValueError, match="total"):
-            tr.check_target_schedule(n_all)
+            tr.check_schedule(n_all)
         assert tr.train()
         tr.save(d_t)
     finally:
         tr.close()
     meta = json.loads((d_t / train.STATE).read_text(encoding="utf-8"))
     assert meta["target_from"] == {"dir": "all", "step": n_all, "fingerprint": fp} and meta["phase_start"] == n_all
-    for ds, ok in ((n_all, False), (n_all + 1, True), (-1, True)):
+    for ds, ok in ((n_all, False), (n_all + 1, False), (-1, True)):
         t = make(data, decay_start=ds)
         try:
             t.load(d_all)
             t.to_target(d_all)
             if ok:
-                t.check_target_schedule(0)
+                t.check_schedule(0)
             else:
                 with pytest.raises(ValueError, match="decay_start"):
-                    t.check_target_schedule(0)
+                    t.check_schedule(0)
         finally:
             t.close()
     tr = make(data)
@@ -811,3 +816,217 @@ def test_stage2_data_subset_and_main_fingerprint_k203(tmp_path, monkeypatch):
         train2.main(["--run", "x", "--config", str(p), "--init", str(tmp_path / "s1"), "--backend", "cpu", "--provisional",
                      "--data-root", str(tmp_path)])
     assert seen["units"] == frozenset(sha[:3]) and seen["subset"] == train.subset_digest(frozenset(sha[:3])) != ""
+
+
+def test_stage2_lr_schedule_new_warmup_and_decay_places_041_r3_k506_k507():
+    from types import SimpleNamespace
+
+    from uranium import train, train2
+
+    lr, lo = 3e-4, 3e-6
+
+    def sched(phase, start, scale=1.0, ds=-1, per_epoch=40):
+        t = SimpleNamespace(phase=phase, phase_start=start, per_epoch=per_epoch, epochs_cap=1, lr_scale=scale, step=start,
+                            cfg=train.TrainCfg(warmup=4, decay_start=ds))
+        t.decay = train.decay_len(t.cfg, per_epoch)
+        t.decay_at = lambda: train2.Stage2Trainer.decay_at(t)
+
+        def at(p):
+            t.step = start + p
+            return train2.Stage2Trainer.lr_now(t)
+
+        return at
+
+    a = sched("all", 0, ds=10)
+    assert [a(p) for p in (0, 3, 10, 500)] == pytest.approx([lr / 4, lr, lr, lr])
+    tg = sched("target", 100, scale=0.1)
+    assert [tg(p) for p in (0, 3, 36, 37, 39, 60)] == pytest.approx([0.1 * lr / 4, 0.1 * lr, 0.1 * lr, 0.1 * lr, 0.1 * lo, 0.1 * lo])
+    assert 0.1 * lo < tg(38) < 0.1 * lr
+    mx = sched("mix", 200)
+    assert [mx(p) for p in (0, 1, 3, 5000)] == pytest.approx([lr / 4, lr / 2, lr, lr])
+    md = sched("mix", 200, ds=260)
+    assert [md(p) for p in (0, 59, 60, 62, 90)] == pytest.approx([lr / 4, lr, lr, lo, lo])
+    assert lo < md(61) < lr
+    s1 = SimpleNamespace(cfg=train.TrainCfg(warmup=4, decay_start=10), step=11, decay=2, lr_scale=1.0)
+    assert train.Trainer.lr_now(s1) == train.lr_at(s1.cfg, 11, 2) and lo < train.Trainer.lr_now(s1) < lr
+
+
+@pytest.fixture(scope="module")
+def mixdata(tmp_path_factory):
+    d = tmp_path_factory.mktemp("stage2mix") / "data"
+    for g in range(1, 17):
+        kw = _meta_of(g)
+        kw["src"] = "botgen" if g % 4 == 0 else "community"
+        kw["enemy_race"] = "TPZ"[g % 3]
+        _write_game(d, g, crowd=True, **kw)
+    return d
+
+
+def make_mix(mixdata, share=0.5, **over):
+    s2 = s2cfg(teacher_sources=["botgen"], teacher_share=share, mix_epochs=2)
+    return make(mixdata, s2=s2, sources=("community", "botgen"), **over)
+
+
+def test_teacher_mix_whole_teacher_and_race_kept_subsample_041_r34_k505(mixdata):
+    from uranium import train2
+
+    tr = make_mix(mixdata)
+    try:
+        assert len(tr.items) == 12 and {it.meta["src"] for it in tr.items} == {"community"}
+        run_out(tr)
+        with pytest.raises(RuntimeError, match="target map phase end|starts from the target"):
+            tr.to_mix()
+        tr.to_target()
+        assert len(tr.items) == 6 and {it.meta["src"] for it in tr.items} == {"community"}
+        with pytest.raises(RuntimeError, match="before its 1 epoch"):
+            tr.to_mix()
+        run_out(tr)
+        n_t = tr.step
+        tr.to_mix()
+        assert tr.phase == "mix" and tr.phase_start == n_t and tr.lr_scale == 1.0 and tr.epochs_cap == 2 and len(tr.opt.state) == 0
+        teacher = [it for it in tr.items if it.meta["src"] == "botgen"]
+        human = [it for it in tr.items if it.meta["src"] == "community"]
+        assert len(teacher) == 4 and len(human) == 3
+        assert sorted(it.meta["enemy_race"] for it in human) == ["P", "T", "Z"]
+        info = tr.mix
+        assert {k: v["kept_games"] for k, v in info["strata"].items()} == {"community:P": 1, "community:T": 1, "community:Z": 1}
+        sf = tr.feed.step_frames
+        assert info["teacher_steps"] == sum(it.steps(sf) for it in teacher) and info["human_kept_steps"] == sum(it.steps(sf) for it in human)
+        assert info["fraction"] == pytest.approx(info["teacher_steps"] / info["human_steps"])
+        keys = {it.key for it in tr.items}
+        again, _ = train2.mix_items(list(reversed(tr.all_items)), ["botgen"], 0.5, tr.cfg.seed, sf)
+        assert {it.key for it in again} == keys
+        more, more_info = train2.mix_items(tr.all_items, ["botgen"], 0.25, tr.cfg.seed, sf)
+        assert len([it for it in more if it.meta["src"] == "community"]) == 12 and more_info["fraction"] == 1.0
+        fewer, _ = train2.mix_items(tr.all_items, ["botgen"], 0.9, tr.cfg.seed, sf)
+        assert {it.key for it in fewer if it.meta["src"] == "botgen"} == {it.key for it in teacher}
+        assert not any(it.meta["src"] == "community" for it in fewer)
+        assert tr.train()
+        assert tr.last["lr"] == pytest.approx(3e-4 / 2) and {float(s["step"]) for s in tr.opt.state.values()} == {1.0}
+        assert tr.train() and tr.last["lr"] == pytest.approx(3e-4)
+        epochs = {}
+        while tr.train():
+            epochs.setdefault(tr.epoch, {it.key for it in tr.feed.items})
+        assert tr.epoch == 1 and 1 in epochs and all(v == keys for v in epochs.values())
+    finally:
+        tr.close()
+
+
+def _three_phases(mixdata, tmp_path, cuts=(), reload=True, after_switch=False):
+    tr = make_mix(mixdata)
+    lrs, phases = [], []
+    n = 0
+    try:
+        while True:
+            if not tr.train():
+                if tr.phase == "mix":
+                    break
+                nxt = tr.to_target if tr.phase == "all" else tr.to_mix
+                if reload:
+                    d = tmp_path / f"b{n}"
+                    d.mkdir(parents=True)
+                    tr.save(d)
+                    tr.close()
+                    tr = make_mix(mixdata)
+                    tr.load(d)
+                    nxt = tr.to_target if tr.phase == "all" else tr.to_mix
+                nxt()
+                if after_switch:
+                    d = tmp_path / f"s{n}"
+                    d.mkdir(parents=True)
+                    tr.save(d)
+                    tr.close()
+                    tr = make_mix(mixdata)
+                    tr.load(d)
+                continue
+            n += 1
+            lrs.append(tr.last["lr"])
+            phases.append(tr.phase)
+            if n in cuts:
+                d = tmp_path / f"c{n}"
+                d.mkdir(parents=True)
+                tr.save(d)
+                tr.close()
+                tr = make_mix(mixdata)
+                tr.load(d)
+        return list(tr.counters["loss"]), digest(tr), tr.counters["labels"], lrs, phases
+    finally:
+        tr.close()
+
+
+def test_resume_across_teacher_mix_boundary_041_r40_ac10_k506(mixdata, tmp_path):
+    want = _three_phases(mixdata, tmp_path / "w", reload=False)
+    phases = want[4]
+    first_mix = phases.index("mix") + 1
+    assert phases.count("mix") >= 3 and phases.count("target") >= 1
+    assert want[3][first_mix - 1] < want[3][first_mix]
+    for i, kw in enumerate(({}, {"after_switch": True}, {"cuts": (first_mix - 1, first_mix, first_mix + 1)})):
+        got = _three_phases(mixdata, tmp_path / f"g{i}", **kw)
+        assert got == want, kw
+
+
+def test_teacher_mix_config_checks_041_r26_r34(tmp_path):
+    from uranium import train2
+
+    with pytest.raises(ValueError, match="twice"):
+        train2.Stage2Cfg(world=0.5, teacher_sources=["botgen", "botgen"]).check()
+    with pytest.raises(ValueError, match=r"\(0, 1\)"):
+        train2.Stage2Cfg(world=0.5, teacher_share=1.0).check()
+    with pytest.raises(ValueError, match="TBD"):
+        train2.Stage2Cfg(world=0.5, teacher_sources=["botgen"]).check_mix()
+    with pytest.raises(ValueError, match="teacher_sources"):
+        train2.Stage2Cfg(world=0.5, teacher_share=0.5).check_mix()
+    p = tmp_path / "c.toml"
+    p.write_text('[data]\nsources = ["community"]\n[stage2]\nworld = 0.5\nteacher_sources = ["botgen"]\n', encoding="utf-8")
+    with pytest.raises(ValueError, match="not in \\[data\\] sources"):
+        train2.load_config(p)
+    p.write_text('[data]\nsources = ["botgen"]\n[stage2]\nworld = 0.5\nteacher_sources = ["botgen"]\n', encoding="utf-8")
+    with pytest.raises(ValueError, match="no human source"):
+        train2.load_config(p)
+    p.write_text('[data]\nsources = ["community", "botgen"]\n[stage2]\nworld = 0.5\nteacher_sources = ["botgen"]\nteacher_share = 0.595\n',
+                 encoding="utf-8")
+    _, _, _, s2 = train2.load_config(p)
+    assert s2.teacher_share == 0.595 and s2.mix_epochs == 7 and s2.teacher_sources == ["botgen"]
+
+
+def test_train2_main_mix_from_checks_041_r34(tmp_path, monkeypatch, capsys):
+    from uranium import device as dv
+    from uranium import train, train2
+
+    p = tmp_path / "c.toml"
+    p.write_text('[data]\nsources = ["community", "botgen"]\n[stage2]\nworld = 0.25\nteacher_sources = ["botgen"]\nteacher_share = 0.5\n',
+                 encoding="utf-8")
+    monkeypatch.setenv("URANIUM_SHARED_DIR", str(tmp_path / "shared"))
+    monkeypatch.setenv("URANIUM_CACHE_DIR", str(tmp_path / "cache"))
+
+    def reached(*a, **kw):
+        raise _Reached
+
+    monkeypatch.setattr(train, "data_folders", reached)
+    monkeypatch.setattr(dv, "configure", lambda backend: None)
+    src = tmp_path / "cache" / "checkpoints" / "target" / "ckpt-9"
+    argv = ["--config", str(p), "--backend", "cpu", "--provisional"]
+    assert train2.main(["--run", "target", "--mix-from", str(src), *argv]) == 2
+    assert "own --run" in capsys.readouterr().err
+    with pytest.raises(SystemExit):
+        train2.main(["--run", "mix", "--mix-from", str(src), "--target-from", str(src), *argv])
+    with pytest.raises(_Reached):
+        train2.main(["--run", "mix", "--mix-from", str(src), *argv])
+
+
+def test_all_map_phase_refuses_decay_start_041_r3_k507(data):
+    tr = make(data, decay_start=1, epochs=2)
+    try:
+        with pytest.raises(ValueError, match="no decay in the all-map phase"):
+            tr.check_schedule(0)
+        lrs = []
+        while tr.train():
+            lrs.append(tr.last["lr"])
+        assert len(lrs) >= 4 and lrs[0] == pytest.approx(1.5e-4) and lrs[1:] == [3e-4] * (len(lrs) - 1)
+    finally:
+        tr.close()
+    ok = make(data)
+    try:
+        ok.check_schedule(0)
+    finally:
+        ok.close()
