@@ -132,6 +132,15 @@ def stage1_mix(d: Path, meta: dict, cfg: train.TrainCfg) -> None:
                            f"(sample mix rate R5 carries over from stage 1, 041-R36)")
 
 
+def stage1_weights(d: Path, meta: dict, cfg: train.TrainCfg) -> None:
+    saved = meta.get("train", {})
+    for k in ("belief", "recon"):
+        w, cur = float(saved.get(k, getattr(train.TrainCfg(), k))), getattr(cfg, k)
+        if w != cur:
+            raise RuntimeError(f"{d}: stage 1 {k} weight {w}, this config {cur}: set [train] {k} = {w} "
+                               f"(stage 1 loss weights carry over, [stage2] world multiplies them, 041-R36)")
+
+
 def target_items(items: list) -> list:
     return [it for it in items if str(it.meta.get("map_family", "")) in maps.TARGET_FAMILIES]
 
@@ -303,6 +312,7 @@ class Stage2Trainer(train.Trainer):
         d = Path(d)
         meta = stage1_meta(d, self)
         stage1_mix(d, meta, self.cfg)
+        stage1_weights(d, meta, self.cfg)
         train.load_model(self.model, d / train.MODEL)
         self.init_from = {"dir": d.name, "step": int(meta["step"]), "fingerprint": meta["fingerprint"]}
 

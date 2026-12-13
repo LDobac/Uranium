@@ -770,6 +770,40 @@ def test_stage2_belief_mix_carried_from_stage1_041_r36(data, tmp_path):
         train2.stage1_mix(d1, {}, train.TrainCfg(belief_mix=0.25))
 
 
+def test_stage2_loss_weights_carried_from_stage1_041_r36(data, tmp_path):
+    from uranium import train, train2
+    from uranium.model.world import WMConfig
+
+    cfg = train.TrainCfg(lanes=2, steps=32, segment=16, warmup=2, epochs=1, seed=5, game_workers=1, label_threads=1, grad_terms_every=0,
+                         belief=2.0, recon=0.1)
+    s1 = train.Trainer(cfg, ld.catalog([data]), "cpu", net_sizes=TINY, wm_cfg=WMConfig(action=16, sample=16), belief_kw=BELIEF,
+                       feed_opt={"sources": SOURCES}, provisional=True)
+    d1 = tmp_path / "s1"
+    d1.mkdir()
+    try:
+        assert s1.train()
+        s1.save(d1)
+    finally:
+        s1.close()
+    for over, name in (({}, "belief"), ({"belief": 2.0}, "recon"), ({"recon": 0.1}, "belief")):
+        tr = make(data, **over)
+        try:
+            with pytest.raises(RuntimeError, match=f"set \\[train\\] {name} = .*041-R36"):
+                tr.init_weights(d1)
+        finally:
+            tr.close()
+    tr = make(data, belief=2.0, recon=0.1, s2=s2cfg(world=0.5))
+    try:
+        tr.init_weights(d1)
+        assert (tr.weights.belief, tr.weights.recon, tr.weights.world) == (2.0, 0.1, 0.5)
+        assert tr.train()
+    finally:
+        tr.close()
+    train2.stage1_weights(d1, {}, train.TrainCfg())
+    with pytest.raises(RuntimeError, match="recon = 0.5"):
+        train2.stage1_weights(d1, {}, train.TrainCfg(recon=0.25))
+
+
 def test_stage2_data_subset_and_main_fingerprint_k203(tmp_path, monkeypatch):
     import hashlib
     from types import SimpleNamespace
