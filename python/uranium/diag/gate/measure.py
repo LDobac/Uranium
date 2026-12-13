@@ -1072,6 +1072,8 @@ class GatePass:
             raise RuntimeError(f"{p}: checkpoint, data or settings differ from the saved run, resume refused")
         if meta["starts"] != len(self.starts) or meta["starts_sha256"] != starts_hash(self.starts):
             raise RuntimeError(f"{p}: start list differs from the saved run, resume refused")
+        if "impl" in meta and list(meta["impl"]) != list(self.impl):
+            raise RuntimeError(f"{p}: implementation switches {meta['impl']} differ from this run's {self.impl}, resume refused (032-R19)")
         self.windows, self.parts, self.snap, self.done = int(meta["windows"]), int(meta["parts"]), int(meta["snap"]), bool(meta["done"])
         for name in PARTS:
             for f in sorted((self.out / name).glob(f"{name}_*.npz")) if (self.out / name).exists() else ():

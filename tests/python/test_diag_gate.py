@@ -1036,7 +1036,7 @@ def test_bank_step_same_as_core_step_032_r19(tiny):
     rows = 6
     st = core.zero_state(rows, "cpu")
     st = State(torch.randn(st.g.shape, generator=g), torch.randn(st.h.shape, generator=g), torch.randn(st.k.shape, generator=g),
-               torch.randn(st.v.shape, generator=g), torch.tensor([core.every - 1, 0, 2 * core.every - 1, 5, core.every - 1, 3 * core.every]))
+               torch.randn(st.v.shape, generator=g), torch.tensor([core.every - 1, 0, 2 * core.every - 1, core.every - 1, core.every - 1, 3 * core.every]))
     x = torch.randn(rows, core.inp.in_features - core.read_o.out_features, generator=g)
     first = torch.tensor([False, False, True, False, False, False])
     live = torch.tensor([True, True, True, False, True, True])
@@ -1210,3 +1210,18 @@ def test_gate_fast_resume_same_032_r19(tiny, monkeypatch):
     for n in pa:
         for k in pa[n]:
             np.testing.assert_array_equal(pa[n][k], pb[n][k], err_msg=f"{n}.{k}")
+
+
+def test_gate_resume_refuses_other_impl_032_r19(tiny, monkeypatch):
+    from uranium.device import GATE_FAST
+
+    out = tiny["base"] / "impl_cut"
+    monkeypatch.setenv(GATE_FAST, "on")
+    _cdone(tiny, out, stop=1)
+    monkeypatch.setenv(GATE_FAST, "off")
+    p = _cpass(tiny, out)
+    try:
+        with pytest.raises(RuntimeError, match="implementation switches"):
+            p.resume()
+    finally:
+        p.close()
