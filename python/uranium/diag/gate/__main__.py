@@ -418,6 +418,7 @@ def main(argv=None) -> int:
     p.add_argument("--no-maps", action="store_true")
     p.add_argument("--out", type=Path, required=True)
     _data_args(p)
+    p.add_argument("--val-list", type=Path, help="draw only on this fixed validation list, the one gate run --val-list measures (short compare, K521)")
     p.set_defaults(fn=cmd_starts)
     p = sub.add_parser("trainstats", help="training-share pool for the ①-9 baseline and ridge statistics for ①-1 (K471), resumable")
     p.add_argument("--bins", type=Path, required=True, help="bins.json of the measured checkpoint")

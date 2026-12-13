@@ -852,6 +852,7 @@ def test_k521_compare_val_subset_through_gate_to_judge(tiny, capsys):
     from uranium.diag import compare as cmp
     from uranium.diag.gate import measure as gm
     from uranium.diag.gate import round_eval
+    from uranium.diag.gate import starts as gst
     from uranium.diag.gate.__main__ import main
     from uranium.shard import split
     from uranium.shard.hashlist import read_hash_list, write_hash_list
@@ -906,12 +907,17 @@ def test_k521_compare_val_subset_through_gate_to_judge(tiny, capsys):
         return main(["run", "--ckpt", str(tiny["base"] / "ckpt"), "--out", str(out), "--data-root", str(root), "--latent", "--no-maps",
                      "--lanes", "2", "--steps", "32", "--segment", "16", "--extra-sources", "test", "--folders", str(folder), *extra])
 
+    starts = tiny["base"] / "valsub_starts.jsonl"
+    assert main(["starts", "--val-list", str(root / "val_subset.txt"), "--data-root", str(root), "--folders", str(folder), "--no-maps",
+                 "--sets", "all", "--trigger", "4", "--interval", "6", "--every", "10", "--out", str(starts)]) == 0
+    drawn = gst.read(starts)
+    assert drawn and {x["rep"] for x in drawn} <= listed
     judge_root = tiny["base"] / "valsub_cmp"
-    assert run(judge_root / "base_s1" / cmp.GATE_END, "--val-list", str(root / "val_subset.txt")) == 0
+    assert run(judge_root / "base_s1" / cmp.GATE_END, "--val-list", str(root / "val_subset.txt"), "--starts", str(starts)) == 0
     plan = cmp.Plan(1, 1, 0.05, 3e-4, ["base_s1", "base_s2"], "val_subset.txt")
     res = cmp.Results(judge_root, 8, 0, cmp.val_list_tag(plan, root))
     got = res.run("base_s1", cmp.GATE_END)
-    assert got.meta["data"] == printed["data"] and {u["rep"] for u in got.units} == listed
+    assert got.meta["data"] == printed["data"] and {u["rep"] for u in got.units} == listed and got.meta["starts"] == len(drawn)
     assert {"explicit", "belief", "latent"} <= set(res.metrics("base_s1", cmp.GATE_END))
     for n, data in enumerate(("val", round_eval.list_tag(set(listed) - {min(listed)}))):
         other = judge_root / f"cell{n}" / cmp.GATE_END
