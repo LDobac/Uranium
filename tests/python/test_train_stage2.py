@@ -886,18 +886,23 @@ def test_teacher_mix_whole_teacher_and_race_kept_subsample_041_r34_k505(mixdata)
         assert tr.phase == "mix" and tr.phase_start == n_t and tr.lr_scale == 1.0 and tr.epochs_cap == 2 and len(tr.opt.state) == 0
         teacher = [it for it in tr.items if it.meta["src"] == "botgen"]
         human = [it for it in tr.items if it.meta["src"] == "community"]
-        assert len(teacher) == 4 and len(human) == 3
-        assert sorted(it.meta["enemy_race"] for it in human) == ["P", "T", "Z"]
+        assert len(teacher) == 4 and {it.meta["map_family"] for it in teacher} == {"fighting_spirit", "other"}
+        assert len(human) == 4 and {it.meta["map_family"] for it in human} <= set(TARGET)
+        assert sorted(it.meta["enemy_race"] for it in human) == ["P", "P", "T", "Z"]
         info = tr.mix
-        assert {k: v["kept_games"] for k, v in info["strata"].items()} == {"community:P": 1, "community:T": 1, "community:Z": 1}
+        assert info["race_share"] == "cp4" and info["counted"] == "bc_steps"
+        assert {k: (v["games"], v["kept_games"]) for k, v in info["strata"].items()} == {"community:P": (2, 2), "community:T": (2, 1),
+                                                                                          "community:Z": (2, 1)}
         sf = tr.feed.step_frames
         assert info["teacher_steps"] == sum(it.steps(sf) for it in teacher) and info["human_kept_steps"] == sum(it.steps(sf) for it in human)
+        pool = [it for it in tr.all_items if it.meta["src"] == "community" and it.meta["map_family"] in TARGET]
+        assert info["human_steps"] == sum(it.steps(sf) for it in pool)
         assert info["fraction"] == pytest.approx(info["teacher_steps"] / info["human_steps"])
         keys = {it.key for it in tr.items}
         again, _ = train2.mix_items(list(reversed(tr.all_items)), ["botgen"], 0.5, tr.cfg.seed, sf)
         assert {it.key for it in again} == keys
         more, more_info = train2.mix_items(tr.all_items, ["botgen"], 0.25, tr.cfg.seed, sf)
-        assert len([it for it in more if it.meta["src"] == "community"]) == 12 and more_info["fraction"] == 1.0
+        assert {it.key for it in more if it.meta["src"] == "community"} == {it.key for it in pool} and more_info["fraction"] == 1.0
         fewer, _ = train2.mix_items(tr.all_items, ["botgen"], 0.9, tr.cfg.seed, sf)
         assert {it.key for it in fewer if it.meta["src"] == "botgen"} == {it.key for it in teacher}
         assert not any(it.meta["src"] == "community" for it in fewer)
@@ -986,7 +991,66 @@ def test_teacher_mix_config_checks_041_r26_r34(tmp_path):
     p.write_text('[data]\nsources = ["community", "botgen"]\n[stage2]\nworld = 0.5\nteacher_sources = ["botgen"]\nteacher_share = 0.595\n',
                  encoding="utf-8")
     _, _, _, s2 = train2.load_config(p)
-    assert s2.teacher_share == 0.595 and s2.mix_epochs == 7 and s2.teacher_sources == ["botgen"]
+    assert s2.teacher_share == 0.595 and s2.mix_epochs == 7 and s2.teacher_sources == ["botgen"] and s2.race_share == "cp4"
+    with pytest.raises(ValueError, match="race_share"):
+        train2.Stage2Cfg(world=0.5, race_share="even").check()
+    for r in train2.RACE_SHARES:
+        assert train2.Stage2Cfg(world=0.5, race_share=r).check().race_share == r
+
+
+def _fake(h, src, race, steps, fam="fighting_spirit", **meta):
+    from types import SimpleNamespace
+
+    m = {"src": src, "enemy_race": race, "map_family": fam, "rep_sha256": h, **meta}
+    return SimpleNamespace(key=(h, 0), meta=m, steps=lambda sf, n=steps: n)
+
+
+def test_teacher_mix_counts_bc_steps_041_r26_l1():
+    from uranium import train2
+
+    t = _fake("t", "botgen", "T", 3000, teacher="terran_react")
+    assert train2.bc_steps(t, 6) == 1920
+    assert train2.bc_steps(_fake("t2", "botgen", "T", 1000, teacher="terran_react"), 6) == 1000
+    assert train2.bc_steps(_fake("d", "dagger", "T", 4000, teacher="terran_tp"), 6) == 2400
+    assert train2.bc_steps(_fake("h", "ladder", "P", 700), 6) == 700
+    assert train2.bc_steps(_fake("x", "ladder", "P", 700, bc_excluded="replay_bug"), 6) == 0
+    assert train2.bc_steps(_fake("s", "ladder", "P", 700, bc_short=True), 6) == 0
+    items = [t, _fake("u", "botgen", "Z", 3000, fam="other", teacher="terran_react")]
+    items += [_fake(f"h{r}{k}", "ladder", r, 100) for r in "TPZ" for k in range(30)]
+    items += [_fake("ex", "ladder", "T", 900, bc_excluded="replay_bug"), _fake("far", "ladder", "P", 100, fam="other")]
+    out, info = train2.mix_items(items, ["botgen"], 0.5, 3, 6, "natural")
+    assert info["teacher_steps"] == 3840 and info["human_steps"] == 9000
+    keys = {it.key[0] for it in out}
+    assert {"t", "u"} <= keys and "far" not in keys
+    assert {k: v["kept_steps"] for k, v in info["strata"].items()} == {"ladder:P": 1300, "ladder:T": 1300, "ladder:Z": 1300}
+    assert info["share_got"] == pytest.approx(3840 / (3840 + 3900))
+
+
+def test_teacher_mix_human_race_ratio_cp4_default_041_r34_k519():
+    from uranium import train2
+
+    teacher = [_fake(f"t{k}", "botgen", "P", 3000, teacher="terran_react") for k in range(2)]
+    even = teacher + [_fake(f"h{r}{k}", "ladder", r, 100) for r in "TPZ" for k in range(30)]
+    _, info = train2.mix_items(even, ["botgen"], 0.5, 3, 6)
+    assert info["race_share"] == "cp4"
+    assert {k: v["kept_games"] for k, v in info["strata"].items()} == {"ladder:T": 6, "ladder:P": 19, "ladder:Z": 14}
+    for r, f in train2.CP4_RACE_SHARE.items():
+        assert abs(info["strata"][f"ladder:{r}"]["kept_steps"] - 3840 * f) <= 50
+    odd = even + [_fake(f"q{k}", "ladder", "?", 100) for k in range(10)]
+    _, q = train2.mix_items(odd, ["botgen"], 0.5, 3, 6)
+    frac = 3840 / 10000
+    assert q["strata"]["ladder:?"]["kept_steps"] == pytest.approx(frac * 1000, abs=50)
+    assert q["strata"]["ladder:T"]["kept_steps"] == pytest.approx(frac * 9000 * train2.CP4_RACE_SHARE["T"], abs=50)
+    counts = {"T": 40, "P": 30, "Z": 20}
+    two = teacher + [_fake(f"{s}{r}{k}", s, r, 100) for s in ("ladder", "community") for r in "TPZ" for k in range(counts[r])]
+    _, nat = train2.mix_items(two, ["botgen"], 0.5, 3, 6, "natural")
+    _, uni = train2.mix_items(two, ["botgen"], 0.5, 3, 6, "uniform")
+    for s in ("ladder", "community"):
+        for got in (nat, uni):
+            assert sum(v["kept_steps"] for k, v in got["strata"].items() if k.startswith(s + ":")) == pytest.approx(1920, abs=150)
+        n = [nat["strata"][f"{s}:{r}"]["kept_games"] for r in "TPZ"]
+        u = [uni["strata"][f"{s}:{r}"]["kept_games"] for r in "TPZ"]
+        assert n[0] > n[1] > n[2] and max(u) - min(u) <= 1
 
 
 def test_train2_main_mix_from_checks_041_r34(tmp_path, monkeypatch, capsys):
@@ -1007,7 +1071,8 @@ def test_train2_main_mix_from_checks_041_r34(tmp_path, monkeypatch, capsys):
     src = tmp_path / "cache" / "checkpoints" / "target" / "ckpt-9"
     argv = ["--config", str(p), "--backend", "cpu", "--provisional"]
     assert train2.main(["--run", "target", "--mix-from", str(src), *argv]) == 2
-    assert "own --run" in capsys.readouterr().err
+    err = capsys.readouterr().err
+    assert "--mix-from" in err and "teacher mix phase its own --run" in err and "--target-from" not in err
     with pytest.raises(SystemExit):
         train2.main(["--run", "mix", "--mix-from", str(src), "--target-from", str(src), *argv])
     with pytest.raises(_Reached):

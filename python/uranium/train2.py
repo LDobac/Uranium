@@ -10,12 +10,15 @@ from pathlib import Path
 
 from uranium import maps, train
 from uranium.model.stage2 import CRITIC_WEIGHT, HEAD_WEIGHTS, IMAGINE_WEIGHTS, Stage2Weights, bind, make_stage2_window
+from uranium.shard import loader as ld
 from uranium.shard import trainfeed as tf
 
 PHASE_ALL, PHASE_TARGET, PHASE_MIX = "all", "target", "mix"
 PREVIOUS = {PHASE_TARGET: PHASE_ALL, PHASE_MIX: PHASE_TARGET}
 STAGE = 2
 MIX_SALT = "teacher-mix"
+CP4_RACE_SHARE = {"T": 0.1495, "P": 0.4919, "Z": 0.3586}
+RACE_SHARES = ("cp4", "natural", "uniform")
 
 
 @dataclass
@@ -29,6 +32,7 @@ class Stage2Cfg:
     teacher_sources: list = field(default_factory=list)
     teacher_share: float | None = None
     mix_epochs: int = 7
+    race_share: str = "cp4"
 
     def check(self) -> "Stage2Cfg":
         if self.world is None:
@@ -45,6 +49,8 @@ class Stage2Cfg:
             raise ValueError("[stage2] teacher_share must be in (0, 1) (041-R26)")
         if self.mix_epochs < 1:
             raise ValueError("[stage2] mix_epochs >= 1 (041-R14)")
+        if self.race_share not in RACE_SHARES:
+            raise ValueError(f"[stage2] race_share must be one of {list(RACE_SHARES)} (human race ratio of the teacher mix, K283 axis 3, 041-R34)")
         return self
 
     def check_mix(self) -> None:
@@ -132,42 +138,70 @@ def human_items(items: list, teacher_sources: list) -> list:
     return [it for it in items if str(it.meta.get("src", "")) not in want]
 
 
-def mix_items(items: list, teacher_sources: list, share: float, seed: int, step_frames: int) -> tuple[list, dict]:
+def bc_steps(it, step_frames: int) -> int:
+    if ld.bc_excluded(it.meta):
+        return 0
+    n = it.steps(step_frames)
+    cut = ld.bc_cutoff_frame(it.meta)
+    return n if cut <= 0 else min(n, -(-(cut - 1) // step_frames))
+
+
+def race_of(races: set) -> str:
+    return next(iter(races)) if len(races) == 1 and races <= set(CP4_RACE_SHARE) else "?"
+
+
+def race_targets(steps: dict, frac: float, race_share: str) -> dict:
+    if frac >= 1.0:
+        return dict(steps)
+    out = {r: frac * n for r, n in steps.items() if r not in CP4_RACE_SHARE}
+    races = {r: n for r, n in steps.items() if r in CP4_RACE_SHARE}
+    w = {"natural": races, "uniform": {r: 1.0 for r in races}, "cp4": {r: CP4_RACE_SHARE[r] for r in races}}[race_share]
+    total = sum(w.values())
+    for r, n in races.items():
+        out[r] = min(n, frac * sum(races.values()) * w[r] / total) if total > 0 else 0.0
+    return out
+
+
+def mix_items(items: list, teacher_sources: list, share: float, seed: int, step_frames: int, race_share: str = "cp4") -> tuple[list, dict]:
     want = set(teacher_sources)
     teacher = [it for it in items if str(it.meta.get("src", "")) in want]
-    human = [it for it in items if str(it.meta.get("src", "")) not in want]
+    human = target_items(human_items(items, teacher_sources))
     if not teacher:
         raise RuntimeError(f"no teacher games of {sorted(want)} in the data (041-R34)")
     if not human:
-        raise RuntimeError("no human games in the data for the teacher mix (041-R34)")
+        raise RuntimeError("no target map human games in the data for the teacher mix (041-R34)")
     games: dict = {}
     for it in human:
         g = games.setdefault(it.key[0], {"steps": 0, "src": set(), "race": set()})
-        g["steps"] += it.steps(step_frames)
+        g["steps"] += bc_steps(it, step_frames)
         g["src"].add(str(it.meta.get("src", "")))
         g["race"].add(str(it.meta.get("enemy_race", "?")))
     strata: dict = {}
     for h, g in games.items():
-        strata.setdefault((tuple(sorted(g["src"])), tuple(sorted(g["race"]))), []).append((h, g["steps"]))
-    t_steps = sum(it.steps(step_frames) for it in teacher)
+        strata.setdefault(("/".join(sorted(g["src"])), race_of(g["race"])), []).append((h, g["steps"]))
+    t_steps = sum(bc_steps(it, step_frames) for it in teacher)
     h_steps = sum(g["steps"] for g in games.values())
-    frac = min(1.0, t_steps * (1.0 - share) / share / h_steps)
+    want_h = t_steps * (1.0 - share) / share
+    frac = min(1.0, want_h / max(1, h_steps))
+    targets = {}
+    for src in sorted({s for s, _ in strata}):
+        n = {r: sum(x for _, x in strata[(s, r)]) for s, r in strata if s == src}
+        targets.update({(src, r): t for r, t in race_targets(n, frac, race_share).items()})
     keep, by = set(), {}
     for key in sorted(strata):
         gs = sorted(strata[key], key=lambda g: (hashlib.sha256(f"{int(seed)}:{MIX_SALT}:{g[0]}".encode()).digest(), g[0]))
-        target = frac * sum(n for _, n in gs)
+        target = targets[key]
         got = 0
         for h, n in gs:
             if got + n / 2 > target:
                 break
             keep.add(h)
             got += n
-        by["/".join(key[0]) + ":" + "".join(key[1])] = {"games": len(gs), "kept_games": sum(h in keep for h, _ in gs), "steps": sum(n for _, n in gs),
-                                                        "kept_steps": got}
+        by[f"{key[0]}:{key[1]}"] = {"games": len(gs), "kept_games": sum(h in keep for h, _ in gs), "steps": sum(n for _, n in gs), "kept_steps": got}
     kept = sum(v["kept_steps"] for v in by.values())
     out = [it for it in items if str(it.meta.get("src", "")) in want or it.key[0] in keep]
-    info = {"teacher_share": share, "fraction": frac, "teacher_steps": t_steps, "human_steps": h_steps, "human_kept_steps": kept,
-            "share_got": t_steps / max(1, t_steps + kept), "strata": by}
+    info = {"teacher_share": share, "race_share": race_share, "counted": "bc_steps", "fraction": frac, "teacher_steps": t_steps,
+            "human_steps": h_steps, "human_kept_steps": kept, "share_got": t_steps / max(1, t_steps + kept), "strata": by}
     return out, info
 
 
@@ -183,9 +217,10 @@ def target_run_of(target_from: Path) -> str:
     return parent.parent.name if parent.name == HALF_DIR else parent.name
 
 
-def check_target_run(target_from: Path, run: str) -> None:
+def check_target_run(target_from: Path, run: str, flag: str = "--target-from") -> None:
     if target_run_of(target_from) == run:
-        raise ValueError(f"--target-from {target_from} is in run {run}: give the target map phase its own --run (041-R4)")
+        phase = "teacher mix phase" if flag == "--mix-from" else "target map phase"
+        raise ValueError(f"{flag} {target_from} is in run {run}: give the {phase} its own --run (041-R4, 041-R34)")
 
 
 def stage1_meta(d: Path, tr: train.Trainer) -> dict:
@@ -271,7 +306,7 @@ class Stage2Trainer(train.Trainer):
             self.lr_scale, self.epochs_cap = float(self.s2.target_lr_scale), int(self.s2.target_epochs)
         elif phase == PHASE_MIX:
             self.s2.check_mix()
-            items, self.mix = mix_items(self.all_items, self.s2.teacher_sources, float(self.s2.teacher_share), self.cfg.seed, sf)
+            items, self.mix = mix_items(self.all_items, self.s2.teacher_sources, float(self.s2.teacher_share), self.cfg.seed, sf, self.s2.race_share)
             self.lr_scale, self.epochs_cap = 1.0, int(self.s2.mix_epochs)
         else:
             raise RuntimeError(f"stage 2 phase {phase!r} unknown (041-R33)")
@@ -377,7 +412,7 @@ def main(argv: list[str] | None = None) -> int:
     src = a.target_from if a.target_from is not None else a.mix_from
     if src is not None:
         try:
-            check_target_run(src, a.run)
+            check_target_run(src, a.run, "--target-from" if a.target_from is not None else "--mix-from")
         except ValueError as e:
             elog(f"[train2] {e}")
             return 2
