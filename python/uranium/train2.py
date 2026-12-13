@@ -3,6 +3,7 @@
 import argparse
 import hashlib
 import json
+import math
 import sys
 import tomllib
 from dataclasses import asdict, dataclass, field, fields, replace
@@ -17,6 +18,7 @@ PHASE_ALL, PHASE_TARGET, PHASE_MIX = "all", "target", "mix"
 PREVIOUS = {PHASE_TARGET: PHASE_ALL, PHASE_MIX: PHASE_TARGET}
 STAGE = 2
 MIX_SALT = "teacher-mix"
+MIX_WARMUP_SHARE = 0.05
 CP4_RACE_SHARE = {"T": 0.1495, "P": 0.4919, "Z": 0.3586}
 RACE_SHARES = ("cp4", "natural", "uniform")
 
@@ -254,6 +256,8 @@ class Stage2Trainer(train.Trainer):
         self.target_from: dict | None = None
         self.mix_from: dict | None = None
         self.mix: dict | None = None
+        self.epoch_start = 0
+        self.epoch_len = 0
         self.last_sw = None
         self.weights.world = float(s2.world)
         self.s2w = Stage2Weights(dict(s2.heads), dict(s2.imagine), float(s2.critic))
@@ -275,7 +279,7 @@ class Stage2Trainer(train.Trainer):
 
     def extra_meta(self) -> dict:
         return {"stage": STAGE, "phase": self.phase, "stage2": asdict(self.s2), "sources": self.sources, "init_from": self.init_from,
-                "lr_scale": self.lr_scale, "phase_start": self.phase_start, "target_from": self.target_from, "mix_from": self.mix_from, "mix": self.mix}
+                "lr_scale": self.lr_scale, "phase_start": self.phase_start, "epoch_start": self.epoch_start, "target_from": self.target_from, "mix_from": self.mix_from, "mix": self.mix}
 
     def extra_load(self, meta: dict) -> None:
         if meta.get("stage") != STAGE:
@@ -285,6 +289,7 @@ class Stage2Trainer(train.Trainer):
             self._enter(meta["phase"])
         self.lr_scale = float(meta["lr_scale"])
         self.phase_start = int(meta["phase_start"])
+        self.epoch_start = int(meta["epoch_start"])
         self.target_from = meta["target_from"]
         self.mix_from = meta.get("mix_from")
 
@@ -342,26 +347,44 @@ class Stage2Trainer(train.Trainer):
         self._to_phase(PHASE_MIX)
         self.mix_from = None if src is None else {"dir": Path(src).name, "step": self.step, "fingerprint": self.fp}
 
+    def _open(self, state: dict | None) -> None:
+        super()._open(state)
+        if self.phase != PHASE_MIX:
+            return
+        if state is None:
+            self.opt = self.new_optimizer()
+            self.epoch_start = self.step
+        loads = [0] * self.cfg.lanes
+        for it, lane in zip(self.feed.items, self.lanes_of):
+            loads[lane] += it.steps(self.feed.step_frames)
+        self.epoch_len = max(1, math.ceil(max(loads) / self.cfg.steps))
+
     def decay_at(self) -> int | None:
-        if self.phase == PHASE_MIX and self.cfg.decay_start >= 0:
-            return self.cfg.decay_start
-        if self.phase in (PHASE_TARGET, PHASE_MIX):
+        if self.phase == PHASE_TARGET:
             return self.phase_start + max(0, self.epochs_cap * self.per_epoch - 1 - self.decay)
         return None
 
+    def mix_lr(self) -> float:
+        c, n = self.cfg, self.epoch_len
+        w = max(1, math.ceil(MIX_WARMUP_SHARE * n))
+        u = self.step - self.epoch_start
+        if u < w:
+            return c.lr * (u + 1) / w
+        t = 1.0 if u >= n - 1 else (u - w) / (n - 1 - w)
+        return c.min_lr + 0.5 * (c.lr - c.min_lr) * (1.0 + math.cos(math.pi * t))
+
     def lr_now(self) -> float:
+        if self.phase == PHASE_MIX:
+            return self.mix_lr() * self.lr_scale
         d = self.decay_at()
         c = replace(self.cfg, decay_start=-1 if d is None else d - self.phase_start)
         return train.lr_at(c, self.step - self.phase_start, self.decay) * self.lr_scale
 
     def check_schedule(self, total: int) -> None:
         s, ds = self.phase_start, self.cfg.decay_start
-        if ds >= 0 and self.phase != PHASE_MIX:
-            raise ValueError(f"[train] decay_start {ds}: the {self.phase} phase takes no decay_start; no decay in the all-map phase, "
-                             f"the target map phase decays by itself over its last {self.decay} updates (041-R3): set it to -1")
-        if 0 <= ds <= s:
-            raise ValueError(f"[train] decay_start {ds} is an absolute update at or before the {self.phase} phase start {s}: "
-                             f"lr would start decayed; set it past {s} or -1 (041-R3)")
+        if ds >= 0:
+            raise ValueError(f"[train] decay_start {ds}: stage 2 takes no decay_start; no decay in the all-map phase, the target map phase "
+                             f"decays by itself over its last {self.decay} updates, the teacher mix decays every epoch to its end (041-R3): set it to -1")
         if 0 < total <= s:
             raise ValueError(f"total {total} is an absolute update at or before the {self.phase} phase start {s}: set it past {s} or 0 (041-R4)")
 

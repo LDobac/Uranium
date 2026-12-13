@@ -1,3 +1,4 @@
+import dataclasses
 import json
 import math
 
@@ -842,13 +843,27 @@ def test_stage2_lr_schedule_new_warmup_and_decay_places_041_r3_k506_k507():
     tg = sched("target", 100, scale=0.1)
     assert [tg(p) for p in (0, 3, 36, 37, 39, 60)] == pytest.approx([0.1 * lr / 4, 0.1 * lr, 0.1 * lr, 0.1 * lr, 0.1 * lo, 0.1 * lo])
     assert 0.1 * lo < tg(38) < 0.1 * lr
-    mx = sched("mix", 200, scale=0.1)
-    assert [mx(p) for p in (0, 1, 3, 36, 37, 39, 5000)] == pytest.approx([3e-5 / 4, 3e-5 / 2, 3e-5, 3e-5, 3e-5, 3e-7, 3e-7])
-    assert 3e-7 < mx(38) < 3e-5
-    md = sched("mix", 200, scale=0.1, ds=260)
-    assert [md(p) for p in (0, 36, 39, 59, 60, 62, 90)] == pytest.approx([3e-5 / 4, 3e-5, 3e-5, 3e-5, 3e-5, 3e-7, 3e-7])
-    assert 3e-7 < md(61) < 3e-5
     assert train2.Stage2Cfg().mix_lr_scale == 0.1
+
+    def mix(start, epoch_start, n):
+        t = SimpleNamespace(phase="mix", phase_start=start, epoch_start=epoch_start, epoch_len=n, lr_scale=0.1, step=start,
+                            cfg=train.TrainCfg(warmup=4, decay_start=-1))
+        t.mix_lr = lambda: train2.Stage2Trainer.mix_lr(t)
+
+        def at(p):
+            t.step = epoch_start + p
+            return train2.Stage2Trainer.lr_now(t)
+
+        return at
+
+    m40 = mix(200, 200, 40)
+    assert [m40(p) for p in (0, 1, 2, 39, 60)] == pytest.approx([3e-5 / 2, 3e-5, 3e-5, 3e-7, 3e-7])
+    got = [m40(p) for p in range(2, 40)]
+    assert all(a > b for a, b in zip(got, got[1:]))
+    m42 = mix(200, 400, 42)
+    assert [m42(p) for p in (0, 1, 2, 22, 41)] == pytest.approx([1e-5, 2e-5, 3e-5, 0.1 * (3e-6 + 0.5 * (3e-4 - 3e-6)), 3e-7])
+    m2 = mix(0, 7, 2)
+    assert [m2(0), m2(1)] == pytest.approx([3e-5, 3e-7])
     s1 = SimpleNamespace(cfg=train.TrainCfg(warmup=4, decay_start=10), step=11, decay=2, lr_scale=1.0)
     assert train.Trainer.lr_now(s1) == train.lr_at(s1.cfg, 11, 2) and lo < train.Trainer.lr_now(s1) < lr
 
@@ -866,6 +881,7 @@ def mixdata(tmp_path_factory):
 
 def make_mix(mixdata, share=0.5, **over):
     s2 = s2cfg(teacher_sources=["botgen"], teacher_share=share, mix_epochs=2)
+    over.setdefault("lanes", 1)
     return make(mixdata, s2=s2, sources=("community", "botgen"), **over)
 
 
@@ -908,14 +924,23 @@ def test_teacher_mix_whole_teacher_and_race_kept_subsample_041_r34_k505(mixdata)
         fewer, _ = train2.mix_items(tr.all_items, ["botgen"], 0.9, tr.cfg.seed, sf)
         assert {it.key for it in fewer if it.meta["src"] == "botgen"} == {it.key for it in teacher}
         assert not any(it.meta["src"] == "community" for it in fewer)
-        assert tr.train()
-        assert tr.last["lr"] == pytest.approx(3e-5 / 2) and {float(s["step"]) for s in tr.opt.state.values()} == {1.0}
-        assert tr.train() and tr.last["lr"] == pytest.approx(3e-5)
+        cfg = tr.cfg
+        tr.cfg = dataclasses.replace(cfg, decay_start=n_t + 1)
+        with pytest.raises(ValueError, match="decays every epoch"):
+            tr.check_schedule(0)
+        tr.cfg = cfg
+        tr.check_schedule(0)
         epochs = {}
         while tr.train():
-            epochs.setdefault(tr.epoch, {it.key for it in tr.feed.items})
-        assert tr.epoch == 1 and 1 in epochs and all(v == keys for v in epochs.values())
-        assert tr.last["lr"] == pytest.approx(0.1 * 3e-6)
+            e = epochs.setdefault(tr.epoch, {"keys": {it.key for it in tr.feed.items}, "lr": [], "opt": [], "len": tr.epoch_len})
+            e["lr"].append(tr.last["lr"])
+            e["opt"].append({float(s["step"]) for s in tr.opt.state.values()})
+        assert tr.epoch == 1 and sorted(epochs) == [0, 1] and all(v["keys"] == keys for v in epochs.values())
+        for e in epochs.values():
+            n = e["len"]
+            w = max(1, math.ceil(0.05 * n))
+            assert n >= 3 and len(e["lr"]) == n and e["opt"] == [{float(k)} for k in range(1, n + 1)]
+            assert e["lr"][0] == pytest.approx(3e-5 / w) and e["lr"][-1] == pytest.approx(3e-7) and max(e["lr"]) == pytest.approx(3e-5)
     finally:
         tr.close()
 
@@ -964,12 +989,15 @@ def _three_phases(mixdata, tmp_path, cuts=(), reload=True, after_switch=False):
 
 def test_resume_across_teacher_mix_boundary_041_r40_ac10_k506(mixdata, tmp_path):
     want = _three_phases(mixdata, tmp_path / "w", reload=False)
-    phases = want[4]
-    first_mix = phases.index("mix") + 1
+    phases, lrs = want[4], want[3]
+    i = phases.index("mix")
+    first_mix = i + 1
     assert phases.count("mix") >= 3 and phases.count("target") >= 1
-    assert want[3][first_mix - 1] < want[3][first_mix]
-    for i, kw in enumerate(({}, {"after_switch": True}, {"cuts": (first_mix - 1, first_mix, first_mix + 1)})):
-        got = _three_phases(mixdata, tmp_path / f"g{i}", **kw)
+    assert lrs[i - 1] < lrs[i]
+    second = next(j for j in range(i + 1, len(lrs)) if lrs[j] > lrs[j - 1])
+    assert lrs[second - 1] == pytest.approx(3e-7) and lrs[second] == pytest.approx(lrs[i])
+    for k, kw in enumerate(({}, {"after_switch": True}, {"cuts": (first_mix - 1, first_mix, first_mix + 1)}, {"cuts": (second, second + 1)})):
+        got = _three_phases(mixdata, tmp_path / f"g{k}", **kw)
         assert got == want, kw
 
 
