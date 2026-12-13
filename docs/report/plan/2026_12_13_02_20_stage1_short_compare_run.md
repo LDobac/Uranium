@@ -10,7 +10,7 @@
 |---|---|---|
 | 길이 | 1,000만 step = 2,442 update(레인 4 × T 1,024 = 4,096 step/update, 올림) | K203 |
 | 학습률 | 3e-4(Checkpoint 4 승계), warmup 122 update(2,442의 5%), 감쇠 없음 | K261, K323 |
-| 구성 | 레인 4·T 1,024·재계산 구간 16(본 학습과 같음). 큰 인코더 칸이 메모리에 안 들어가면 구간 8부터 줄이고 칸 시간 따로 보고. 이 PC CUDA 기본(그래프 켬)은 실행 구간 16·패딩 64, 설정·지문은 16 그대로. 큰 인코더 칸(enc4x512·enc6x512)은 구간 16에서 메모리 기준(K514)을 넘어(최악 모양 카드 15.42·15.77 GiB, 리포트 3.5절) 그 칸만 `URANIUM_TRAIN_GRAPH_SEGMENT=8`로 실행(같은 수식·분포, 무작위 실현값만 다름; 그래도 넘으면 `URANIUM_TRAIN_GRAPH=off`, 그다음 그 칸 설정 `segment = 8`, K324) ([train_cuda_graph](../bench/2026_12_13_19_05_train_cuda_graph.md)) | K217, K324, K515, K520 |
+| 구성 | 레인 4·T 1,024·재계산 구간 16(본 학습과 같음). 큰 인코더 칸이 메모리에 안 들어가면 구간 8부터 줄이고 칸 시간 따로 보고. 이 PC CUDA 기본(그래프 켬)은 실행 구간 16·패딩 64, 설정·지문은 16 그대로. 큰 인코더 칸(enc4x512·enc6x512)은 구간 16에서 메모리 기준(K514)을 넘어(최악 모양 카드 15.42·15.77 GiB, 리포트 3.5절) 그 칸 설정 `segment = 8`(041-R17, K324; 설정 지문·`compare check`에 남고 조합 칸도 그 인코더를 고르면 따라감, 구간 8·패딩 64 학습 조건 환산 카드 12.89·13.78 GiB). 그래도 넘으면 그 칸만 `URANIUM_TRAIN_GRAPH=off` ([train_cuda_graph](../bench/2026_12_13_19_05_train_cuda_graph.md)) | K217, K324, K515, K520 |
 | 가중 | belief/세계 모델 1, 복원 0.5(가중 칸만 다름) | K203, 035 §4 |
 | 데이터 | 학습 몫 고정 부분집합 `datasets/replays/build/hashes/compare_subset.txt`(출처별 step 비례, 모든 칸 같음). 크기 = 칸 한 번 분량 10,002,432 step(반복 없음), seed 20261213(작업자 지정 의미 없는 값, 목록 파일로 고정). 학습 지문에 목록이 들어가 목록이 바뀌면 재개 거부 | K175, K203, K402 선례 |
 | 검증 | 검증 몫 고정 부분집합 `datasets/replays/build/hashes/compare_val_subset.txt`(`cells.toml` `common.val_list`, 공용 루트 기준 경로). 400만 step, 출처별 step 비례, seed 20261213(학습 부분집합과 같은 값, 목록 파일로 고정), 모든 칸 같음. 판 단위로 뽑음(작업자 구현 선택, 사용자 결정 아님). 시험 몫 안 씀, 관점 단위. 판정 도구는 이 목록의 `val-list:` 태그(목록 sha256)인 gate pass만 받음 | K234, K261, K521(사용자 12-13), 정의서 1절 |
@@ -40,7 +40,7 @@
 | — | `<칸>_s2` | 채택 후보 칸 seed 2(`compare derive`) | 그 칸이 seed 1에서 채택 후보일 때 | — |
 | — | combo | 축마다 채택 승자 중 최선 하나씩 묶은 한 칸(`compare combine --table`, 6절 8번) | 채택 승자가 있는 축이 둘 이상일 때 | 기준 유지 |
 
-- 칸 수: 기준 2 + 구조 5~6 + 가중 3~6 + 재실행·조합 1~5(+ 기준 재실행 0~2) = 11~21칸, 칸당 약 18.6시간(최적화 전 어림, 계획 ②.5). 2026-12-13 실측(1차 최적화 전 코드, base_s1 첫 30 update): update 중앙값 60.4초 → 칸당 약 41시간 [계산]. 1차 최적화 뒤(master bb84bc55 기점 코드, 같은 조건): 27.9초 → 칸당 약 18.9시간, 표본 섞기 칸 약 26.0시간 [계산, 2,442 update]. 그래프 켬 기본(구간 16·패딩 64, update 약 15.3초 [확인, [train_cuda_graph](../bench/2026_12_13_19_05_train_cuda_graph.md) 3.5절]) → 칸당 약 10.4시간 [계산], 큰 인코더 칸(구간 8)은 update 약 20~23초 → 약 13.6~15.6시간 [계산, 같은 리포트 3.4절] + 기울기 항 점검 update 605.8초(구간 8 실측) [확인](칸당 4번 약 40분 [계산]).
+- 칸 수: 기준 2 + 구조 5~6 + 가중 3~6 + 재실행·조합 1~5(+ 기준 재실행 0~2) = 11~21칸, 칸당 약 18.6시간(최적화 전 어림, 계획 ②.5). 2026-12-13 실측(1차 최적화 전 코드, base_s1 첫 30 update): update 중앙값 60.4초 → 칸당 약 41시간 [계산]. 1차 최적화 뒤(master bb84bc55 기점 코드, 같은 조건): 27.9초 → 칸당 약 18.9시간, 표본 섞기 칸 약 26.0시간 [계산, 2,442 update]. 그래프 켬 기본(구간 16·패딩 64, update 약 15.3초 [확인, [train_cuda_graph](../bench/2026_12_13_19_05_train_cuda_graph.md) 3.5절]) → 칸당 약 10.4시간 [계산], 큰 인코더 칸(구간 8·패딩 64)은 update 약 20.0~24.4초 → 약 13.6~16.6시간 [계산, 같은 리포트 3.5절] + 기울기 항 점검 update 657.6초(구간 16 실측) [확인](칸당 4번 약 43분 [계산]).
 - 다음에 돌릴 칸은 `compare table`의 "다음 칸"이 조건으로 계산.
 
 ## 3. 칸 하나 실행 절차
@@ -53,7 +53,7 @@
 | 0. 검증 부분집합(한 번만) | CPU 장비 | `python -m uranium compare subset --share val --steps 4000000 --seed 20261213 --out datasets/replays/build/hashes/compare_val_subset.txt`(출력 `data` = gate 기록에 남을 `val-list:` 태그, 검증 몫 밖 판은 거부) |
 | 0. 표본 품질 시작점(한 번만) | CPU 장비 | `python -m uranium.diag.gate starts --val-list <S>/datasets/replays/build/hashes/compare_val_subset.txt --sets all human public_bot --out <R>/starts_val.jsonl`(①-9 규칙: 촉발 5,000 + 간격 40 step 5,000, 묶음마다. 부분집합 판에서만 뽑고 파일 각 줄에 목록 태그(`data`)를 기록. gate run은 시작점 태그가 쓰는 목록과 다르면 거부. `all`은 도구가 요구) |
 | 0. 설정 검사 | 아무 곳 | `python -m uranium compare check`(실패하면 칸 시작 안 함) |
-| 1. 학습 | Windows CUDA 학습 호스트 | `python -m uranium train --run cmp-<칸> --config config/compare/<칸>.toml --log <R>/<칸>/train.jsonl` |
+| 1. 학습 | Windows CUDA 학습 호스트 | `python -m uranium train --run cmp-<칸> --config config/compare/<칸>.toml --log <R>/<칸>/train.jsonl`(셸·`.env`에 `URANIUM_TRAIN_GRAPH*`·`URANIUM_TRAIN_PAD_ENTITIES` 없이. 재개도 같은 조건, 실행 구간·패딩이 다르면 재개 거부. 큰 인코더 칸은 설정 `segment = 8`이라 체크포인트 `recompute` = `segment 8 (graph, config 8)`) |
 | 2. 중간 검증 | Linux ROCm 호스트(학습과 병행) | ckpt-1221이 push되면 로컬로 복사 뒤 `python -m uranium.diag.gate run --ckpt <복사본> --val-list <V> --device cuda --out <R>/<칸>/gate_mid`(`<V>` = `<S>/datasets/replays/build/hashes/compare_val_subset.txt`) |
 | 3. 중간 멈춤 판정 | 아무 곳 | `python -m uranium compare mid --base <R>/base_s1/gate_mid <R>/base_s2/gate_mid --cell <R>/<칸>/gate_mid --update 1221` → `"stop": true`이면 그 칸 run 폴더에 `STOP` 파일(041-R40) |
 | 4. 끝 검증 | Linux ROCm 호스트 | `... gate run --ckpt <S>/checkpoints/cmp-<칸>/ckpt-2442 --val-list <V> --latent --device cuda --out <R>/<칸>/gate_end`. 기준 두 칸·belief 축 칸(belief_s·belief_l·belief_prepend·belief_cross5·그 seed 2)은 + `--starts <R>/starts_val.jsonl`(①-9 표본 품질) |

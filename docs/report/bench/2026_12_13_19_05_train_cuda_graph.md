@@ -18,8 +18,11 @@
 - 기본값(K515, K520): `train` 진입점이 CUDA이고 환경변수가 없을 때만 켬. 2단계(`train2`)·imagine 비교는 안 켬, 2단계 창은 환경변수가 있어도 torch checkpoint 경로.
 - 체크포인트 메타 `recompute`: 그래프 켬(CUDA)이면 `segment 16 (graph, config 16)`(구간 8 설정이면 `segment 8 (graph, config 16)`), CPU나 `manual`이면 `segment 16 (manual, config 16)`, `kernels`에 스위치 값.
 - 기울기 항 점검 update(`grad_terms_every`, 기본 500): 그래프를 모두 풀고(메모리 반환) 그 update는 eager로, 다음 update부터 모양별로 다시 녹화. 기울기 항 계산도 실제 재계산 구간으로. 점검 순간 메모리는 그래프 정상 상태보다 낮음(3.4절) [확인, 구간 8].
-- 점검마다 다시 녹화하는 비용: 점검 update(기울기 항 계산·다시 녹화 포함) 실측 605.8 s(정상 update 약 20 s, 구간 8·fill 모양 11개 녹화 뒤 step 2 점검, 3.4절) [확인] → 칸(2,442 update)당 4번(update 500·1,000·1,500·2,000) 약 40분 [계산], 칸 시간(약 13.2시간)의 약 5%.
+- 점검마다 다시 녹화하는 비용: 점검 update(기울기 항 계산·다시 녹화 포함) 실측 구간 16·패딩 64 657.6 s(정상 약 15.3 s, 3.5절), 구간 8·패딩 32 605.8 s(3.4절) [확인] → 칸(2,442 update)당 4번(update 500·1,000·1,500·2,000) 약 43분 [계산], 기본 칸 시간(약 10.4시간)의 약 7%.
 - 첫 update 뒤 기울기 받는 파라미터가 바뀌면 그래프 경로가 거부(그래프를 풀고 다시 시작해야 함).
+- 재개 검사: 체크포인트의 실행 구간(`recompute`)·패딩(`kernels`)이 지금 실행과 다르면 재개 거부(041-R40). 옛 기본(구간 8·패딩 32)으로 만든 체크포인트는 새 기본에서 거부 → 같은 환경변수를 주고 재개.
+- 입력 버퍼 공유는 따로 끄는 설정 없음, 기준 경로는 `URANIUM_TRAIN_GRAPH=manual`(032-R19).
+- 그래프 앞 계산이 돌려준 뒤 계산 함수는 다음 앞 계산 뒤 무효(호스트 경계 상태 버퍼 재사용). 호출부는 학습 update 하나뿐이고 바로 뒤 계산을 부름.
 - 녹화 메모리: 예열(warmup)을 그래프 풀·고정 stream 안에서, 녹화마다 캐시 비움(`empty_cache`), 예열 뒤 풀에 산 블록이 새로 생기면 실패.
 - 동기화 출처 제거: 공간 펼침 count 표 장치별 캐시, 코어 sparse 쓰기 대신 dense 쓰기(같은 수식).
 
@@ -91,8 +94,13 @@
 | 구간 16·패딩 64·호스트 켬 | 8/8 | 약 13.62 | 15.02(1.40) | 약 14.83 |
 | enc4x512 구간 16·패딩 64 | 8/8 | 약 14.02 | 15.42(1.40) | 약 15.23 → 넘음 |
 | enc6x512 구간 16·패딩 64 | 8/8 | 약 14.8 | 15.77(1.00) | 약 16.0 → 넘음 |
+| 기울기 항 점검 구간 16·패딩 64·호스트 켬(step 2, 8모양 녹화 뒤) | 8/8 | 약 13.66 | 13.93(0.27) | 약 14.87 |
+| enc4x512 구간 8·패딩 64·호스트 켬 | 8/8 | 약 11.68 | 11.95(0.27) | 약 12.89 |
+| enc6x512 구간 8·패딩 64·호스트 켬 | 8/8 | 약 12.57 | 12.84(0.27) | 약 13.78 |
 
-- 프로세스 최대 = 카드 전체 최대 − 측정 전 다른 앱 점유(2초 감시는 짧은 정점을 놓쳐 더 작게 나옴) [계산].
+- 프로세스 최대 = 카드 전체 최대(NVML) − 다른 앱 점유(측정 중 2초 감시의 카드 전체 − 프로세스 중앙값, 2초 감시만으로는 짧은 정점을 놓침) [계산]. `cudaMemGetInfo` 사용량은 Windows에서 NVML과 0.4~0.7 GiB 어긋나 판정에 안 씀.
+- 점검 순간(구간 16): 해제 전 그래프 정상 상태가 정점, 해제 뒤 기울기 항 계산은 그보다 낮음 [확인]. 점검 update 657.6 s.
+- 큰 인코더 칸 구간 8·패딩 64 update(4 update 중 3·4번째): enc4x512 20.0~21.2 s, enc6x512 22.6~24.4 s [확인].
 - 속도(같은 조건: 다른 앱 1.2~1.5 GiB·사용률 0%, 12 update, update 5~12 중앙) [확인]:
 
 | 설정 | update s | 구간 8 대비 |
@@ -116,11 +124,11 @@
 ## 5. 결론
 - 1차 채택(K515): 그래프 `on`·구간 8·패딩 32.
 - 2차(K520, 3.5절): 경계 상태 호스트·입력 버퍼 공유로 구간 16·패딩 64가 기준 안 → `train` CUDA 기본을 구간 16·패딩 64로. 구간 8보다 update 약 15% 빠름 [확인, 같은 조건].
-- 큰 인코더 칸(enc4x512·enc6x512)은 구간 16에서 기준 넘음 → 그 칸만 `URANIUM_TRAIN_GRAPH_SEGMENT=8`(구간 8·패딩 64 [추정 통과: 구간 8·패딩 32 실측 카드 14.51·14.77, 패딩 64는 모양 수가 적어 더 작음]).
+- 큰 인코더 칸(enc4x512·enc6x512)은 구간 16에서 기준 넘음 → 칸 설정 `segment = 8`(041-R17, K324; 지문·`compare check`에 남음, 조합 칸도 그 인코더를 고르면 따라감). 구간 8·패딩 64 학습 조건 환산 카드 12.89·13.78 GiB [계산, 3.5절].
 - 기각: EMA 목표 그래프(이득 0.08초, reserved +0.7~0.9 GiB).
 
 ## 6. 짧은 비교 칸이 이 기본값으로 도는지 확인
 - 대상: 짧은 비교 첫 칸 `config/compare/base_s1.toml`(설정 구간 16, [실행 표](../plan/2026_12_13_02_20_stage1_short_compare_run.md)).
 - 셸에 `URANIUM_TRAIN_GRAPH`·`URANIUM_TRAIN_GRAPH_SEGMENT`·`URANIUM_TRAIN_PAD_ENTITIES`가 없는지(`.env` 포함) 확인 → 칸 학습 명령 그대로 실행.
-- 확인 항목: 공용 드라이브 `runs/<run>/devices.jsonl` 줄과 첫 체크포인트 `train_state.json`의 `kernels`에 `URANIUM_TRAIN_GRAPH=on`·`URANIUM_TRAIN_PAD_ENTITIES=64`, `train_state.json`의 `recompute` = `segment 16 (graph, config 16)`(큰 인코더 칸은 `segment 8 (graph, config 16)`), 설정 지문은 구간 16 그대로(그래프 끔 run과 같음, 시험 `test_graph_on_cpu_segment_8_close_loss_same_fingerprint_041_r17`).
+- 확인 항목: 공용 드라이브 `runs/<run>/devices.jsonl` 줄과 첫 체크포인트 `train_state.json`의 `kernels`에 `URANIUM_TRAIN_GRAPH=on`·`URANIUM_TRAIN_PAD_ENTITIES=64`, `train_state.json`의 `recompute` = `segment 16 (graph, config 16)`(큰 인코더 칸은 설정 `segment = 8`이라 `segment 8 (graph, config 8)`), 설정 지문은 구간 16 그대로(그래프 끔 run과 같음, 시험 `test_graph_on_cpu_segment_8_close_loss_same_fingerprint_041_r17`).
 - 표본 섞기 칸(`belief_mix` > 0): `manual`·torch checkpoint는 첫 순전파 표본을 재계산에서 재사용, 그래프 경로는 저장한 난수 상태로 다시 뽑음(같은 표본, GPU 시험 `test_graph_replay_equals_eager_manual_without_autocast_cache_gpu_032_r19[32-default-8-0.5]` 통과 [확인]). 그래서 그래프 경로는 구간마다 표본을 두 번 뽑아 섞기 칸 시간 증가가 재사용보다 큼 [추정, 미측정].
