@@ -54,7 +54,7 @@ def cmd_run(a) -> int:
     from uranium.train import alloc_default
 
     gpu = torch.device(a.device).type == "cuda"
-    if gpu:
+    if gpu and torch.version.hip is None:
         alloc_default()
     udev.configure(udev.detect() if gpu else "cpu")
     udev.gate_defaults(a.device)
