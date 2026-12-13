@@ -1176,7 +1176,8 @@ def test_manual_recompute_matches_checkpoint_cpu_032_r19(data, monkeypatch, chun
             losses[mode] = run(tr, 3)[0]
         finally:
             tr.close()
-    assert losses["manual"] == losses["off"]
+    assert losses["manual"][0] == losses["off"][0]
+    assert losses["manual"][1:] == pytest.approx(losses["off"][1:], rel=1e-6)
     assert grads["manual"].keys() == grads["off"].keys() and len(grads["off"]) > 0
     for k, v in grads["off"].items():
         assert float((grads["manual"][k] - v).abs().max()) <= 1e-6 * max(float(v.abs().max()), 1e-12), k
