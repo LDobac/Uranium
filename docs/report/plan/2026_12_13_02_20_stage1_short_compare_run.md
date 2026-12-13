@@ -65,7 +65,7 @@
 - 기준 두 칸의 gate_mid가 있어야 다른 칸의 중간 판정 가능 → 기준 두 칸을 먼저.
 - gate pass·학습 모두 중단 뒤 재개(gate는 `--out` 폴더 그대로 다시 실행).
 - 판정 도구(`compare table`·`compare mid`)가 gate 결과 기록을 확인하고 어긋나면 멈춤: 데이터 = `common.val_list` 목록의 `val-list:` 태그(`--data val` 전체·`--list`·시험 몫·다른 목록이면 거부, 목록 파일은 공용 루트 또는 `--data-root` 기준), gate_mid·gate_end = 정답 조건, gate_end = `--latent`, gate_end_sample = `--cond sample`, 체크포인트 update = 중간 1,221·끝 2,442(gate 기록의 `train_step`), belief 축 칸·기준 칸의 시작점 파일이 같음, 시작점 태그(gate 기록 `starts_data`) = 같은 목록 태그, 모든 gate pass의 레인·T 같음(표본 조건 표본이 창 번호에 묶임: 칸마다 명령의 `--lanes`·`--steps`를 바꾸지 않음).
-- bc250 gate pass 레인: 검증 속도 개선(브랜치 area2-gate-speed) 반영 뒤 기본값 레인 8·T 256(명령에 `--lanes`·`--steps` 없음). 반영 전 코드는 `--lanes 2`(레인 4는 공유 메모리 14.85 GiB를 넘어 OOM [확인: 2026-12-13 측정]). 레인 수는 게임별 계산을 바꾸지 않음 [추정].
+- bc250 gate pass 레인: 기본값 레인 8·T 256(명령에 `--lanes`·`--steps` 없음, 모든 칸 같게: 판정 도구가 확인). 레인 4·T 1,024(옛 기본값)는 공유 메모리 14.85 GiB를 넘어 OOM [확인: 2026-12-13 측정]. 레인 수는 게임별 계산을 바꾸지 않음 [추정].
 
 ### gate pass 시간 (검증 부분집합 400만 step, bc250 한 대, 레인 8·T 256)
 
