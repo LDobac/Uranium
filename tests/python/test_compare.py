@@ -407,6 +407,28 @@ def test_compare_gate_accepts_validation_list_k234_k483_k521():
     cmp.check_gate(meta, "x", cmp.GATE_END, 2442, data_tag=tag)
     with pytest.raises(ValueError, match="not the validation subset"):
         cmp.check_gate(meta, "x", cmp.GATE_END, 2442, data_tag=round_eval.list_tag(["u1"]))
+    cmp.check_gate({**meta, "starts": 5, "starts_data": tag}, "x", cmp.GATE_END, 2442, data_tag=tag)
+    cmp.check_gate({**meta, "starts": 0, "starts_data": "val"}, "x", cmp.GATE_END, 2442, data_tag=tag)
+    for st in ("val", "", None, round_eval.list_tag(["u1"])):
+        with pytest.raises(ValueError, match="start points drawn on"):
+            cmp.check_gate({**meta, "starts": 5, "starts_data": st}, "x", cmp.GATE_END, 2442, data_tag=tag)
+
+
+def test_gate_start_points_carry_their_list_k521():
+    from uranium.diag.gate import measure as gm
+    from uranium.diag.gate import round_eval
+
+    tag = round_eval.list_tag(["u1"])
+    assert gm.starts_data_of([]) == "" and gm.starts_data_of([{"rep": "a"}]) == ""
+    assert gm.starts_data_of([{"data": tag}, {"data": tag}]) == tag
+    with pytest.raises(ValueError, match="several data sets"):
+        gm.starts_data_of([{"data": tag}, {"data": "val"}])
+    gm.check_starts_data(tag, tag)
+    gm.check_starts_data("test", "test")
+    gm.check_starts_data("half_round", "")
+    for data, st in ((tag, "val"), (tag, ""), (tag, round_eval.list_tag(["u2"])), ("val", tag)):
+        with pytest.raises(ValueError, match="start points drawn on"):
+            gm.check_starts_data(data, st)
 
 
 def test_compare_plan_pins_validation_subset_k521(tmp_path):

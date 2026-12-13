@@ -164,10 +164,29 @@ def load_parts(out: Path, name: str, parts: int) -> dict:
     return {k: np.concatenate(v) for k, v in got.items()}
 
 
+def starts_data_of(starts: list) -> str:
+    tags = {str(s.get("data", "")) for s in starts}
+    if len(tags) > 1:
+        raise ValueError(f"start points drawn on several data sets {sorted(tags)}: draw them again with gate starts")
+    return tags.pop() if tags else ""
+
+
+def check_starts_data(data_tag: str, starts_data: str) -> None:
+    from uranium.diag.gate.round_eval import VAL_LIST
+
+    if (data_tag.startswith(VAL_LIST) or starts_data.startswith(VAL_LIST)) and starts_data != data_tag:
+        raise ValueError(f"start points drawn on {starts_data or 'no recorded list'}, the pass measures {data_tag or 'no list'}: "
+                         "draw them with gate starts --val-list on the same list, start points off the list are not dropped silently (K521)")
+
+
 class GatePass:
     def __init__(self, loaded, items: list, device, out: Path, cfg: GateCfg | None = None, starts: list | None = None, pre_of=None,
                  feed_opt: dict | None = None, data_tag: str = ""):
         import torch
+
+        self.starts_data = starts_data_of(starts or [])
+        if starts:
+            check_starts_data(data_tag, self.starts_data)
 
         self.cfg = cfg or GateCfg()
         self.loaded = loaded
@@ -1046,7 +1065,7 @@ class GatePass:
         meta = {"version": VERSION, "checkpoint": str(self.loaded.path), "checkpoint_sha256": self.loaded.sha256, "train_step": self.loaded.meta.get("step"),
                 "train_config": self.loaded.meta.get("train"), "train_net": self.loaded.meta.get("net"), "data": self.data_tag,
                 "items": items_fingerprint(self.items), "n_units": self.n_units, "windows": self.windows, "parts": self.parts, "snap": self.snap, "done": self.done,
-                "ended": self.ended and self.held is None, "feed": fs, "cfg": asdict(self.cfg), "starts": len(self.starts), "starts_sha256": starts_hash(self.starts), "probe": len(self.probe), "step_frames": self._step_frames(),
+                "ended": self.ended and self.held is None, "feed": fs, "cfg": asdict(self.cfg), "starts": len(self.starts), "starts_sha256": starts_hash(self.starts), "starts_data": self.starts_data, "probe": len(self.probe), "step_frames": self._step_frames(),
                 "device": str(self.device), "precision": "f32", "impl": self.impl, "distances": [int(k) for k in self.model.wm.cfg.distances], "units": self.units_info(), "unit_class": [[k[0], int(k[1]), v] for k, v in self.unit_class.items()],
                 "labels": self.labels, "wall_s": time.time() - self.started_at}
         _atomic(self.out / STATE, lambda p: p.write_text(json.dumps(meta), encoding="utf-8"))
@@ -1070,7 +1089,7 @@ class GatePass:
             raise RuntimeError(f"{p}: version {meta['version']}")
         if meta["checkpoint_sha256"] != self.loaded.sha256 or meta["items"] != items_fingerprint(self.items) or {**asdict(GateCfg()), **meta["cfg"]} != asdict(self.cfg):
             raise RuntimeError(f"{p}: checkpoint, data or settings differ from the saved run, resume refused")
-        if meta["starts"] != len(self.starts) or meta["starts_sha256"] != starts_hash(self.starts):
+        if meta["starts"] != len(self.starts) or meta["starts_sha256"] != starts_hash(self.starts) or meta.get("starts_data", "") != self.starts_data:
             raise RuntimeError(f"{p}: start list differs from the saved run, resume refused")
         if "impl" in meta and list(meta["impl"]) != list(self.impl):
             raise RuntimeError(f"{p}: implementation switches {meta['impl']} differ from this run's {self.impl}, resume refused (032-R19)")

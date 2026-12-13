@@ -396,6 +396,9 @@ def check_gate(meta: dict, where, kind: str, update: int | None = None, digest: 
                          "(gate run --val-list <common.val_list>, K521; --list can hold test games, K234)")
     if data_tag is not None and data != data_tag:
         raise ValueError(f"{where}: gate pass over {data}, not the validation subset of common.val_list {data_tag} (every cell on the same list, K521)")
+    if int(meta.get("starts", 0)) > 0 and meta.get("starts_data") != data:
+        raise ValueError(f"{where}: start points drawn on {meta.get('starts_data') or 'no recorded list'}, the pass measures {data}: "
+                         "gate starts --val-list <common.val_list>, then gate run again (K521)")
     cfg = meta.get("cfg", {})
     for k, v in GATE_NEEDS[kind].items():
         if cfg.get(k) != v:

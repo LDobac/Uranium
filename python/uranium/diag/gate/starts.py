@@ -127,7 +127,9 @@ def cap(starts: list[dict], count: int, seed: int) -> list[dict]:
     return sorted(ranked[:count], key=lambda s: (s["rep"], s["persp"], s["step"]))
 
 
-def write(path: Path, starts: list[dict]) -> None:
+def write(path: Path, starts: list[dict], data: str = "") -> None:
+    if data:
+        starts = [{**s, "data": data} for s in starts]
     for s in starts:
         if s["group"] not in GROUPS:
             raise ValueError(f"group {s['group']!r} not in {GROUPS}")

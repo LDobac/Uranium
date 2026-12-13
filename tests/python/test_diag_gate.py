@@ -907,25 +907,42 @@ def test_k521_compare_val_subset_through_gate_to_judge(tiny, capsys):
         return main(["run", "--ckpt", str(tiny["base"] / "ckpt"), "--out", str(out), "--data-root", str(root), "--latent", "--no-maps",
                      "--lanes", "2", "--steps", "32", "--segment", "16", "--extra-sources", "test", "--folders", str(folder), *extra])
 
+    def draw(out, *extra):
+        return main(["starts", *extra, "--data-root", str(root), "--folders", str(folder), "--no-maps", "--sets", "all", "--trigger", "4",
+                     "--interval", "6", "--every", "10", "--out", str(out)])
+
     starts = tiny["base"] / "valsub_starts.jsonl"
-    assert main(["starts", "--val-list", str(root / "val_subset.txt"), "--data-root", str(root), "--folders", str(folder), "--no-maps",
-                 "--sets", "all", "--trigger", "4", "--interval", "6", "--every", "10", "--out", str(starts)]) == 0
+    assert draw(starts, "--val-list", str(root / "val_subset.txt")) == 0
     drawn = gst.read(starts)
-    assert drawn and {x["rep"] for x in drawn} <= listed
+    assert drawn and {x["rep"] for x in drawn} <= listed and {x["data"] for x in drawn} == {printed["data"]}
+    other_list = tiny["base"] / "valsub_other.txt"
+    write_hash_list(other_list, set(listed) - {min(listed)})
+    for n, extra in enumerate((["--data", "val"], ["--val-list", str(other_list)])):
+        wrong = tiny["base"] / f"valsub_starts_wrong{n}.jsonl"
+        assert draw(wrong, *extra) == 0
+        with pytest.raises(ValueError, match="start points drawn on"):
+            run(tiny["base"] / f"valsub_wrong_run{n}", "--val-list", str(root / "val_subset.txt"), "--starts", str(wrong))
+        assert not (tiny["base"] / f"valsub_wrong_run{n}" / gm.STATE).exists()
+    with pytest.raises(ValueError, match="start points drawn on"):
+        run(tiny["base"] / "valsub_wrong_run_full", "--data", "val", "--starts", str(starts))
     judge_root = tiny["base"] / "valsub_cmp"
     assert run(judge_root / "base_s1" / cmp.GATE_END, "--val-list", str(root / "val_subset.txt"), "--starts", str(starts)) == 0
     plan = cmp.Plan(1, 1, 0.05, 3e-4, ["base_s1", "base_s2"], "val_subset.txt")
     res = cmp.Results(judge_root, 8, 0, cmp.val_list_tag(plan, root))
     got = res.run("base_s1", cmp.GATE_END)
     assert got.meta["data"] == printed["data"] and {u["rep"] for u in got.units} == listed and got.meta["starts"] == len(drawn)
+    assert got.meta["starts_data"] == printed["data"]
     assert {"explicit", "belief", "latent"} <= set(res.metrics("base_s1", cmp.GATE_END))
-    for n, data in enumerate(("val", round_eval.list_tag(set(listed) - {min(listed)}))):
+    other_tag = round_eval.list_tag(set(listed) - {min(listed)})
+    for n, (key, val, want) in enumerate((("data", "val", "fixed validation subset"), ("data", other_tag, "not the validation subset"),
+                                          ("starts_data", "val", "start points drawn on"), ("starts_data", other_tag, "start points drawn on"),
+                                          ("starts_data", "", "start points drawn on"))):
         other = judge_root / f"cell{n}" / cmp.GATE_END
         shutil.copytree(judge_root / "base_s1" / cmp.GATE_END, other)
         m = json.loads((other / gm.STATE).read_text(encoding="utf-8"))
-        m["data"] = data
+        m[key] = val
         (other / gm.STATE).write_text(json.dumps(m), encoding="utf-8")
-        with pytest.raises(ValueError, match="fixed validation subset" if n == 0 else "not the validation subset"):
+        with pytest.raises(ValueError, match=want):
             res.run(f"cell{n}", cmp.GATE_END)
     for g in (train_g, test_g):
         bad = tiny["base"] / f"valsub_bad_{g}.txt"

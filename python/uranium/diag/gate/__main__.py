@@ -258,15 +258,15 @@ def cmd_tables(a) -> int:
 def cmd_starts(a) -> int:
     from uranium.diag.gate import starts as gst
 
-    items, _ = _items(a)
+    items, tag = _items(a)
     pre_of = None
     if not a.no_maps:
         from uranium import train
         pre_of = train.map_pre_of()
     s = gst.gate_starts(items, trigger=a.trigger, interval=a.interval, every=a.every, seed=a.seed, pre_of=pre_of, sets=tuple(a.sets))
-    gst.write(a.out, s)
+    gst.write(a.out, s, data=tag)
     per = {n: {g: sum(x["sets"].get(n) == g for x in s) for g in ("trigger", "interval")} for n in a.sets}
-    print(json.dumps({"starts": len(s), "sets": per, "units": len(items)}))
+    print(json.dumps({"starts": len(s), "sets": per, "units": len(items), "data": tag}))
     return 0
 
 
