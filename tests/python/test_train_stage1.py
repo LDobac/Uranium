@@ -1292,6 +1292,13 @@ def test_manual_recompute_matches_checkpoint_cpu_032_r19(data, monkeypatch, chun
         assert float((grads["manual"][k] - v).abs().max()) <= 1e-6 * max(float(v.abs().max()), 1e-12), k
 
 
+def _fresh_compile(monkeypatch):
+    from uranium import device as dv
+
+    torch._dynamo.reset()
+    monkeypatch.setattr(dv, "_train_fns", {})
+
+
 def _first_grads(data, monkeypatch, mode, device, updates, chunk=512, fp32=False):
     import dataclasses
 
@@ -1340,6 +1347,7 @@ def test_manual_recompute_matches_checkpoint_gpu_032_r19(data, monkeypatch, comp
     if compiled != "off" and importlib.util.find_spec("triton") is None:
         pytest.skip("torch.compile needs Triton")
     monkeypatch.setenv("URANIUM_TRAIN_COMPILE", compiled)
+    _fresh_compile(monkeypatch)
     ref_loss, ref = _first_grads(data, monkeypatch, "off", "cuda", 2, chunk)
     got_loss, got = _first_grads(data, monkeypatch, "manual", "cuda", 2, chunk)
     assert got.keys() == ref.keys() and len(ref) > 0
@@ -1379,6 +1387,7 @@ def test_graph_replay_equals_eager_manual_without_autocast_cache_gpu_032_r19(dat
 
     monkeypatch.setenv(train.PAD_ENTITIES, pad)
     monkeypatch.setenv("URANIUM_TRAIN_COMPILE", compiled)
+    _fresh_compile(monkeypatch)
     monkeypatch.setenv(stage1.TRAIN_GRAPH_SEGMENT, gseg)
     auto = torch.autocast
 
