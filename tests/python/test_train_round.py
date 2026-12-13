@@ -423,3 +423,60 @@ def test_train2_main_round_from_checks_041_r22(tmp_path, monkeypatch, capsys):
     p.write_text(base + "round_share = 0.595\n", encoding="utf-8")
     with pytest.raises(_Reached):
         train2.main(["--run", "r1", "--round-from", str(src), *argv])
+
+
+def test_train2_main_past_total_releases_lock_and_exits_2_041_r40(tmp_path, monkeypatch, capsys):
+    from types import SimpleNamespace
+
+    from uranium import device as dv
+    from uranium import train, train2
+    from uranium.storage import session, stop
+
+    p = tmp_path / "c.toml"
+    p.write_text('[data]\nsources = ["community"]\n[stage2]\nworld = 0.25\n', encoding="utf-8")
+    monkeypatch.setenv("URANIUM_SHARED_DIR", str(tmp_path / "shared"))
+    monkeypatch.setenv("URANIUM_CACHE_DIR", str(tmp_path / "cache"))
+    monkeypatch.setattr(dv, "configure", lambda backend: None)
+    monkeypatch.setattr(stop, "install_stop_handler", lambda tag: None)
+    monkeypatch.setattr(train, "map_pre_of", lambda: None)
+    monkeypatch.setattr(train2, "stage2_items", lambda data, root: ([], None))
+    log = []
+
+    class Tr:
+        def __init__(self, *a, **kw):
+            self.limit, self.phase, self.step, self.kernels = None, "all", 0, {}
+            self.bins = SimpleNamespace(source="provisional")
+            self.train = lambda: True
+
+        def init_weights(self, d):
+            pass
+
+        def check_schedule(self, total):
+            pass
+
+        def load(self, d):
+            log.append(("limit", self.limit))
+            if self.limit is not None and 9 > self.limit:
+                raise train2.PastTotal(f"{d}: update 9 is past --total {self.limit}")
+
+        def close(self):
+            log.append("closed")
+
+    class Session:
+        def __init__(self, *a, **kw):
+            self.run = None
+
+        def train(self, tr):
+            self.run = SimpleNamespace(release=lambda: log.append("released"))
+            tr.load("ckpt-9")
+            return 0
+
+    monkeypatch.setattr(train2, "Stage2Trainer", Tr)
+    monkeypatch.setattr(session, "TrainSession", Session)
+    argv = ["--run", "r", "--config", str(p), "--init", str(tmp_path / "s1"), "--backend", "cpu", "--provisional"]
+    assert train2.main([*argv, "--total", "5"]) == 2
+    assert "past --total 5" in capsys.readouterr().err
+    assert log == [("limit", 5), "released", "closed"]
+    log.clear()
+    assert train2.main([*argv, "--total", "0"]) == 0
+    assert log == [("limit", None), "closed"]
