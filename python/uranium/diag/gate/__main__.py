@@ -186,11 +186,18 @@ def cmd_round_report(a) -> int:
     from uranium.diag.gate import round_eval
     from uranium.fsutil import write_durable
 
+    from uranium.runner.dagger import ROUNDS
+
+    if not 1 <= a.round <= ROUNDS:
+        raise ValueError(f"--round {a.round} outside 1..{ROUNDS} (041-R22 ⑤)")
+    if a.prev_stage is None or a.prev_score is None:
+        raise ValueError("give --prev-stage and --prev-score together: round 1 compares with the teacher mix end checkpoint's own gate_oss "
+                         "300 games and score run (K511), later rounds with the previous round")
     current = round_eval.read_stage(a.stage)
-    previous = round_eval.read_stage(a.prev_stage) if a.prev_stage else None
+    previous = round_eval.read_stage(a.prev_stage)
     stage_two = round_eval.read_stage(a.stage_two) if a.stage_two else None
     agreement = round_eval.agreement(current, a.score, previous, a.prev_score, a.boot, a.seed)
-    text = round_eval.markdown(current, previous, stage_two, agreement)
+    text = round_eval.markdown(current, previous, stage_two, agreement, round_eval.prev_label(a.round))
     if a.out:
         write_durable(a.out, text.encode("utf-8"))
     else:
@@ -374,11 +381,12 @@ def main(argv=None) -> int:
     _boot_args(p)
     p.set_defaults(fn=cmd_dagger)
     p = sub.add_parser("round-report", help="DAgger round table A and teacher agreement (050-R11)")
+    p.add_argument("--round", type=int, required=True, help="DAgger round number (1..5)")
     p.add_argument("--stage", type=Path, required=True, help="current gate_oss stage directory after eval-status")
-    p.add_argument("--prev-stage", type=Path, help="previous round's gate_oss stage directory")
+    p.add_argument("--prev-stage", type=Path, help="previous round's gate_oss stage directory; round 1: the teacher mix end checkpoint's (K511)")
     p.add_argument("--stage-two", type=Path, help="stage ② final gate_oss stage directory, when available")
     p.add_argument("--score", type=Path, required=True, help="finished `run --policy --val-list` of this round's checkpoint (K483)")
-    p.add_argument("--prev-score", type=Path, help="the previous round checkpoint's run on the same --val-list")
+    p.add_argument("--prev-score", type=Path, help="the previous round (round 1: teacher mix end) checkpoint's run on the same --val-list")
     _boot_args(p)
     p.set_defaults(fn=cmd_round_report)
     p = sub.add_parser("dagger-list", help="fixed DAgger validation game list (K483): DAgger games with BC labels in the validation share")

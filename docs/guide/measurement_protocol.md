@@ -53,8 +53,8 @@
    `python -m uranium.diag.gate run --ckpt <ckpt> --policy --val-list <list> --folders <DAgger-shard-part> ... --out <score-dir>`
    - 목록의 판이 하나라도 검증 몫에 없으면 거부.
 5. 표 A·비교 조건·교사 일치율 표. 진행·중단 판정은 사용자. 결과 문서 위치와 이름은 [050-R4][s050].
-   `python -m uranium.diag.gate round-report --stage <job>/<stage> --score <score-dir> --prev-stage <previous-job>/<stage> --prev-score <previous-score-dir> --out <report.md>`
-   - 직전 라운드 없으면 `--prev-stage`·`--prev-score` 생략(둘은 함께). 단계 ② 최종 관문 기록이 있으면 `--stage-two <job>/<stage>` 추가.
+   `python -m uranium.diag.gate round-report --round <R> --stage <job>/<stage> --score <score-dir> --prev-stage <previous-job>/<stage> --prev-score <previous-score-dir> --out <report.md>`
+   - `--prev-stage`·`--prev-score` 필수(둘은 함께). 라운드 1의 기준 = 교사 섞기 끝 체크포인트(첫 라운드 판을 둔 체크포인트)로 1번 `gate-job` 300판 + 4번 같은 고정 목록 채점, 표 이름 "교사 섞기 끝"([041-R22][s041] ⑤, 사용자 결정 2026-12-13). bc250에서 라운드 1 학습과 겹쳐 돌림, 약 1~2시간(bc250 두 대 동시 20판 실측 약 1,940프레임/초, CP4 300판 554만 프레임 → 약 0.8시간, 실제 모델 act 두 배면 약 1.6시간). 라운드 2부터 기준 = 직전 라운드. 단계 ② 최종 관문 기록이 있으면 `--stage-two <job>/<stage>` 추가.
    - 거부: `gate-job` 기록 없는 job, plan 내용·봇 해시·`host_games`·호스트가 기록과 다름, 세션 행의 체크포인트가 기록과 다름, 채점 run의 체크포인트가 그 단계와 다름, 고정 목록이 아닌 채점(검증 몫 전체·학습 몫 등), DAgger 아닌 출처, 두 채점의 판 목록이 다름.
    - `games.jsonl`의 Finished 판에 모델 세션 행이 없으면(게시 중 끊김·한 줄 누락) 거부, `eval-status` 다시. 보고서는 덮어쓰지 않음.
 

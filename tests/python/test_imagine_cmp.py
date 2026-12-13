@@ -252,6 +252,9 @@ def test_judgment_table_041_r35():
     assert t2["size_verdict"] == "6.5M" and t2["rows"][ic.BASE]["rolled_type"] is None
     t3 = ic.nll_table(_meta(base | {ic.LARGE: 2.2}))
     assert t3["size_verdict"] == "6.5M"
+    for over, want in (({ic.SMALL: 1.97}, "2.7M"), ({ic.SMALL: 1.995, ic.LARGE: 2.1}, "6.5M"), ({ic.SMALL: 1.97, ic.LARGE: 1.96}, "15.0M"),
+                       ({ic.SMALL: 1.95, ic.LARGE: 1.96}, "2.7M"), ({ic.SMALL: 2.1, ic.LARGE: 2.1}, "6.5M")):
+        assert ic.nll_table(_meta(base | over))["size_verdict"] == want, over
     md = ic.markdown(t)
     assert "15.0M" in md and "noise width" in md and md.count("\n|") >= 6
     empty = _meta(base)

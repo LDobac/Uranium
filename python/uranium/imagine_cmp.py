@@ -349,8 +349,9 @@ def nll_table(meta: dict) -> dict:
     for r in rows.values():
         r["vs_base"] = None if r["type"] is None else r["type"] - base
         r["rolled_vs_base"] = None if r["rolled_type"] is None or rows[BASE]["rolled_type"] is None else r["rolled_type"] - rows[BASE]["rolled_type"]
-    large = rows[LARGE]["type"]
-    size = "15.0M" if large is not None and base - large > noise else "6.5M"
+    sizes = [(rows[k]["type"], k) for k in (SMALL, BASE, LARGE) if rows[k]["type"] is not None]
+    best_nll, best = min(sizes)
+    size = NAMES[best] if best != BASE and base - best_nll > noise else NAMES[BASE]
     roll = rows[ROLLOUT]
     return {"rows": rows, "noise": noise, "size_verdict": size,
             "rollout": {"real_vs_base": roll["vs_base"], "rolled_vs_base": roll["rolled_vs_base"],
@@ -371,7 +372,7 @@ def markdown(t: dict) -> str:
                    f"{f(r['rolled_type'])} | {f(r['rolled_vs_base'], True)} |")
     ro = t["rollout"]
     out += ["", f"- noise width (|6.5M - 6.5M seed 2|, action type NLL, real states): {t['noise']:.4f}",
-            f"- size (041-R35 ③): {t['size_verdict']} (15.0M only if it beats 6.5M by more than the noise width)",
+            f"- size (041-R35 ③): {t['size_verdict']} (the best of 2.7M, 6.5M, 15.0M only if it beats 6.5M by more than the noise width, else 6.5M)",
             f"- rolled-out states cell (041-R35 ②, user decision): real {f(ro['real_vs_base'], True)} "
             f"({'beyond' if ro['real_beyond_noise'] else 'within'} noise), rolled-out {f(ro['rolled_vs_base'], True)} "
             f"({'beyond' if ro['rolled_beyond_noise'] else 'within'} noise)"]

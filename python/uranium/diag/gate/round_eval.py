@@ -18,6 +18,7 @@ BOT_NAMES = {name.lower(): name for name in gt.BOTS}
 DIAGONAL_SLOTS = {(0, 2), (1, 3)}
 DAGGER = ("dagger",)
 VAL_LIST = "val-list:"
+MIX_END, PREV_ROUND = "교사 섞기 끝", "직전 라운드"
 T0_REF = (63, 236)
 CP4_REF = {"전체": (54, 297), "UAlbertaBot": (31, 50), "Steamhammer": (9, 47), "ZZZKBot": (3, 50), "Stardust": (0, 50), "Iron": (3, 50), "McRave": (8, 50)}
 FIXED_CONDITIONS = (
@@ -175,17 +176,21 @@ def _conditions(name: str, s: Stage) -> tuple:
             f"유효 {c['n']}(무효 {c[gt.INVALID]} 제외, 무승부 {c[gt.DRAW] + c[gt.TIME_LIMIT]} 포함)")
 
 
-def markdown(cur: Stage, previous: Stage | None, stage_two: Stage | None, agree: dict) -> str:
-    refs = {"직전 라운드": previous.games if previous else None, "단계 ② 끝": stage_two.games if stage_two else None,
+def prev_label(round_no: int) -> str:
+    return MIX_END if round_no == 1 else PREV_ROUND
+
+
+def markdown(cur: Stage, previous: Stage | None, stage_two: Stage | None, agree: dict, prev_name: str = PREV_ROUND) -> str:
+    refs = {prev_name: previous.games if previous else None, "단계 ② 끝": stage_two.games if stage_two else None,
             "T0 기준": T0_REF, "Checkpoint 4 기록": CP4_REF}
     rates = gt.md_table_a(gt.table_a(cur.games, refs, by_race=True), "## 표 A. 공개 봇 300판 (탐색 끔)")
     cond = ["## 비교 조건 (050-R9)", "", "| 기준 | 체크포인트 | plan·seed | 실행·추론 | 호스트·동시 판 | 승률 분모 |", "|---|---|---|---|---|---|"]
-    for name, s in (("이번", cur), ("직전 라운드", previous), ("단계 ② 끝", stage_two)):
+    for name, s in (("이번", cur), (prev_name, previous), ("단계 ② 끝", stage_two)):
         if s is not None:
             cond.append("| " + " | ".join(_conditions(name, s)) + " |")
     cond += ["| " + " | ".join(r) + " |" for r in FIXED_CONDITIONS]
     lines = ["## 교사 일치율", "", f"- 고정 DAgger 검증 판 목록 `{agree['list'][len(VAL_LIST):][:16]}`, 관점 {agree['units']}, 체크포인트 `{agree['checkpoint']}`", "",
-             "| 지표 | 이번(%) | 95% 구간(%) | 직전 라운드 대비 차(%p) | 차 95% 구간(%p) |",
+             f"| 지표 | 이번(%) | 95% 구간(%) | {prev_name} 대비 차(%p) | 차 95% 구간(%p) |",
              "|---|---|---|---|---|"]
     for key, label in (("agree", "행동 종류 (주)"), ("agree_full", "전체 행동")):
         c = agree[f"②-6.{key}"]

@@ -186,7 +186,7 @@ def test_050_r11_r12_round_report_020_r15_rebuilt_from_completed_games(env):
     prev_score = _score(env.tmp / "prev_score", env.sha, 0.75, 0.69)
     out = env.tmp / "round.md"
     args = ["round-report", "--stage", str(current), "--prev-stage", str(previous), "--score", str(score), "--prev-score", str(prev_score),
-            "--boot", "50", "--out", str(out)]
+            "--boot", "50", "--out", str(out), "--round", "2"]
     assert main(args) == 0
     first = out.read_bytes()
     md = first.decode()
@@ -251,26 +251,36 @@ def _cells(md, row):
     return [c.strip() for c in line.strip().strip("|").split("|")]
 
 
-def test_050_r11_first_round_and_stage_two_report(env):
+def test_050_r11_first_round_vs_teacher_mix_end_k511_and_stage_two_report(env):
     current, _, _ = _stage(env, "current", True)
+    mix_end, _, _ = _stage(env, "mix_end", False)
     stage_two, _, _ = _stage(env, "stage_two", False)
     score = _score(env.tmp / "score", env.sha, 0.8, 0.7)
+    mix_score = _score(env.tmp / "mix_score", env.sha, 0.75, 0.69)
     out = env.tmp / "first.md"
-    args = ["round-report", "--stage", str(current), "--score", str(score), "--boot", "50", "--out", str(out)]
-    assert main(args) == 0
+    args = ["round-report", "--round", "1", "--stage", str(current), "--score", str(score), "--boot", "50", "--out", str(out)]
+    for argv in (args, [*args, "--prev-stage", str(mix_end)]):
+        with pytest.raises(ValueError, match="K511"):
+            main(argv)
+    assert not out.exists()
+    with pytest.raises(ValueError, match="outside 1..5"):
+        main([*args[:2], "6", *args[3:], "--prev-stage", str(mix_end), "--prev-score", str(mix_score)])
+    full = [*args, "--prev-stage", str(mix_end), "--prev-score", str(mix_score)]
+    assert main(full) == 0
     md = out.read_text(encoding="utf-8")
-    ua = _cells(md, "UAlbertaBot")
-    assert ua[3:7] == ["", "", "", ""] and ua[9] == f"{100 * (47 / 49 - 31 / 50):.1f}"
-    assert "| 행동 종류 (주) | 80.00 | 80.00~80.00 | — | — |" in md and "| 전체 행동 | 70.00 | 70.00~70.00 | — | — |" in md
-    assert "| 이번 | `ckpt-1@" in md and "| 직전 라운드 | `" not in md and "| 단계 ② 끝 | `" not in md
-    assert main([*args, "--stage-two", str(stage_two)]) == 0
+    assert "| 이번 | `ckpt-1@" in md and _cells(md, "교사 섞기 끝")[1].startswith("`ckpt-1@") and "직전 라운드" not in md
+    assert "교사 섞기 끝 대비 차(%p)" in md and "| 행동 종류 (주) | 80.00 | 80.00~80.00 | 5.00 | 5.00~5.00 |" in md
+    assert "| 단계 ② 끝 | `" not in md
+    assert main([*full, "--stage-two", str(stage_two)]) == 0
     md = out.read_text(encoding="utf-8")
     ua = _cells(md, "UAlbertaBot")
     c = gt.tally([g for g in round_eval.read_stage(stage_two).games if gt.BOT_LABEL.get(g["bot"], g["bot"]) == "UAlbertaBot"])
-    assert ua[3:5] == ["", ""] and ua[5] == f"{100 * (47 / 49 - c['won'] / c['n']):.1f}"
-    assert ua[6] == f"{ec.fisher_p(47, 49, c['won'], c['n']):.3f}"
-    assert _cells(md, "단계 ② 끝")[1].startswith("`ckpt-1@") and "| 직전 라운드 | `" not in md
-    assert "| 행동 종류 (주) | 80.00 | 80.00~80.00 | — | — |" in md
+    assert ua[5] == f"{100 * (47 / 49 - c['won'] / c['n']):.1f}" and ua[6] == f"{ec.fisher_p(47, 49, c['won'], c['n']):.3f}"
+    assert _cells(md, "단계 ② 끝")[1].startswith("`ckpt-1@") and "직전 라운드" not in md
+    second = env.tmp / "second.md"
+    assert main([*full[:2], "2", *full[3:-6], "--out", str(second), *full[-4:]]) == 0
+    md2 = second.read_text(encoding="utf-8")
+    assert "직전 라운드 대비 차(%p)" in md2 and "교사 섞기 끝" not in md2
 
 
 def _items(n, src="dagger_r1"):
