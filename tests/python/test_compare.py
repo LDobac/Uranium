@@ -328,9 +328,10 @@ def test_compare_check_one_axis_per_cell_k203_k324(tmp_path):
     plan = _copy_cells(tmp_path / "b", ("mix50", "belief = 1.0", "belief = 2.0"))
     out = cmp.check_plan(plan, tmp_path / "b")
     assert [k for k, v in out.items() if v["problems"]] == ["mix50"] and "train.belief" in out["mix50"]["problems"][0]
-    plan = _copy_cells(tmp_path / "c", ("enc4x512", "segment = 16", "segment = 8"))
+    plan = _copy_cells(tmp_path / "c", ("belief_s", "segment = 16", "segment = 8"))
     out = cmp.check_plan(plan, tmp_path / "c")
     assert out["enc4x512"]["problems"] == [] and out["enc4x512"]["changes"]["train.segment"] == [16, 8]
+    assert any("outside the belief_size axis" in p and "train.segment" in p for p in out["belief_s"]["problems"])
     assert cmp.on_axis("encoder", "net.entity.layers") and not cmp.on_axis("belief_size", "net.belief.cond")
 
 
