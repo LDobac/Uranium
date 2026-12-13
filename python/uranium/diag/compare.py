@@ -33,12 +33,12 @@ Q_MEASURES = ("calib", "crps", "brier")
 GATE_DATA = "val"
 GATE_VAL_LIST = "val-list:"
 QUALITY_RULE = "6 measures each against the noise; better if none worse and one better, worse if none better and one worse, else within (K501, user 12-13)"
-X_RULE = "same-encoder cells: x (latent) loss worse than noise -> not adopted (K258, K502, user 12-13); x better alone does not adopt (default, unconfirmed: 기본안(미확정)); encoder cells: x loss left out"
+X_RULE = "same-encoder cells: x (latent) loss worse than noise -> not adopted (K258, K502, user 12-13); x better alone does not adopt (K517, coordinator reading of K502); encoder cells: x loss left out"
 COMBO = "combo"
 COMBO_CONFIG = "config.toml"
 COMBO_RULE = ("one winner per axis, the best when an axis has several, judged with the K203 rule against base (K263, K503, user 12-13). "
               "best = lowest mean over seeds 1 and 2 of the sum of diff / noise over the main metrics (mix axis: sample-condition explicit loss), "
-              "ties to the earlier cell (default, unconfirmed: 기본안(미확정))")
+              "ties to the earlier cell (K517, coordinator reading of K503)")
 RESUME_RULE = "loss curves decide (K461, 032-R19); weight relative difference reported next to the pre-kill floor, no threshold (K504, user 12-13)"
 GATE_NEEDS = {GATE_MID: {"cond": "truth"}, GATE_END: {"cond": "truth", "latent": True}, GATE_SAMPLE: {"cond": "sample"}}
 
@@ -370,7 +370,7 @@ def train_step_of(meta: dict) -> int | None:
     return int(m.group(1)) if m else None
 
 
-def check_gate(meta: dict, where, kind: str, update: int | None = None) -> None:
+def check_gate(meta: dict, where, kind: str, update: int | None = None, digest: str | None = None) -> None:
     data = str(meta.get("data", ""))
     if data != GATE_DATA and not data.startswith(GATE_VAL_LIST):
         raise ValueError(f"{where}: gate pass over {meta.get('data')!r}, short compare judges on the validation share only (--data {GATE_DATA}, or a validation subset with --val-list; --list can hold test games, K234, K261)")
@@ -380,6 +380,14 @@ def check_gate(meta: dict, where, kind: str, update: int | None = None) -> None:
             raise ValueError(f"{where}: {kind} needs {k} = {v!r}, the pass has {cfg.get(k)!r}")
     if update is not None and train_step_of(meta) != update:
         raise ValueError(f"{where}: {kind} measured checkpoint update {train_step_of(meta)}, expected {update} (K497 same point)")
+    if digest is not None:
+        from uranium import train
+
+        tc = meta.get("train_config")
+        if tc is None:
+            raise ValueError(f"{where}: the gate pass does not record the checkpoint config: run gate again with this code (K503)")
+        if train.config_digest(tc, meta.get("train_net") or {}) != digest:
+            raise ValueError(f"{where}: the checkpoint was trained with another config than the combo config now (K503): train and measure the combo again")
 
 
 def verdict(d: float, noise: float) -> str:
@@ -484,14 +492,14 @@ def log_stats(path: Path, lanes: int, t: int, warmup: int) -> dict:
             "skipped": sum(1 for r in rows.values() if r.get("skipped"))}
 
 
-def _open_run(path: Path, kind: str, update: int | None = None):
+def _open_run(path: Path, kind: str, update: int | None = None, digest: str | None = None):
     from uranium.diag.gate import report as gr
 
     p = path / gr.gm.STATE
     if not p.exists():
         return None
     meta = json.loads(p.read_text(encoding="utf-8"))
-    check_gate(meta, path, kind, update)
+    check_gate(meta, path, kind, update, digest)
     if not meta.get("done"):
         return None
     return gr.Run(path)
@@ -507,6 +515,7 @@ class Results:
         self.keys = None
         self.starts = None
         self.expect: dict = {}
+        self.expect_digest: dict = {}
         self.cache: dict = {}
         self.runs: dict = {}
         self.gs = gs
@@ -514,7 +523,7 @@ class Results:
     def run(self, name: str, kind: str):
         key = (name, kind)
         if key not in self.runs:
-            run = _open_run(self.root / name / kind, kind, self.expect.get(name, {}).get(kind))
+            run = _open_run(self.root / name / kind, kind, self.expect.get(name, {}).get(kind), self.expect_digest.get(name))
             if run is not None:
                 if self.keys is None:
                     self.keys = run.keys()
@@ -545,6 +554,16 @@ class Results:
                 q = quality_metrics(run, self.w) or None
             self.cache[key] = q
         return self.cache[key]
+
+
+def config_digest_of(path: Path, seed: int | None = None) -> str:
+    from uranium import train
+
+    cfg, _, net = train.load_config(path)
+    d = asdict(cfg)
+    if seed is not None:
+        d["seed"] = seed
+    return train.config_digest(d, net)
 
 
 def judge_cell(res: Results, plan: Plan, name: str, kind: str) -> dict | None:
@@ -745,6 +764,9 @@ def build_table(plan: Plan, cfg_root: Path, res: Results, k480_changed: bool | N
         parts = [by[n] for n in combo["cells"]]
         path = res.root / COMBO / COMBO_CONFIG
         want, _ = merge_configs(cfg_root / by[plan.base[0]].config, [cfg_root / p.config for p in parts])
+        undecided = {r["cell"] for r in rows if r["axis"] != "base" and r["cell"] in ran and r.get("adopt") is None}
+        combo["waiting"] = sorted({d["cell"] for d in due} | undecided)
+        mark = len(due)
         if path.exists():
             if _flat(_read_toml(path)) != want:
                 raise ValueError(f"{path}: not the combo of the current winners {combo['cells']} (compare combine --table again)")
@@ -752,6 +774,8 @@ def build_table(plan: Plan, cfg_root: Path, res: Results, k480_changed: bool | N
             e = _cell_sizes(path, plan)["expect"]
             res.expect[COMBO] = e
             res.expect.setdefault(COMBO + SEED2, e)
+            res.expect_digest[COMBO] = config_digest_of(path)
+            res.expect_digest[COMBO + SEED2] = config_digest_of(path, seed=2)
             row = cell_row(cc, any(p.axis in BELIEF_AXES for p in parts))
             row["combo_of"] = combo["cells"]
             rows.append(row)
@@ -761,6 +785,8 @@ def build_table(plan: Plan, cfg_root: Path, res: Results, k480_changed: bool | N
         else:
             due.append({"cell": COMBO, "why": f"combo of {combo['cells']}: write its config with compare combine --table (K503)",
                         "combine": {"base": by[plan.base[0]].config, "cells": [p.config for p in parts], "out": str(path)}})
+        if combo["waiting"]:
+            del due[mark:]
     return {"rows": rows, "due": due, "adopted": [r["cell"] for r in adopted], "combo": combo,
             "rule": {"main": list(MAIN), "x_loss": X_RULE, "noise": "|base seed 1 - base seed 2|",
                      "adopt": "no main metric worse than noise and one better (K203); tie=adopt cells also when all within (K205, K206)",
@@ -831,7 +857,8 @@ def markdown(t: dict) -> str:
         rest = ", ".join(f"{n} ({_fmt(c['scores'][n], 2)})" for n in c["dropped"])
         head = f"조합 칸(K503): {' + '.join(c['cells'])}" if c["run"] else "조합 칸(K503): 없음(승자 항목 하나)"
         out += (f"\n{head}\n- 항목별 최선: {best}" + (f"\n- 뺀 승자: {rest}" if rest else "")
-                + "\n- 최선 = seed 1·2 평균 Σ(차 ÷ 잡음 폭), 낮을수록 좋음, 같으면 앞 칸(기본안(미확정))\n")
+                + "\n- 최선 = seed 1·2 평균 Σ(차 ÷ 잡음 폭), 낮을수록 좋음, 같으면 앞 칸(K517 코디네이터 해석)\n"
+                + (f"- 대기: 남은 칸 {', '.join(c['waiting'])} 끝난 뒤 조합 칸\n" if c.get("waiting") else ""))
     return out
 
 

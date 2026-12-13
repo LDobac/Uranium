@@ -937,6 +937,7 @@ def test_compare_metrics_and_mid_from_gate_runs_k258_k497(tiny, cond_runs, ref_r
     assert q["q.human.crps"][0] == pytest.approx(ref_q["crps"]["value"]) and q["q.human.calib"][0] == pytest.approx(abs(ref_q["calib"]["value"]))
     meta = json.loads((cond_runs["truth"] / gm.STATE).read_text(encoding="utf-8"))
     assert meta["data"] == "val" and meta["train_step"] == 2 and cmp.train_step_of(meta) == 2
+    assert meta["train_config"] == tiny["loaded"].meta["train"] and meta["train_net"] == tiny["loaded"].meta["net"]
     m = cmp.run_metrics(gr.Run(cond_runs["latent"]), w)
     assert set(m) == {"explicit", "game_values", "event", "outcome", "belief", "recon", "latent"}
     assert "latent" not in cmp.run_metrics(gr.Run(cond_runs["truth"]), w)

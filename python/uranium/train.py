@@ -111,9 +111,16 @@ def lr_at(c: TrainCfg, u: int, decay: int | None = None) -> float:
     return c.lr * min(1.0, (u + 1) / c.warmup) if c.warmup > 0 else c.lr
 
 
+def fingerprint_train(d: dict) -> dict:
+    return {k: v for k, v in d.items() if k not in FINGERPRINT_SKIP and not (k in FINGERPRINT_IF_SET and not v)}
+
+
+def config_digest(train_cfg: dict, net: dict) -> str:
+    return hashlib.sha256(json.dumps({"train": fingerprint_train(train_cfg), "net": net}, sort_keys=True).encode()).hexdigest()
+
+
 def fingerprint(c: TrainCfg, net: dict, bins: dict, subset: str = "") -> str:
-    d = {k: v for k, v in asdict(c).items() if k not in FINGERPRINT_SKIP and not (k in FINGERPRINT_IF_SET and not v)}
-    blob = {"train": d, "net": net, "bins": bins}
+    blob = {"train": fingerprint_train(asdict(c)), "net": net, "bins": bins}
     if subset:
         blob["subset"] = subset
     return hashlib.sha256(json.dumps(blob, sort_keys=True).encode()).hexdigest()

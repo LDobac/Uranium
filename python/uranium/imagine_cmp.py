@@ -201,6 +201,7 @@ class CompareTrainer(train.Trainer):
             raise RuntimeError("init_weights takes the stage 1 trunk for a train run; an eval run starts from a trained compare checkpoint")
         d = Path(d)
         meta = train2.stage1_meta(d, self)
+        train2.stage1_mix(d, meta, self.cfg)
         missing, unexpected = self.model.load_state_dict(load_file(str(d / train.MODEL)), strict=False)
         stray = [k for k in missing if not k.startswith("cmp.")]
         if unexpected or stray:

@@ -304,7 +304,7 @@ class _Built(Exception):
     pass
 
 
-def _cell_cfg(tmp_path, monkeypatch, toml: str, total=None):
+def _cell_cfg(tmp_path, monkeypatch, toml: str, total=None, units=None, kws=None):
     from types import SimpleNamespace
 
     from uranium import device as dv
@@ -315,7 +315,7 @@ def _cell_cfg(tmp_path, monkeypatch, toml: str, total=None):
     p.write_text(toml, encoding="utf-8")
     monkeypatch.setenv("URANIUM_SHARED_DIR", str(tmp_path / "shared"))
     monkeypatch.setenv("URANIUM_CACHE_DIR", str(tmp_path / "cache"))
-    monkeypatch.setattr(ic, "_items", lambda *a: ([], None))
+    monkeypatch.setattr(ic, "_items", lambda *a: ([], units))
     monkeypatch.setattr(ic.train, "map_pre_of", lambda: None)
     monkeypatch.setattr(stop, "install_stop_handler", lambda *a: None)
     monkeypatch.setattr(dv, "configure", lambda backend: None)
@@ -323,6 +323,8 @@ def _cell_cfg(tmp_path, monkeypatch, toml: str, total=None):
 
     def built(cfg, *a, **kw):
         seen.append(cfg)
+        if kws is not None:
+            kws.append(kw)
         raise _Built
 
     monkeypatch.setattr(ic, "CompareTrainer", built)
@@ -343,7 +345,7 @@ def test_compare_run_applies_cell_warmup_and_warns_041_r37(tmp_path, monkeypatch
     assert "WARNING: [compare] warmup 50" in err and "123" in err
 
 
-def test_eval_has_no_belief_mix_041_r35_r36(data, stage1):
+def test_eval_has_no_belief_mix_041_r35_r36(data, stage1, tmp_path):
     calls = []
 
     def spy(tr):
@@ -365,9 +367,50 @@ def test_eval_has_no_belief_mix_041_r35_r36(data, stage1):
     tr = make(data, belief_mix=1.0)
     try:
         assert tr.weights.mix == 1.0
-        tr.init_weights(stage1)
+        tr.init_weights(_with_mix(stage1, tmp_path, 1.0))
         spy(tr)
         assert tr.train()
     finally:
         tr.close()
     assert "eval" not in calls and "train" in calls
+
+
+def _with_mix(src, tmp_path, mix):
+    import shutil
+
+    from uranium import train
+
+    d = tmp_path / f"s1_mix{mix}"
+    shutil.copytree(src, d)
+    meta = json.loads((d / train.STATE).read_text(encoding="utf-8"))
+    meta["train"]["belief_mix"] = mix
+    (d / train.STATE).write_text(json.dumps(meta, sort_keys=True), encoding="utf-8")
+    return d
+
+
+def test_init_weights_takes_stage1_belief_mix_041_r36_k518(data, stage1, tmp_path):
+    tr = make(data, belief_mix=0.5)
+    try:
+        with pytest.raises(RuntimeError, match="041-R36"):
+            tr.init_weights(stage1)
+        tr.init_weights(_with_mix(stage1, tmp_path, 0.5))
+        assert tr.init_from["step"] == 1
+    finally:
+        tr.close()
+    tr = make(data)
+    try:
+        with pytest.raises(RuntimeError, match="belief_mix = 0.5"):
+            tr.init_weights(_with_mix(stage1, tmp_path / "b", 0.5))
+    finally:
+        tr.close()
+
+
+def test_compare_run_passes_subset_digest_k203(tmp_path, monkeypatch):
+    from uranium import train
+
+    base = '[train]\nlanes = 4\nsteps = 1024\n[data]\nsources = ["community"]\n'
+    kws = []
+    _cell_cfg(tmp_path, monkeypatch, base, units=frozenset({"u2", "u1"}), kws=kws)
+    assert kws[0]["subset"] == train.subset_digest(frozenset({"u1", "u2"})) != ""
+    _cell_cfg(tmp_path, monkeypatch, base, kws=kws)
+    assert kws[1]["subset"] == ""
