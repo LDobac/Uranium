@@ -1099,6 +1099,16 @@ def test_compare_metrics_and_mid_from_gate_runs_k258_k497_k521(tiny, cond_runs, 
         (bad / gm.STATE).write_text(json.dumps(m), encoding="utf-8")
         with pytest.raises(ValueError, match=want):
             cmp.main(["mid", "--base", str(cond_runs["latent"]), str(cond_runs["truth"]), "--cell", str(bad), "--boot", "20", *val_cells])
+    for n, key in enumerate(("lanes", "steps")):
+        bad = tmp_path / f"bad_layout_{n}"
+        shutil.copytree(cond_runs["truth"], bad)
+        m = json.loads((bad / gm.STATE).read_text(encoding="utf-8"))
+        m["cfg"][key] *= 2
+        (bad / gm.STATE).write_text(json.dumps(m), encoding="utf-8")
+        with pytest.raises(ValueError, match="same --lanes and --steps"):
+            cmp.main(["mid", "--base", str(cond_runs["latent"]), str(cond_runs["truth"]), "--cell", str(bad), "--boot", "20", *val_cells])
+        with pytest.raises(ValueError, match="same --lanes and --steps"):
+            cmp.main(["mid", "--base", str(bad), str(cond_runs["truth"]), "--cell", str(cond_runs["truth"]), "--boot", "20", *val_cells])
 
 
 def _sorted_part(d):

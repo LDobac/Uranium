@@ -389,7 +389,13 @@ def train_step_of(meta: dict) -> int | None:
     return int(m.group(1)) if m else None
 
 
-def check_gate(meta: dict, where, kind: str, update: int | None = None, digest: str | None = None, data_tag: str | None = None) -> None:
+def gate_layout(meta: dict) -> tuple:
+    cfg = meta.get("cfg", {})
+    return cfg.get("lanes"), cfg.get("steps")
+
+
+def check_gate(meta: dict, where, kind: str, update: int | None = None, digest: str | None = None, data_tag: str | None = None,
+               layout: tuple | None = None) -> None:
     data = str(meta.get("data", ""))
     if not data.startswith(GATE_VAL_LIST):
         raise ValueError(f"{where}: gate pass over {meta.get('data')!r}, short compare judges on the fixed validation subset only "
@@ -403,6 +409,9 @@ def check_gate(meta: dict, where, kind: str, update: int | None = None, digest: 
     for k, v in GATE_NEEDS[kind].items():
         if cfg.get(k) != v:
             raise ValueError(f"{where}: {kind} needs {k} = {v!r}, the pass has {cfg.get(k)!r}")
+    if layout is not None and gate_layout(meta) != tuple(layout):
+        raise ValueError(f"{where}: gate pass with lanes, T = {gate_layout(meta)}, the other passes {tuple(layout)}: belief samples follow the window "
+                         "(cond_seed), so every pass needs the same --lanes and --steps")
     if update is not None and train_step_of(meta) != update:
         raise ValueError(f"{where}: {kind} measured checkpoint update {train_step_of(meta)}, expected {update} (K497 same point)")
     if digest is not None:
@@ -517,14 +526,21 @@ def log_stats(path: Path, lanes: int, t: int, warmup: int) -> dict:
             "skipped": sum(1 for r in rows.values() if r.get("skipped"))}
 
 
-def _open_run(path: Path, kind: str, update: int | None = None, digest: str | None = None, data_tag: str | None = None):
+def gate_meta(path: Path) -> dict | None:
+    from uranium.diag.gate import measure as gm
+
+    p = Path(path) / gm.STATE
+    return json.loads(p.read_text(encoding="utf-8")) if p.exists() else None
+
+
+def _open_run(path: Path, kind: str, update: int | None = None, digest: str | None = None, data_tag: str | None = None,
+              layout: tuple | None = None):
     from uranium.diag.gate import report as gr
 
-    p = path / gr.gm.STATE
-    if not p.exists():
+    meta = gate_meta(path)
+    if meta is None:
         return None
-    meta = json.loads(p.read_text(encoding="utf-8"))
-    check_gate(meta, path, kind, update, digest, data_tag)
+    check_gate(meta, path, kind, update, digest, data_tag, layout)
     if not meta.get("done"):
         return None
     return gr.Run(path)
@@ -537,6 +553,7 @@ class Results:
         self.root = Path(root)
         self.n_boot, self.seed = n_boot, seed
         self.data_tag = data_tag
+        self.layout = None
         self.w = None
         self.keys = None
         self.starts = None
@@ -549,7 +566,11 @@ class Results:
     def run(self, name: str, kind: str):
         key = (name, kind)
         if key not in self.runs:
-            run = _open_run(self.root / name / kind, kind, self.expect.get(name, {}).get(kind), self.expect_digest.get(name), self.data_tag)
+            path = self.root / name / kind
+            if self.layout is None:
+                meta = gate_meta(path)
+                self.layout = gate_layout(meta) if meta is not None else None
+            run = _open_run(path, kind, self.expect.get(name, {}).get(kind), self.expect_digest.get(name), self.data_tag, self.layout)
             if run is not None:
                 if self.keys is None:
                     self.keys = run.keys()
@@ -614,8 +635,9 @@ def mid_main(a) -> int:
 
     tag = val_list_tag(load_plan(a.cells), a.data_root)
     paths = (a.base[0], a.base[1], a.cell)
-    for p in paths:
-        check_gate(json.loads((Path(p) / gr.gm.STATE).read_text(encoding="utf-8")), p, GATE_MID, a.update, data_tag=tag)
+    metas = [json.loads((Path(p) / gr.gm.STATE).read_text(encoding="utf-8")) for p in paths]
+    for p, m in zip(paths, metas):
+        check_gate(m, p, GATE_MID, a.update, data_tag=tag, layout=gate_layout(metas[0]))
     runs = [gr.Run(p) for p in paths]
     steps = {train_step_of(r.meta) for r in runs}
     if len(steps) != 1 or None in steps:

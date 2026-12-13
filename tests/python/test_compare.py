@@ -227,6 +227,7 @@ class _Fake(cmp.Results):
         self.expect = {}
         self.expect_digest = {}
         self.data_tag = None
+        self.layout = None
 
     def metrics(self, name, kind):
         return self.table.get((name, kind))
@@ -412,6 +413,27 @@ def test_compare_gate_accepts_validation_list_k234_k483_k521():
     for st in ("val", "", None, round_eval.list_tag(["u1"])):
         with pytest.raises(ValueError, match="start points drawn on"):
             cmp.check_gate({**meta, "starts": 5, "starts_data": st}, "x", cmp.GATE_END, 2442, data_tag=tag)
+
+
+def test_compare_gate_passes_share_lanes_and_t_k260(tmp_path):
+    from uranium.diag.gate import measure as gm
+
+    cfg = {"cond": "sample", "latent": True, "lanes": 8, "steps": 256}
+    meta = {"data": VAL_TAG, "cfg": cfg, "train_step": 2442, "done": False}
+    assert cmp.gate_layout(meta) == (8, 256)
+    cmp.check_gate(meta, "x", cmp.GATE_SAMPLE, layout=(8, 256))
+    for lanes, steps in ((4, 256), (8, 1024), (4, 1024)):
+        with pytest.raises(ValueError, match="same --lanes and --steps"):
+            cmp.check_gate({**meta, "cfg": {**cfg, "lanes": lanes, "steps": steps}}, "x", cmp.GATE_SAMPLE, layout=(8, 256))
+    for name, lanes, steps in (("base_s1", 8, 256), ("base_s2", 8, 256), ("mix50", 4, 1024), ("mix25", 8, 1024)):
+        d = tmp_path / name / cmp.GATE_SAMPLE
+        d.mkdir(parents=True)
+        (d / gm.STATE).write_text(json.dumps({**meta, "cfg": {**cfg, "lanes": lanes, "steps": steps}}), encoding="utf-8")
+    res = cmp.Results(tmp_path, 8, 0, VAL_TAG)
+    assert res.run("base_s1", cmp.GATE_SAMPLE) is None and res.run("base_s2", cmp.GATE_SAMPLE) is None
+    for name in ("mix50", "mix25"):
+        with pytest.raises(ValueError, match="same --lanes and --steps"):
+            res.run(name, cmp.GATE_SAMPLE)
 
 
 def test_gate_start_points_carry_their_list_k521():
