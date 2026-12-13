@@ -75,7 +75,7 @@
 - 기각: EMA 목표 그래프(이득 0.08초, reserved +0.7~0.9 GiB).
 
 ## 6. 짧은 비교 칸이 이 기본값으로 도는지 확인
-- 대상: 짧은 비교 첫 칸 `config/compare/base_s1.toml`(구간 16, [실행 표](../plan/2026_12_13_02_20_stage1_short_compare_run.md)). 비교 준비 브랜치가 이 브랜치 위로 합쳐진 뒤.
+- 대상: 짧은 비교 첫 칸 `config/compare/base_s1.toml`(설정 구간 16, [실행 표](../plan/2026_12_13_02_20_stage1_short_compare_run.md)).
 - 셸에 `URANIUM_TRAIN_GRAPH`·`URANIUM_TRAIN_GRAPH_SEGMENT`·`URANIUM_TRAIN_PAD_ENTITIES`가 없는지(`.env` 포함) 확인 → 칸 학습 명령 그대로 실행.
 - 확인 항목: 공용 드라이브 `runs/<run>/devices.jsonl` 줄과 첫 체크포인트 `train_state.json`의 `kernels`에 `URANIUM_TRAIN_GRAPH=on`·`URANIUM_TRAIN_PAD_ENTITIES=32`, `train_state.json`의 `recompute` = `segment 8 (graph, config 16)`, 설정 지문은 구간 16 그대로(그래프 끔 run과 같음, 시험 `test_graph_on_cpu_segment_8_same_result_same_fingerprint_041_r17`).
-- 표본 섞기 칸(`belief_mix` > 0): 그래프 경로는 표본 재사용 cache 없이 저장한 난수 상태로 다시 뽑음(같은 값 [추정]). 합친 뒤 그 칸 설정으로 그래프 켬 대 `manual` 짧은 GPU 대조 필요.
+- 표본 섞기 칸(`belief_mix` > 0): `manual`·torch checkpoint는 첫 순전파 표본을 재계산에서 재사용, 그래프 경로는 저장한 난수 상태로 다시 뽑음(같은 값 [추정], 확인 GPU 시험 `test_graph_replay_equals_eager_manual_without_autocast_cache_gpu_032_r19[32-default-8-0.5]`는 학습 PC 반납 뒤 실행). 그래서 그래프 경로는 구간마다 표본을 두 번 뽑아 섞기 칸 시간 증가가 재사용보다 큼 [추정, 미측정].
