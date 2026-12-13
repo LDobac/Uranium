@@ -502,25 +502,36 @@ def _many_folders(tmp_path, n=OVER_FILE_LIMIT):
     return items
 
 
+FEED_KEEP_FILES = 2
+LOADER_MAX_OPEN = 64
+
+
 def test_feed_open_files_bounded_past_os_limit_048_r9(tmp_path):
     items = _many_folders(tmp_path)
-    rows = 0
-    with TrainFeed.fixed(items, 2, 8, opt=_opt(8, compact=True, prepass_threads=2, retry_ms=1, read_tries=2)) as tf:
+    lanes, threads, rows = 2, 2, 0
+    with TrainFeed.fixed(items, lanes, 8, opt=_opt(8, compact=True, prepass_threads=threads, retry_ms=1, read_tries=2)) as tf:
         for c in tf:
             rows += c.valid_rows
             c.release()
         assert tf.stats()["read_retries"] == 0
+        now, peak = tf.open_files()
     assert rows == sum(it.steps(8) for it in items)
+    assert 1 <= peak <= FEED_KEEP_FILES * (lanes + threads)
+    assert now <= peak
 
 
-def test_loader_open_files_bounded_past_os_limit_048_r9(tmp_path):
+@pytest.mark.parametrize("lanes", [2, 40])
+def test_loader_open_files_bounded_past_os_limit_048_r9(tmp_path, lanes):
     items = _many_folders(tmp_path)
     rows = 0
-    with ld.ShardLoader.create(items, 5, 2, 8, ARENA, depth=1, step_frames=8) as L:
+    with ld.ShardLoader.create(items, 5, lanes, 8, ARENA, depth=1, step_frames=8) as L:
         for b in L:
             rows += int(b.head["valid_rows"])
             b.release()
+        now, peak = L.open_files()
     assert rows == sum(it.steps(8) for it in items)
+    assert 1 <= peak <= min(2 * lanes + 2, LOADER_MAX_OPEN)
+    assert now <= peak
 
 
 def test_unknown_ratio_train_only_by_default_k454(tmp_path):

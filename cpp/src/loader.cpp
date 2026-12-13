@@ -23,6 +23,8 @@ int32_t fail(int32_t code, const std::string& e) {
     return code;
 }
 
+constexpr size_t kMaxOpen = 64;
+
 struct BundleRef {
     uint32_t first = 0;
     uint32_t n = 0;
@@ -73,7 +75,7 @@ uint64_t arena_offset(uint32_t lanes, uint32_t steps) {
 class Loader {
 public:
     Loader(uint32_t lanes, uint32_t steps, uint32_t step_frames, std::vector<uint8_t*> bufs, uint64_t bytes)
-        : lanes_(lanes), steps_(steps), step_frames_(step_frames), need_mid_(step_frames % ur::shard::kGridFrames != 0), bytes_(bytes), streams_(2 * size_t(lanes) + 2) {
+        : lanes_(lanes), steps_(steps), step_frames_(step_frames), need_mid_(step_frames % ur::shard::kGridFrames != 0), bytes_(bytes), streams_(std::min<size_t>(2 * size_t(lanes) + 2, kMaxOpen), open_) {
         lane_.resize(lanes);
         for (uint8_t* p : bufs) {
             Buffer b;
@@ -183,6 +185,11 @@ public:
         if (!out || n != pos_.size()) return fail(UR_LOADER_ERR_ARG, "position size");
         std::copy(pos_.begin(), pos_.end(), out);
         return 0;
+    }
+
+    void open_files(uint64_t* now, uint64_t* peak) const {
+        *now = open_.now.load();
+        *peak = open_.peak.load();
     }
 
 private:
@@ -346,6 +353,7 @@ private:
     std::vector<Lane> lane_;
     std::vector<Buffer> buf_;
     std::vector<std::filesystem::path> files_;
+    ur::OpenCount open_;
     ur::StreamCache streams_;
     std::vector<uint64_t> pos_;
     std::string err_;
@@ -436,6 +444,14 @@ UR_API int32_t ur_loader_release(void* h, uint32_t buffer) {
 
 UR_API int32_t ur_loader_position(void* h, uint64_t* out, uint32_t n) {
     return guard([&] { return h ? as(h)->position(out, n) : fail(UR_LOADER_ERR_ARG, "no loader"); });
+}
+
+UR_API int32_t ur_loader_open_files(void* h, uint64_t* now, uint64_t* peak) {
+    return guard([&] {
+        if (!h || !now || !peak) return fail(UR_LOADER_ERR_ARG, "bad arguments");
+        as(h)->open_files(now, peak);
+        return 0;
+    });
 }
 
 UR_API void ur_loader_free(void* h) { delete as(h); }

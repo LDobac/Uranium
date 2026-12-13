@@ -53,6 +53,7 @@ UR_API int32_t ur_loader_start(void* h);
 UR_API int32_t ur_loader_next(void* h, uint32_t* buffer);
 UR_API int32_t ur_loader_release(void* h, uint32_t buffer);
 UR_API int32_t ur_loader_position(void* h, uint64_t* out, uint32_t n);
+UR_API int32_t ur_loader_open_files(void* h, uint64_t* now, uint64_t* peak);
 UR_API void ur_loader_free(void* h);
 
 #ifdef __cplusplus

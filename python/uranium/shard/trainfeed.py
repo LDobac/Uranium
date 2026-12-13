@@ -286,6 +286,7 @@ def _bind(lib: ctypes.CDLL) -> ctypes.CDLL:
         "ur_feed_validity": (i32, [vp, u64, vp]),
         "ur_feed_counts": (i32, [vp, u64, vp, vp]),
         "ur_feed_stats": (i32, [vp, vp]),
+        "ur_feed_open_files": (i32, [vp, vp, vp]),
         "ur_feed_free": (None, [vp]),
         "ur_feed_map_spec": (i32, [vp]),
         "ur_feed_layout_count": (u32, []),
@@ -668,6 +669,11 @@ class TrainFeed:
         s = np.zeros(1, STATS)
         _check(self._lib.ur_feed_stats(self._h, _p(s)), "feed stats")
         return {k: int(s[0][k]) for k in STATS.names}
+
+    def open_files(self) -> tuple[int, int]:
+        now, peak = ctypes.c_uint64(), ctypes.c_uint64()
+        _check(self._lib.ur_feed_open_files(self._h, ctypes.byref(now), ctypes.byref(peak)), "feed open files")
+        return int(now.value), int(peak.value)
 
     def close(self) -> None:
         if self._h:

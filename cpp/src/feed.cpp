@@ -39,7 +39,7 @@ struct Fail {
 constexpr uint32_t kRing = UR_LABEL_MAX_DEFER + 1;
 constexpr int SELF = 0;
 constexpr int ENEMY = 1;
-constexpr size_t kOpenFiles = 8;
+constexpr size_t kKeepFiles = 2;
 
 namespace ch = ur::feat::ch;
 constexpr uint32_t kCells = UR_FEAT_CELLS;
@@ -233,10 +233,13 @@ void obs_row_bytes(const UrFeatDims& d, uint32_t n_cap, uint64_t* out) {
 
 class Files {
 public:
-    Files(const std::vector<std::filesystem::path>& paths, uint32_t tries, uint32_t retry_ms, std::atomic<uint64_t>& retries, const std::atomic<bool>& stop)
-        : paths_(paths), tries_(std::max<uint32_t>(tries, 1)), retry_ms_(retry_ms), retries_(retries), stop_(stop), s_(kOpenFiles) {}
+    Files(const std::vector<std::filesystem::path>& paths, uint32_t tries, uint32_t retry_ms, std::atomic<uint64_t>& retries, const std::atomic<bool>& stop,
+          ur::OpenCount& open)
+        : paths_(paths), tries_(std::max<uint32_t>(tries, 1)), retry_ms_(retry_ms), retries_(retries), stop_(stop), s_(kKeepFiles, open) {}
 
-    void read(uint32_t f, uint64_t off, uint64_t len, std::vector<uint8_t>& v) {
+    void close_all() { s_.clear(); }
+
+    void read(uint32_t f, uint64_t off, uint64_t len, std::vector<uint8_t>& v, bool keep = true) {
         if (f >= paths_.size()) throw Fail{UR_FEED_ERR_ARG, "file index out of range"};
         v.resize(len);
         std::string why;
@@ -248,7 +251,10 @@ public:
                 if (stop_) break;
                 wait *= 2;
             }
-            if (once(f, off, len, v, why)) return;
+            if (once(f, off, len, v, why)) {
+                if (!keep) s_.drop(f);
+                return;
+            }
             s_.drop(f);
         }
         throw Fail{UR_FEED_ERR_IO, why + " (" + std::to_string(tries_) + " tries)"};
@@ -336,8 +342,13 @@ struct Cmds {
 
 class Pass {
 public:
+    Pass(const Pass&) = delete;
+    Pass& operator=(const Pass&) = delete;
+    ~Pass() { w_.files->close_all(); }
+
     Pass(Worker& w, const Item& it, std::shared_ptr<const Game> g, uint32_t step_frames, bool enemy, const std::vector<uint8_t>& tile_ops)
         : w_(w), it_(it), g_(std::move(g)), sf_(step_frames), enemy_(enemy), who_("item " + std::to_string(it.id)) {
+        w_.files->close_all();
         UrMapPre pre = g_->pre();
         uint32_t flags = UR_FEAT_BEGIN_REPLAY_LABELS | (g_->race_masked ? UR_FEAT_BEGIN_ENEMY_RACE_MASKED : 0u);
         int32_t r = ur_feat_begin(w_.fe[SELF], g_->gi[SELF].data(), g_->gi[SELF].size(), g_->has_pre ? &pre : nullptr, g_->family, flags);
@@ -442,7 +453,7 @@ private:
 
     void load_cmds(const std::vector<uint8_t>& tile_ops, uint32_t file, uint64_t off, uint64_t len, Cmds& out, const char* what,
                    std::vector<uint32_t>* repeat) {
-        w_.files->read(file, off, len, w_.blob);
+        w_.files->read(file, off, len, w_.blob, false);
         std::vector<ur::shard::Column> cols;
         std::string err;
         if (!ur::shard::unpack(w_.blob.data(), w_.blob.size(), cols, &err)) throw Fail{UR_FEED_ERR_FORMAT, who_ + ": " + what + " " + err};
@@ -470,7 +481,7 @@ private:
     }
 
     void load_events() {
-        w_.files->read(it_.event_file, it_.event_off, it_.event_len, w_.blob);
+        w_.files->read(it_.event_file, it_.event_off, it_.event_len, w_.blob, false);
         std::vector<ur::shard::Column> cols;
         std::string err;
         if (!ur::shard::unpack(w_.blob.data(), w_.blob.size(), cols, &err)) throw Fail{UR_FEED_ERR_FORMAT, who_ + ": events " + err};
@@ -912,6 +923,11 @@ public:
         s->read_retries = read_retries_.load();
     }
 
+    void open_files(uint64_t* now, uint64_t* peak) const {
+        *now = open_files_.now.load();
+        *peak = open_files_.peak.load();
+    }
+
 private:
     void keep_counts(uint64_t id, const Pass& p) {
         counts_[id] = p.counts();
@@ -950,7 +966,7 @@ private:
         for (auto& s : w->scratch) s.alloc(dims_, c_.n_cap);
         if (enemy) w->enemy.alloc(dims_, c_.n_cap);
         w->aug.alloc(dims_, c_.n_cap);
-        w->files = std::make_unique<Files>(files_, c_.read_tries, c_.retry_ms, read_retries_, stop_);
+        w->files = std::make_unique<Files>(files_, c_.read_tries, c_.retry_ms, read_retries_, stop_, open_files_);
         return w;
     }
 
@@ -1371,6 +1387,7 @@ private:
     uint64_t consumer_wait_ns_ = 0;
     std::atomic<uint64_t> rows_{0}, items_started_{0}, prepass_items_{0}, prepass_steps_{0}, catch_up_steps_{0}, lane_game_wait_ns_{0},
         lane_buffer_wait_ns_{0}, read_retries_{0};
+    ur::OpenCount open_files_;
 };
 
 const UrLayoutEntry kFeedLayouts[] = {
@@ -1491,6 +1508,14 @@ UR_API int32_t ur_feed_stats(void* h, UrFeedStats* out) {
     return guard([&] {
         if (!h || !out) return fail(UR_FEED_ERR_ARG, "bad arguments");
         as(h)->stats(out);
+        return 0;
+    });
+}
+
+UR_API int32_t ur_feed_open_files(void* h, uint64_t* now, uint64_t* peak) {
+    return guard([&] {
+        if (!h || !now || !peak) return fail(UR_FEED_ERR_ARG, "bad arguments");
+        as(h)->open_files(now, peak);
         return 0;
     });
 }

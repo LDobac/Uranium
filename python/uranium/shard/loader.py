@@ -152,6 +152,7 @@ def _bind(lib: ctypes.CDLL) -> ctypes.CDLL:
         "ur_loader_next": (i32, [vp, ctypes.POINTER(u32)]),
         "ur_loader_release": (i32, [vp, u32]),
         "ur_loader_position": (i32, [vp, vp, u32]),
+        "ur_loader_open_files": (i32, [vp, vp, vp]),
         "ur_loader_free": (None, [vp]),
     }
     for name, (res, args) in sigs.items():
@@ -320,6 +321,11 @@ class ShardLoader:
         p = np.zeros(n, "<u8")
         _check(self._lib.ur_loader_position(self._h, ctypes.c_void_p(p.ctypes.data), n), "loader position")
         return [int(x) for x in p]
+
+    def open_files(self) -> tuple[int, int]:
+        now, peak = ctypes.c_uint64(), ctypes.c_uint64()
+        _check(self._lib.ur_loader_open_files(self._h, ctypes.byref(now), ctypes.byref(peak)), "loader open files")
+        return int(now.value), int(peak.value)
 
     def state(self) -> dict:
         return {"version": STATE_VERSION, "seed": self.seed, "lanes": self.lanes, "steps": self.steps, "step_frames": self.step_frames,
