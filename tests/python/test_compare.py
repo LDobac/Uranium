@@ -246,13 +246,13 @@ def test_compare_table_flow_k203_k262_k263_k495_k496_k497(tmp_path):
     good = _m(explicit=0.95, belief=2.01, latent=0.9, game_values=0.6, event=0.1, outcome=0.2, recon=0.3)
     t[("enc4x512", cmp.GATE_END)] = good
     t[("enc4x512_s2", cmp.GATE_END)] = good
-    t[("belief_s", cmp.GATE_END)] = _m(explicit=1.01, belief=2.02)
+    t[("belief_s", cmp.GATE_END)] = _m(explicit=1.01, belief=2.02, latent=0.51)
     t[("belief_l", cmp.GATE_END)] = _m(explicit=0.90, belief=2.20)
     t[("base_s1", "quality")], t[("base_s2", "quality")], t[("belief_s", "quality")] = _q(0.10), _q(0.11), _q(0.105)
     t[("w_belief05", cmp.GATE_MID)] = _m(explicit=1.20, belief=2.20)
-    t[("mix50", cmp.GATE_END)] = _m(explicit=1.01, belief=2.02)
+    t[("mix50", cmp.GATE_END)] = _m(explicit=1.01, belief=2.02, latent=0.51)
     t[("mix50", cmp.GATE_SAMPLE)] = _m(explicit=1.40, belief=2.02)
-    t[("mix50_s2", cmp.GATE_END)] = _m(explicit=1.01, belief=2.02)
+    t[("mix50_s2", cmp.GATE_END)] = _m(explicit=1.01, belief=2.02, latent=0.51)
     t[("mix50_s2", cmp.GATE_SAMPLE)] = _m(explicit=1.41, belief=2.02)
     (tmp_path / "enc4x512").mkdir()
     (tmp_path / "enc4x512" / cmp.TRAIN_LOG).write_text("".join(json.dumps(r) + "\n" for r in _curve(200)), encoding="utf-8")
@@ -265,7 +265,8 @@ def test_compare_table_flow_k203_k262_k263_k495_k496_k497(tmp_path):
     assert rows["belief_l"]["adopt"] is False and rows["belief_l"]["end"]["belief"]["verdict"] == cmp.WORSE
     assert rows["w_belief05"]["mid"]["stop"] and rows["w_belief05"]["adopt"] is False
     assert rows["mix50"]["adopt"] and rows["mix50"]["outside_noise"]
-    assert tab["adopted"] == ["enc4x512", "mix50"] and tab["combo"]["cells"] == ["enc4x512", "mix50"] and not tab["combo"]["user_decision"]
+    assert tab["adopted"] == ["enc4x512", "mix50"] and tab["combo"]["cells"] == ["enc4x512", "mix50"] and tab["combo"]["run"]
+    assert {d["cell"]: d for d in tab["due"]}["combo"]["combine"]["cells"] == ["config/compare/enc4x512.toml", "config/compare/mix50.toml"]
     assert rows["belief_s"]["quality"]["verdict"] == cmp.WITHIN and rows["belief_l"]["quality"]["judge"] is None
     assert cmp.GATE_END in rows["base_s1"] and rows["base_s1"]["quality"]["q.human.crps"] == 0.10
     fake = _Fake(tmp_path, t)
@@ -304,8 +305,8 @@ def test_compare_belief_quality_decides_within_nll_k205_k206_k259(tmp_path):
     assert cmp.quality_verdict(mixed) == cmp.WITHIN
     jb = cmp.judge(_m(explicit=1.01, belief=1.90), b1, b2, cmp.MAIN)
     assert cmp.adopt_rule(jb, cmp.TIE_KEEP, quality=worse) is True
-    t = {("base_s1", cmp.GATE_END): b1, ("base_s2", cmp.GATE_END): b2, ("base_s1", "quality"): q1, ("base_s2", "quality"): q2,
-         ("belief_l", cmp.GATE_END): _m(explicit=1.01, belief=2.02), ("belief_l", "quality"): _q(0.08),
+    t = {("base_s1", cmp.GATE_END): {**b1, **_m(latent=0.5)}, ("base_s2", cmp.GATE_END): {**b2, **_m(latent=0.52)}, ("base_s1", "quality"): q1, ("base_s2", "quality"): q2,
+         ("belief_l", cmp.GATE_END): _m(explicit=1.01, belief=2.02, latent=0.51), ("belief_l", "quality"): _q(0.08),
          ("belief_s", cmp.GATE_END): _m(explicit=1.01, belief=2.02), ("belief_s", "quality"): _q(0.13),
          ("belief_prepend", cmp.GATE_END): _m(explicit=1.01, belief=2.02)}
     tab = cmp.build_table(cmp.load_plan(CELLS), ROOT, _Fake(tmp_path, t))
@@ -313,21 +314,6 @@ def test_compare_belief_quality_decides_within_nll_k205_k206_k259(tmp_path):
     assert rows["belief_l"]["adopt_seed1"] is True and rows["belief_s"]["adopt_seed1"] is False
     assert rows["belief_prepend"]["adopt_seed1"] is None and rows["belief_prepend"]["quality"]["verdict"] == "unknown"
     assert "quality" not in rows["w_belief2"]
-
-
-def test_compare_combo_user_decision_k263():
-    by = cmp.load_plan(CELLS).by_name()
-    assert cmp.combo_cells([by["enc4x512"]]) is None
-    auto = cmp.combo_cells([by["enc4x512"], by["mix50"]])
-    assert auto["cells"] == ["enc4x512", "mix50"] and not auto["user_decision"]
-    two = cmp.combo_cells([by["enc4x512"], by["belief_s"], by["mix50"]])
-    assert two["user_decision"] and "structure winners" in two["why"]
-    same = cmp.combo_cells([by["belief_s"], by["belief_l"]])
-    assert same["user_decision"] and "same axis belief_size" in same["why"]
-    w = cmp.combo_cells([by["w_belief2"], by["mix50"]])
-    assert w["user_decision"] and "weight winners" in w["why"]
-    md = cmp.markdown({"rows": [], "due": [], "combo": two})
-    assert "사용자 판단 필요" in md
 
 
 def test_compare_check_one_axis_per_cell_k203_k324(tmp_path):
@@ -428,9 +414,111 @@ def test_compare_quality_needs_same_start_points_259(monkeypatch, tmp_path):
         res.quality("c")
 
 
-def test_compare_quality_rule_marked_unconfirmed(tmp_path):
+def test_compare_quality_rule_confirmed_k501(tmp_path):
     tab = cmp.build_table(cmp.load_plan(CELLS), ROOT, _Fake(tmp_path, {}))
-    assert "기본안(미확정, 사용자 확인 대기)" in tab["rule"]["quality_merge"]
+    assert "K501" in tab["rule"]["quality_merge"] and "미확정" not in tab["rule"]["quality_merge"]
     md = cmp.markdown({"rows": [{"cell": "belief_s", "axis": "belief_size", "quality": {"judge": None, "verdict": "unknown"}, "lanes": 4, "T": 1024,
                                  "segment": 16}], "due": [], "combo": None})
-    assert "기본안(미확정, 사용자 확인 대기)" in md
+    assert "K501" in md and "미확정" not in md
+
+
+def test_compare_x_loss_vetoes_same_encoder_k502(tmp_path):
+    b1, b2 = _m(explicit=1.00, belief=2.00, latent=0.50), _m(explicit=1.02, belief=2.04, latent=0.52)
+    keys = cmp.MAIN + ("latent",)
+    j = cmp.judge(_m(explicit=0.95, belief=2.02, latent=0.60), b1, b2, keys)
+    assert cmp.adopt_rule(j, cmp.TIE_KEEP) is True and cmp.adopt_rule(j, cmp.TIE_KEEP, x=True) is False
+    j = cmp.judge(_m(explicit=1.01, belief=2.02, latent=0.40), b1, b2, keys)
+    assert cmp.adopt_rule(j, cmp.TIE_KEEP, x=True) is False and cmp.adopt_rule(j, cmp.TIE_ADOPT, x=True) is True
+    j = cmp.judge(_m(explicit=0.95, belief=2.02), b1, b2, keys)
+    assert cmp.adopt_rule(j, cmp.TIE_KEEP, x=True) is None
+    s1, s2 = _m(explicit=1.50), _m(explicit=1.52)
+    jt = cmp.judge(_m(explicit=1.01, belief=2.02, latent=0.60), b1, b2, keys)
+    js = cmp.judge(_m(explicit=1.40), s1, s2, ("explicit",))
+    assert cmp.mix_rule(jt, js) is True and cmp.mix_rule(jt, js, x=True) is False
+    bad_x = _m(explicit=0.95, belief=1.90, latent=0.60)
+    t = {("base_s1", cmp.GATE_END): b1, ("base_s2", cmp.GATE_END): b2, ("belief_l", cmp.GATE_END): bad_x, ("enc4x512", cmp.GATE_END): bad_x,
+         ("w_belief2", cmp.GATE_END): bad_x}
+    tab = cmp.build_table(cmp.load_plan(CELLS), ROOT, _Fake(tmp_path, t))
+    rows = {r["cell"]: r for r in tab["rows"]}
+    assert rows["belief_l"]["adopt_seed1"] is False and rows["w_belief2"]["adopt_seed1"] is False
+    assert rows["enc4x512"]["adopt_seed1"] is True and "latent" not in rows["enc4x512"]["end"]
+    assert "K502" in tab["rule"]["x_loss"]
+    with pytest.raises(SystemExit):
+        cmp.main(["table", "--root", str(tmp_path), "--x-in-rule"])
+
+
+def _row(cell, axis, v1, v2):
+    b1, b2 = _m(explicit=1.00, belief=2.00), _m(explicit=1.02, belief=2.04)
+    return {"cell": cell, "axis": axis, "end": cmp.judge(_m(explicit=v1, belief=2.02), b1, b2, cmp.MAIN),
+            "seed2": {"end": cmp.judge(_m(explicit=v2, belief=2.02), b1, b2, cmp.MAIN)}}
+
+
+def test_compare_combo_best_per_axis_k503():
+    assert cmp.combo_cells([]) is None
+    one = cmp.combo_cells([_row("belief_s", "belief_size", 0.97, 0.97), _row("belief_l", "belief_size", 0.90, 0.92)])
+    assert not one["run"] and one["best"] == {"belief_size": "belief_l"} and one["dropped"] == ["belief_s"]
+    rows = [_row("enc4x512", "encoder", 0.96, 0.96), _row("belief_s", "belief_size", 0.97, 0.97), _row("belief_l", "belief_size", 0.90, 0.92),
+            _row("w_belief2", "weight_belief", 0.95, 0.95), _row("w_belief05", "weight_belief", 0.95, 0.95)]
+    c = cmp.combo_cells(rows)
+    assert c["run"] and c["cells"] == ["enc4x512", "belief_l", "w_belief2"] and c["best"]["belief_size"] == "belief_l"
+    assert set(c["dropped"]) == {"belief_s", "w_belief05"} and c["scores"]["belief_l"] < c["scores"]["belief_s"]
+    md = cmp.markdown({"rows": [], "due": [], "combo": c})
+    assert "사용자 판단 필요" not in md and "enc4x512 + belief_l + w_belief2" in md and "기본안(미확정)" in md
+
+
+def test_compare_combine_from_table_and_judge_combo_k503(tmp_path):
+    from uranium import train
+
+    b = {"base_s1": (1.00, 2.00, 0.50), "base_s2": (1.02, 2.04, 0.52)}
+    t = {(n, cmp.GATE_END): _m(explicit=e, belief=bl, latent=x) for n, (e, bl, x) in b.items()}
+    good = _m(explicit=0.95, belief=2.01, latent=0.51)
+    for n in ("enc4x512", "enc4x512_s2", "w_belief05", "w_belief05_s2", "w_belief2", "w_belief2_s2"):
+        t[(n, cmp.GATE_END)] = good
+    t[("w_belief2", cmp.GATE_END)] = t[("w_belief2_s2", cmp.GATE_END)] = _m(explicit=0.90, belief=2.01, latent=0.51)
+    plan = cmp.load_plan(CELLS)
+    root = tmp_path / "R"
+    tab = cmp.build_table(plan, ROOT, _Fake(root, t))
+    assert tab["combo"]["cells"] == ["enc4x512", "w_belief2"] and tab["combo"]["dropped"] == ["w_belief05"]
+    root.mkdir()
+    (root / "table.json").write_text(json.dumps(tab, default=float), encoding="utf-8")
+    out = root / cmp.COMBO / cmp.COMBO_CONFIG
+    assert cmp.main(["combine", "--base", str(ROOT / "config/compare/base_s1.toml"), "--table", str(root / "table.json"), "--cfg-root", str(ROOT),
+                     "--out", str(out)]) == 0
+    c, _, _ = train.load_config(out)
+    assert c.belief == 2.0 and c.seed == 1 and tomllib.loads(out.read_text(encoding="utf-8"))["net"]["entity"]["d_model"] == 512
+    tab = cmp.build_table(plan, ROOT, _Fake(root, t))
+    assert {d["cell"] for d in tab["due"]} >= {"combo"} and "combine" not in {d["cell"]: d for d in tab["due"]}["combo"]
+    t[(cmp.COMBO, cmp.GATE_END)] = _m(explicit=0.85, belief=2.01, latent=0.9)
+    tab = cmp.build_table(plan, ROOT, _Fake(root, t))
+    row = {r["cell"]: r for r in tab["rows"]}[cmp.COMBO]
+    assert row["combo_of"] == ["enc4x512", "w_belief2"] and row["adopt_seed1"] is True and not row["same_encoder"] and "latent" not in row["end"]
+    assert {d["cell"]: d for d in tab["due"]}["combo_s2"]["derive"]["from"] == str(out.resolve()) and "combo" not in {d["cell"] for d in tab["due"]}
+    t[(cmp.COMBO + cmp.SEED2, cmp.GATE_END)] = _m(explicit=0.85, belief=2.01, latent=0.9)
+    tab = cmp.build_table(plan, ROOT, _Fake(root, t))
+    assert tab["combo"]["adopt"] is True and tab["adopted"] == ["enc4x512", "w_belief05", "w_belief2"]
+    t[("w_belief2", cmp.GATE_END)] = t[("w_belief2_s2", cmp.GATE_END)] = good
+    t[("w_belief05", cmp.GATE_END)] = t[("w_belief05_s2", cmp.GATE_END)] = _m(explicit=0.90, belief=2.01, latent=0.51)
+    with pytest.raises(ValueError, match="not the combo"):
+        cmp.build_table(plan, ROOT, _Fake(root, t))
+    with pytest.raises(ValueError, match="no combo"):
+        cmp.table_combo(_one_axis_table(tmp_path), ROOT)
+
+
+def _one_axis_table(tmp_path):
+    p = tmp_path / "one.json"
+    p.write_text(json.dumps({"rows": [], "combo": {"cells": ["enc4x512"], "run": False}}), encoding="utf-8")
+    return p
+
+
+def test_compare_resume_weights_report_only_k504(tmp_path, monkeypatch, capsys):
+    ref = _curve(40)
+    _log(tmp_path / "ref.jsonl", ref)
+    _log(tmp_path / "cut.jsonl", ref)
+    _log(tmp_path / "n1.jsonl", _curve(40, 0.05, 1))
+    _log(tmp_path / "n2.jsonl", _curve(40, 0.05, 2))
+    monkeypatch.setattr(cmp, "weight_diff", lambda a, b: {"relative_l2": 0.9, "worst_tensor": "w", "worst_relative_l2": 5.0, "bit_equal": False})
+    rc = cmp.main(["resume", "--cut", str(tmp_path / "cut.jsonl"), "--ref", str(tmp_path / "ref.jsonl"), "--noise", str(tmp_path / "n1.jsonl"),
+                   str(tmp_path / "n2.jsonl"), "--ckpt", "a", "b", "--floor", "c", "d"])
+    out = json.loads(capsys.readouterr().out)
+    assert rc == 0 and out["within"] and out["weights"]["relative_l2"] == 0.9 and "K504" in out["rule"]
+    assert "within" not in out["weights"] and "within" not in out["weights_floor"]

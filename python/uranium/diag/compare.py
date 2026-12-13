@@ -1,4 +1,4 @@
-"""Stage 1 short compare cells (041, K203, K204, K258, K260, K262, K263, K496~K498): fixed train subset, config checks, mid-run stop, judgement table, resume check."""
+"""Stage 1 short compare cells (041, K203, K204, K258, K260, K262, K263, K496~K498, K501~K504): fixed train subset, config checks, mid-run stop, judgement table, resume check."""
 
 import argparse
 import hashlib
@@ -32,7 +32,14 @@ Q_SETS = ("human", "public_bot")
 Q_MEASURES = ("calib", "crps", "brier")
 GATE_DATA = "val"
 GATE_VAL_LIST = "val-list:"
-QUALITY_RULE = "default, unconfirmed (기본안(미확정, 사용자 확인 대기), run table 6.11): 6 measures each against the noise; better if none worse and one better, worse if none better and one worse, else within"
+QUALITY_RULE = "6 measures each against the noise; better if none worse and one better, worse if none better and one worse, else within (K501, user 12-13)"
+X_RULE = "same-encoder cells: x (latent) loss worse than noise -> not adopted (K258, K502, user 12-13); x better alone does not adopt (default, unconfirmed: 기본안(미확정)); encoder cells: x loss left out"
+COMBO = "combo"
+COMBO_CONFIG = "config.toml"
+COMBO_RULE = ("one winner per axis, the best when an axis has several, judged with the K203 rule against base (K263, K503, user 12-13). "
+              "best = lowest mean over seeds 1 and 2 of the sum of diff / noise over the main metrics (mix axis: sample-condition explicit loss), "
+              "ties to the earlier cell (default, unconfirmed: 기본안(미확정))")
+RESUME_RULE = "loss curves decide (K461, 032-R19); weight relative difference reported next to the pre-kill floor, no threshold (K504, user 12-13)"
 GATE_NEEDS = {GATE_MID: {"cond": "truth"}, GATE_END: {"cond": "truth", "latent": True}, GATE_SAMPLE: {"cond": "sample"}}
 
 
@@ -234,8 +241,14 @@ def derive(src: Path, out: Path, seed: int) -> None:
 
 
 def combine(base: Path, cells: list[Path], out: Path) -> dict:
-    b = _flat(_read_toml(base))
-    merged = dict(b)
+    merged, took = merge_configs(base, cells)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(dump_toml(_unflat(merged)), encoding="utf-8", newline="\n")
+    return took
+
+
+def merge_configs(base: Path, cells: list[Path]) -> tuple[dict, dict]:
+    merged = _flat(_read_toml(base))
     took: dict = {}
     for c in cells:
         for k, (old, new) in config_diff(base, c).items():
@@ -248,8 +261,7 @@ def combine(base: Path, cells: list[Path], out: Path) -> dict:
                 merged.pop(k, None)
             else:
                 merged[k] = new
-    out.write_text(dump_toml(_unflat(merged)), encoding="utf-8", newline="\n")
-    return {k: v[1] for k, v in took.items()}
+    return merged, {k: v[1] for k, v in took.items()}
 
 
 def unit_order(seed: int, unit: str) -> bytes:
@@ -411,21 +423,38 @@ def belief_verdicts(j: dict, quality: str | None, keys=MAIN) -> dict:
     return vs
 
 
-def adopt_rule(j: dict, tie: str, keys=MAIN, quality: str | None = None) -> bool | None:
+def x_ok(j: dict, x: bool) -> bool | None:
+    if not x:
+        return True
+    v = j.get("latent", {}).get("verdict")
+    if v is None or v == "unknown":
+        return None
+    return v != WORSE
+
+
+def adopt_rule(j: dict, tie: str, keys=MAIN, quality: str | None = None, x: bool = False) -> bool | None:
     vs = list(belief_verdicts(j, quality, keys).values())
     if len(vs) != len(keys) or "unknown" in vs:
         return None
-    if WORSE in vs:
+    xo = x_ok(j, x)
+    if WORSE in vs or xo is False:
         return False
+    if xo is None:
+        return None
     return BETTER in vs or tie == TIE_ADOPT
 
 
-def mix_rule(j_truth: dict, j_sample: dict) -> bool | None:
+def mix_rule(j_truth: dict, j_sample: dict, x: bool = False) -> bool | None:
     s = j_sample.get("explicit", {}).get("verdict")
     vs = [j_truth[k]["verdict"] for k in MAIN if k in j_truth]
     if s is None or len(vs) != len(MAIN) or "unknown" in vs + [s]:
         return None
-    return s == BETTER and WORSE not in vs
+    xo = x_ok(j_truth, x)
+    if WORSE in vs or xo is False:
+        return False
+    if xo is None:
+        return None
+    return s == BETTER
 
 
 def mid_stop(j: dict) -> bool | None:
@@ -568,46 +597,70 @@ def _cell_sizes(cfg_path: Path, plan: Plan | None = None) -> dict:
     return out
 
 
-def combo_cells(adopted: list) -> dict | None:
-    if len(adopted) < 2:
+def _score(j: dict | None, keys) -> float:
+    if not j or any(k not in j for k in keys):
+        return math.nan
+    tot = 0.0
+    for k in keys:
+        d, n = j[k]["diff"], j[k]["noise"]
+        tot += d / n if n > 0 else (math.copysign(math.inf, d) if d else 0.0)
+    return tot
+
+
+def combo_score(row: dict) -> float:
+    s2 = row.get("seed2") or {}
+    if row["axis"] == "mix":
+        parts = [_score(row.get("sample"), ("explicit",)), _score(s2.get("sample"), ("explicit",))]
+    else:
+        parts = [_score(row.get("end"), MAIN), _score(s2.get("end"), MAIN)]
+    return sum(parts) / len(parts)
+
+
+def combo_cells(rows: list) -> dict | None:
+    if not rows:
         return None
-    names = [c.name for c in adopted]
-    structure = [c.name for c in adopted if c.axis in STRUCTURE]
-    weights = [c.name for c in adopted if c.axis in WEIGHTS]
-    if len(structure) == 1 and len(weights) == 1:
-        return {"cells": structure + weights, "user_decision": False, "why": "structure winner + weight winner (K263)"}
-    axes: dict = {}
-    for c in adopted:
-        axes.setdefault(c.axis, []).append(c.name)
-    why = []
-    if len(structure) > 1:
-        why.append(f"structure winners {structure}")
-    if len(weights) > 1:
-        why.append(f"weight winners {weights}")
-    why += [f"same axis {a}: {n}" for a, n in axes.items() if len(n) > 1]
-    if not (structure and weights):
-        why.append("no structure + weight pair")
-    return {"cells": names, "user_decision": True, "why": "; ".join(why) + ": the combo rule (K263) does not cover this, user decision"}
+    by_axis: dict = {}
+    for r in rows:
+        by_axis.setdefault(r["axis"], []).append(r)
+    best, scores, dropped = {}, {}, []
+    for axis in AXES:
+        rs = by_axis.get(axis, [])
+        if not rs:
+            continue
+        for r in rs:
+            scores[r["cell"]] = combo_score(r)
+        ranked = sorted(rs, key=lambda r: (math.isnan(scores[r["cell"]]), 0.0 if math.isnan(scores[r["cell"]]) else scores[r["cell"]]))
+        best[axis] = ranked[0]["cell"]
+        dropped += [r["cell"] for r in ranked[1:]]
+    return {"cells": list(best.values()), "best": best, "scores": scores, "dropped": dropped, "run": len(best) > 1}
 
 
-def build_table(plan: Plan, cfg_root: Path, res: Results, k480_changed: bool | None = None, extra: dict | None = None, x_in_rule: bool = False) -> dict:
+def build_table(plan: Plan, cfg_root: Path, res: Results, k480_changed: bool | None = None, extra: dict | None = None) -> dict:
     extra = extra or {}
     cells = sorted(plan.cells, key=lambda c: c.order)
-    base_sizes = _cell_sizes(cfg_root / plan.by_name()[plan.base[0]].config)
+    by = plan.by_name()
+    base_sizes = _cell_sizes(cfg_root / by[plan.base[0]].config)
     for c in cells:
         e = _cell_sizes(cfg_root / c.config, plan)["expect"]
         res.expect[c.name] = e
         res.expect.setdefault(c.name + SEED2, e)
     rows, due, adopted = [], [], []
     verdicts: dict = {}
-    for c in cells:
+
+    def quality_of(name: str, belief: bool) -> tuple[dict | None, str | None]:
+        if not belief:
+            return None, None
+        jq = judge_quality(res, plan, name)
+        return jq, quality_verdict(jq)
+
+    def cell_row(c: Cell, belief: bool) -> dict:
         sizes = _cell_sizes(cfg_root / c.config)
         row = {"cell": c.name, "axis": c.axis, "config": c.config, "when": c.when, "after": c.after, "tie": c.tie, "same_encoder": c.same_encoder,
                "lanes": sizes["lanes"], "T": sizes["T"], "segment": sizes["segment"], "note": c.note, **extra.get(c.name, {})}
         log = res.root / c.name / TRAIN_LOG
         if log.exists():
             row["train"] = log_stats(log, sizes["lanes"], sizes["T"], sizes["warmup"])
-        if c.axis == "encoder" and (sizes["segment"], sizes["lanes"], sizes["T"]) != (base_sizes["segment"], base_sizes["lanes"], base_sizes["T"]):
+        if c.axis in ("encoder", COMBO) and (sizes["segment"], sizes["lanes"], sizes["T"]) != (base_sizes["segment"], base_sizes["lanes"], base_sizes["T"]):
             row["unroll_change"] = {"segment": [base_sizes["segment"], sizes["segment"]], "lanes": [base_sizes["lanes"], sizes["lanes"]],
                                     "T": [base_sizes["T"], sizes["T"]]}
         if c.axis == "base":
@@ -618,35 +671,28 @@ def build_table(plan: Plan, cfg_root: Path, res: Results, k480_changed: bool | N
             q = res.quality(c.name)
             if q is not None:
                 row["quality"] = {k: v[0] for k, v in q.items()}
-            rows.append(row)
-            continue
-        belief = c.axis in BELIEF_AXES
-
-        def quality_of(name: str) -> tuple[dict | None, str | None]:
-            if not belief:
-                return None, None
-            jq = judge_quality(res, plan, name)
-            return jq, quality_verdict(jq)
-        keys = MAIN + ("latent",) if (x_in_rule and c.same_encoder) else MAIN
+            return row
+        x = c.same_encoder
+        mix = c.axis == "mix"
         j_end = judge_cell(res, plan, c.name, GATE_END)
         j_mid = judge_cell(res, plan, c.name, GATE_MID)
         if j_mid is not None:
             row["mid"] = {"judge": j_mid, "stop": mid_stop(j_mid)}
         if j_end is not None:
-            if not c.same_encoder:
+            if not x:
                 j_end.pop("latent", None)
             row["end"] = j_end
-        if c.axis == "mix":
+        if mix:
             j_s = judge_cell(res, plan, c.name, GATE_SAMPLE)
             if j_s is not None:
                 row["sample"] = j_s
-            ok = mix_rule(j_end, j_s) if (j_end is not None and j_s is not None) else None
+            ok = mix_rule(j_end, j_s, x) if (j_end is not None and j_s is not None) else None
             row["outside_noise"] = None if j_s is None else j_s.get("explicit", {}).get("verdict") in (WORSE, BETTER)
         else:
-            jq, qv = quality_of(c.name)
+            jq, qv = quality_of(c.name, belief)
             if belief:
                 row["quality"] = {"judge": jq, "verdict": qv}
-            ok = adopt_rule(j_end, c.tie, keys, qv) if j_end is not None else None
+            ok = adopt_rule(j_end, c.tie, MAIN, qv, x) if j_end is not None else None
         if row.get("mid", {}).get("stop"):
             ok = False
         row["adopt_seed1"] = ok
@@ -654,10 +700,14 @@ def build_table(plan: Plan, cfg_root: Path, res: Results, k480_changed: bool | N
         if ok:
             j2 = judge_cell(res, plan, s2, GATE_END)
             if j2 is not None:
-                j2s = judge_cell(res, plan, s2, GATE_SAMPLE) if c.axis == "mix" else None
-                jq2, qv2 = quality_of(s2)
-                ok2 = (mix_rule(j2, j2s) if j2s is not None else None) if c.axis == "mix" else adopt_rule(j2, c.tie, keys, qv2)
+                if not x:
+                    j2.pop("latent", None)
+                j2s = judge_cell(res, plan, s2, GATE_SAMPLE) if mix else None
+                jq2, qv2 = quality_of(s2, belief)
+                ok2 = (mix_rule(j2, j2s, x) if j2s is not None else None) if mix else adopt_rule(j2, c.tie, MAIN, qv2, x)
                 row["seed2"] = {"end": j2, "adopt": ok2}
+                if j2s is not None:
+                    row["seed2"]["sample"] = j2s
                 if belief:
                     row["seed2"]["quality"] = {"judge": jq2, "verdict": qv2}
                 row["adopt"] = bool(ok and ok2) if ok2 is not None else None
@@ -666,10 +716,16 @@ def build_table(plan: Plan, cfg_root: Path, res: Results, k480_changed: bool | N
                 due.append({"cell": s2, "why": f"{c.name} passed with seed 1: seed rerun (K262)", "derive": {"from": c.config, "seed": 2}})
         else:
             row["adopt"] = ok
-        if row["adopt"]:
-            adopted.append(c)
-        verdicts[c.name] = row
+        return row
+
+    for c in cells:
+        row = cell_row(c, c.axis in BELIEF_AXES)
         rows.append(row)
+        if c.axis == "base":
+            continue
+        if row["adopt"]:
+            adopted.append(row)
+        verdicts[c.name] = row
     ran = {c.name for c in cells if res.metrics(c.name, GATE_END) is not None or verdicts.get(c.name, {}).get("mid", {}).get("stop")}
     for c in cells:
         if c.name in ran or c.axis == "base":
@@ -684,12 +740,33 @@ def build_table(plan: Plan, cfg_root: Path, res: Results, k480_changed: bool | N
             due.append({"cell": c.name, "why": "K480 re-decision changed the term scaling (K495)"})
     if k480_changed:
         due.append({"cell": "base_new_s1, base_new_s2", "why": "K480 re-decision changed the term scaling: base again with seeds 1 and 2 (K498)"})
-    return {"rows": rows, "due": due, "adopted": [c.name for c in adopted], "combo": combo_cells(adopted),
-            "rule": {"main": list(MAIN) + (["latent (same encoder)"] if x_in_rule else []), "noise": "|base seed 1 - base seed 2|",
+    combo = combo_cells(adopted)
+    if combo is not None and combo["run"]:
+        parts = [by[n] for n in combo["cells"]]
+        path = res.root / COMBO / COMBO_CONFIG
+        want, _ = merge_configs(cfg_root / by[plan.base[0]].config, [cfg_root / p.config for p in parts])
+        if path.exists():
+            if _flat(_read_toml(path)) != want:
+                raise ValueError(f"{path}: not the combo of the current winners {combo['cells']} (compare combine --table again)")
+            cc = Cell(COMBO, str(path.resolve()), COMBO, max(c.order for c in cells) + 1, same_encoder=all(p.same_encoder for p in parts), note="+".join(combo["cells"]))
+            e = _cell_sizes(path, plan)["expect"]
+            res.expect[COMBO] = e
+            res.expect.setdefault(COMBO + SEED2, e)
+            row = cell_row(cc, any(p.axis in BELIEF_AXES for p in parts))
+            row["combo_of"] = combo["cells"]
+            rows.append(row)
+            combo["adopt"] = row["adopt"]
+            if res.metrics(COMBO, GATE_END) is None and not row.get("mid", {}).get("stop"):
+                due.append({"cell": COMBO, "why": f"combo of {combo['cells']} (K503)"})
+        else:
+            due.append({"cell": COMBO, "why": f"combo of {combo['cells']}: write its config with compare combine --table (K503)",
+                        "combine": {"base": by[plan.base[0]].config, "cells": [p.config for p in parts], "out": str(path)}})
+    return {"rows": rows, "due": due, "adopted": [r["cell"] for r in adopted], "combo": combo,
+            "rule": {"main": list(MAIN), "x_loss": X_RULE, "noise": "|base seed 1 - base seed 2|",
                      "adopt": "no main metric worse than noise and one better (K203); tie=adopt cells also when all within (K205, K206)",
                      "belief_quality": "belief axes: belief NLL within noise -> sample quality (①-9, m 32, human and public bot, |calib|, CRPS, Brier) decides (K205, K259, 036 §2)", "quality_merge": QUALITY_RULE,
                      "mix": "sample-condition explicit loss better than noise and truth-condition main metrics not worse (K260, K496)",
-                     "mid_stop": "at the mid checkpoint both main metrics worse than noise (K497)", "boot": f"{res.n_boot} unit bootstrap 95% (K262)"}}
+                     "combo": COMBO_RULE, "mid_stop": "at the mid checkpoint both main metrics worse than noise (K497)", "boot": f"{res.n_boot} unit bootstrap 95% (K262)"}}
 
 
 def _fmt(x, nd=4):
@@ -735,7 +812,7 @@ def markdown(t: dict) -> str:
     qrows = [r for r in t["rows"] if "quality" in r and r["axis"] != "base"]
     if qrows:
         qkeys = [f"q.{s}.{k}" for s in Q_SETS for k in Q_MEASURES]
-        out += ("\n| belief 축 칸 | belief NLL 판정 | 표본 품질 판정(①-9, 기본안(미확정, 사용자 확인 대기)) | " + " | ".join(qkeys) + " |\n|" + "---|" * (3 + len(qkeys)) + "\n")
+        out += ("\n| belief 축 칸 | belief NLL 판정 | 표본 품질 판정(①-9, K501) | " + " | ".join(qkeys) + " |\n|" + "---|" * (3 + len(qkeys)) + "\n")
         for r in qrows:
             q = r["quality"]
             nll = (r.get("end") or {}).get("belief", {}).get("verdict", "")
@@ -750,7 +827,11 @@ def markdown(t: dict) -> str:
         out += "\n다음 칸:\n" + "".join(f"- {d['cell']}: {d['why']}\n" for d in t["due"])
     if t["combo"]:
         c = t["combo"]
-        out += f"\n조합 칸(K263): {', '.join(c['cells'])}" + (f" — 사용자 판단 필요({c['why']})" if c["user_decision"] else "") + "\n"
+        best = ", ".join(f"{a} {n} ({_fmt(c['scores'][n], 2)})" for a, n in c["best"].items())
+        rest = ", ".join(f"{n} ({_fmt(c['scores'][n], 2)})" for n in c["dropped"])
+        head = f"조합 칸(K503): {' + '.join(c['cells'])}" if c["run"] else "조합 칸(K503): 없음(승자 항목 하나)"
+        out += (f"\n{head}\n- 항목별 최선: {best}" + (f"\n- 뺀 승자: {rest}" if rest else "")
+                + "\n- 최선 = seed 1·2 평균 Σ(차 ÷ 잡음 폭), 낮을수록 좋음, 같으면 앞 칸(기본안(미확정))\n")
     return out
 
 
@@ -759,7 +840,7 @@ def table_main(a) -> int:
     res = Results(a.root, a.boot, a.seed)
     extra = json.loads(a.extra.read_text(encoding="utf-8")) if a.extra else None
     k480 = {"changed": True, "same": False, "unknown": None}[a.k480]
-    t = build_table(plan, a.cfg_root, res, k480, extra, a.x_in_rule)
+    t = build_table(plan, a.cfg_root, res, k480, extra)
     text = json.dumps(t, indent=1, default=float)
     if a.out_json:
         a.out_json.write_text(text, encoding="utf-8")
@@ -860,6 +941,7 @@ def resume_main(a) -> int:
         out["weights"] = weight_diff(a.ckpt[0], a.ckpt[1])
     if a.floor:
         out["weights_floor"] = weight_diff(a.floor[0], a.floor[1])
+    out["rule"] = RESUME_RULE
     print(json.dumps(out, indent=1))
     return 0 if out.get("within", True) else 1
 
@@ -870,9 +952,19 @@ def derive_main(a) -> int:
     return 0
 
 
+def table_combo(path: Path, cfg_root: Path) -> list[Path]:
+    t = json.loads(Path(path).read_text(encoding="utf-8"))
+    c = t.get("combo")
+    if not c or not c.get("run"):
+        raise ValueError(f"{path}: no combo (winners on fewer than two axes, K503)")
+    conf = {r["cell"]: r["config"] for r in t["rows"]}
+    return [cfg_root / conf[n] for n in c["cells"]]
+
+
 def combine_main(a) -> int:
-    took = combine(a.base, a.cells, a.out)
-    print(json.dumps({"out": str(a.out), "changes": took}, indent=1))
+    cells = table_combo(a.table, a.cfg_root) if a.table else a.cells
+    took = combine(a.base, cells, a.out)
+    print(json.dumps({"out": str(a.out), "cells": [str(c) for c in cells], "changes": took}, indent=1))
     return 0
 
 
@@ -913,7 +1005,6 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--root", type=Path, required=True)
     s.add_argument("--k480", choices=("changed", "same", "unknown"), default="unknown")
     s.add_argument("--extra", type=Path, help="JSON {cell: {column: value}}, e.g. bc250 belief sample latency (K226)")
-    s.add_argument("--x-in-rule", action="store_true", help="also judge same-encoder cells on the x loss (K258)")
     s.add_argument("--boot", type=int, default=gs.BOOT)
     s.add_argument("--seed", type=int, default=gs.BOOT_SEED)
     s.add_argument("--out-json", type=Path)
@@ -935,10 +1026,13 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--out", type=Path, required=True)
     s.set_defaults(fn=derive_main)
 
-    s = sub.add_parser("combine", help="base config + the changes of winner cells (K263)")
+    s = sub.add_parser("combine", help="base config + the changes of winner cells: from the table, one best winner per axis (K263, K503)")
     s.add_argument("--base", type=Path, required=True)
-    s.add_argument("--cells", type=Path, nargs="+", required=True)
-    s.add_argument("--out", type=Path, required=True)
+    g = s.add_mutually_exclusive_group(required=True)
+    g.add_argument("--table", type=Path, help="table JSON of compare table: its combo cells")
+    g.add_argument("--cells", type=Path, nargs="+")
+    s.add_argument("--cfg-root", type=Path, default=Path("."))
+    s.add_argument("--out", type=Path, required=True, help="<root>/combo/config.toml for compare table")
     s.set_defaults(fn=combine_main)
 
     a = p.parse_args(argv)
