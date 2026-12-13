@@ -53,9 +53,9 @@
 | 0. 표본 품질 시작점(한 번만) | CPU 장비 | `python -m uranium.diag.gate starts --data val --sets human public_bot --out <R>/starts_val.jsonl`(①-9 규칙: 촉발 5,000 + 간격 40 step 5,000, 묶음마다) |
 | 0. 설정 검사 | 아무 곳 | `python -m uranium compare check`(실패하면 칸 시작 안 함) |
 | 1. 학습 | Windows CUDA 학습 호스트 | `python -m uranium train --run cmp-<칸> --config config/compare/<칸>.toml --log <R>/<칸>/train.jsonl` |
-| 2. 중간 검증 | Linux ROCm 호스트(학습과 병행) | ckpt-1221이 push되면 로컬로 복사 뒤 `python -m uranium.diag.gate run --ckpt <복사본> --data val --lanes 2 --device cuda --out <R>/<칸>/gate_mid` |
+| 2. 중간 검증 | Linux ROCm 호스트(학습과 병행) | ckpt-1221이 push되면 로컬로 복사 뒤 `python -m uranium.diag.gate run --ckpt <복사본> --data val --lanes 8 --steps 256 --device cuda --out <R>/<칸>/gate_mid` |
 | 3. 중간 멈춤 판정 | 아무 곳 | `python -m uranium compare mid --base <R>/base_s1/gate_mid <R>/base_s2/gate_mid --cell <R>/<칸>/gate_mid --update 1221` → `"stop": true`이면 그 칸 run 폴더에 `STOP` 파일(041-R40) |
-| 4. 끝 검증 | Linux ROCm 호스트 | `... gate run --ckpt <S>/checkpoints/cmp-<칸>/ckpt-2442 --data val --lanes 2 --latent --device cuda --out <R>/<칸>/gate_end`. 기준 두 칸·belief 축 칸(belief_s·belief_l·belief_prepend·belief_cross5·그 seed 2)은 + `--starts <R>/starts_val.jsonl`(①-9 표본 품질) |
+| 4. 끝 검증 | Linux ROCm 호스트 | `... gate run --ckpt <S>/checkpoints/cmp-<칸>/ckpt-2442 --data val --lanes 8 --steps 256 --latent --device cuda --out <R>/<칸>/gate_end`. 기준 두 칸·belief 축 칸(belief_s·belief_l·belief_prepend·belief_cross5·그 seed 2)은 + `--starts <R>/starts_val.jsonl`(①-9 표본 품질) |
 | 4'. 표본 조건 | Linux ROCm 호스트 | 기준 두 칸·표본 섞기 칸만: 4의 명령(`--starts` 없이) + `--cond sample`, `--out <R>/<칸>/gate_end_sample` |
 | 5. 판정 표 | 아무 곳 | `python -m uranium compare table --root <R> --k480 same\|changed\|unknown [--extra <bc250 표본 지연 JSON>] --out-md <R>/table.md --out-json <R>/table.json` |
 | 6. 조합 칸 설정 | 아무 곳 | 표의 "다음 칸"에 combo가 나오면 `python -m uranium compare combine --base config/compare/base_s1.toml --table <R>/table.json --out <R>/combo/config.toml` → 1~5를 `--config <R>/combo/config.toml`, 칸 이름 combo로. 다른 칸(재실행·조건부 칸·판정 대기 칸)이 남아 있으면 combo를 내놓지 않음("대기"로 표시). 승자가 바뀌어 설정이 어긋나거나, combo gate pass의 체크포인트 학습 설정(gate 기록 `train_config`) 지문이 지금 combo 설정과 다르면 `compare table`이 멈춤 |
@@ -84,6 +84,7 @@
 | 기준 두 칸·표본 섞기 칸(+ 표본 조건) | 3번 | 약 150시간 |
 | 11~21칸 합 | — | 약 1,100~2,000시간 = bc250 두 대로 약 23~42일 |
 
+- 위 시간은 최적화 전(레인 2). 최적화 뒤 레인 8·T 256(위 절차 명령): 정답 약 16.5 h·끝 약 27 h·표본 약 39 h, 비교 전체 bc250 두 대로 약 12~23일 [추정, [gate_speed](../bench/2026_12_13_07_18_gate_speed.md) 7절].
 - 학습 한 칸(어림 18.6시간 ~ 2절 실측 어림 41시간)보다 2~8배 → 6절 2번.
 - `--starts`(①-9) 붙인 끝 검증은 시작점 약 2만 개 몫이 더해짐: 정의서 어림 bc250 약 1시간 [추정, 미측정].
 
