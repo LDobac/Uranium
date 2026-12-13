@@ -47,7 +47,7 @@ def s2cfg(**over):
     return train2.Stage2Cfg(**kw)
 
 
-def make(data, s2=None, sources=("test",), **over):
+def make(data, s2=None, sources=("test",), dagger=None, **over):
     from uranium import train, train2
     from uranium.model.world import WMConfig
 
@@ -56,7 +56,7 @@ def make(data, s2=None, sources=("test",), **over):
     kw.update(over)
     cfg = train.TrainCfg(**kw)
     items = ld.catalog([data])
-    return train2.Stage2Trainer(cfg, items, "cpu", s2 or s2cfg(), list(sources), net_sizes=TINY, wm_cfg=WMConfig(action=16, sample=16),
+    return train2.Stage2Trainer(cfg, items, "cpu", s2 or s2cfg(), list(sources), dagger=dagger, net_sizes=TINY, wm_cfg=WMConfig(action=16, sample=16),
                                 belief_kw=BELIEF, feed_opt={"sources": SOURCES}, provisional=True)
 
 

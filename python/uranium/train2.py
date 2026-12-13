@@ -1,4 +1,4 @@
-"""Stage 2 BC fine-tuning from a stage 1 checkpoint: BC heads, imagine head, critic, world model + belief (041-R1·R4·R7·R33·R36·R40)."""
+"""Stage 2 BC fine-tuning from a stage 1 checkpoint: BC heads, imagine head, critic, world model + belief and DAgger rounds (041-R1·R4·R7·R22·R33·R36·R40)."""
 
 import argparse
 import hashlib
@@ -14,8 +14,11 @@ from uranium.model.stage2 import CRITIC_WEIGHT, HEAD_WEIGHTS, IMAGINE_WEIGHTS, S
 from uranium.shard import loader as ld
 from uranium.shard import trainfeed as tf
 
-PHASE_ALL, PHASE_TARGET, PHASE_MIX = "all", "target", "mix"
+PHASE_ALL, PHASE_TARGET, PHASE_MIX, PHASE_ROUND = "all", "target", "mix", "round"
 PREVIOUS = {PHASE_TARGET: PHASE_ALL, PHASE_MIX: PHASE_TARGET}
+SAWTOOTH = (PHASE_MIX, PHASE_ROUND)
+ROUND_KEYS = ("round_share", "dagger_shards")
+MAX_ROUNDS = 5
 STAGE = 2
 MIX_SALT = "teacher-mix"
 MIX_WARMUP_SHARE = 0.05
@@ -36,6 +39,8 @@ class Stage2Cfg:
     mix_epochs: int = 7
     mix_lr_scale: float = 0.1
     race_share: str = "cp4"
+    round_share: float | None = None
+    dagger_shards: list = field(default_factory=list)
 
     def check(self) -> "Stage2Cfg":
         if self.world is None:
@@ -54,6 +59,12 @@ class Stage2Cfg:
             raise ValueError("[stage2] mix_epochs >= 1 (041-R14) and mix_lr_scale > 0 (041-R3)")
         if self.race_share not in RACE_SHARES:
             raise ValueError(f"[stage2] race_share must be one of {list(RACE_SHARES)} (human race ratio of the teacher mix, K283 axis 3, 041-R34)")
+        if self.round_share is not None and not 0.0 < self.round_share < 1.0:
+            raise ValueError("[stage2] round_share must be in (0, 1) (teacher + DAgger step share of a round, 041-R26 axis 2)")
+        if len(set(self.dagger_shards)) != len(self.dagger_shards):
+            raise ValueError("[stage2] dagger_shards names a folder twice (041-R13)")
+        if len(self.dagger_shards) > MAX_ROUNDS:
+            raise ValueError(f"[stage2] dagger_shards lists {len(self.dagger_shards)} rounds, at most {MAX_ROUNDS} (041-R22 ⑤)")
         return self
 
     def check_mix(self) -> None:
@@ -61,6 +72,18 @@ class Stage2Cfg:
             raise ValueError("[stage2] teacher_sources: list the teacher sources of the teacher mix (041-R34)")
         if self.teacher_share is None:
             raise ValueError("[stage2] teacher_share (teacher step share of the teacher mix, 041-R26) is TBD(M9, 041-R37): set it in the config")
+
+    def check_round(self) -> None:
+        if not self.teacher_sources:
+            raise ValueError("[stage2] teacher_sources: list the teacher sources, a round trains on human + teacher + DAgger games (041-R22 ④)")
+        if not self.dagger_shards:
+            raise ValueError("[stage2] dagger_shards: list the DAgger shard folders of rounds 1..R, round R is their count (041-R22 ④)")
+        if self.round_share is None:
+            raise ValueError("[stage2] round_share (teacher + DAgger step share of a round, 041-R26 axis 2) is TBD(M9, decided after the "
+                             "round 1 games, ②-DP7b): set it in the config")
+
+    def round_info(self) -> dict:
+        return {"round": len(self.dagger_shards), "dagger_shards": list(self.dagger_shards), "round_share": self.round_share}
 
 
 @dataclass
@@ -125,6 +148,16 @@ def stage2_items(data: DataCfg2, root: Path) -> tuple[list, frozenset[str] | Non
     return items, units
 
 
+def dagger_items(names: list, root: Path) -> dict:
+    out = {}
+    for n in names:
+        d = Path(n) if Path(n).is_absolute() else Path(root) / n
+        if not d.is_dir():
+            raise FileNotFoundError(f"[stage2] dagger_shards folder {d} not found (041-R22 ④)")
+        out[n] = train.train_items([d], root)
+    return out
+
+
 def stage1_mix(d: Path, meta: dict, cfg: train.TrainCfg) -> None:
     mix = float(meta.get("train", {}).get("belief_mix", 0.0))
     if mix != cfg.belief_mix:
@@ -174,12 +207,19 @@ def race_targets(steps: dict, frac: float, race_share: str) -> dict:
     return out
 
 
-def mix_items(items: list, teacher_sources: list, share: float, seed: int, step_frames: int, race_share: str = "cp4") -> tuple[list, dict]:
+def mix_items(items: list, teacher_sources: list, share: float, seed: int, step_frames: int, race_share: str = "cp4",
+              dagger: list = ()) -> tuple[list, dict]:
     want = set(teacher_sources)
+    dagger = list(dagger)
     teacher = [it for it in items if str(it.meta.get("src", "")) in want]
     human = target_items(human_items(items, teacher_sources))
     if not teacher:
         raise RuntimeError(f"no teacher games of {sorted(want)} in the data (041-R34)")
+    both = {it.key for it in items} & {it.key for it in dagger}
+    if both:
+        raise RuntimeError(f"{len(both)} DAgger games are also in [data] (041-R13)")
+    d_steps = sum(bc_steps(it, step_frames) for it in dagger)
+    teacher = teacher + dagger
     if not human:
         raise RuntimeError("no target map human games in the data for the teacher mix (041-R34)")
     games: dict = {}
@@ -213,16 +253,22 @@ def mix_items(items: list, teacher_sources: list, share: float, seed: int, step_
         by[f"{key[0]}:{key[1]}"] = {"games": len(gs), "kept_games": sum(h in keep for h, _ in gs), "steps": n_key, "kept_steps": got,
                                     "short_steps": max(0, round(targets[key] - n_key))}
     kept = sum(v["kept_steps"] for v in by.values())
-    out = [it for it in items if str(it.meta.get("src", "")) in want or it.key[0] in keep]
-    info = {"teacher_share": share, "race_share": race_share, "counted": "bc_steps", "fraction": frac, "teacher_steps": t_steps,
+    out = [it for it in items if str(it.meta.get("src", "")) in want or it.key[0] in keep] + dagger
+    info = {"teacher_share": share, "race_share": race_share, "counted": "bc_steps", "fraction": frac, "teacher_steps": t_steps, "dagger_steps": d_steps,
             "human_steps": h_steps, "human_kept_steps": kept, "share_got": t_steps / max(1, t_steps + kept), "strata": by,
             "short": {k: v["short_steps"] for k, v in by.items() if v["short_steps"] > 0}}
     return out, info
 
 
 def stage2_fingerprint(base: str, s2: Stage2Cfg, sources: list) -> str:
-    blob = json.dumps({"base": base, "stage2": asdict(s2), "sources": sorted(sources)}, sort_keys=True).encode()
+    s = {k: v for k, v in asdict(s2).items() if k not in ROUND_KEYS}
+    blob = json.dumps({"base": base, "stage2": s, "sources": sorted(sources)}, sort_keys=True).encode()
     return hashlib.sha256(blob).hexdigest()
+
+
+def round_fingerprint(base: str, info: dict) -> str:
+    r = {k: info[k] for k in ("round", "dagger_shards", "round_share")}
+    return hashlib.sha256(json.dumps({"base": base, "round": r}, sort_keys=True).encode()).hexdigest()
 
 
 def target_run_of(target_from: Path) -> str:
@@ -234,8 +280,8 @@ def target_run_of(target_from: Path) -> str:
 
 def check_target_run(target_from: Path, run: str, flag: str = "--target-from") -> None:
     if target_run_of(target_from) == run:
-        phase = "teacher mix phase" if flag == "--mix-from" else "target map phase"
-        raise ValueError(f"{flag} {target_from} is in run {run}: give the {phase} its own --run (041-R4, 041-R34)")
+        phase = {"--mix-from": "teacher mix phase", "--round-from": "DAgger round"}.get(flag, "target map phase")
+        raise ValueError(f"{flag} {target_from} is in run {run}: give the {phase} its own --run (041-R4, 041-R34, 041-R22 ④)")
 
 
 def stage1_meta(d: Path, tr: train.Trainer) -> dict:
@@ -252,8 +298,11 @@ def stage1_meta(d: Path, tr: train.Trainer) -> dict:
 
 
 class Stage2Trainer(train.Trainer):
-    def __init__(self, cfg: train.TrainCfg, items: list, device, s2: Stage2Cfg, sources: list, **kw):
+    def __init__(self, cfg: train.TrainCfg, items: list, device, s2: Stage2Cfg, sources: list, dagger: dict | None = None, **kw):
         s2.check()
+        dagger = dict(dagger or {})
+        if sorted(dagger) != sorted(s2.dagger_shards):
+            raise ValueError(f"DAgger items given for {sorted(dagger)}, [stage2] dagger_shards {s2.dagger_shards} (041-R22 ④)")
         opt = dict(kw.pop("feed_opt", None) or {})
         opt["privileged"] = True
         human = human_items(items, s2.teacher_sources)
@@ -268,12 +317,16 @@ class Stage2Trainer(train.Trainer):
         self.target_from: dict | None = None
         self.mix_from: dict | None = None
         self.mix: dict | None = None
+        self.dagger = {k: list(v) for k, v in dagger.items()}
+        self.round: dict | None = None
+        self.round_from: dict | None = None
         self.epoch_start = 0
         self.epoch_len = 0
         self.last_sw = None
         self.weights.world = float(s2.world)
         self.s2w = Stage2Weights(dict(s2.heads), dict(s2.imagine), float(s2.critic))
-        self.fp = stage2_fingerprint(self.fp, s2, self.sources)
+        self.base_fp = stage2_fingerprint(self.fp, s2, self.sources)
+        self.fp = self.base_fp
 
     def _finish_window(self, win, main: train.Data, raw: dict):
         rows = main.rows
@@ -291,14 +344,36 @@ class Stage2Trainer(train.Trainer):
 
     def extra_meta(self) -> dict:
         return {"stage": STAGE, "phase": self.phase, "stage2": asdict(self.s2), "sources": self.sources, "init_from": self.init_from,
-                "lr_scale": self.lr_scale, "phase_start": self.phase_start, "epoch_start": self.epoch_start, "target_from": self.target_from, "mix_from": self.mix_from, "mix": self.mix}
+                "lr_scale": self.lr_scale, "phase_start": self.phase_start, "epoch_start": self.epoch_start, "target_from": self.target_from, "mix_from": self.mix_from, "mix": self.mix,
+                "round": self.round, "round_from": self.round_from}
+
+    def load(self, d: Path) -> None:
+        meta = json.loads((Path(d) / train.STATE).read_text(encoding="utf-8"))
+        phase, got = meta.get("phase"), meta.get("round")
+        if self.phase == PHASE_ROUND:
+            if phase != PHASE_ROUND:
+                raise RuntimeError(f"{d}: {phase} phase checkpoint in round {self.round['round']}'s run: give the round its own --run (041-R22 ④)")
+            want = {k: self.round[k] for k in ("round", "dagger_shards", "round_share")}
+            have = {k: (got or {}).get(k) for k in want}
+            if have != want:
+                raise RuntimeError(f"{d}: round {have}, this config round {want}: resume refused (041-R40)")
+        elif phase == PHASE_ROUND:
+            if not isinstance(got, dict):
+                raise RuntimeError(f"{d}: round checkpoint without its round record (041-R40)")
+            self.fp = round_fingerprint(self.base_fp, got)
+        try:
+            super().load(d)
+        except BaseException:
+            if self.phase != PHASE_ROUND:
+                self.fp = self.base_fp
+            raise
 
     def extra_load(self, meta: dict) -> None:
         if meta.get("stage") != STAGE:
             raise RuntimeError(f"stage {meta.get('stage')} checkpoint: resume takes stage 2 checkpoints, a stage 1 one goes to --init (041-R33)")
         self.init_from = meta.get("init_from")
         if meta["phase"] != self.phase:
-            self._enter(meta["phase"])
+            self._enter(meta["phase"], meta.get("round"))
         self.lr_scale = float(meta["lr_scale"])
         self.phase_start = int(meta["phase_start"])
         if "epoch_start" not in meta:
@@ -307,6 +382,7 @@ class Stage2Trainer(train.Trainer):
         self.epoch_start = int(meta["epoch_start"])
         self.target_from = meta["target_from"]
         self.mix_from = meta.get("mix_from")
+        self.round_from = meta.get("round_from")
 
     def init_weights(self, d: Path) -> None:
         d = Path(d)
@@ -316,7 +392,24 @@ class Stage2Trainer(train.Trainer):
         train.load_model(self.model, d / train.MODEL)
         self.init_from = {"dir": d.name, "step": int(meta["step"]), "fingerprint": meta["fingerprint"]}
 
-    def _enter(self, phase: str) -> None:
+    def round_items(self, info: dict) -> tuple[list, dict]:
+        names = list(info["dagger_shards"])
+        if len(names) != int(info["round"]):
+            raise RuntimeError(f"round {info['round']} with {len(names)} DAgger shard folders: round R trains on rounds 1..R (041-R22 ④)")
+        missing = [n for n in names if n not in self.dagger]
+        if missing:
+            raise RuntimeError(f"DAgger shard folders {missing} of round {info['round']} are not in [stage2] dagger_shards (041-R40)")
+        dagger = [it for n in names for it in self.dagger[n]]
+        if not dagger:
+            raise RuntimeError(f"no train-share DAgger games in {names} (041-R22 ④)")
+        if len({it.key for it in dagger}) != len(dagger):
+            raise RuntimeError(f"a DAgger game is in two of {names} (041-R13)")
+        sf = int(self.feed_opt.get("step_frames", train.STEP_FRAMES))
+        items, mix = mix_items(self.all_items, self.s2.teacher_sources, float(info["round_share"]), self.cfg.seed, sf, self.s2.race_share, dagger)
+        mix["dagger_games"] = {n: len(self.dagger[n]) for n in names}
+        return items, mix
+
+    def _enter(self, phase: str, info: dict | None = None) -> None:
         sf = int(self.feed_opt.get("step_frames", train.STEP_FRAMES))
         if phase == PHASE_ALL:
             items = human_items(self.all_items, self.s2.teacher_sources)
@@ -335,6 +428,19 @@ class Stage2Trainer(train.Trainer):
                 elog(f"[train2] warning: race pools short of the {self.s2.race_share} target (steps) {self.mix['short']}: the teacher share comes out "
                      f"{self.mix['share_got']:.4f} instead of {self.s2.teacher_share} (041-R26 axis 3, R34)")
             self.lr_scale, self.epochs_cap = float(self.s2.mix_lr_scale), int(self.s2.mix_epochs)
+        elif phase == PHASE_ROUND:
+            if info is None:
+                self.s2.check_round()
+                info = self.s2.round_info()
+            items, self.mix = self.round_items(info)
+            if self.mix["short"]:
+                from uranium.storage.config import elog
+
+                elog(f"[train2] warning: race pools short of the {self.s2.race_share} target (steps) {self.mix['short']}: the teacher + DAgger share "
+                     f"comes out {self.mix['share_got']:.4f} instead of {info['round_share']} (041-R26 axis 2·3, R34)")
+            self.round = {k: info[k] for k in ("round", "dagger_shards", "round_share")}
+            self.fp = round_fingerprint(self.base_fp, self.round)
+            self.lr_scale, self.epochs_cap = float(self.s2.mix_lr_scale), 1
         else:
             raise RuntimeError(f"stage 2 phase {phase!r} unknown (041-R33)")
         self.phase = phase
@@ -343,7 +449,7 @@ class Stage2Trainer(train.Trainer):
         self.decay = train.decay_len(self.cfg, self.per_epoch)
 
     def _to_phase(self, phase: str) -> None:
-        if self.phase != PREVIOUS[phase]:
+        if phase != PHASE_ROUND and self.phase != PREVIOUS[phase]:
             raise RuntimeError(f"the checkpoint is in the {self.phase} phase: the {phase} phase starts from the {PREVIOUS[phase]} phase end (041-R33)")
         self.start()
         self.known_invalid.update(self.feed.known_invalid())
@@ -368,9 +474,32 @@ class Stage2Trainer(train.Trainer):
         self._to_phase(PHASE_MIX)
         self.mix_from = None if src is None else {"dir": Path(src).name, "step": self.step, "fingerprint": self.fp}
 
+    def to_round(self, src: Path | None = None) -> None:
+        self.s2.check_round()
+        info = self.s2.round_info()
+        r = info["round"]
+        if self.phase == PHASE_MIX:
+            if r != 1:
+                raise RuntimeError(f"a teacher mix checkpoint starts round 1, [stage2] dagger_shards lists {r} rounds (041-R22 ④)")
+            if not self.ended:
+                raise RuntimeError(f"the teacher mix stopped at update {self.step} inside an epoch: --round-from takes a teacher mix epoch end "
+                                   "(041-R3 ②, R22 ④)")
+        elif self.phase == PHASE_ROUND:
+            prev = self.round
+            if not (self.ended and self.epoch + 1 >= self.epochs_cap):
+                raise RuntimeError(f"round {prev['round']} stopped at update {self.step} before its end: --round-from takes the previous round end (041-R22 ④)")
+            if prev["round"] != r - 1 or prev["dagger_shards"] != info["dagger_shards"][:-1]:
+                raise RuntimeError(f"round {prev['round']} checkpoint with DAgger shards {prev['dagger_shards']}: round {r} takes them plus "
+                                   f"its own as [stage2] dagger_shards, now {info['dagger_shards']} (041-R22 ④)")
+        else:
+            raise RuntimeError(f"the checkpoint is in the {self.phase} phase: a round starts from the teacher mix or the previous round end (041-R22 ④)")
+        frm = None if src is None else {"dir": Path(src).name, "step": self.step, "fingerprint": self.fp, "phase": self.phase}
+        self._to_phase(PHASE_ROUND)
+        self.round_from = frm
+
     def _open(self, state: dict | None) -> None:
         super()._open(state)
-        if self.phase != PHASE_MIX:
+        if self.phase not in SAWTOOTH:
             return
         if state is None:
             self.opt = self.new_optimizer()
@@ -394,8 +523,11 @@ class Stage2Trainer(train.Trainer):
         t = 1.0 if u >= n - 1 else (u - w) / (n - 1 - w)
         return c.min_lr + 0.5 * (c.lr - c.min_lr) * (1.0 + math.cos(math.pi * t))
 
+    def keep_due_at(self, step: int) -> str | None:
+        return None if self.phase == PHASE_ROUND else super().keep_due_at(step)
+
     def lr_now(self) -> float:
-        if self.phase == PHASE_MIX:
+        if self.phase in SAWTOOTH:
             return self.mix_lr() * self.lr_scale
         d = self.decay_at()
         c = replace(self.cfg, decay_start=-1 if d is None else d - self.phase_start)
@@ -419,6 +551,9 @@ def main(argv: list[str] | None = None) -> int:
                    help="all-map phase checkpoint folder (kept as is): this run goes on from it on the target maps, lr x target_lr_scale (041-R4)")
     p.add_argument("--mix-from", type=Path, default=None,
                    help="target map phase end checkpoint folder (kept as is): this run goes on from it with the teacher mix, lr x mix_lr_scale (041-R3, R34)")
+    p.add_argument("--round-from", type=Path, default=None,
+                   help="teacher mix epoch end or previous round end checkpoint folder (kept as is): this run trains DAgger round R = "
+                        "len([stage2] dagger_shards) from it, one epoch, lr x mix_lr_scale (041-R22 ④)")
     p.add_argument("--backend", choices=["cuda", "cpu"], default="cuda")
     p.add_argument("--total", type=int, default=None, help="updates to train (default [train] total; 0 = until the epochs end)")
     p.add_argument("--bins", type=Path, default=None, help="bin table: the stage 1 checkpoint bins.json or a TOML (035 §2.1)")
@@ -427,8 +562,10 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--data-root", type=Path, default=None, help="shared root holding the shards and split lists (default URANIUM_SHARED_DIR)")
     p.add_argument("--log", type=Path, default=None, help="append one JSON line per update and one label count line per checkpoint")
     a = p.parse_args(argv)
-    if sum(x is not None for x in (a.init, a.target_from, a.mix_from)) != 1:
-        p.error("give exactly one of --init (all-map phase start), --target-from (target map phase start) or --mix-from (teacher mix start)")
+    starts = {"--init": a.init, "--target-from": a.target_from, "--mix-from": a.mix_from, "--round-from": a.round_from}
+    if sum(x is not None for x in starts.values()) != 1:
+        p.error("give exactly one of --init (all-map phase start), --target-from (target map phase start), --mix-from (teacher mix start) "
+                "or --round-from (DAgger round start)")
     if a.backend == "cuda":
         train.alloc_default()
         train.train_defaults()
@@ -454,29 +591,46 @@ def main(argv: list[str] | None = None) -> int:
             elog(f"[train2] no bin table {e.filename}: give --bins (035 §2.1), or --provisional for smoke runs only (K463)")
             return 2
     configure(a.backend)
-    src = a.target_from if a.target_from is not None else a.mix_from
+    flag = next(k for k, v in starts.items() if v is not None)
+    src = None if flag == "--init" else starts[flag]
     if src is not None:
         try:
-            check_target_run(src, a.run, "--target-from" if a.target_from is not None else "--mix-from")
+            check_target_run(src, a.run, flag)
         except ValueError as e:
             elog(f"[train2] {e}")
+            return 2
+    if flag == "--round-from":
+        try:
+            s2.check_round()
+        except ValueError as e:
+            elog(f"[train2] {a.config}: {e}")
             return 2
     root = a.data_root or sc.shared
     items, units = stage2_items(data, root)
     elog(f"[train2] {len(items)} train-share games of sources {data.sources} from {data.root}{f' (subset {data.subset})' if data.subset else ''}")
+    try:
+        dagger = dagger_items(s2.dagger_shards, root)
+    except FileNotFoundError as e:
+        elog(f"[train2] {e}")
+        return 2
+    if dagger:
+        elog(f"[train2] DAgger train-share games {json.dumps({k: len(v) for k, v in dagger.items()})}")
     stop.install_stop_handler("train2")
-    tr = Stage2Trainer(cfg, items, torch.device(a.backend), s2, data.sources, net_sizes=net_sizes, bins=bins, pre_of=train.map_pre_of(),
-                       provisional=a.provisional, subset=train.subset_digest(units))
+    tr = Stage2Trainer(cfg, items, torch.device(a.backend), s2, data.sources, dagger=dagger, net_sizes=net_sizes, bins=bins,
+                       pre_of=train.map_pre_of(), provisional=a.provisional, subset=train.subset_digest(units))
     try:
         if a.init is not None:
             tr.init_weights(a.init)
         else:
             tr.load(src)
-            if a.target_from is not None:
+            if flag == "--target-from":
                 tr.to_target(src)
-            else:
+            elif flag == "--mix-from":
                 tr.to_mix(src)
                 elog("[train2] teacher mix " + json.dumps(tr.mix))
+            else:
+                tr.to_round(src)
+                elog(f"[train2] round {tr.round['round']} " + json.dumps(tr.mix))
         tr.check_schedule(total)
     except (RuntimeError, ValueError) as e:
         elog(f"[train2] {src or a.init}: {e}")

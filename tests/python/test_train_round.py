@@ -1,0 +1,336 @@
+import json
+import math
+
+import pytest
+
+from test_shard_feed import _write_game, teacher_blob, teacher_raws
+from test_train_stage2 import _fake, _meta_of, _Reached, digest, make, s2cfg
+from uranium.shard import loader as ld
+
+pytestmark = pytest.mark.cpp
+
+torch = pytest.importorskip("torch")
+
+ROUND_SEEDS = {"r1": (101, 102, 103), "r2": (111, 112, 113), "r3": (121, 122)}
+
+
+@pytest.fixture(scope="module")
+def rounddata(tmp_path_factory):
+    root = tmp_path_factory.mktemp("stage2round")
+    for g in range(1, 17):
+        kw = _meta_of(g)
+        kw["src"] = "botgen" if g % 4 == 0 else "community"
+        kw["enemy_race"] = "TPZ"[g % 3]
+        _write_game(root / "data", g, crowd=True, **kw)
+    for name, seeds in ROUND_SEEDS.items():
+        for s in seeds:
+            kw = _meta_of(s - 100)
+            kw.update(src="dagger", enemy_race="TPZ"[s % 3])
+            if s % 2:
+                kw["teacher_col"] = teacher_blob(teacher_raws())
+            _write_game(root / name, s, crowd=True, **kw)
+    return root
+
+
+def make_round(rd, names=("r1",), round_share=0.5, **over):
+    s2 = s2cfg(teacher_sources=["botgen"], teacher_share=0.5, mix_epochs=1, round_share=round_share, dagger_shards=list(names))
+    over.setdefault("lanes", 1)
+    dagger = {n: ld.catalog([rd / n]) for n in names}
+    return make(rd / "data", s2=s2, sources=("community", "botgen"), dagger=dagger, **over)
+
+
+def _save(tr, d):
+    d.mkdir(parents=True)
+    tr.save(d)
+    return d
+
+
+@pytest.fixture(scope="module")
+def mix_end(rounddata, tmp_path_factory):
+    d = tmp_path_factory.mktemp("mixend")
+    tr = make_round(rounddata)
+    try:
+        while tr.train():
+            pass
+        tr.to_target()
+        while tr.train():
+            pass
+        tr.to_mix()
+        mid = None
+        while tr.train():
+            if mid is None:
+                mid = _save(tr, d / "mid")
+        assert tr.phase == "mix" and tr.ended and mid is not None
+        return _save(tr, d / "end"), mid
+    finally:
+        tr.close()
+
+
+def _chain(rd, tmp, src, cuts=(), end_cut=False, after_switch=False):
+    rounds = []
+    for r, names in ((1, ["r1"]), (2, ["r1", "r2"])):
+        def fresh(names=names, src=src):
+            tr = make_round(rd, names)
+            tr.load(src)
+            tr.to_round(src)
+            return tr
+
+        tr = fresh()
+        lrs, opt = [], []
+        try:
+            if after_switch:
+                d = _save(tr, tmp / f"s{r}")
+                tr.close()
+                tr = fresh()
+                tr.load(d)
+            n = 0
+            while tr.train():
+                n += 1
+                lrs.append(tr.last["lr"])
+                opt.append({float(s["step"]) for s in tr.opt.state.values()})
+                if (r, n) in cuts:
+                    d = _save(tr, tmp / f"c{r}_{n}")
+                    tr.close()
+                    tr = fresh()
+                    tr.load(d)
+            if end_cut:
+                d = _save(tr, tmp / f"e{r}")
+                tr.close()
+                tr = fresh()
+                tr.load(d)
+                assert not tr.train()
+            rounds.append({"round": dict(tr.round), "len": tr.epoch_len, "lr": lrs, "opt": opt, "start": tr.phase_start, "epoch_start": tr.epoch_start})
+            src = _save(tr, tmp / f"end{r}")
+            last = (list(tr.counters["loss"]), digest(tr), tr.counters["labels"])
+        finally:
+            tr.close()
+    return last, rounds
+
+
+def test_round_data_whole_teacher_dagger_and_human_subsample_041_r22_r26(rounddata, mix_end):
+    from uranium import train, train2
+
+    end, _ = mix_end
+    tr = make_round(rounddata, ["r1", "r2"], round_share=0.75)
+    try:
+        assert tr.fp == tr.base_fp
+        tr.load(end)
+        mix_fp = tr.fp
+        with pytest.raises(RuntimeError, match="starts round 1"):
+            tr.to_round(end)
+    finally:
+        tr.close()
+    tr = make_round(rounddata, ["r1"], round_share=0.75)
+    try:
+        tr.load(end)
+        assert tr.fp == mix_fp and tr.phase == "mix"
+        n0 = tr.step
+        tr.to_round(end)
+        assert tr.phase == "round" and tr.phase_start == n0 and tr.epoch_start == n0 and tr.epochs_cap == 1 and tr.lr_scale == pytest.approx(0.1)
+        assert len(tr.opt.state) == 0 and tr.keep_due() is None
+        assert tr.round == {"round": 1, "dagger_shards": ["r1"], "round_share": 0.75}
+        assert tr.fp == train2.round_fingerprint(tr.base_fp, tr.round) != tr.base_fp
+        assert tr.round_from == {"dir": end.name, "step": n0, "fingerprint": mix_fp, "phase": "mix"}
+        sf = tr.feed.step_frames
+        src = lambda it: it.meta["src"]
+        teacher = [it for it in tr.all_items if src(it) == "botgen"]
+        dagger = ld.catalog([rounddata / "r1"])
+        keys = {it.key for it in tr.items}
+        assert {it.key for it in teacher} <= keys and {it.key for it in dagger} <= keys
+        assert not {it.key for it in ld.catalog([rounddata / "r2"])} & keys
+        human = [it for it in tr.items if src(it) == "community"]
+        assert human and {it.meta["map_family"] for it in human} <= {"fighting_spirit", "circuit_breaker"}
+        info = tr.mix
+        d_steps = sum(train2.bc_steps(it, sf) for it in dagger)
+        assert info["dagger_steps"] == d_steps > 0 and info["teacher_share"] == 0.75
+        assert info["teacher_steps"] == d_steps + sum(train2.bc_steps(it, sf) for it in teacher)
+        assert info["human_kept_steps"] == sum(train2.bc_steps(it, sf) for it in human)
+        assert info["dagger_games"] == {"r1": len(dagger)}
+        assert {it.key for it in tr.feed.items} == keys
+        loads = [0]
+        for it, lane in zip(tr.feed.items, tr.lanes_of):
+            loads[lane] += it.steps(sf)
+        assert tr.epoch_len == math.ceil(loads[0] / tr.cfg.steps)
+        n = 0
+        while tr.train():
+            n += 1
+        assert n == tr.epoch_len and tr.epoch == 0 and tr.ended
+        meta = json.loads((_save(tr, end.parent / "r1end") / train.STATE).read_text(encoding="utf-8"))
+        assert meta["phase"] == "round" and meta["round"] == tr.round and meta["fingerprint"] == tr.fp and meta["mix"]["dagger_steps"] == d_steps
+        assert meta["round_from"]["phase"] == "mix" and meta["epoch_start"] == n0
+    finally:
+        tr.close()
+
+
+def test_round_share_counts_teacher_and_dagger_bc_steps_041_r26():
+    from uranium import train2
+
+    teacher = [_fake("t", "botgen", "T", 3000, teacher="terran_react")]
+    dagger = [_fake("d1", "dagger", "Z", 4000, teacher="terran_react"), _fake("d2", "dagger_r1", "P", 1000, teacher="terran_tp")]
+    human = [_fake(f"h{r}{k}", "ladder", r, 100) for r in "TPZ" for k in range(100)]
+    out, info = train2.mix_items(teacher + human, ["botgen"], 0.6, 3, 6, "natural", dagger)
+    assert info["dagger_steps"] == 2400 + 1000 and info["teacher_steps"] == 1920 + 3400
+    assert info["fraction"] == pytest.approx(5320 * 0.4 / 0.6 / 30000)
+    assert info["human_kept_steps"] == pytest.approx(5320 * 0.4 / 0.6, abs=150)
+    assert {"t", "d1", "d2"} <= {it.key[0] for it in out}
+    base, _ = train2.mix_items(teacher + human, ["botgen"], 0.6, 3, 6, "natural")
+    assert {it.key for it in base if it.meta["src"] == "ladder"} < {it.key for it in out if it.meta["src"] == "ladder"}
+    with pytest.raises(RuntimeError, match="also in"):
+        train2.mix_items(teacher + human + dagger[:1], ["botgen"], 0.6, 3, 6, "natural", dagger)
+
+
+def test_round_resume_mid_and_end_same_as_uncut_041_r40_ac10_k525(rounddata, mix_end, tmp_path):
+    end, _ = mix_end
+    want, rounds = _chain(rounddata, tmp_path / "w", end)
+    assert [r["round"]["round"] for r in rounds] == [1, 2] and rounds[1]["round"]["dagger_shards"] == ["r1", "r2"]
+    for r in rounds:
+        n = r["len"]
+        w = max(1, math.ceil(0.05 * n))
+        assert n >= 3 and len(r["lr"]) == n and r["opt"] == [{float(k)} for k in range(1, n + 1)] and r["epoch_start"] == r["start"]
+        assert r["lr"][0] == pytest.approx(3e-5 / w) and r["lr"][-1] == pytest.approx(3e-7) and max(r["lr"]) == pytest.approx(3e-5)
+    assert rounds[1]["start"] == rounds[0]["start"] + rounds[0]["len"] and rounds[1]["len"] > rounds[0]["len"]
+    lr1 = rounds[0]["lr"]
+    mid = (len(lr1) // 2, len(rounds[1]["lr"]) // 2)
+    for k, kw in enumerate(({"cuts": ((1, 1), (1, mid[0]), (2, mid[1]))}, {"end_cut": True}, {"after_switch": True},
+                            {"cuts": ((1, len(lr1) - 1), (2, 1))})):
+        got, again = _chain(rounddata, tmp_path / f"g{k}", end, **kw)
+        assert got == want, kw
+        assert [(r["lr"], r["round"], r["len"]) for r in again] == [(r["lr"], r["round"], r["len"]) for r in rounds], kw
+
+
+def test_round_refuses_other_list_share_and_bad_starts_041_r40_r22(rounddata, mix_end, tmp_path):
+    from uranium import train
+
+    end, mid = mix_end
+    tr = make_round(rounddata)
+    try:
+        tr.load(mid)
+        with pytest.raises(RuntimeError, match="inside an epoch"):
+            tr.to_round(mid)
+    finally:
+        tr.close()
+    tr = make_round(rounddata)
+    try:
+        tr.load(end)
+        tr.to_round(end)
+        assert tr.train() and tr.train()
+        r1_mid = _save(tr, tmp_path / "r1mid")
+        while tr.train():
+            pass
+        r1_end = _save(tr, tmp_path / "r1end")
+        with pytest.raises(RuntimeError, match="its own --run"):
+            tr.load(end)
+    finally:
+        tr.close()
+    tr = make_round(rounddata, ["r1", "r2"])
+    try:
+        tr.load(r1_mid)
+        with pytest.raises(RuntimeError, match="before its end"):
+            tr.to_round(r1_mid)
+    finally:
+        tr.close()
+    for names, pat in ((["r1"], "plus its own"), (["r2", "r1"], "plus its own"), (["r1", "r2", "r3"], "plus its own")):
+        tr = make_round(rounddata, names)
+        try:
+            tr.load(r1_end)
+            assert tr.round["dagger_shards"] == ["r1"] and tr.phase == "round"
+            with pytest.raises(RuntimeError, match=pat):
+                tr.to_round(r1_end)
+        finally:
+            tr.close()
+    tr = make_round(rounddata, ["r2"])
+    try:
+        with pytest.raises(RuntimeError, match="not in \\[stage2\\] dagger_shards"):
+            tr.load(r1_end)
+    finally:
+        tr.close()
+    tr = make_round(rounddata, ["r1", "r2"])
+    try:
+        tr.load(r1_end)
+        tr.to_round(r1_end)
+        assert tr.train()
+        r2_mid = _save(tr, tmp_path / "r2mid")
+    finally:
+        tr.close()
+    for names, share in ((["r1", "r3"], 0.5), (["r1", "r2"], 0.6)):
+        tr = make_round(rounddata, names, round_share=share)
+        try:
+            tr.load(r1_end)
+            tr.to_round(r1_end)
+            with pytest.raises(RuntimeError, match="resume refused"):
+                tr.load(r2_mid)
+        finally:
+            tr.close()
+    p = r2_mid / train.STATE
+    meta = json.loads(p.read_text(encoding="utf-8"))
+    meta["round"]["round_share"] = 0.6
+    p.write_text(json.dumps(meta), encoding="utf-8")
+    tr = make_round(rounddata, ["r1", "r2"], round_share=0.6)
+    try:
+        with pytest.raises(RuntimeError, match="config or bin table differs"):
+            tr.load(r2_mid)
+    finally:
+        tr.close()
+
+
+def test_round_config_checks_and_base_fingerprint_041_r22_r26_r40(rounddata, tmp_path):
+    from uranium import train2
+
+    with pytest.raises(ValueError, match="TBD"):
+        train2.Stage2Cfg(world=0.5, teacher_sources=["botgen"], dagger_shards=["r1"]).check_round()
+    with pytest.raises(ValueError, match="dagger_shards"):
+        train2.Stage2Cfg(world=0.5, teacher_sources=["botgen"], round_share=0.5).check_round()
+    with pytest.raises(ValueError, match="teacher_sources"):
+        train2.Stage2Cfg(world=0.5, round_share=0.5, dagger_shards=["r1"]).check_round()
+    with pytest.raises(ValueError, match=r"\(0, 1\)"):
+        train2.Stage2Cfg(world=0.5, round_share=1.0).check()
+    with pytest.raises(ValueError, match="twice"):
+        train2.Stage2Cfg(world=0.5, dagger_shards=["r1", "r1"]).check()
+    with pytest.raises(ValueError, match="at most 5"):
+        train2.Stage2Cfg(world=0.5, dagger_shards=[f"r{k}" for k in range(6)]).check()
+    assert train2.Stage2Cfg(world=0.5).round_share is None
+    a = train2.Stage2Cfg(world=0.5, teacher_sources=["botgen"], teacher_share=0.5)
+    b = train2.Stage2Cfg(world=0.5, teacher_sources=["botgen"], teacher_share=0.5, round_share=0.4, dagger_shards=["r1"])
+    assert train2.stage2_fingerprint("x", a, ["botgen"]) == train2.stage2_fingerprint("x", b, ["botgen"])
+    info = b.round_info()
+    assert info == {"round": 1, "dagger_shards": ["r1"], "round_share": 0.4}
+    fps = {train2.round_fingerprint("x", {**info, **d}) for d in ({}, {"round": 2}, {"dagger_shards": ["r2"]}, {"round_share": 0.5})}
+    assert len(fps) == 4
+    with pytest.raises(ValueError, match="DAgger items given"):
+        train2.Stage2Trainer(None, [], "cpu", b, ["botgen"], dagger={})
+    p = tmp_path / "c.toml"
+    p.write_text('[data]\nsources = ["community", "botgen"]\n[stage2]\nworld = 0.5\nteacher_sources = ["botgen"]\nteacher_share = 0.5\n'
+                 'round_share = 0.595\ndagger_shards = ["dagger/r1/shard"]\n', encoding="utf-8")
+    _, _, _, s2 = train2.load_config(p)
+    assert s2.round_share == 0.595 and s2.dagger_shards == ["dagger/r1/shard"]
+    root = tmp_path / "shared"
+    with pytest.raises(FileNotFoundError, match="not found"):
+        train2.dagger_items(["dagger/r1/shard"], root)
+
+
+def test_train2_main_round_from_checks_041_r22(tmp_path, monkeypatch, capsys):
+    from uranium import device as dv
+    from uranium import train, train2
+
+    p = tmp_path / "c.toml"
+    base = '[data]\nsources = ["community", "botgen"]\n[stage2]\nworld = 0.25\nteacher_sources = ["botgen"]\nteacher_share = 0.5\ndagger_shards = ["d/r1"]\n'
+    p.write_text(base, encoding="utf-8")
+    monkeypatch.setenv("URANIUM_SHARED_DIR", str(tmp_path / "shared"))
+    monkeypatch.setenv("URANIUM_CACHE_DIR", str(tmp_path / "cache"))
+
+    def reached(*a, **kw):
+        raise _Reached
+
+    monkeypatch.setattr(train, "data_folders", reached)
+    monkeypatch.setattr(dv, "configure", lambda backend: None)
+    src = tmp_path / "cache" / "checkpoints" / "mix" / "ckpt-9"
+    argv = ["--config", str(p), "--backend", "cpu", "--provisional"]
+    assert train2.main(["--run", "mix", "--round-from", str(src), *argv]) == 2
+    assert "DAgger round its own --run" in capsys.readouterr().err
+    assert train2.main(["--run", "r1", "--round-from", str(src), *argv]) == 2
+    assert "round_share" in capsys.readouterr().err
+    with pytest.raises(SystemExit):
+        train2.main(["--run", "r1", "--round-from", str(src), "--mix-from", str(src), *argv])
+    p.write_text(base + "round_share = 0.595\n", encoding="utf-8")
+    with pytest.raises(_Reached):
+        train2.main(["--run", "r1", "--round-from", str(src), *argv])
