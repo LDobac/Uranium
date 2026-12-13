@@ -1082,6 +1082,18 @@ def test_gate_fast_same_as_reference_032_r19(tiny, ref_run, monkeypatch):
     _assert_same_run(ref_run, out, rtol=1e-5, atol=1e-6)
 
 
+def test_gate_fast_sample_cond_latent_same_032_r19_k258_k260(tiny, cond_runs, monkeypatch):
+    from uranium.device import GATE_FAST
+    from uranium.diag.gate import measure as gm
+
+    monkeypatch.setenv(GATE_FAST, "on")
+    monkeypatch.setattr(gm, "ENC_ROWS", 8)
+    out = tiny["base"] / "c_sample_fast"
+    _cdone(tiny, out, cond="sample", latent=True)
+    assert "URANIUM_GATE_FAST=on" in json.loads((out / "gate.json").read_text(encoding="utf-8"))["impl"]
+    _assert_same_run(cond_runs["sample"], out, rtol=1e-5, atol=1e-6)
+
+
 def test_gate_lane_regroup_same_032_r19(tiny, ref_run):
     from uranium.diag.gate import measure as gm
 
@@ -1111,6 +1123,21 @@ def test_gate_defaults_gpu_only():
     assert gate_defaults("cuda", env) == {FEED_HOST: "on", GATE_FAST: "on"}
     env = {FEED_HOST: "off"}
     assert gate_defaults("cuda", env)[FEED_HOST] == "off" and env[GATE_FAST] == "on"
+
+
+def test_gate_run_rocm_refuses_expandable_060_r9(tmp_path, monkeypatch):
+    import torch
+
+    from uranium import device
+    from uranium.diag.gate.__main__ import main
+
+    for k in device.ALLOC_KEYS:
+        monkeypatch.delenv(k, raising=False)
+    monkeypatch.setattr(torch.version, "hip", "7.16.0")
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setenv("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+    with pytest.raises(RuntimeError, match="060-R9"):
+        main(["run", "--ckpt", str(tmp_path / "ckpt"), "--out", str(tmp_path / "out"), "--device", "cuda"])
 
 
 @pytest.mark.gpu

@@ -53,10 +53,10 @@ def cmd_run(a) -> int:
     from uranium.model.world import WMConfig
     from uranium.train import alloc_default
 
-    gpu = torch.device(a.device).type == "cuda"
-    if gpu and torch.version.hip is None:
+    backend = udev.detect() if torch.device(a.device).type == "cuda" else "cpu"
+    if backend == "cuda":
         alloc_default()
-    udev.configure(udev.detect() if gpu else "cpu")
+    udev.configure(backend)
     udev.gate_defaults(a.device)
     wm = _cfg_json(a.wm_config)
     loaded = gl.load(a.ckpt, a.device, WMConfig(**wm) if wm else None, _cfg_json(a.belief_config))
@@ -329,8 +329,8 @@ def main(argv=None) -> int:
     p.add_argument("--wm-config", type=Path, help="JSON of WMConfig fields when the checkpoint differs from the default")
     p.add_argument("--belief-config", type=Path, help="JSON of belief keyword sizes when the checkpoint differs from the default")
     p.add_argument("--starts", type=Path, help="JSONL start points (rep, persp, step, group)")
-    p.add_argument("--lanes", type=int, default=4)
-    p.add_argument("--steps", type=int, default=1024)
+    p.add_argument("--lanes", type=int, default=8)
+    p.add_argument("--steps", type=int, default=256)
     p.add_argument("--segment", type=int, default=16)
     p.add_argument("--save-every", type=int, default=8)
     p.add_argument("--seed", type=int, default=1)
