@@ -842,11 +842,13 @@ def test_stage2_lr_schedule_new_warmup_and_decay_places_041_r3_k506_k507():
     tg = sched("target", 100, scale=0.1)
     assert [tg(p) for p in (0, 3, 36, 37, 39, 60)] == pytest.approx([0.1 * lr / 4, 0.1 * lr, 0.1 * lr, 0.1 * lr, 0.1 * lo, 0.1 * lo])
     assert 0.1 * lo < tg(38) < 0.1 * lr
-    mx = sched("mix", 200)
-    assert [mx(p) for p in (0, 1, 3, 5000)] == pytest.approx([lr / 4, lr / 2, lr, lr])
-    md = sched("mix", 200, ds=260)
-    assert [md(p) for p in (0, 59, 60, 62, 90)] == pytest.approx([lr / 4, lr, lr, lo, lo])
-    assert lo < md(61) < lr
+    mx = sched("mix", 200, scale=0.1)
+    assert [mx(p) for p in (0, 1, 3, 36, 37, 39, 5000)] == pytest.approx([3e-5 / 4, 3e-5 / 2, 3e-5, 3e-5, 3e-5, 3e-7, 3e-7])
+    assert 3e-7 < mx(38) < 3e-5
+    md = sched("mix", 200, scale=0.1, ds=260)
+    assert [md(p) for p in (0, 36, 39, 59, 60, 62, 90)] == pytest.approx([3e-5 / 4, 3e-5, 3e-5, 3e-5, 3e-5, 3e-7, 3e-7])
+    assert 3e-7 < md(61) < 3e-5
+    assert train2.Stage2Cfg().mix_lr_scale == 0.1
     s1 = SimpleNamespace(cfg=train.TrainCfg(warmup=4, decay_start=10), step=11, decay=2, lr_scale=1.0)
     assert train.Trainer.lr_now(s1) == train.lr_at(s1.cfg, 11, 2) and lo < train.Trainer.lr_now(s1) < lr
 
@@ -883,7 +885,7 @@ def test_teacher_mix_whole_teacher_and_race_kept_subsample_041_r34_k505(mixdata)
         run_out(tr)
         n_t = tr.step
         tr.to_mix()
-        assert tr.phase == "mix" and tr.phase_start == n_t and tr.lr_scale == 1.0 and tr.epochs_cap == 2 and len(tr.opt.state) == 0
+        assert tr.phase == "mix" and tr.phase_start == n_t and tr.lr_scale == 0.1 and tr.epochs_cap == 2 and len(tr.opt.state) == 0
         teacher = [it for it in tr.items if it.meta["src"] == "botgen"]
         human = [it for it in tr.items if it.meta["src"] == "community"]
         assert len(teacher) == 4 and {it.meta["map_family"] for it in teacher} == {"fighting_spirit", "other"}
@@ -907,12 +909,13 @@ def test_teacher_mix_whole_teacher_and_race_kept_subsample_041_r34_k505(mixdata)
         assert {it.key for it in fewer if it.meta["src"] == "botgen"} == {it.key for it in teacher}
         assert not any(it.meta["src"] == "community" for it in fewer)
         assert tr.train()
-        assert tr.last["lr"] == pytest.approx(3e-4 / 2) and {float(s["step"]) for s in tr.opt.state.values()} == {1.0}
-        assert tr.train() and tr.last["lr"] == pytest.approx(3e-4)
+        assert tr.last["lr"] == pytest.approx(3e-5 / 2) and {float(s["step"]) for s in tr.opt.state.values()} == {1.0}
+        assert tr.train() and tr.last["lr"] == pytest.approx(3e-5)
         epochs = {}
         while tr.train():
             epochs.setdefault(tr.epoch, {it.key for it in tr.feed.items})
         assert tr.epoch == 1 and 1 in epochs and all(v == keys for v in epochs.values())
+        assert tr.last["lr"] == pytest.approx(0.1 * 3e-6)
     finally:
         tr.close()
 

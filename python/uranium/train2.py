@@ -32,6 +32,7 @@ class Stage2Cfg:
     teacher_sources: list = field(default_factory=list)
     teacher_share: float | None = None
     mix_epochs: int = 7
+    mix_lr_scale: float = 0.1
     race_share: str = "cp4"
 
     def check(self) -> "Stage2Cfg":
@@ -47,8 +48,8 @@ class Stage2Cfg:
             raise ValueError("[stage2] teacher_sources names a source twice (041-R34)")
         if self.teacher_share is not None and not 0.0 < self.teacher_share < 1.0:
             raise ValueError("[stage2] teacher_share must be in (0, 1) (041-R26)")
-        if self.mix_epochs < 1:
-            raise ValueError("[stage2] mix_epochs >= 1 (041-R14)")
+        if self.mix_epochs < 1 or self.mix_lr_scale <= 0:
+            raise ValueError("[stage2] mix_epochs >= 1 (041-R14) and mix_lr_scale > 0 (041-R3)")
         if self.race_share not in RACE_SHARES:
             raise ValueError(f"[stage2] race_share must be one of {list(RACE_SHARES)} (human race ratio of the teacher mix, K283 axis 3, 041-R34)")
         return self
@@ -307,7 +308,7 @@ class Stage2Trainer(train.Trainer):
         elif phase == PHASE_MIX:
             self.s2.check_mix()
             items, self.mix = mix_items(self.all_items, self.s2.teacher_sources, float(self.s2.teacher_share), self.cfg.seed, sf, self.s2.race_share)
-            self.lr_scale, self.epochs_cap = 1.0, int(self.s2.mix_epochs)
+            self.lr_scale, self.epochs_cap = float(self.s2.mix_lr_scale), int(self.s2.mix_epochs)
         else:
             raise RuntimeError(f"stage 2 phase {phase!r} unknown (041-R33)")
         self.phase = phase
@@ -342,10 +343,10 @@ class Stage2Trainer(train.Trainer):
         self.mix_from = None if src is None else {"dir": Path(src).name, "step": self.step, "fingerprint": self.fp}
 
     def decay_at(self) -> int | None:
-        if self.phase == PHASE_TARGET:
-            return self.phase_start + max(0, self.epochs_cap * self.per_epoch - 1 - self.decay)
         if self.phase == PHASE_MIX and self.cfg.decay_start >= 0:
             return self.cfg.decay_start
+        if self.phase in (PHASE_TARGET, PHASE_MIX):
+            return self.phase_start + max(0, self.epochs_cap * self.per_epoch - 1 - self.decay)
         return None
 
     def lr_now(self) -> float:
@@ -373,7 +374,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--target-from", type=Path, default=None,
                    help="all-map phase checkpoint folder (kept as is): this run goes on from it on the target maps, lr x target_lr_scale (041-R4)")
     p.add_argument("--mix-from", type=Path, default=None,
-                   help="target map phase end checkpoint folder (kept as is): this run goes on from it with the teacher mix (041-R34)")
+                   help="target map phase end checkpoint folder (kept as is): this run goes on from it with the teacher mix, lr x mix_lr_scale (041-R3, R34)")
     p.add_argument("--backend", choices=["cuda", "cpu"], default="cuda")
     p.add_argument("--total", type=int, default=None, help="updates to train (default [train] total; 0 = until the epochs end)")
     p.add_argument("--bins", type=Path, default=None, help="bin table: the stage 1 checkpoint bins.json or a TOML (035 §2.1)")
