@@ -556,7 +556,7 @@ class Trainer:
                 if cuda:
                     torch.cuda.set_rng_state(dev_rng, self.device)
                 with torch.autocast(self.device.type, dtype=torch.bfloat16, enabled=cuda):
-                    res = window_loss(m, win, st, drop, self.weights, self.cfg.segment, self.recompute, with_terms=True)
+                    res = window_loss(m, win, st, drop, self.weights, self._run_segment(), self.recompute, with_terms=True)
                 total, terms = res[0], res[3]
                 del res
                 names = names or list(terms)
@@ -593,7 +593,7 @@ class Trainer:
         import torch
 
         from uranium.model.core import State
-        from uranium.model.stage1 import train_graph, train_segment, window_forward, window_loss
+        from uranium.model.stage1 import train_graph, window_forward, window_loss
 
         if self.device.type == "cuda":
             torch.cuda.reset_peak_memory_stats(self.device)
@@ -620,7 +620,7 @@ class Trainer:
         backward = None
         with amp:
             if self.recompute and self.segment_graphs and train_graph() != "off":
-                loss, parts, out, backward = window_forward(m, win, st, drop, self.weights, train_segment(self.cfg.segment))
+                loss, parts, out, backward = window_forward(m, win, st, drop, self.weights, self._run_segment())
             else:
                 loss, parts, out = window_loss(m, win, st, drop, self.weights, self.cfg.segment, self.recompute)
         vals = {k: float(v) for k, v in parts.items()}
@@ -708,6 +708,13 @@ class Trainer:
         (d / STATE).write_text(json.dumps(meta, sort_keys=True), encoding="utf-8")
         if self.on_save is not None:
             self.on_save(self)
+
+    def _run_segment(self) -> int:
+        from uranium.model.stage1 import train_graph, train_segment
+
+        if self.recompute and self.segment_graphs and train_graph() != "off":
+            return train_segment(self.cfg.segment)
+        return self.cfg.segment
 
     def _recompute_meta(self) -> str:
         from uranium.model.stage1 import train_graph, train_segment

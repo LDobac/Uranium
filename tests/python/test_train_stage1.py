@@ -1,4 +1,6 @@
+import gc
 import math
+import weakref
 
 import numpy as np
 import pytest
@@ -151,6 +153,17 @@ def test_graph_released_for_grad_terms_and_recaptured_gpu_032_r19(data, monkeypa
     from uranium.model import seggraph, stage1
 
     monkeypatch.setenv(stage1.TRAIN_GRAPH, "on")
+    real = seggraph.release
+    freed = []
+
+    def release(model):
+        gc.collect()
+        before = torch.cuda.memory_reserved()
+        done = real(model)
+        freed.append((done, before, torch.cuda.memory_reserved()))
+        return done
+
+    monkeypatch.setattr(seggraph, "release", release)
     out = {}
     for every in (0, 3):
         tr = make(data, "cuda", grad_terms_every=every)
@@ -158,16 +171,21 @@ def test_graph_released_for_grad_terms_and_recaptured_gpu_032_r19(data, monkeypa
             seen = []
             for _ in range(5):
                 assert tr.train()
-                seen.append(seggraph._RUNNERS.get(tr.model))
-            out[every] = (list(tr.counters["loss"]), seen, seggraph._RUNNERS[tr.model].captures)
+                r = seggraph._RUNNERS.get(tr.model)
+                seen.append(None if r is None else weakref.ref(r))
+                del r
+            gc.collect()
+            out[every] = (list(tr.counters["loss"]), [None if w is None else w() for w in seen], seggraph._RUNNERS[tr.model].captures)
         finally:
             tr.close()
     r = out[0][1]
     assert r[0] is not None and all(x is r[0] for x in r)
     r = out[3][1]
-    assert r[0] is r[1] and r[2] is not r[1] and r[2] is r[3] is r[4]
+    assert r[0] is None and r[1] is None and r[2] is not None and r[2] is r[3] is r[4]
     assert out[3][2] > 0
-    assert out[3][0] == pytest.approx(out[0][0], rel=1e-3)
+    assert [f[0] for f in freed] == [False, True]
+    assert freed[1][2] < freed[1][1]
+    assert out[3][0] == pytest.approx(out[0][0], rel=1e-6)
 
 
 @pytest.mark.gpu
@@ -732,6 +750,30 @@ def test_grad_terms_recorded_without_changing_training_035_r5_k254(data):
     assert sizes["net.encoder"]["update_over_lr"] > 0 and sizes["net.core"]["update_over_lr"] > 0 and sizes["net.heads"]["update_over_lr"] == 0.0
     assert gt["latent"] > 0 and gt["belief"] > 0 and gt["recon"] > 0 and gt["outcome"] == 0.0
     assert last["grad_ratio"] > 1.0 and isinstance(last["grad_ratio_over_10"], bool) and n == 2
+
+
+def test_grad_terms_use_run_segment_041_r17_035_r5(data, monkeypatch):
+    from uranium.model import stage1
+
+    real = stage1.window_loss
+    segs = []
+
+    def spy(*a, **k):
+        if k.get("with_terms"):
+            segs.append(a[5])
+        return real(*a, **k)
+
+    monkeypatch.setattr(stage1, "window_loss", spy)
+    monkeypatch.delenv(stage1.TRAIN_GRAPH_SEGMENT, raising=False)
+    for mode, want in (("off", 16), ("manual", 16), ("on", 8)):
+        monkeypatch.setenv(stage1.TRAIN_GRAPH, mode)
+        segs.clear()
+        tr = make(data, grad_terms_every=1)
+        try:
+            run(tr, 1)
+        finally:
+            tr.close()
+        assert segs and set(segs) == {want}, mode
 
 
 def test_more_epochs_resume_and_auto_decay_k266_k323(data, tmp_path):
