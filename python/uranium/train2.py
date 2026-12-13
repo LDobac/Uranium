@@ -160,8 +160,8 @@ def race_targets(steps: dict, frac: float, race_share: str) -> dict:
     races = {r: n for r, n in steps.items() if r in CP4_RACE_SHARE}
     w = {"natural": races, "uniform": {r: 1.0 for r in races}, "cp4": {r: CP4_RACE_SHARE[r] for r in races}}[race_share]
     total = sum(w.values())
-    for r, n in races.items():
-        out[r] = min(n, frac * sum(races.values()) * w[r] / total) if total > 0 else 0.0
+    for r in races:
+        out[r] = frac * sum(races.values()) * w[r] / total if total > 0 else 0.0
     return out
 
 
@@ -193,18 +193,21 @@ def mix_items(items: list, teacher_sources: list, share: float, seed: int, step_
     keep, by = set(), {}
     for key in sorted(strata):
         gs = sorted(strata[key], key=lambda g: (hashlib.sha256(f"{int(seed)}:{MIX_SALT}:{g[0]}".encode()).digest(), g[0]))
-        target = targets[key]
+        n_key = sum(n for _, n in gs)
+        target = min(n_key, targets[key])
         got = 0
         for h, n in gs:
             if got + n / 2 > target:
                 break
             keep.add(h)
             got += n
-        by[f"{key[0]}:{key[1]}"] = {"games": len(gs), "kept_games": sum(h in keep for h, _ in gs), "steps": sum(n for _, n in gs), "kept_steps": got}
+        by[f"{key[0]}:{key[1]}"] = {"games": len(gs), "kept_games": sum(h in keep for h, _ in gs), "steps": n_key, "kept_steps": got,
+                                    "short_steps": max(0, round(targets[key] - n_key))}
     kept = sum(v["kept_steps"] for v in by.values())
     out = [it for it in items if str(it.meta.get("src", "")) in want or it.key[0] in keep]
     info = {"teacher_share": share, "race_share": race_share, "counted": "bc_steps", "fraction": frac, "teacher_steps": t_steps,
-            "human_steps": h_steps, "human_kept_steps": kept, "share_got": t_steps / max(1, t_steps + kept), "strata": by}
+            "human_steps": h_steps, "human_kept_steps": kept, "share_got": t_steps / max(1, t_steps + kept), "strata": by,
+            "short": {k: v["short_steps"] for k, v in by.items() if v["short_steps"] > 0}}
     return out, info
 
 
@@ -289,6 +292,9 @@ class Stage2Trainer(train.Trainer):
             self._enter(meta["phase"])
         self.lr_scale = float(meta["lr_scale"])
         self.phase_start = int(meta["phase_start"])
+        if "epoch_start" not in meta:
+            raise RuntimeError("stage 2 checkpoint without epoch_start (made before the per-epoch teacher mix schedule, K525): "
+                               "resume refused, start this phase again from its previous phase end (041-R3, R40)")
         self.epoch_start = int(meta["epoch_start"])
         self.target_from = meta["target_from"]
         self.mix_from = meta.get("mix_from")
@@ -313,6 +319,11 @@ class Stage2Trainer(train.Trainer):
         elif phase == PHASE_MIX:
             self.s2.check_mix()
             items, self.mix = mix_items(self.all_items, self.s2.teacher_sources, float(self.s2.teacher_share), self.cfg.seed, sf, self.s2.race_share)
+            if self.mix["short"]:
+                from uranium.storage.config import elog
+
+                elog(f"[train2] warning: race pools short of the {self.s2.race_share} target (steps) {self.mix['short']}: the teacher share comes out "
+                     f"{self.mix['share_got']:.4f} instead of {self.s2.teacher_share} (041-R26 axis 3, R34)")
             self.lr_scale, self.epochs_cap = float(self.s2.mix_lr_scale), int(self.s2.mix_epochs)
         else:
             raise RuntimeError(f"stage 2 phase {phase!r} unknown (041-R33)")

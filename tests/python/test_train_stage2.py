@@ -987,6 +987,53 @@ def _three_phases(mixdata, tmp_path, cuts=(), reload=True, after_switch=False):
         tr.close()
 
 
+def test_teacher_mix_epoch_len_longest_lane_and_short_race_041_r3_r34_k525(mixdata, capsys):
+    tr = make_mix(mixdata, share=0.45, lanes=2, steps=64)
+    try:
+        run_out(tr)
+        tr.to_target()
+        run_out(tr)
+        capsys.readouterr()
+        tr.to_mix()
+        assert "race pools short" in capsys.readouterr().err
+        assert set(tr.mix["short"]) == {"community:P"} and tr.mix["short"]["community:P"] > 0 and "share_got" in tr.mix
+        sf = tr.feed.step_frames
+        loads = [0, 0]
+        for it, lane in zip(tr.feed.items, tr.lanes_of):
+            loads[lane] += it.steps(sf)
+        assert loads[0] != loads[1]
+        assert tr.epoch_len == math.ceil(max(loads) / 64) > math.ceil(sum(loads) / (2 * 64))
+        epochs = {}
+        while tr.train():
+            epochs.setdefault(tr.epoch, []).append(tr.last["lr"])
+        assert sorted(epochs) == [0, 1]
+        for lrs in epochs.values():
+            assert len(lrs) == tr.epoch_len and lrs[0] == pytest.approx(3e-5) and lrs[-1] == pytest.approx(3e-7)
+    finally:
+        tr.close()
+
+
+def test_stage2_resume_refuses_checkpoint_without_epoch_start_041_r40_k525(data, tmp_path):
+    from uranium import train
+
+    tr = make(data)
+    try:
+        assert tr.train()
+        tr.save(tmp_path)
+    finally:
+        tr.close()
+    p = tmp_path / train.STATE
+    meta = json.loads(p.read_text(encoding="utf-8"))
+    del meta["epoch_start"]
+    p.write_text(json.dumps(meta), encoding="utf-8")
+    tr = make(data)
+    try:
+        with pytest.raises(RuntimeError, match="without epoch_start"):
+            tr.load(tmp_path)
+    finally:
+        tr.close()
+
+
 def test_resume_across_teacher_mix_boundary_041_r40_ac10_k506(mixdata, tmp_path):
     want = _three_phases(mixdata, tmp_path / "w", reload=False)
     phases, lrs = want[4], want[3]
@@ -1082,6 +1129,11 @@ def test_teacher_mix_human_race_ratio_cp4_default_041_r34_k519():
         n = [nat["strata"][f"{s}:{r}"]["kept_games"] for r in "TPZ"]
         u = [uni["strata"][f"{s}:{r}"]["kept_games"] for r in "TPZ"]
         assert n[0] > n[1] > n[2] and max(u) - min(u) <= 1
+    assert info["short"] == {} and nat["short"] == {}
+    few = teacher + [_fake(f"s{r}{k}", "ladder", r, 100) for r, c in (("T", 2), ("P", 30), ("Z", 30)) for k in range(c)]
+    _, sh = train2.mix_items(few, ["botgen"], 0.5, 3, 6)
+    assert sh["short"] == {"ladder:T": round(3840 * train2.CP4_RACE_SHARE["T"] - 200)} and sh["strata"]["ladder:T"]["kept_steps"] == 200
+    assert sh["share_got"] == pytest.approx(3840 / (3840 + sh["human_kept_steps"]))
 
 
 def test_train2_main_mix_from_checks_041_r34(tmp_path, monkeypatch, capsys):
