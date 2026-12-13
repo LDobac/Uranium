@@ -1154,6 +1154,30 @@ def test_train_main_passes_subset_to_fingerprint_k203(tmp_path, monkeypatch):
     assert seen["subset"] == train.subset_digest(frozenset(units)) != ""
 
 
+def test_manual_recompute_reuses_belief_draw_r5_k260_032_r19(data, monkeypatch):
+    from uranium.model import stage1
+
+    out = {}
+    for mode in ("off", "manual"):
+        monkeypatch.setenv(stage1.TRAIN_GRAPH, mode)
+        tr = make(data, belief_mix=0.5, grad_terms_every=0)
+        sample = tr.model.belief.sample
+        draws = []
+
+        def counted(*a, sample=sample, draws=draws, **k):
+            draws.append(1)
+            return sample(*a, **k)
+
+        tr.model.belief.sample = counted
+        try:
+            out[mode] = (run(tr, 2)[0], len(draws))
+        finally:
+            tr.close()
+    assert out["manual"][1] == out["off"][1] == 2 * (32 // 16)
+    assert out["manual"][0][0] == out["off"][0][0]
+    assert out["manual"][0][1:] == pytest.approx(out["off"][0][1:], rel=1e-6)
+
+
 @pytest.mark.parametrize("chunk", [512, 8])
 def test_manual_recompute_matches_checkpoint_cpu_032_r19(data, monkeypatch, chunk):
     import dataclasses
@@ -1256,9 +1280,9 @@ def test_manual_recompute_bf16_error_vs_f32_gpu_032_r19(data, monkeypatch):
 
 
 @pytest.mark.gpu
-@pytest.mark.parametrize("pad,compiled,gseg", [("off", "off", "16"), ("16", "off", "16"), ("off", "default", "16"), ("16", "default", "16"),
-                                               ("32", "default", "8")])
-def test_graph_replay_equals_eager_manual_without_autocast_cache_gpu_032_r19(data, monkeypatch, pad, compiled, gseg):
+@pytest.mark.parametrize("pad,compiled,gseg,mix", [("off", "off", "16", 0.0), ("16", "off", "16", 0.0), ("off", "default", "16", 0.0),
+                                                   ("16", "default", "16", 0.0), ("32", "default", "8", 0.0), ("32", "default", "8", 0.5)])
+def test_graph_replay_equals_eager_manual_without_autocast_cache_gpu_032_r19(data, monkeypatch, pad, compiled, gseg, mix):
     if not torch.cuda.is_available() or torch.version.hip:
         pytest.skip("CUDA training host check")
     import importlib.util
@@ -1282,7 +1306,7 @@ def test_graph_replay_equals_eager_manual_without_autocast_cache_gpu_032_r19(dat
     for mode in ("manual", "on"):
         monkeypatch.setenv(stage1.TRAIN_GRAPH, mode)
         monkeypatch.setattr(torch, "autocast", NoCache if mode == "manual" else auto)
-        tr = make(data, "cuda", grad_terms_every=0, segment=int(gseg) if mode == "manual" else 16)
+        tr = make(data, "cuda", grad_terms_every=0, segment=int(gseg) if mode == "manual" else 16, belief_mix=mix)
         tr.model.net.core.dense_writes = True
         seen = []
         step = tr.opt.step

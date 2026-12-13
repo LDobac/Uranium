@@ -255,9 +255,10 @@ def _manual_forward(model: Stage1, win: Window, state: State, drop, weights: Los
     g, h, n = state.g, state.h, state.n
     total, parts, saved = None, {}, []
     for s0 in range(0, t, seg):
-        saved.append((s0, g, h, n, torch.get_rng_state(), torch.cuda.get_rng_state(dev) if cuda else None))
+        draws: dict = {}
+        saved.append((s0, g, h, n, torch.get_rng_state(), torch.cuda.get_rng_state(dev) if cuda else None, draws))
         with torch.enable_grad(), plain_chunks(), torch.autograd.graph.saved_tensors_hooks(_pack_nothing, _unpack_nothing), _autocast(amp, cache):
-            loss, p, _, g, h, n = fn(s0, seg, weights, g, h, n)
+            loss, p, _, g, h, n = fn(s0, seg, weights, g, h, n, draws)
         loss, g, h, n = loss.detach(), g.detach(), h.detach(), n.detach()
         total = loss if total is None else total + loss
         for k, v in p.items():
@@ -271,14 +272,14 @@ def window_backward(fn, seg: int, weights: LossWeights, saved: list, amp: list, 
     dg = dh = None
     with torch.random.fork_rng(devices=[dev] if cuda else []):
         for i in range(len(saved) - 1, -1, -1):
-            s0, g, h, n, cpu_rng, dev_rng = saved[i]
+            s0, g, h, n, cpu_rng, dev_rng, draws = saved[i]
             torch.set_rng_state(cpu_rng)
             if cuda:
                 torch.cuda.set_rng_state(dev_rng, dev)
             if i:
                 g, h = g.detach().requires_grad_(), h.detach().requires_grad_()
             with torch.enable_grad(), plain_chunks(), _autocast(amp, cache):
-                loss, _, _, go, ho, _ = fn(s0, seg, weights, g, h, n)
+                loss, _, _, go, ho, _ = fn(s0, seg, weights, g, h, n, draws)
             outs, grads = ([loss], [None]) if loss.requires_grad else ([], [])
             for o, d in ((go, dg), (ho, dh)):
                 if d is not None and o.requires_grad:
