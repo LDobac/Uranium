@@ -132,6 +132,9 @@ cp -n <shared>/datasets/replays/build/maps/*.toml <URANIUM_MAPS_DIR>/     # Wind
 | `URANIUM_TRAIN_COMPILE_PARTS` | 위 compile 부분 고르기(`core,imagine,head` 중) | 셋 다 | - |
 | `URANIUM_FEED_HOST` | 1단계 학습·gate pass 공급기 고정 버퍼를 update(창) 끝까지 쥐고 구간 칸만 GPU로 복사(GPU 공급 버퍼 없앰: 학습 1.49 GiB, 관측·손실 비트 동일) | 학습·gate `on`(`train`·`diag.gate run` 진입점, 환경변수 없을 때, K485) | gate `on`(`diag.gate run`, 환경변수 없을 때) |
 | `URANIUM_GATE_FAST` | gate pass(`diag.gate run`) 같은 수식 빠른 경로: 모름 행동 세계 모델 머리는 사건 열만 계산, 인코더·EMA 목표 인코더는 행을 엔티티 수 순으로 32행 묶음마다 그 묶음 최대 엔티티 수로 채워 계산, EMA 목표는 구간마다 한 번만(`x`만), 시작점 belief 표본은 32개씩 한 번에(시작점별 난수 그대로), 롤아웃 코어 step은 기억 bank 중 쓰는 행만 제자리 갱신. `off` = 기준 구현. 시간·메모리 [gate_speed](../report/bench/2026_12_13_07_18_gate_speed.md) | `on`(`diag.gate run`, 환경변수 없을 때) | `on`(같음) |
+| `URANIUM_TRAIN_GRAPH` | 1단계 학습 구간 재계산 방식: `off` = torch checkpoint(기준), `manual` = 앞으로 구간 경계 상태만 두고 뒤로 구간 거꾸로 재계산, `on` = `manual`을 개체 수 모양별 CUDA 그래프로 재생(CUDA만, 그 밖은 `manual`). 구간 8·패딩 32 update 약 19.5 s(구간 16 약 16.1 s, 끔 26.7 s), 최악 모양 학습 프로세스 최대 약 12.2 GiB([train_cuda_graph](../report/bench/2026_12_13_19_05_train_cuda_graph.md)). 첫 그래프 update는 녹화로 수십~수백 s. 2단계(`train2`) 창은 값과 무관하게 torch checkpoint | 학습 `on`(`train` 진입점, 환경변수 없을 때, K515) | 학습 안 함 |
+| `URANIUM_TRAIN_GRAPH_SEGMENT` | 그래프 `on`일 때 재계산 구간(`8`·`16`, 설정 `segment`가 상한). 결과 불변·설정 지문 제외([041-R17](../spec/2026_10_15_22_24_041-imitation-learning.md)). `16`은 최악 모양 메모리 약 15.3 GiB로 기준(카드 전체 15.1 GiB 이하, K514) 넘음 | `8` | - |
+| `URANIUM_TRAIN_PAD_ENTITIES` | 1단계 학습 구간 개체 수를 단위로 올림(`off`·16·32·64·128·512, 마스크로 결과 불변). 그래프 모양 수 제한(32 → 14개) | 학습 `32`(`train` 진입점, 환경변수 없을 때, K515) | 학습 안 함 |
 | `URANIUM_RL_CHANNELS_LAST` | RL 학습기·KL 참조 모델만 channels-last + stem 채움(추론 서버 모델은 그대로) | `off` | `off` |
 | `URANIUM_ADAM`, `URANIUM_COMPILE_DYNAMIC`, `URANIUM_COMPILE_RNG` | 기본값 유지(`COMPILE_DYNAMIC=on`은 재컴파일 못 없앰) | - | - |
 
