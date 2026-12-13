@@ -143,12 +143,12 @@ def teacher_blob(raws, repeats=(19, 43)) -> bytes:
     return cpp.shard_pack(cols, 9)
 
 
-def _write_game(folder, seed: int, sel=(2, 3), crowd: bool = False, cmds=None, teacher_col=None, v1: bool = False, **extra):
+def _write_game(folder, seed: int, sel=(2, 3), crowd: bool = False, cmds=None, teacher_col=None, v1: bool = False, key: bytes | None = None, **extra):
     if v1 and not (Path(folder) / sh.INDEX).exists():
         Path(folder).mkdir(parents=True, exist_ok=True)
         (Path(folder) / sh.INDEX).write_bytes(sh.index_header(1))
     gi = kit.game_info()
-    sha = hashlib.sha256(bytes([seed])).hexdigest()
+    sha = hashlib.sha256(bytes([seed]) if key is None else key).hexdigest()
     obs = []
     last = 1 + 6 * (STEPS - 1) + 2 * (seed % 3)
     for f in range(1, last + 1, 2):

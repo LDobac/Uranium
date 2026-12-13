@@ -17,6 +17,7 @@
 #include "feat/core.hpp"
 #include "feat/detmath.hpp"
 #include "layout.hpp"
+#include "stream_cache.hpp"
 #include "uranium/feed.h"
 #include "uranium/proto_codec.hpp"
 #include "uranium/shard.hpp"
@@ -38,6 +39,7 @@ struct Fail {
 constexpr uint32_t kRing = UR_LABEL_MAX_DEFER + 1;
 constexpr int SELF = 0;
 constexpr int ENEMY = 1;
+constexpr size_t kOpenFiles = 8;
 
 namespace ch = ur::feat::ch;
 constexpr uint32_t kCells = UR_FEAT_CELLS;
@@ -232,11 +234,10 @@ void obs_row_bytes(const UrFeatDims& d, uint32_t n_cap, uint64_t* out) {
 class Files {
 public:
     Files(const std::vector<std::filesystem::path>& paths, uint32_t tries, uint32_t retry_ms, std::atomic<uint64_t>& retries, const std::atomic<bool>& stop)
-        : paths_(paths), tries_(std::max<uint32_t>(tries, 1)), retry_ms_(retry_ms), retries_(retries), stop_(stop) {}
+        : paths_(paths), tries_(std::max<uint32_t>(tries, 1)), retry_ms_(retry_ms), retries_(retries), stop_(stop), s_(kOpenFiles) {}
 
     void read(uint32_t f, uint64_t off, uint64_t len, std::vector<uint8_t>& v) {
         if (f >= paths_.size()) throw Fail{UR_FEED_ERR_ARG, "file index out of range"};
-        if (s_.size() < paths_.size()) s_.resize(paths_.size());
         v.resize(len);
         std::string why;
         uint64_t wait = retry_ms_;
@@ -248,20 +249,17 @@ public:
                 wait *= 2;
             }
             if (once(f, off, len, v, why)) return;
-            s_[f].reset();
+            s_.drop(f);
         }
         throw Fail{UR_FEED_ERR_IO, why + " (" + std::to_string(tries_) + " tries)"};
     }
 
 private:
     bool once(uint32_t f, uint64_t off, uint64_t len, std::vector<uint8_t>& v, std::string& why) {
-        auto& s = s_[f];
+        std::ifstream* s = s_.get(f, paths_[f]);
         if (!s) {
-            s = std::make_unique<std::ifstream>(paths_[f], std::ios::binary);
-            if (!*s) {
-                why = "cannot open " + paths_[f].string();
-                return false;
-            }
+            why = "cannot open " + paths_[f].string();
+            return false;
         }
         s->clear();
         s->seekg(static_cast<std::streamoff>(off));
@@ -278,7 +276,7 @@ private:
     uint32_t retry_ms_;
     std::atomic<uint64_t>& retries_;
     const std::atomic<bool>& stop_;
-    std::vector<std::unique_ptr<std::ifstream>> s_;
+    ur::StreamCache s_;
 };
 
 const ur::shard::Column* find_col(const std::vector<ur::shard::Column>& cols, const char* name) {

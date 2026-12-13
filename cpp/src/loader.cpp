@@ -12,6 +12,7 @@
 
 #include "uranium/loader.h"
 #include "uranium/shard.hpp"
+#include "stream_cache.hpp"
 
 namespace {
 
@@ -72,7 +73,7 @@ uint64_t arena_offset(uint32_t lanes, uint32_t steps) {
 class Loader {
 public:
     Loader(uint32_t lanes, uint32_t steps, uint32_t step_frames, std::vector<uint8_t*> bufs, uint64_t bytes)
-        : lanes_(lanes), steps_(steps), step_frames_(step_frames), need_mid_(step_frames % ur::shard::kGridFrames != 0), bytes_(bytes) {
+        : lanes_(lanes), steps_(steps), step_frames_(step_frames), need_mid_(step_frames % ur::shard::kGridFrames != 0), bytes_(bytes), streams_(2 * size_t(lanes) + 2) {
         lane_.resize(lanes);
         for (uint8_t* p : bufs) {
             Buffer b;
@@ -242,12 +243,8 @@ private:
     }
 
     std::vector<uint8_t> read(uint32_t file, uint64_t off, uint64_t len) {
-        if (streams_.size() < files_.size()) streams_.resize(files_.size());
-        auto& s = streams_[file];
-        if (!s) {
-            s = std::make_unique<std::ifstream>(files_[file], std::ios::binary);
-            if (!*s) throw Fail{UR_LOADER_ERR_IO, "cannot open " + files_[file].string()};
-        }
+        std::ifstream* s = streams_.get(file, files_[file]);
+        if (!s) throw Fail{UR_LOADER_ERR_IO, "cannot open " + files_[file].string()};
         std::vector<uint8_t> v(len);
         s->clear();
         s->seekg(static_cast<std::streamoff>(off));
@@ -349,7 +346,7 @@ private:
     std::vector<Lane> lane_;
     std::vector<Buffer> buf_;
     std::vector<std::filesystem::path> files_;
-    std::vector<std::unique_ptr<std::ifstream>> streams_;
+    ur::StreamCache streams_;
     std::vector<uint64_t> pos_;
     std::string err_;
     std::mutex mu_;
