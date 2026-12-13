@@ -242,6 +242,13 @@ class Data:
         return _action_batch(self._bc_labels, self.lanes * (b - a), a, b)
 
 
+def saved_layout(meta: dict) -> tuple:
+    rec = str(meta.get("recompute", ""))
+    seg = int(rec.split()[1]) if rec.startswith("segment ") else None
+    pad = next((s.split("=", 1)[1] for s in meta.get("kernels", []) if s.startswith(PAD_ENTITIES + "=")), "off")
+    return seg, pad
+
+
 def pad_entities(n: int) -> int:
     v = env_choice(PAD_ENTITIES, PAD_UNITS, "off")
     if v == "off":
@@ -716,6 +723,9 @@ class Trainer:
             return train_segment(self.cfg.segment)
         return self.cfg.segment
 
+    def _layout(self) -> tuple:
+        return (self._run_segment() if self.recompute else None, env_choice(PAD_ENTITIES, PAD_UNITS, "off"))
+
     def _recompute_meta(self) -> str:
         from uranium.model.stage1 import train_graph, train_segment
 
@@ -743,6 +753,10 @@ class Trainer:
         for k in ("wm_config", "belief_config"):
             if meta.get(k) != cur[k]:
                 raise RuntimeError(f"{d / STATE}: {k} differs from this model (041-R40): resume refused")
+        saved, now = saved_layout(meta), self._layout()
+        if saved != now:
+            raise RuntimeError(f"{d / STATE}: recompute segment and entity padding {saved}, this run {now}; set the same "
+                               f"URANIUM_TRAIN_GRAPH_SEGMENT and {PAD_ENTITIES} to resume (041-R40, 041-R17)")
         load_model(self.model, d / MODEL)
         load_optimizer(self.opt, self.model, d / OPTIM, meta["optimizer_groups"])
         ln = load_file(str(d / LANES))

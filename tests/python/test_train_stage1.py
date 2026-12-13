@@ -1,4 +1,5 @@
 import gc
+import json
 import math
 import weakref
 
@@ -240,6 +241,37 @@ def test_resume_refuses_other_config_041_r40(data, tmp_path):
             b.load(tmp_path)
     finally:
         b.close()
+
+
+def test_resume_refuses_other_run_segment_or_padding_041_r40_041_r17(data, tmp_path, monkeypatch):
+    from uranium import train
+    from uranium.model import stage1
+
+    monkeypatch.setenv(stage1.TRAIN_GRAPH, "on")
+    monkeypatch.setenv(stage1.TRAIN_GRAPH_SEGMENT, "8")
+    monkeypatch.setenv(train.PAD_ENTITIES, "32")
+    a = make(data)
+    try:
+        run(a, 1)
+        a.save(tmp_path)
+    finally:
+        a.close()
+    assert train.saved_layout(json.loads((tmp_path / train.STATE).read_text(encoding="utf-8"))) == (8, "32")
+    for key, value in ((stage1.TRAIN_GRAPH_SEGMENT, "16"), (train.PAD_ENTITIES, "64"), (stage1.TRAIN_GRAPH, "off")):
+        with monkeypatch.context() as m:
+            m.setenv(key, value)
+            b = make(data)
+            try:
+                with pytest.raises(RuntimeError, match="recompute segment and entity padding"):
+                    b.load(tmp_path)
+            finally:
+                b.close()
+    c = make(data)
+    try:
+        c.load(tmp_path)
+        assert c.step == 1
+    finally:
+        c.close()
 
 
 def test_segment_recompute_equals_whole_window_032_r19(data):
@@ -1398,7 +1430,8 @@ def test_manual_recompute_bf16_error_vs_f32_gpu_032_r19(data, monkeypatch):
 
 @pytest.mark.gpu
 @pytest.mark.parametrize("pad,compiled,gseg,mix", [("off", "off", "16", 0.0), ("16", "off", "16", 0.0), ("off", "default", "16", 0.0),
-                                                   ("16", "default", "16", 0.0), ("32", "default", "8", 0.0), ("32", "default", "8", 0.5)])
+                                                   ("16", "default", "16", 0.0), ("32", "default", "8", 0.0), ("32", "default", "8", 0.5),
+                                                   ("64", "default", "16", 0.0)])
 def test_graph_replay_equals_eager_manual_without_autocast_cache_gpu_032_r19(data, monkeypatch, pad, compiled, gseg, mix):
     if not torch.cuda.is_available() or torch.version.hip:
         pytest.skip("CUDA training host check")

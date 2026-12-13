@@ -18,8 +18,8 @@ VAL_TAG = cmp.GATE_VAL_LIST + "0" * 64
 EXPECTED_CHANGES = {
     "base_s1": set(),
     "base_s2": set(),
-    "enc4x512": {"net.entity.d_model", "net.entity.heads", "net.entity.ffn"},
-    "enc6x512": {"net.entity.d_model", "net.entity.heads", "net.entity.ffn", "net.entity.layers"},
+    "enc4x512": {"net.entity.d_model", "net.entity.heads", "net.entity.ffn", "train.segment"},
+    "enc6x512": {"net.entity.d_model", "net.entity.heads", "net.entity.ffn", "net.entity.layers", "train.segment"},
     "belief_s": {"net.belief.size"},
     "belief_l": {"net.belief.size"},
     "belief_prepend": {"net.belief.cond"},
@@ -48,6 +48,7 @@ def test_compare_cell_configs_k203_k261_k323_k495_k497():
     assert out["w_recon01"]["changes"]["train.recon"] == [0.5, 0.1] and out["w_recon1"]["changes"]["train.recon"] == [0.5, 1.0]
     assert out["mix50"]["changes"]["train.belief_mix"] == [0.0, 0.5] and out["mix25"]["changes"]["train.belief_mix"] == [0.0, 0.25]
     assert out["enc6x512"]["changes"]["net.entity.layers"] == [4, 6] and out["enc4x512"]["changes"]["net.entity.d_model"] == [384, 512]
+    assert out["enc4x512"]["changes"]["train.segment"] == out["enc6x512"]["changes"]["train.segment"] == [16, 8]
     assert out["belief_s"]["changes"]["net.belief.size"] == ["M", "S"] and out["belief_cross5"]["changes"]["net.belief.cond"] == ["cross", "cross5"]
     by = plan.by_name()
     assert by["enc6x512"].when == "if_adopted" and by["enc6x512"].after == "enc4x512"
@@ -60,7 +61,7 @@ def test_compare_cell_configs_k203_k261_k323_k495_k497():
     assert [c.name for c in order[:3]] == ["base_s1", "base_s2", "enc4x512"]
     for c in plan.cells:
         cfg, data, net = train.load_config(ROOT / c.config)
-        assert (cfg.lanes, cfg.steps, cfg.segment, cfg.total, cfg.warmup) == (4, 1024, 16, 2442, 122)
+        assert (cfg.lanes, cfg.steps, cfg.segment, cfg.total, cfg.warmup) == (4, 1024, 8 if c.axis == "encoder" else 16, 2442, 122)
         assert cfg.total * cfg.lanes * cfg.steps >= plan.steps > (cfg.total - 1) * cfg.lanes * cfg.steps
         assert 1221 % cfg.checkpoint_every == 0 and data.subset
         nc = new_net_config(net, InputDims())
@@ -165,9 +166,9 @@ def test_compare_derive_and_combine_k262_k263(tmp_path):
     b, db, nb = train.load_config(tmp_path / "enc4x512_s2.toml")
     assert b.seed == 2 and asdict(a) | {"seed": 2} == asdict(b) and da == db and na == nb
     took = cmp.combine(src / "base_s1.toml", [src / "enc4x512.toml", src / "w_belief05.toml"], tmp_path / "combo.toml")
-    assert set(took) == {"net.entity.d_model", "net.entity.heads", "net.entity.ffn", "train.belief"}
+    assert set(took) == {"net.entity.d_model", "net.entity.heads", "net.entity.ffn", "train.segment", "train.belief"}
     c, dc, nc = train.load_config(tmp_path / "combo.toml")
-    assert c.belief == 0.5 and c.seed == 1 and nc == na and dc == da
+    assert c.belief == 0.5 and c.seed == 1 and c.segment == 8 and nc == na and dc == da
     with pytest.raises(ValueError):
         cmp.combine(src / "base_s1.toml", [src / "w_belief05.toml", src / "w_belief2.toml"], tmp_path / "bad.toml")
     with open(tmp_path / "combo.toml", "rb") as f:

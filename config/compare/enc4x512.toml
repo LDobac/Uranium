@@ -1,7 +1,7 @@
 [train]
 lanes = 4
 steps = 1024
-segment = 16
+segment = 8
 lr = 0.0003
 warmup = 122
 total = 2442
