@@ -32,8 +32,8 @@ def rounddata(tmp_path_factory):
     return root
 
 
-def make_round(rd, names=("r1",), round_share=0.5, **over):
-    s2 = s2cfg(teacher_sources=["botgen"], teacher_share=0.5, mix_epochs=1, round_share=round_share, dagger_shards=list(names))
+def make_round(rd, names=("r1",), round_share=0.5, mix_epochs=1, **over):
+    s2 = s2cfg(teacher_sources=["botgen"], teacher_share=0.5, mix_epochs=mix_epochs, round_share=round_share, dagger_shards=list(names))
     over.setdefault("lanes", 1)
     dagger = {n: ld.catalog([rd / n]) for n in names}
     return make(rd / "data", s2=s2, sources=("community", "botgen"), dagger=dagger, **over)
@@ -158,6 +158,35 @@ def test_round_data_whole_teacher_dagger_and_human_subsample_041_r22_r26(roundda
         meta = json.loads((_save(tr, end.parent / "r1end") / train.STATE).read_text(encoding="utf-8"))
         assert meta["phase"] == "round" and meta["round"] == tr.round and meta["fingerprint"] == tr.fp and meta["mix"]["dagger_steps"] == d_steps
         assert meta["round_from"]["phase"] == "mix" and meta["epoch_start"] == n0
+    finally:
+        tr.close()
+
+
+def test_round_1_from_a_teacher_mix_epoch_end_before_the_last_epoch_041_r22_k526(rounddata, tmp_path):
+    tr = make_round(rounddata, mix_epochs=2)
+    try:
+        while tr.train():
+            pass
+        tr.to_target()
+        while tr.train():
+            pass
+        tr.to_mix()
+        ends = []
+        while tr.train():
+            assert tr.last["epoch_end"] == tr.epoch_start + tr.epoch_len and tr.last["phase"] == "mix"
+            ends.append(tr.last["epoch_end"])
+            if tr.step == tr.last["epoch_end"]:
+                break
+        assert tr.epoch == 0 and tr.epochs_cap == 2 and len(set(ends)) == 1 and tr.last["lr"] == pytest.approx(3e-7)
+        d = _save(tr, tmp_path / "e0")
+    finally:
+        tr.close()
+    tr = make_round(rounddata, mix_epochs=2)
+    try:
+        tr.load(d)
+        assert tr.ended and tr.epoch == 0
+        tr.to_round(d)
+        assert tr.phase == "round" and tr.train() and tr.last["epoch_end"] == tr.phase_start + tr.epoch_len
     finally:
         tr.close()
 

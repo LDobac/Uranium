@@ -340,6 +340,8 @@ class Stage2Trainer(train.Trainer):
     def extra_log(self, vals: dict) -> dict:
         out = {k: vals.get(k) for k in ("bc", "imagine", "critic")}
         out["phase"] = self.phase
+        if self.phase in SAWTOOTH:
+            out["epoch_end"] = self.epoch_start + self.epoch_len
         return out
 
     def extra_meta(self) -> dict:
