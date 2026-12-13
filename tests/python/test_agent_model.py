@@ -461,6 +461,8 @@ def test_graph_replay_matches_eager_pads_batch_and_resets_on_swap_032_r19(tmp_pa
     import os
 
     gpu_or_skip()
+    if expandable and torch.version.hip:
+        pytest.skip("expandable_segments is refused on ROCm (060-R9)")
     before = "expandable_segments:True" in os.environ.get("PYTORCH_CUDA_ALLOC_CONF", "")
     torch._C._accelerator_setAllocatorSettings(f"expandable_segments:{expandable}")
     try:

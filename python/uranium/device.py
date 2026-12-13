@@ -38,7 +38,31 @@ IMPL_DEFAULTS = {
 }
 
 
+ALLOC_KEYS = ("PYTORCH_ALLOC_CONF", "PYTORCH_CUDA_ALLOC_CONF", "PYTORCH_HIP_ALLOC_CONF")
+
+
+def expandable_settings(environ=None) -> list[str]:
+    environ = os.environ if environ is None else environ
+    out = []
+    for k in ALLOC_KEYS:
+        for opt in environ.get(k, "").split(","):
+            name, _, value = opt.partition(":")
+            if name.strip() == "expandable_segments" and value.strip().lower() == "true":
+                out.append(f"{k}={environ[k]}")
+    return out
+
+
+def alloc_guard(hip: bool | None = None, environ=None) -> None:
+    hip = torch.version.hip is not None if hip is None else hip
+    bad = expandable_settings(environ) if hip else []
+    if bad:
+        raise RuntimeError(f"[device] ROCm: {', '.join(bad)} turns on expandable_segments, which gives wrong, run-to-run different results "
+                           "on this backend; unset it (060-R9)")
+
+
 def configure(backend: str) -> None:
+    if backend != "cpu":
+        alloc_guard()
     torch.backends.cudnn.benchmark = backend == "cuda"
     for k, v in IMPL_DEFAULTS[backend].items():
         os.environ.setdefault(k, v)
