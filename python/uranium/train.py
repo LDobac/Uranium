@@ -36,6 +36,7 @@ FEED_HOST = "URANIUM_FEED_HOST"
 PAD_ENTITIES = "URANIUM_TRAIN_PAD_ENTITIES"
 PAD_UNITS = ("off", "16", "32", "64", "128", "512")
 CUDA_TRAIN_DEFAULTS = {"URANIUM_TRAIN_COMPILE": "default", FEED_HOST: "on"}
+STAGE1_CUDA_DEFAULTS = {"URANIUM_TRAIN_GRAPH": "on", PAD_ENTITIES: "32"}
 
 
 @dataclass
@@ -311,6 +312,8 @@ def make_window(main: Data, la: Data | None, raw: dict, rows: np.ndarray, reach:
 
 
 class Trainer:
+    segment_graphs = True
+
     def __init__(self, cfg: TrainCfg, items: list, device, *, net_sizes: dict | None = None, bins: wt.Bins | None = None, pre_of=None,
                  wm_cfg=None, belief_kw: dict | None = None, inp=None, feed_opt: dict | None = None, recompute: bool = True,
                  provisional: bool = False, subset: str = ""):
@@ -590,7 +593,7 @@ class Trainer:
         import torch
 
         from uranium.model.core import State
-        from uranium.model.stage1 import train_graph, window_forward, window_loss
+        from uranium.model.stage1 import train_graph, train_segment, window_forward, window_loss
 
         if self.device.type == "cuda":
             torch.cuda.reset_peak_memory_stats(self.device)
@@ -611,8 +614,8 @@ class Trainer:
         amp = torch.autocast(self.device.type, dtype=torch.bfloat16, enabled=self.device.type == "cuda")
         backward = None
         with amp:
-            if self.recompute and train_graph() != "off":
-                loss, parts, out, backward = window_forward(m, win, st, drop, self.weights, self.cfg.segment)
+            if self.recompute and self.segment_graphs and train_graph() != "off":
+                loss, parts, out, backward = window_forward(m, win, st, drop, self.weights, train_segment(self.cfg.segment))
             else:
                 loss, parts, out = window_loss(m, win, st, drop, self.weights, self.cfg.segment, self.recompute)
         vals = {k: float(v) for k, v in parts.items()}
@@ -692,7 +695,7 @@ class Trainer:
                 "counters": self.counters, "known_invalid": [[k[0], int(k[1]), bool(v)] for k, v in sorted(self.known_invalid.items())],
                 "fingerprint": self.fp, "train": asdict(self.cfg), "net": self.net_sizes, "net_config": self.model.net.cfg.to_dict(),
                 "feature_schema": feat.SCHEMA_VERSION, "action_schema": feat.ACTION_SCHEMA_VERSION, "bins_source": self.bins.source,
-                "precision": "bf16-mixed" if self.device.type == "cuda" else "f32", "recompute": f"segment {self.cfg.segment}" if self.recompute else "none",
+                "precision": "bf16-mixed" if self.device.type == "cuda" else "f32", "recompute": self._recompute_meta(),
                 "optimizer_groups": groups, "drop_gen": rng_json(self.drop_gen.get_state()), "rng": rng_to_json(ckpt.rng_state()),
                 **model_meta(self.model, self.belief_kw), "bins_sha256": bins_digest(self.bins), "kernels": self.kernels,
                 **self.extra_meta()}
@@ -700,6 +703,14 @@ class Trainer:
         (d / STATE).write_text(json.dumps(meta, sort_keys=True), encoding="utf-8")
         if self.on_save is not None:
             self.on_save(self)
+
+    def _recompute_meta(self) -> str:
+        from uranium.model.stage1 import train_segment
+
+        if not self.recompute:
+            return "none"
+        seg = train_segment(self.cfg.segment) if self.segment_graphs else self.cfg.segment
+        return f"segment {self.cfg.segment}" if seg == self.cfg.segment else f"segment {seg} (graph, config {self.cfg.segment})"
 
     def load(self, d: Path) -> None:
         from safetensors.torch import load_file
@@ -834,6 +845,11 @@ def alloc_default(environ=None) -> str:
 def train_defaults(environ=None) -> dict:
     environ = os.environ if environ is None else environ
     return {k: environ.setdefault(k, v) for k, v in CUDA_TRAIN_DEFAULTS.items()}
+
+
+def stage1_defaults(environ=None) -> dict:
+    environ = os.environ if environ is None else environ
+    return {k: environ.setdefault(k, v) for k, v in STAGE1_CUDA_DEFAULTS.items()}
 
 
 def model_meta(model, belief_kw: dict | None = None) -> dict:
@@ -1056,6 +1072,7 @@ def main(argv: list[str] | None = None) -> int:
     if a.backend == "cuda":
         alloc_default()
         train_defaults()
+        stage1_defaults()
     import torch
 
     from uranium.device import configure

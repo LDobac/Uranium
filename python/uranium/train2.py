@@ -302,6 +302,8 @@ class PastTotal(RuntimeError):
 
 
 class Stage2Trainer(train.Trainer):
+    segment_graphs = False
+
     def __init__(self, cfg: train.TrainCfg, items: list, device, s2: Stage2Cfg, sources: list, dagger: dict | None = None, **kw):
         s2.check()
         dagger = dict(dagger or {})

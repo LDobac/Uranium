@@ -61,6 +61,7 @@ class _StaticWindow:
         self.lanes, self.steps = lanes, seg
         self._obs, self._labels = inp["obs"], inp["labels"]
         self.first, self.unknown, self.tgt, self.acts, self.belief = inp["first"], inp["unknown"], inp["tgt"], inp["acts"], inp["belief"]
+        self.extra = None
 
     def obs_of(self, a: int, b: int):
         return self._obs

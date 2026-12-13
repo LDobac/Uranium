@@ -511,6 +511,23 @@ def test_stage2_loss_segment_recompute_on_off_same_041_r1_041_r17(data):
     assert all(torch.allclose(ga[k], gb[k], rtol=1e-5, atol=1e-7) for k in ga)
 
 
+def test_stage2_ignores_stage1_graph_switches_041_r17(data, monkeypatch):
+    from uranium import train
+    from uranium.model import stage1
+
+    out = {}
+    for mode in ("off", "on"):
+        monkeypatch.setenv(stage1.TRAIN_GRAPH, mode)
+        tr = make(data)
+        try:
+            assert tr.train() and tr.train()
+            out[mode] = (list(tr.counters["loss"]), digest(tr))
+        finally:
+            tr.close()
+    assert out["on"] == out["off"]
+    assert "URANIUM_TRAIN_GRAPH" not in train.CUDA_TRAIN_DEFAULTS
+
+
 def test_stage2_loss_segment_16_vs_32_same_deferred_boundary_048_r12(data):
     t16, t32 = make(data, segment=16), make(data, segment=32)
     straddle = 0

@@ -20,6 +20,8 @@ from uranium.model.world import PARTS, WMActions, WMConfig, WMTarget, WorldModel
 SEGMENT = 16
 TRAIN_GRAPH = "URANIUM_TRAIN_GRAPH"
 TRAIN_GRAPH_MODES = ("off", "manual", "on")
+TRAIN_GRAPH_SEGMENT = "URANIUM_TRAIN_GRAPH_SEGMENT"
+TRAIN_GRAPH_SEGMENTS = ("8", "16")
 
 
 @dataclass
@@ -188,6 +190,12 @@ def window_loss(model: Stage1, win: Window, state: State, drop, weights: LossWei
 
 def train_graph() -> str:
     return env_choice(TRAIN_GRAPH, TRAIN_GRAPH_MODES, "off")
+
+
+def train_segment(seg: int) -> int:
+    if train_graph() != "on":
+        return seg
+    return min(seg, int(env_choice(TRAIN_GRAPH_SEGMENT, TRAIN_GRAPH_SEGMENTS, "8")))
 
 
 def _pack_nothing(t):

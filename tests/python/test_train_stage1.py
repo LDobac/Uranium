@@ -781,7 +781,7 @@ def test_alloc_conf_default_only_when_unset_on_cuda_user_2026_12_12(monkeypatch,
     missing = str(tmp_path / "none.toml")
     monkeypatch.setenv(train.ALLOC_CONF, "unset")
     monkeypatch.delenv(train.ALLOC_CONF)
-    for k in train.CUDA_TRAIN_DEFAULTS:
+    for k in (*train.CUDA_TRAIN_DEFAULTS, *train.STAGE1_CUDA_DEFAULTS):
         monkeypatch.delenv(k, raising=False)
     with pytest.raises(FileNotFoundError):
         train.main(["--run", "x", "--config", missing, "--backend", "cpu"])
@@ -805,16 +805,81 @@ def test_train_speed_defaults_only_when_unset_on_cuda_k485(monkeypatch, tmp_path
     env = {"URANIUM_TRAIN_COMPILE": "off", "URANIUM_FEED_HOST": "off"}
     assert train.train_defaults(env) == {"URANIUM_TRAIN_COMPILE": "off", "URANIUM_FEED_HOST": "off"}
     missing = str(tmp_path / "none.toml")
-    for k in (*train.CUDA_TRAIN_DEFAULTS, train.ALLOC_CONF):
+    for k in (*train.CUDA_TRAIN_DEFAULTS, *train.STAGE1_CUDA_DEFAULTS, train.ALLOC_CONF):
         monkeypatch.setenv(k, "unset")
         monkeypatch.delenv(k)
     with pytest.raises(FileNotFoundError):
         train.main(["--run", "x", "--config", missing, "--backend", "cpu"])
-    assert not any(k in os.environ for k in train.CUDA_TRAIN_DEFAULTS)
+    assert not any(k in os.environ for k in (*train.CUDA_TRAIN_DEFAULTS, *train.STAGE1_CUDA_DEFAULTS))
     monkeypatch.setenv("URANIUM_FEED_HOST", "off")
     with pytest.raises(FileNotFoundError):
         train.main(["--run", "x", "--config", missing])
     assert os.environ["URANIUM_TRAIN_COMPILE"] == "default" and os.environ["URANIUM_FEED_HOST"] == "off"
+
+
+def test_stage1_graph_defaults_only_when_unset_on_cuda_k515(monkeypatch, tmp_path):
+    import os
+
+    from uranium import train
+    from uranium.model import stage1
+
+    env = {}
+    assert train.stage1_defaults(env) == {"URANIUM_TRAIN_GRAPH": "on", "URANIUM_TRAIN_PAD_ENTITIES": "32"} and env == train.STAGE1_CUDA_DEFAULTS
+    env = {"URANIUM_TRAIN_GRAPH": "off", "URANIUM_TRAIN_PAD_ENTITIES": "off"}
+    assert train.stage1_defaults(env) == {"URANIUM_TRAIN_GRAPH": "off", "URANIUM_TRAIN_PAD_ENTITIES": "off"}
+    assert stage1.TRAIN_GRAPH in train.STAGE1_CUDA_DEFAULTS
+    missing = str(tmp_path / "none.toml")
+    for k in (*train.CUDA_TRAIN_DEFAULTS, *train.STAGE1_CUDA_DEFAULTS, train.ALLOC_CONF):
+        monkeypatch.setenv(k, "unset")
+        monkeypatch.delenv(k)
+    with pytest.raises(FileNotFoundError):
+        train.main(["--run", "x", "--config", missing, "--backend", "cpu"])
+    assert not any(k in os.environ for k in train.STAGE1_CUDA_DEFAULTS)
+    monkeypatch.setenv(stage1.TRAIN_GRAPH, "off")
+    with pytest.raises(FileNotFoundError):
+        train.main(["--run", "x", "--config", missing])
+    assert os.environ[stage1.TRAIN_GRAPH] == "off" and os.environ[train.PAD_ENTITIES] == "32"
+
+
+def test_graph_segment_only_with_graph_on_041_r17(monkeypatch):
+    from uranium.model import stage1
+
+    monkeypatch.delenv(stage1.TRAIN_GRAPH_SEGMENT, raising=False)
+    for mode in ("off", "manual"):
+        monkeypatch.setenv(stage1.TRAIN_GRAPH, mode)
+        assert stage1.train_segment(16) == 16
+    monkeypatch.setenv(stage1.TRAIN_GRAPH, "on")
+    assert stage1.train_segment(16) == 8 and stage1.train_segment(8) == 8
+    monkeypatch.setenv(stage1.TRAIN_GRAPH_SEGMENT, "16")
+    assert stage1.train_segment(16) == 16 and stage1.train_segment(8) == 8
+    monkeypatch.setenv(stage1.TRAIN_GRAPH_SEGMENT, "4")
+    with pytest.raises(ValueError):
+        stage1.train_segment(16)
+
+
+def test_graph_on_cpu_segment_8_same_result_same_fingerprint_041_r17(data, tmp_path, monkeypatch):
+    import json
+
+    from uranium import train
+    from uranium.model import stage1
+
+    monkeypatch.delenv(stage1.TRAIN_GRAPH_SEGMENT, raising=False)
+    out = {}
+    for mode in ("off", "on"):
+        monkeypatch.setenv(stage1.TRAIN_GRAPH, mode)
+        tr = make(data)
+        try:
+            loss, _ = run(tr, 2)
+            d = tmp_path / mode
+            d.mkdir()
+            tr.save(d)
+            meta = json.loads((d / train.STATE).read_text(encoding="utf-8"))
+            out[mode] = (loss, tr.fp, meta["recompute"])
+        finally:
+            tr.close()
+    assert out["off"][2] == "segment 16" and out["on"][2] == "segment 8 (graph, config 16)"
+    assert out["off"][1] == out["on"][1]
+    assert out["on"][0] == pytest.approx(out["off"][0], rel=1e-5)
 
 
 def test_nonfinite_lane_state_reset_and_logged_o1(data):
@@ -1190,8 +1255,9 @@ def test_manual_recompute_bf16_error_vs_f32_gpu_032_r19(data, monkeypatch):
 
 
 @pytest.mark.gpu
-@pytest.mark.parametrize("pad,compiled", [("off", "off"), ("16", "off"), ("off", "default"), ("16", "default")])
-def test_graph_replay_equals_eager_manual_without_autocast_cache_gpu_032_r19(data, monkeypatch, pad, compiled):
+@pytest.mark.parametrize("pad,compiled,gseg", [("off", "off", "16"), ("16", "off", "16"), ("off", "default", "16"), ("16", "default", "16"),
+                                               ("32", "default", "8")])
+def test_graph_replay_equals_eager_manual_without_autocast_cache_gpu_032_r19(data, monkeypatch, pad, compiled, gseg):
     if not torch.cuda.is_available() or torch.version.hip:
         pytest.skip("CUDA training host check")
     import importlib.util
@@ -1203,6 +1269,7 @@ def test_graph_replay_equals_eager_manual_without_autocast_cache_gpu_032_r19(dat
 
     monkeypatch.setenv(train.PAD_ENTITIES, pad)
     monkeypatch.setenv("URANIUM_TRAIN_COMPILE", compiled)
+    monkeypatch.setenv(stage1.TRAIN_GRAPH_SEGMENT, gseg)
     auto = torch.autocast
 
     class NoCache(auto):
@@ -1214,7 +1281,7 @@ def test_graph_replay_equals_eager_manual_without_autocast_cache_gpu_032_r19(dat
     for mode in ("manual", "on"):
         monkeypatch.setenv(stage1.TRAIN_GRAPH, mode)
         monkeypatch.setattr(torch, "autocast", NoCache if mode == "manual" else auto)
-        tr = make(data, "cuda", grad_terms_every=0)
+        tr = make(data, "cuda", grad_terms_every=0, segment=int(gseg) if mode == "manual" else 16)
         tr.model.net.core.dense_writes = True
         seen = []
         step = tr.opt.step
