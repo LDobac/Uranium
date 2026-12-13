@@ -1,7 +1,7 @@
 # ROCm `expandable_segments` 계산 오류: 영향 범위와 막기
 
 - 대상: Linux ROCm 호스트(gfx1013, PyTorch 2.14.1 ROCm 소스 빌드, 2026-11-17 설치)의 PyTorch 할당기 설정 `expandable_segments:True`
-- 결론: 켜면 같은 코드·입력의 GPU 출력이 틀리고 실행마다 달라짐 [확인]. 원인(할당기·커널·드라이버 중 어디) 미확인. 진입점에서 거부([060-R9](../../spec/2026_10_15_22_24_060-infra.md) 초안), CUDA는 그대로
+- 결론: 켜면 같은 코드·입력의 GPU 출력이 틀리고 실행마다 달라짐 [확인]. 원인(할당기·커널·드라이버 중 어디) 미확인. 진입점에서 거부([060-R9](../../spec/2026_10_15_22_24_060-infra.md), 사용자 결정 2026-12-13), CUDA는 그대로
 
 ## 1. 배경·예상
 - 발견: 관문 지표 속도 작업(브랜치 `area2-gate-speed`, 2026-12-13)에서 기준 경로 EMA 인코더 출력이 CPU 기준과 다름
@@ -46,4 +46,4 @@
 ## 6. 막기
 - `device.configure`(CPU 백엔드 제외): ROCm PyTorch에서 `PYTORCH_ALLOC_CONF`·`PYTORCH_CUDA_ALLOC_CONF`·`PYTORCH_HIP_ALLOC_CONF` 중 하나라도 `expandable_segments:True`면 시작 오류. 학습 진입점이 ROCm에서 `--backend cuda`로 돌 때도 같음
 - 덮지 못하는 곳: `configure`를 부르지 않는 GPU 진입점(master `gate run`, 관문 속도 브랜치가 `configure` 추가), 런타임 API(`torch._C._accelerator_setAllocatorSettings`)
-- 시험: `tests/python/test_device_alloc.py`(060-AC9 초안), 막기를 빼면 실패 [확인]
+- 시험: `tests/python/test_device_alloc.py`(060-AC9), 막기를 빼면 실패 [확인]
