@@ -16,7 +16,8 @@
 
 - 기본값(K515): `train` 진입점이 CUDA이고 환경변수가 없을 때만 켬. 2단계(`train2`)·imagine 비교는 안 켬, 2단계 창은 환경변수가 있어도 torch checkpoint 경로.
 - 체크포인트 메타 `recompute`: 그래프 켬(CUDA)이면 `segment 8 (graph, config 16)`, CPU나 `manual`이면 `segment 8 (manual, config 16)`·`segment 16 (manual, config 16)`, `kernels`에 스위치 값.
-- 기울기 항 점검 update(`grad_terms_every`, 기본 500): 그래프를 모두 풀고(메모리 반환) 그 update는 eager로, 다음 update부터 모양별로 다시 녹화. 점검 순간 메모리 = 그래프 전 eager 수준 [추정, GPU 측정 예정].
+- 기울기 항 점검 update(`grad_terms_every`, 기본 500): 그래프를 모두 풀고(메모리 반환) 그 update는 eager로, 다음 update부터 모양별로 다시 녹화. 기울기 항 계산도 실제 재계산 구간(그래프 켬이면 8)으로. 점검 순간 메모리 = 그래프 전 eager 수준 [추정, GPU 측정 예정].
+- 점검마다 다시 녹화하는 비용: 점검 update 본 계산 eager + 다음 update 녹화(구간 8 첫 녹화 update 31.4 s 대 정상 19.5 s [확인, h_on8]) + 뒤에 처음 나오는 모양 녹화 → 점검당 수십~수백 s [추정], 칸(2,442 update)당 4번(update 500·1,000·1,500·2,000) → 칸 시간(약 13시간)의 1% 안 [추정].
 - 첫 update 뒤 기울기 받는 파라미터가 바뀌면 그래프 경로가 거부(그래프를 풀고 다시 시작해야 함).
 - 녹화 메모리: 예열(warmup)을 그래프 풀·고정 stream 안에서, 녹화마다 캐시 비움(`empty_cache`), 예열 뒤 풀에 산 블록이 새로 생기면 실패.
 - 동기화 출처 제거: 공간 펼침 count 표 장치별 캐시, 코어 sparse 쓰기 대신 dense 쓰기(같은 수식).
