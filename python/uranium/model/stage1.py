@@ -195,7 +195,7 @@ def train_graph() -> str:
 def train_segment(seg: int) -> int:
     if train_graph() != "on":
         return seg
-    return min(seg, int(env_choice(TRAIN_GRAPH_SEGMENT, TRAIN_GRAPH_SEGMENTS, "8")))
+    return min(seg, int(env_choice(TRAIN_GRAPH_SEGMENT, TRAIN_GRAPH_SEGMENTS, "16")))
 
 
 def _pack_nothing(t):

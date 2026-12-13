@@ -786,7 +786,7 @@ def test_grad_terms_use_run_segment_041_r17_035_r5(data, monkeypatch):
         return real(*a, **k)
 
     monkeypatch.setattr(stage1, "window_loss", spy)
-    monkeypatch.delenv(stage1.TRAIN_GRAPH_SEGMENT, raising=False)
+    monkeypatch.setenv(stage1.TRAIN_GRAPH_SEGMENT, "8")
     for mode, want in (("off", 16), ("manual", 16), ("on", 8)):
         monkeypatch.setenv(stage1.TRAIN_GRAPH, mode)
         segs.clear()
@@ -931,7 +931,7 @@ def test_stage1_graph_defaults_only_when_unset_on_cuda_k515(monkeypatch, tmp_pat
     from uranium.model import stage1
 
     env = {}
-    assert train.stage1_defaults(env) == {"URANIUM_TRAIN_GRAPH": "on", "URANIUM_TRAIN_PAD_ENTITIES": "32"} and env == train.STAGE1_CUDA_DEFAULTS
+    assert train.stage1_defaults(env) == {"URANIUM_TRAIN_GRAPH": "on", "URANIUM_TRAIN_PAD_ENTITIES": "64"} and env == train.STAGE1_CUDA_DEFAULTS
     env = {"URANIUM_TRAIN_GRAPH": "off", "URANIUM_TRAIN_PAD_ENTITIES": "off"}
     assert train.stage1_defaults(env) == {"URANIUM_TRAIN_GRAPH": "off", "URANIUM_TRAIN_PAD_ENTITIES": "off"}
     assert stage1.TRAIN_GRAPH in train.STAGE1_CUDA_DEFAULTS
@@ -945,7 +945,7 @@ def test_stage1_graph_defaults_only_when_unset_on_cuda_k515(monkeypatch, tmp_pat
     monkeypatch.setenv(stage1.TRAIN_GRAPH, "off")
     with pytest.raises(FileNotFoundError):
         train.main(["--run", "x", "--config", missing])
-    assert os.environ[stage1.TRAIN_GRAPH] == "off" and os.environ[train.PAD_ENTITIES] == "32"
+    assert os.environ[stage1.TRAIN_GRAPH] == "off" and os.environ[train.PAD_ENTITIES] == "64"
 
 
 def test_graph_segment_only_with_graph_on_041_r17(monkeypatch):
@@ -956,6 +956,8 @@ def test_graph_segment_only_with_graph_on_041_r17(monkeypatch):
         monkeypatch.setenv(stage1.TRAIN_GRAPH, mode)
         assert stage1.train_segment(16) == 16
     monkeypatch.setenv(stage1.TRAIN_GRAPH, "on")
+    assert stage1.train_segment(16) == 16 and stage1.train_segment(8) == 8
+    monkeypatch.setenv(stage1.TRAIN_GRAPH_SEGMENT, "8")
     assert stage1.train_segment(16) == 8 and stage1.train_segment(8) == 8
     monkeypatch.setenv(stage1.TRAIN_GRAPH_SEGMENT, "16")
     assert stage1.train_segment(16) == 16 and stage1.train_segment(8) == 8
@@ -970,7 +972,7 @@ def test_graph_on_cpu_segment_8_close_loss_same_fingerprint_041_r17(data, tmp_pa
     from uranium import train
     from uranium.model import stage1
 
-    monkeypatch.delenv(stage1.TRAIN_GRAPH_SEGMENT, raising=False)
+    monkeypatch.setenv(stage1.TRAIN_GRAPH_SEGMENT, "8")
     out = {}
     for mode in ("off", "on"):
         monkeypatch.setenv(stage1.TRAIN_GRAPH, mode)
@@ -1452,7 +1454,7 @@ def test_segment_8_grads_match_segment_16_without_dropout_cpu_041_r17(data, monk
     from uranium.model import stage1
     from uranium.model.world import WMConfig
 
-    monkeypatch.delenv(stage1.TRAIN_GRAPH_SEGMENT, raising=False)
+    monkeypatch.setenv(stage1.TRAIN_GRAPH_SEGMENT, "8")
     sizes = {**TINY, "entity": {**TINY["entity"], "dropout": 0.0}}
     cfg = train.TrainCfg(lanes=2, steps=32, segment=16, warmup=2, epochs=3, seed=5, game_workers=2, label_threads=2, grad_terms_every=0)
     losses, grads = {}, {}
