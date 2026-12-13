@@ -1,4 +1,4 @@
-"""Stage 1 short compare cells (041, K203, K204, K258, K260, K262, K263, K496~K498, K501~K504): fixed train subset, config checks, mid-run stop, judgement table, resume check."""
+"""Stage 1 short compare cells (041, K203, K204, K258, K260, K262, K263, K496~K498, K501~K504, K521): fixed train and validation subsets, config checks, mid-run stop, judgement table, resume check."""
 
 import argparse
 import hashlib
@@ -30,8 +30,8 @@ AXIS_KEYS = {"base": (), "encoder": ("net.entity.", "train.segment"), "belief_si
 BELIEF_AXES = ("belief_size", "belief_cond")
 Q_SETS = ("human", "public_bot")
 Q_MEASURES = ("calib", "crps", "brier")
-GATE_DATA = "val"
 GATE_VAL_LIST = "val-list:"
+SHARES = ("train", "val")
 QUALITY_RULE = "6 measures each against the noise; better if none worse and one better, worse if none better and one worse, else within (K501, user 12-13)"
 X_RULE = "same-encoder cells: x (latent) loss worse than noise -> not adopted (K258, K502, user 12-13); x better alone does not adopt (K517, coordinator reading of K502); encoder cells: x loss left out"
 COMBO = "combo"
@@ -63,6 +63,7 @@ class Plan:
     warmup_share: float
     lr: float
     base: list
+    val_list: str = ""
     cells: list = field(default_factory=list)
 
     def by_name(self) -> dict:
@@ -89,10 +90,28 @@ def load_plan(path: Path) -> Plan:
             raise ValueError(f"{path}: cell {x.name}: tie {x.tie!r}")
         if x.when in ("if_adopted", "if_outside_noise") and x.after not in names:
             raise ValueError(f"{path}: cell {x.name}: after {x.after!r} is not a cell")
-    plan = Plan(int(c["steps"]), int(c["mid_steps"]), float(c["warmup_share"]), float(c["lr"]), list(c["base"]), cells)
+    if not c.get("val_list"):
+        raise ValueError(f"{path}: common.val_list missing: the fixed validation subset every cell is measured on (K521)")
+    plan = Plan(int(c["steps"]), int(c["mid_steps"]), float(c["warmup_share"]), float(c["lr"]), list(c["base"]), str(c["val_list"]), cells)
     if len(plan.base) != 2 or any(b not in names for b in plan.base):
         raise ValueError(f"{path}: common.base must name the two base seed cells")
     return plan
+
+
+def val_list_tag(plan: Plan, data_root: Path | None = None) -> str:
+    from uranium.diag.gate import round_eval
+    from uranium.shard.hashlist import read_hash_list
+
+    path = Path(plan.val_list)
+    if not path.is_absolute():
+        if data_root is None:
+            from uranium.storage.config import StorageConfig
+
+            data_root = StorageConfig.from_env().shared
+        path = Path(data_root) / path
+    if not path.exists():
+        raise FileNotFoundError(f"{path}: no validation subset, draw it once with compare subset --share val (K521)")
+    return round_eval.list_tag(read_hash_list(path))
 
 
 def updates_for(steps: int, lanes: int, t: int) -> int:
@@ -268,13 +287,13 @@ def unit_order(seed: int, unit: str) -> bytes:
     return hashlib.sha256(f"compare-subset:{seed}:{unit}".encode()).digest()
 
 
-def draw_subset(units: dict, steps: int, seed: int) -> tuple[list[str], dict]:
+def draw_subset(units: dict, steps: int, seed: int, share: str = "train") -> tuple[list[str], dict]:
     by_src: dict = {}
     for u, (src, n) in units.items():
         by_src.setdefault(src, []).append((u, n))
     total = sum(n for _, n in units.values())
     if total < steps:
-        raise ValueError(f"train share has {total} steps, the subset needs {steps}")
+        raise ValueError(f"{share} share has {total} steps, the subset needs {steps}")
     pick, report = [], {}
     for src in sorted(by_src):
         rows = sorted(by_src[src], key=lambda r: (unit_order(seed, r[0]), r[0]))
@@ -286,7 +305,7 @@ def draw_subset(units: dict, steps: int, seed: int) -> tuple[list[str], dict]:
             pick.append(rows[k][0])
             got += rows[k][1]
             k += 1
-        report[src] = {"units": k, "steps": got, "share_train": have / total, "share_subset": 0.0}
+        report[src] = {"units": k, "steps": got, f"share_{share}": have / total, "share_subset": 0.0}
     n = sum(r["steps"] for r in report.values())
     for r in report.values():
         r["share_subset"] = r["steps"] / n if n else 0.0
@@ -370,10 +389,13 @@ def train_step_of(meta: dict) -> int | None:
     return int(m.group(1)) if m else None
 
 
-def check_gate(meta: dict, where, kind: str, update: int | None = None, digest: str | None = None) -> None:
+def check_gate(meta: dict, where, kind: str, update: int | None = None, digest: str | None = None, data_tag: str | None = None) -> None:
     data = str(meta.get("data", ""))
-    if data != GATE_DATA and not data.startswith(GATE_VAL_LIST):
-        raise ValueError(f"{where}: gate pass over {meta.get('data')!r}, short compare judges on the validation share only (--data {GATE_DATA}, or a validation subset with --val-list; --list can hold test games, K234, K261)")
+    if not data.startswith(GATE_VAL_LIST):
+        raise ValueError(f"{where}: gate pass over {meta.get('data')!r}, short compare judges on the fixed validation subset only "
+                         "(gate run --val-list <common.val_list>, K521; --list can hold test games, K234)")
+    if data_tag is not None and data != data_tag:
+        raise ValueError(f"{where}: gate pass over {data}, not the validation subset of common.val_list {data_tag} (every cell on the same list, K521)")
     cfg = meta.get("cfg", {})
     for k, v in GATE_NEEDS[kind].items():
         if cfg.get(k) != v:
@@ -492,25 +514,26 @@ def log_stats(path: Path, lanes: int, t: int, warmup: int) -> dict:
             "skipped": sum(1 for r in rows.values() if r.get("skipped"))}
 
 
-def _open_run(path: Path, kind: str, update: int | None = None, digest: str | None = None):
+def _open_run(path: Path, kind: str, update: int | None = None, digest: str | None = None, data_tag: str | None = None):
     from uranium.diag.gate import report as gr
 
     p = path / gr.gm.STATE
     if not p.exists():
         return None
     meta = json.loads(p.read_text(encoding="utf-8"))
-    check_gate(meta, path, kind, update, digest)
+    check_gate(meta, path, kind, update, digest, data_tag)
     if not meta.get("done"):
         return None
     return gr.Run(path)
 
 
 class Results:
-    def __init__(self, root: Path, n_boot: int, seed: int):
+    def __init__(self, root: Path, n_boot: int, seed: int, data_tag: str | None = None):
         from uranium.diag.gate import stats as gs
 
         self.root = Path(root)
         self.n_boot, self.seed = n_boot, seed
+        self.data_tag = data_tag
         self.w = None
         self.keys = None
         self.starts = None
@@ -523,7 +546,7 @@ class Results:
     def run(self, name: str, kind: str):
         key = (name, kind)
         if key not in self.runs:
-            run = _open_run(self.root / name / kind, kind, self.expect.get(name, {}).get(kind), self.expect_digest.get(name))
+            run = _open_run(self.root / name / kind, kind, self.expect.get(name, {}).get(kind), self.expect_digest.get(name), self.data_tag)
             if run is not None:
                 if self.keys is None:
                     self.keys = run.keys()
@@ -586,9 +609,11 @@ def mid_main(a) -> int:
     from uranium.diag.gate import report as gr
     from uranium.diag.gate import stats as gs
 
-    runs = [gr.Run(p) for p in (a.base[0], a.base[1], a.cell)]
-    for p, r in zip((a.base[0], a.base[1], a.cell), runs):
-        check_gate(r.meta, p, GATE_MID, a.update)
+    tag = val_list_tag(load_plan(a.cells), a.data_root)
+    paths = (a.base[0], a.base[1], a.cell)
+    for p in paths:
+        check_gate(json.loads((Path(p) / gr.gm.STATE).read_text(encoding="utf-8")), p, GATE_MID, a.update, data_tag=tag)
+    runs = [gr.Run(p) for p in paths]
     steps = {train_step_of(r.meta) for r in runs}
     if len(steps) != 1 or None in steps:
         raise ValueError(f"mid stop: the three gate passes must measure checkpoints at the same update (K497), got {sorted(steps, key=str)}")
@@ -864,7 +889,7 @@ def markdown(t: dict) -> str:
 
 def table_main(a) -> int:
     plan = load_plan(a.cells)
-    res = Results(a.root, a.boot, a.seed)
+    res = Results(a.root, a.boot, a.seed, val_list_tag(plan, a.data_root))
     extra = json.loads(a.extra.read_text(encoding="utf-8")) if a.extra else None
     k480 = {"changed": True, "same": False, "unknown": None}[a.k480]
     t = build_table(plan, a.cfg_root, res, k480, extra)
@@ -896,13 +921,22 @@ def subset_main(a) -> int:
     root = a.data_root or StorageConfig.from_env().shared
     folders = [Path(p) for p in a.folders] if a.folders else train.data_folders(train.DataCfg(**({"root": a.shard_root} if a.shard_root else {})), root)
     rules = split.load_rules(root)
-    items = [it for it in ld.catalog(folders) if split.share(it.meta, rules) == split.TRAIN]
-    units, rep = draw_subset(subset_units(items, a.step_frames or STEP_FRAMES), a.steps, a.seed)
+    every = ld.catalog(folders)
+    if a.share == split.VAL:
+        items = split.select(every, rules)[split.VAL]
+    else:
+        items = [it for it in every if split.share(it.meta, rules) == split.TRAIN]
+    units, rep = draw_subset(subset_units(items, a.step_frames or STEP_FRAMES), a.steps, a.seed, a.share)
+    extra = {"share": a.share}
+    if a.share == split.VAL:
+        from uranium.diag.gate import round_eval
+
+        extra["data"] = round_eval.fixed_val_items(every, rules, frozenset(units))[1]
     out = a.out if a.out.is_absolute() else root / a.out
     if out.exists() and not a.force:
-        raise FileExistsError(f"{out} exists: the subset is fixed once (K203), --force to replace")
+        raise FileExistsError(f"{out} exists: the subset is fixed once (K203, K521), --force to replace")
     write_hash_list(out, units)
-    print(json.dumps({"out": str(out), **rep}, indent=1))
+    print(json.dumps({"out": str(out), **extra, **rep}, indent=1))
     return 0
 
 
@@ -1006,7 +1040,8 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--cfg-root", type=Path, default=Path("."))
     s.set_defaults(fn=check_main)
 
-    s = sub.add_parser("subset", help="draw the fixed train subset once: per source in step proportion (K175, K203)")
+    s = sub.add_parser("subset", help="draw a fixed subset once, whole games per source in step proportion: train share for the cells (K175, K203), validation share for the gate passes (K521)")
+    s.add_argument("--share", choices=SHARES, default="train", help="val: the list for gate run --val-list and common.val_list, its data tag printed (K521)")
     s.add_argument("--steps", type=int, required=True)
     s.add_argument("--seed", type=int, required=True)
     s.add_argument("--out", type=Path, required=True, help="hash list, relative paths under the shared root")
@@ -1021,6 +1056,8 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--base", type=Path, nargs=2, required=True, help="gate passes of the two base seeds at the same update")
     s.add_argument("--cell", type=Path, required=True)
     s.add_argument("--update", type=int, help="checkpoint update all three passes must have measured (default: only the same update)")
+    s.add_argument("--cells", type=Path, default=CELLS, help="its common.val_list: the validation subset all passes must use (K521)")
+    s.add_argument("--data-root", type=Path, help="root of a relative common.val_list (default: the shared folder)")
     s.add_argument("--boot", type=int, default=gs.BOOT)
     s.add_argument("--seed", type=int, default=gs.BOOT_SEED)
     s.add_argument("--out", type=Path)
@@ -1030,6 +1067,7 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--cells", type=Path, default=CELLS)
     s.add_argument("--cfg-root", type=Path, default=Path("."))
     s.add_argument("--root", type=Path, required=True)
+    s.add_argument("--data-root", type=Path, help="root of a relative common.val_list (default: the shared folder)")
     s.add_argument("--k480", choices=("changed", "same", "unknown"), default="unknown")
     s.add_argument("--extra", type=Path, help="JSON {cell: {column: value}}, e.g. bc250 belief sample latency (K226)")
     s.add_argument("--boot", type=int, default=gs.BOOT)

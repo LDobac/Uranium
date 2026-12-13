@@ -343,7 +343,7 @@ def main(argv=None) -> int:
     p.add_argument("--latent", action="store_true", help="also the x (latent) prediction loss against the EMA encoder, per distance (short compare, K258)")
     p.add_argument("--probe-rows", type=int, default=0, help="[g, r] rows kept per game for the ①-11 understanding probe (100 = old probe), 0 = off")
     _data_args(p)
-    p.add_argument("--val-list", type=Path, help="fixed DAgger validation list from dagger-list (K483): every listed game, validation share only")
+    p.add_argument("--val-list", type=Path, help="fixed validation list: dagger-list (K483) or compare subset --share val (K521); every listed game, validation share only")
     p.set_defaults(fn=cmd_run)
     for name, fn, args in (("report", cmd_report, ("run",)), ("compare", cmd_compare, ("cur", "ref"))):
         p = sub.add_parser(name)

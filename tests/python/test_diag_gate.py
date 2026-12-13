@@ -1,4 +1,5 @@
 import json
+from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
@@ -16,6 +17,7 @@ pytestmark = pytest.mark.cpp
 
 torch = pytest.importorskip("torch")
 
+REPO = Path(__file__).resolve().parents[2]
 GAME_STEPS = 70
 BRANCH_GAMES = (5, 6)
 ZERG_GAMES = (1, 2, 3)
@@ -844,11 +846,101 @@ def test_k483_dagger_list_and_gate_run_val_list_050_r11(tiny):
         run(tiny["base"] / "dagger_missing", later)
 
 
+def test_k521_compare_val_subset_through_gate_to_judge(tiny, capsys):
+    import shutil
+
+    from uranium.diag import compare as cmp
+    from uranium.diag.gate import measure as gm
+    from uranium.diag.gate import round_eval
+    from uranium.diag.gate.__main__ import main
+    from uranium.shard import split
+    from uranium.shard.hashlist import read_hash_list, write_hash_list
+    from uranium.step import STEP_FRAMES
+
+    root = tiny["base"] / "valsub_root"
+    (root / split.HASHES).mkdir(parents=True)
+    for f in (split.TEST_ONLY_GAMES, split.TEST_ONLY_PROBE_TRUNKS, split.TEST_ONLY_B1_TRUNKS, split.HALF_ROUND_UNITS):
+        (root / f).write_text("", encoding="utf-8")
+    (root / split.HALF_ROUND_SEED).write_text("1\n", encoding="utf-8")
+    rules = split.load_rules(root)
+
+    def sha(g):
+        return tsf.hashlib.sha256(bytes([g])).hexdigest()
+
+    def share(g):
+        return split.share({"rep_sha256": sha(g), "src": "test"}, rules)
+
+    val = [g for g in range(7, 256) if share(g) == split.VAL][:6]
+    train_g = next(g for g in range(7, 256) if share(g) == split.TRAIN)
+    test_g = next(g for g in range(7, 256) if share(g) == split.TEST)
+    assert len(val) == 6
+    src = {g: ("dagger" if k % 2 else "test") for k, g in enumerate(val)}
+    folder = tiny["base"] / "valsub_data"
+    old = tsf.STEPS
+    tsf.STEPS = GAME_STEPS
+    try:
+        for g in val + [train_g, test_g]:
+            tsf._write_game(folder, g, crowd=True, src=src.get(g, "test"))
+    finally:
+        tsf.STEPS = old
+    steps = {it.key[0]: it.steps(STEP_FRAMES) for it in ld.catalog([folder])}
+    half = sum(steps[sha(g)] for g in val) // 2
+    sub = ["subset", "--share", "val", "--steps", str(half), "--seed", "20261213", "--out", "val_subset.txt", "--data-root", str(root),
+           "--folders", str(folder)]
+    capsys.readouterr()
+    assert cmp.main(sub) == 0
+    printed = json.loads(capsys.readouterr().out)
+    listed = read_hash_list(root / "val_subset.txt")
+    assert listed < {sha(g) for g in val} and sum(steps[u] for u in listed) >= half
+    for s in ("test", "dagger"):
+        assert listed & {sha(g) for g in val if src[g] == s}
+    assert printed["share"] == "val" and printed["data"] == round_eval.list_tag(listed) and printed["steps"] == sum(steps[u] for u in listed)
+    with pytest.raises(FileExistsError):
+        cmp.main(sub)
+    assert cmp.main(sub + ["--force"]) == 0 and read_hash_list(root / "val_subset.txt") == listed
+    assert cmp.main(["subset", "--steps", "1", "--seed", "20261213", "--out", "train_subset.txt", "--data-root", str(root),
+                     "--folders", str(folder)]) == 0
+    assert read_hash_list(root / "train_subset.txt") == {sha(train_g)}
+
+    def run(out, *extra):
+        return main(["run", "--ckpt", str(tiny["base"] / "ckpt"), "--out", str(out), "--data-root", str(root), "--latent", "--no-maps",
+                     "--lanes", "2", "--steps", "32", "--segment", "16", "--extra-sources", "test", "--folders", str(folder), *extra])
+
+    judge_root = tiny["base"] / "valsub_cmp"
+    assert run(judge_root / "base_s1" / cmp.GATE_END, "--val-list", str(root / "val_subset.txt")) == 0
+    plan = cmp.Plan(1, 1, 0.05, 3e-4, ["base_s1", "base_s2"], "val_subset.txt")
+    res = cmp.Results(judge_root, 8, 0, cmp.val_list_tag(plan, root))
+    got = res.run("base_s1", cmp.GATE_END)
+    assert got.meta["data"] == printed["data"] and {u["rep"] for u in got.units} == listed
+    assert {"explicit", "belief", "latent"} <= set(res.metrics("base_s1", cmp.GATE_END))
+    for n, data in enumerate(("val", round_eval.list_tag(set(listed) - {min(listed)}))):
+        other = judge_root / f"cell{n}" / cmp.GATE_END
+        shutil.copytree(judge_root / "base_s1" / cmp.GATE_END, other)
+        m = json.loads((other / gm.STATE).read_text(encoding="utf-8"))
+        m["data"] = data
+        (other / gm.STATE).write_text(json.dumps(m), encoding="utf-8")
+        with pytest.raises(ValueError, match="fixed validation subset" if n == 0 else "not the validation subset"):
+            res.run(f"cell{n}", cmp.GATE_END)
+    for g in (train_g, test_g):
+        bad = tiny["base"] / f"valsub_bad_{g}.txt"
+        write_hash_list(bad, set(listed) | {sha(g)})
+        with pytest.raises(ValueError, match="not in the validation share"):
+            run(tiny["base"] / f"valsub_bad_run_{g}", "--val-list", str(bad))
+        assert not (tiny["base"] / f"valsub_bad_run_{g}" / gm.STATE).exists()
+
+
 def _cpass(t, out, **kw):
     from uranium.diag.gate import measure as gm
 
     cfg = gm.GateCfg(lanes=2, steps=32, segment=16, save_every=2, label_threads=2, game_workers=2, **kw)
-    return gm.GatePass(t["loaded"], t["items"], "cpu", out, cfg, feed_opt={"sources": t["sources"]}, data_tag="val")
+    return gm.GatePass(t["loaded"], t["items"], "cpu", out, cfg, feed_opt={"sources": t["sources"]}, data_tag=_ctag(t))
+
+
+def _ctag(t):
+    from uranium.diag.gate import round_eval
+    from uranium.shard import split
+
+    return round_eval.list_tag({split.unit_of(it.meta) for it in t["items"]})
 
 
 def _cdone(t, out, stop=None, **kw):
@@ -869,6 +961,23 @@ def cond_runs(tiny):
         outs[name] = tiny["base"] / f"c_{name}"
         _cdone(tiny, outs[name], **kw)
     return outs
+
+
+@pytest.fixture(scope="module")
+def val_cells(tiny):
+    from uranium.diag import compare as cmp
+    from uranium.shard import split
+    from uranium.shard.hashlist import write_hash_list
+
+    root = tiny["base"] / "cmp_root"
+    root.mkdir()
+    write_hash_list(root / "val_subset.txt", {split.unit_of(it.meta) for it in tiny["items"]})
+    text = (REPO / cmp.CELLS).read_text(encoding="utf-8")
+    line = 'val_list = "datasets/replays/build/hashes/compare_val_subset.txt"'
+    assert line in text
+    cells = tiny["base"] / "cells.toml"
+    cells.write_text(text.replace(line, 'val_list = "val_subset.txt"'), encoding="utf-8")
+    return ["--cells", str(cells), "--data-root", str(root)]
 
 
 def test_gate_latent_and_sample_cond_k258_k260(tiny, cond_runs):
@@ -923,12 +1032,13 @@ def test_gate_resume_old_saved_run_without_new_keys(tiny, cond_runs):
         np.testing.assert_array_equal(a[k], b[k])
 
 
-def test_compare_metrics_and_mid_from_gate_runs_k258_k497(tiny, cond_runs, ref_run, tmp_path):
+def test_compare_metrics_and_mid_from_gate_runs_k258_k497_k521(tiny, cond_runs, ref_run, val_cells, tmp_path):
     import shutil
 
     from uranium.diag import compare as cmp
     from uranium.diag.gate import measure as gm
     from uranium.diag.gate import report as gr
+    from uranium.diag.gate import round_eval
 
     w = gs.boot_weights(len(tiny["items"]), 20, 0)
     q = cmp.quality_metrics(gr.Run(ref_run), w)
@@ -936,7 +1046,7 @@ def test_compare_metrics_and_mid_from_gate_runs_k258_k497(tiny, cond_runs, ref_r
     ref_q = gr.belief_quality(gr.Run(ref_run), w, np.ones(len(tiny["items"]), bool), start_set="human")[f"model.m{gm.M_BIG}"]
     assert q["q.human.crps"][0] == pytest.approx(ref_q["crps"]["value"]) and q["q.human.calib"][0] == pytest.approx(abs(ref_q["calib"]["value"]))
     meta = json.loads((cond_runs["truth"] / gm.STATE).read_text(encoding="utf-8"))
-    assert meta["data"] == "val" and meta["train_step"] == 2 and cmp.train_step_of(meta) == 2
+    assert meta["data"] == _ctag(tiny) and meta["train_step"] == 2 and cmp.train_step_of(meta) == 2
     assert meta["train_config"] == tiny["loaded"].meta["train"] and meta["train_net"] == tiny["loaded"].meta["net"]
     m = cmp.run_metrics(gr.Run(cond_runs["latent"]), w)
     assert set(m) == {"explicit", "game_values", "event", "outcome", "belief", "recon", "latent"}
@@ -946,21 +1056,26 @@ def test_compare_metrics_and_mid_from_gate_runs_k258_k497(tiny, cond_runs, ref_r
     assert m["latent"][1].shape == (20,) and all(np.isfinite(v[0]) for v in m.values())
     out = tmp_path / "mid.json"
     assert cmp.main(["mid", "--base", str(cond_runs["latent"]), str(cond_runs["truth"]), "--cell", str(cond_runs["truth"]), "--boot", "20",
-                     "--update", "2", "--out", str(out)]) == 0
+                     "--update", "2", "--out", str(out), *val_cells]) == 0
     res = json.loads(out.read_text(encoding="utf-8"))
     assert res["stop"] is False and set(res["metrics"]) == {"explicit", "belief"} and res["update"] == 2
     with pytest.raises(ValueError, match="cond"):
-        cmp.main(["mid", "--base", str(cond_runs["latent"]), str(cond_runs["sample"]), "--cell", str(cond_runs["truth"]), "--boot", "20"])
+        cmp.main(["mid", "--base", str(cond_runs["latent"]), str(cond_runs["sample"]), "--cell", str(cond_runs["truth"]), "--boot", "20", *val_cells])
     with pytest.raises(ValueError, match="update"):
-        cmp.main(["mid", "--base", str(cond_runs["latent"]), str(cond_runs["truth"]), "--cell", str(cond_runs["truth"]), "--update", "3"])
-    for key, val, want in (("data", "test", "validation share"), ("train_step", 5, "same update")):
-        bad = tmp_path / f"bad_{key}"
+        cmp.main(["mid", "--base", str(cond_runs["latent"]), str(cond_runs["truth"]), "--cell", str(cond_runs["truth"]), "--update", "3", *val_cells])
+    with pytest.raises(FileNotFoundError, match="compare subset --share val"):
+        cmp.main(["mid", "--base", str(cond_runs["latent"]), str(cond_runs["truth"]), "--cell", str(cond_runs["truth"]), val_cells[0], val_cells[1],
+                  "--data-root", str(tmp_path)])
+    for n, (key, val, want) in enumerate((("data", "test", "fixed validation subset"), ("data", "val", "fixed validation subset"),
+                                          ("data", "list:sub.txt", "fixed validation subset"),
+                                          ("data", round_eval.list_tag(["0" * 64]), "not the validation subset"), ("train_step", 5, "same update"))):
+        bad = tmp_path / f"bad_{n}"
         shutil.copytree(cond_runs["truth"], bad)
         m = json.loads((bad / gm.STATE).read_text(encoding="utf-8"))
         m[key] = val
         (bad / gm.STATE).write_text(json.dumps(m), encoding="utf-8")
         with pytest.raises(ValueError, match=want):
-            cmp.main(["mid", "--base", str(cond_runs["latent"]), str(cond_runs["truth"]), "--cell", str(bad), "--boot", "20"])
+            cmp.main(["mid", "--base", str(cond_runs["latent"]), str(cond_runs["truth"]), "--cell", str(bad), "--boot", "20", *val_cells])
 
 
 def _sorted_part(d):

@@ -13,6 +13,7 @@ from uranium.diag import compare as cmp
 
 ROOT = Path(__file__).resolve().parents[2]
 CELLS = ROOT / cmp.CELLS
+VAL_TAG = cmp.GATE_VAL_LIST + "0" * 64
 
 EXPECTED_CHANGES = {
     "base_s1": set(),
@@ -225,6 +226,7 @@ class _Fake(cmp.Results):
         self.table = table
         self.expect = {}
         self.expect_digest = {}
+        self.data_tag = None
 
     def metrics(self, name, kind):
         return self.table.get((name, kind))
@@ -330,12 +332,13 @@ def test_compare_check_one_axis_per_cell_k203_k324(tmp_path):
     assert cmp.on_axis("encoder", "net.entity.layers") and not cmp.on_axis("belief_size", "net.belief.cond")
 
 
-def test_compare_gate_meta_checks_k234_k261_k497(tmp_path):
-    good = {"data": "val", "cfg": {"cond": "truth", "latent": True}, "train_step": 2442}
+def test_compare_gate_meta_checks_k234_k261_k497_k521(tmp_path):
+    good = {"data": VAL_TAG, "cfg": {"cond": "truth", "latent": True}, "train_step": 2442}
     cmp.check_gate(good, "x", cmp.GATE_END, 2442)
     cmp.check_gate({**good, "cfg": {"cond": "truth", "latent": False}}, "x", cmp.GATE_MID, None)
-    for meta, kind, upd, want in (({**good, "data": "test"}, cmp.GATE_END, None, "validation share"),
-                                  ({**good, "data": "half_round"}, cmp.GATE_MID, None, "validation share"),
+    for meta, kind, upd, want in (({**good, "data": "test"}, cmp.GATE_END, None, "fixed validation subset"),
+                                  ({**good, "data": "half_round"}, cmp.GATE_MID, None, "fixed validation subset"),
+                                  ({**good, "data": "val"}, cmp.GATE_END, None, "fixed validation subset"),
                                   ({**good, "data": "list:sub.txt"}, cmp.GATE_END, None, "val-list"),
                                   ({**good, "cfg": {"cond": "truth", "latent": False}}, cmp.GATE_END, None, "latent"),
                                   ({**good, "cfg": {"cond": "truth", "latent": True}}, cmp.GATE_SAMPLE, None, "cond"),
@@ -354,7 +357,7 @@ def test_compare_gate_meta_checks_k234_k261_k497(tmp_path):
     (d / gm.STATE).write_text(json.dumps({**good, "data": "test", "done": False}), encoding="utf-8")
     res = cmp.Results(tmp_path, 8, 0)
     res.expect["base_s1"] = {cmp.GATE_END: 2442}
-    with pytest.raises(ValueError, match="validation share"):
+    with pytest.raises(ValueError, match="fixed validation subset"):
         res.metrics("base_s1", cmp.GATE_END)
 
 
@@ -393,13 +396,57 @@ def test_compare_subset_main_draws_train_share_only_k203_k234(tmp_path):
     assert {split.unit_of(it.meta) for it in sub} == got
 
 
-def test_compare_gate_accepts_validation_list_k234_k483():
+def test_compare_gate_accepts_validation_list_k234_k483_k521():
     from uranium.diag.gate import round_eval
 
     assert cmp.GATE_VAL_LIST == round_eval.VAL_LIST
-    meta = {"data": round_eval.list_tag(["u1", "u2"]), "cfg": {"cond": "truth", "latent": True}, "train_step": 2442}
+    tag = round_eval.list_tag(["u1", "u2"])
+    meta = {"data": tag, "cfg": {"cond": "truth", "latent": True}, "train_step": 2442}
     cmp.check_gate(meta, "x", cmp.GATE_END, 2442)
     cmp.check_gate({**meta, "cfg": {"cond": "truth"}}, "x", cmp.GATE_MID, None)
+    cmp.check_gate(meta, "x", cmp.GATE_END, 2442, data_tag=tag)
+    with pytest.raises(ValueError, match="not the validation subset"):
+        cmp.check_gate(meta, "x", cmp.GATE_END, 2442, data_tag=round_eval.list_tag(["u1"]))
+
+
+def test_compare_plan_pins_validation_subset_k521(tmp_path):
+    from uranium.diag.gate import round_eval
+    from uranium.shard.hashlist import HASHES, write_hash_list
+
+    plan = cmp.load_plan(CELLS)
+    assert Path(plan.val_list) == HASHES / "compare_val_subset.txt"
+    units = [hashlib.sha256(bytes([k])).hexdigest() for k in range(3)]
+    (tmp_path / HASHES).mkdir(parents=True)
+    with pytest.raises(FileNotFoundError, match="--share val"):
+        cmp.val_list_tag(plan, tmp_path)
+    write_hash_list(tmp_path / plan.val_list, units)
+    assert cmp.val_list_tag(plan, tmp_path) == round_eval.list_tag(units)
+    text = CELLS.read_text(encoding="utf-8")
+    line = f'val_list = "{plan.val_list}"\n'
+    assert line in text
+    (tmp_path / "cells.toml").write_text(text.replace(line, ""), encoding="utf-8")
+    with pytest.raises(ValueError, match="val_list"):
+        cmp.load_plan(tmp_path / "cells.toml")
+
+
+def test_compare_table_needs_the_plan_validation_subset_k521(tmp_path):
+    from uranium.diag.gate import measure as gm
+    from uranium.diag.gate import round_eval
+    from uranium.shard.hashlist import write_hash_list
+
+    plan = cmp.load_plan(CELLS)
+    data = tmp_path / "data"
+    (data / plan.val_list).parent.mkdir(parents=True)
+    write_hash_list(data / plan.val_list, ["a" * 64])
+    state = tmp_path / "res" / "base_s1" / cmp.GATE_END / gm.STATE
+    state.parent.mkdir(parents=True)
+    state.write_text(json.dumps({"data": round_eval.list_tag(["b" * 64]), "cfg": {"cond": "truth", "latent": True}, "train_step": 2442, "done": False}),
+                     encoding="utf-8")
+    with pytest.raises(ValueError, match="not the validation subset"):
+        cmp.main(["table", "--cells", str(CELLS), "--root", str(tmp_path / "res"), "--data-root", str(data), "--cfg-root", str(ROOT)])
+    state.write_text(json.dumps({"data": round_eval.list_tag(["a" * 64]), "cfg": {"cond": "truth", "latent": True}, "train_step": 2442, "done": False}),
+                     encoding="utf-8")
+    assert cmp.main(["table", "--cells", str(CELLS), "--root", str(tmp_path / "res"), "--data-root", str(data), "--cfg-root", str(ROOT)]) == 0
 
 
 def test_compare_quality_needs_same_start_points_259(monkeypatch, tmp_path):
@@ -547,7 +594,7 @@ def test_compare_combo_gate_needs_combo_config_k503(tmp_path):
     state.parent.mkdir(parents=True)
 
     def gate(**over):
-        meta = {"data": cmp.GATE_DATA, "cfg": {"cond": "truth", "latent": True}, "train_step": 2442, "done": False, **over}
+        meta = {"data": VAL_TAG, "cfg": {"cond": "truth", "latent": True}, "train_step": 2442, "done": False, **over}
         state.write_text(json.dumps(meta), encoding="utf-8")
         res.runs.clear()
         return res.run(cmp.COMBO, cmp.GATE_END)

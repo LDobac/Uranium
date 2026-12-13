@@ -4,6 +4,7 @@ mid_steps = 5000000
 warmup_share = 0.05
 lr = 0.0003
 base = ["base_s1", "base_s2"]
+val_list = "datasets/replays/build/hashes/compare_val_subset.txt"
 
 [[cell]]
 name = "base_s1"
