@@ -144,6 +144,49 @@ def test_resume_in_process_graph_on_gpu_032_ac25_041_r40(data, tmp_path, monkeyp
             assert float((got[1][k] - v).abs().max()) <= 1e-6 * max(float(v.abs().max()), 1e-12), (n, k)
 
 
+@pytest.mark.gpu
+def test_graph_released_for_grad_terms_and_recaptured_gpu_032_r19(data, monkeypatch):
+    if not torch.cuda.is_available() or torch.version.hip:
+        pytest.skip("CUDA training host check")
+    from uranium.model import seggraph, stage1
+
+    monkeypatch.setenv(stage1.TRAIN_GRAPH, "on")
+    out = {}
+    for every in (0, 3):
+        tr = make(data, "cuda", grad_terms_every=every)
+        try:
+            seen = []
+            for _ in range(5):
+                assert tr.train()
+                seen.append(seggraph._RUNNERS.get(tr.model))
+            out[every] = (list(tr.counters["loss"]), seen, seggraph._RUNNERS[tr.model].captures)
+        finally:
+            tr.close()
+    r = out[0][1]
+    assert r[0] is not None and all(x is r[0] for x in r)
+    r = out[3][1]
+    assert r[0] is r[1] and r[2] is not r[1] and r[2] is r[3] is r[4]
+    assert out[3][2] > 0
+    assert out[3][0] == pytest.approx(out[0][0], rel=1e-3)
+
+
+@pytest.mark.gpu
+def test_graph_refuses_changed_trainable_params_gpu_032_r19(data, monkeypatch):
+    if not torch.cuda.is_available() or torch.version.hip:
+        pytest.skip("CUDA training host check")
+    from uranium.model import stage1
+
+    monkeypatch.setenv(stage1.TRAIN_GRAPH, "on")
+    tr = make(data, "cuda", grad_terms_every=0)
+    try:
+        assert tr.train() and tr.train()
+        next(tr.model.net.encoder.parameters()).requires_grad_(False)
+        with pytest.raises(RuntimeError, match="trainable parameters changed"):
+            tr.train()
+    finally:
+        tr.close()
+
+
 def test_resume_refuses_other_config_041_r40(data, tmp_path):
     a = make(data)
     try:
@@ -857,7 +900,7 @@ def test_graph_segment_only_with_graph_on_041_r17(monkeypatch):
         stage1.train_segment(16)
 
 
-def test_graph_on_cpu_segment_8_same_result_same_fingerprint_041_r17(data, tmp_path, monkeypatch):
+def test_graph_on_cpu_segment_8_close_loss_same_fingerprint_041_r17(data, tmp_path, monkeypatch):
     import json
 
     from uranium import train
@@ -877,7 +920,7 @@ def test_graph_on_cpu_segment_8_same_result_same_fingerprint_041_r17(data, tmp_p
             out[mode] = (loss, tr.fp, meta["recompute"])
         finally:
             tr.close()
-    assert out["off"][2] == "segment 16" and out["on"][2] == "segment 8 (graph, config 16)"
+    assert out["off"][2] == "segment 16" and out["on"][2] == "segment 8 (manual, config 16)"
     assert out["off"][1] == out["on"][1]
     assert out["on"][0] == pytest.approx(out["off"][0], rel=1e-5)
 
@@ -1329,6 +1372,38 @@ def test_graph_replay_equals_eager_manual_without_autocast_cache_gpu_032_r19(dat
         assert a.keys() == b.keys()
         for k, v in a.items():
             assert float((b[k] - v).abs().max()) <= 1e-6 * float(v.abs().max()), k
+
+
+def test_segment_8_grads_match_segment_16_without_dropout_cpu_041_r17(data, monkeypatch):
+    from uranium import train
+    from uranium.model import stage1
+    from uranium.model.world import WMConfig
+
+    monkeypatch.delenv(stage1.TRAIN_GRAPH_SEGMENT, raising=False)
+    sizes = {**TINY, "entity": {**TINY["entity"], "dropout": 0.0}}
+    cfg = train.TrainCfg(lanes=2, steps=32, segment=16, warmup=2, epochs=3, seed=5, game_workers=2, label_threads=2, grad_terms_every=0)
+    losses, grads = {}, {}
+    for mode in ("off", "on"):
+        monkeypatch.setenv(stage1.TRAIN_GRAPH, mode)
+        torch.set_num_threads(1)
+        tr = train.Trainer(cfg, ld.catalog([data]), "cpu", net_sizes=sizes, wm_cfg=WMConfig(action=16, sample=16), belief_kw=BELIEF,
+                           feed_opt={"sources": SOURCES}, provisional=True)
+        step = tr.opt.step
+
+        def keep(*a, mode=mode, tr=tr, step=step, **k):
+            grads.setdefault(mode, {n: p.grad.clone() for n, p in tr.model.named_parameters() if p.grad is not None})
+            return step(*a, **k)
+
+        tr.opt.step = keep
+        try:
+            losses[mode] = run(tr, 2)[0]
+            assert tr._recompute_meta() == ("segment 16" if mode == "off" else "segment 8 (manual, config 16)")
+        finally:
+            tr.close()
+    assert losses["on"] == pytest.approx(losses["off"], rel=1e-6)
+    assert grads["on"].keys() == grads["off"].keys() and len(grads["off"]) > 0
+    for k, v in grads["off"].items():
+        assert float((grads["on"][k] - v).abs().max()) <= 1e-5 * max(float(v.abs().max()), 1e-12), k
 
 
 @pytest.mark.parametrize("unit", ["32", "512"])

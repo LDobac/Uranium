@@ -1,4 +1,5 @@
 import dataclasses
+import gc
 import weakref
 from functools import partial
 
@@ -107,6 +108,7 @@ class SegmentGraphs:
         self.state = None
         self.acc = None
         self.captures = 0
+        self.trainable: list = []
 
     def _amp(self, amp: list):
         from uranium.model.stage1 import _autocast
@@ -143,8 +145,16 @@ class SegmentGraphs:
         return self.params is not None
 
     def learn_params(self, params) -> None:
+        params = list(params)
         self.params = [p for p in params if p.grad is not None]
         self.gbuf = [torch.zeros_like(p) for p in self.params]
+        self.trainable = [id(p) for p in params if p.requires_grad]
+
+    def check_params(self) -> None:
+        now = [id(p) for p in self.model.parameters() if p.requires_grad]
+        if now != self.trainable:
+            raise RuntimeError("trainable parameters changed after the graphs learned them: graphs would drop or miss gradients (032-R19); "
+                               "release the graphs (seggraph.release) before changing requires_grad")
 
     def _side(self, fn) -> None:
         s = self.stream
@@ -250,6 +260,7 @@ class SegmentGraphs:
         t, seg = win.steps, self.seg
         r = self.model.wm.cfg.reach()
         dev = self.device
+        self.check_params()
         self._buffers(state)
         st = self.state
         with torch.no_grad():
@@ -294,6 +305,18 @@ class SegmentGraphs:
                     self._capture_backward(e, amp)
                 torch.cuda.set_rng_state(rng, dev)
                 e.bwd.replay()
+
+
+def release(model) -> bool:
+    r = _RUNNERS.pop(model, None)
+    if r is None:
+        return False
+    for p in r.params or []:
+        p.grad = None
+    del r
+    gc.collect()
+    torch.cuda.empty_cache()
+    return True
 
 
 def runner(model, seg: int, weights, device: torch.device) -> SegmentGraphs:

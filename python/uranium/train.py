@@ -609,6 +609,11 @@ class Trainer:
         st = State(g, h, h.new_empty(0), h.new_empty(0), n)
         every = self.cfg.grad_terms_every
         check = every > 0 and (self.step == 0 or (self.step + 1) % every == 0)
+        if check and self.device.type == "cuda" and train_graph() == "on":
+            from uranium.model import seggraph
+
+            self.opt.zero_grad(set_to_none=True)
+            seggraph.release(m)
         gt, gv = self._grad_terms(win, st, drop) if check else (None, None)
         sizes = None
         amp = torch.autocast(self.device.type, dtype=torch.bfloat16, enabled=self.device.type == "cuda")
@@ -705,12 +710,15 @@ class Trainer:
             self.on_save(self)
 
     def _recompute_meta(self) -> str:
-        from uranium.model.stage1 import train_segment
+        from uranium.model.stage1 import train_graph, train_segment
 
         if not self.recompute:
             return "none"
-        seg = train_segment(self.cfg.segment) if self.segment_graphs else self.cfg.segment
-        return f"segment {self.cfg.segment}" if seg == self.cfg.segment else f"segment {seg} (graph, config {self.cfg.segment})"
+        mode = train_graph() if self.segment_graphs else "off"
+        if mode == "off":
+            return f"segment {self.cfg.segment}"
+        path = "graph" if mode == "on" and self.device.type == "cuda" else "manual"
+        return f"segment {train_segment(self.cfg.segment)} ({path}, config {self.cfg.segment})"
 
     def load(self, d: Path) -> None:
         from safetensors.torch import load_file

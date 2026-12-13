@@ -1,7 +1,8 @@
 # 1단계 학습 구간 전체 CUDA 그래프 (영역 ②.4.3)
 
 - 대상: `python -m uranium train`, T 1,024·레인 4·구간 재계산·1차 최적화 설정(compile `default`·공급 호스트·attention `fused`·`expandable_segments:True`, [train_speed_opt1](2026_12_12_22_15_train_speed_opt1.md)).
-- 규칙: 같은 수식의 빠른 구현만, 끄는 설정 유지([032-R19](../../spec/2026_10_15_22_24_032-model-architecture.md)). 재계산 구간 줄이기는 [041-R17](../../spec/2026_10_15_22_24_041-imitation-learning.md) 허용 범위(8 step부터, 결과 불변, 설정 지문 제외).
+- 규칙: 같은 수식의 빠른 구현만, 끄는 설정 유지([032-R19](../../spec/2026_10_15_22_24_032-model-architecture.md)). 재계산 구간 줄이기는 [041-R17](../../spec/2026_10_15_22_24_041-imitation-learning.md) 허용 범위(8 step부터, 설정 지문 제외).
+- 같음의 뜻: 그래프·구간·패딩 설정은 같은 수식·같은 분포. 무작위 실현값(드롭아웃, 표본 섞기 표본)은 설정마다 다름 → 손실 곡선은 잡음 폭 안에서 같고 비트까지 같지는 않음. 설정을 바꿔 재개하면 이어지지만 비트 일치는 아님. 짧은 비교 칸은 모두 같은 설정으로 돌아 비교에는 영향 없음.
 - 배경·예상: 1차 뒤 update 중 GPU 바쁜 비율 35%(커널 합집합 14.2초 / 구간 40.2초, 프로파일러 켬), update당 커널 약 103만 개 → 실행 호출 부담이 남은 병목. 구간 앞·뒤를 개체 수 모양별 CUDA 그래프로 재생하면 약 40% 줄 것으로 예상.
 - 장비: 학습 PC RTX 4070 Ti SUPER 16 GB(화면 출력 겸용). 원자료: 학습 PC `local/work/area2/graph/`(`runs/*.jsonl`·`*.mem.csv`·`*.probe/mem.json`, 진행 `PROGRESS.md`). 체크포인트는 보관 안 함(손실 곡선이 근거).
 - 브랜치 `area2-graph`.
@@ -10,11 +11,13 @@
 | 스위치 | 값(기본) | 내용 |
 |---|---|---|
 | `URANIUM_TRAIN_GRAPH` | `train` CUDA 기본 `on` / `off`(torch checkpoint, 기준) / `manual` | `manual`: 앞으로는 구간 경계 상태·난수만 두고, 뒤로 구간을 거꾸로 재계산 + 역전파. `on`: `manual`을 개체 수 모양마다 앞(저장 없음)·뒤(재계산 + 역전파) CUDA 그래프 2개로 녹화·재생, 그래프 풀 하나 공유. 첫 update는 eager로 기울기 받는 파라미터를 정함 |
-| `URANIUM_TRAIN_GRAPH_SEGMENT` | `8`(`on`일 때만, 설정 구간이 상한) / `16` | 그래프 켬일 때 재계산 구간. 설정 지문에 안 들어감(041-R17) |
+| `URANIUM_TRAIN_GRAPH_SEGMENT` | `8`(`on`일 때만, 설정 구간이 상한) / `16` | 그래프 켬일 때 재계산 구간. 같은 수식, 설정 지문에 안 들어감(041-R17) |
 | `URANIUM_TRAIN_PAD_ENTITIES` | `train` CUDA 기본 `32` / `off`(기준) / 16·64·128·512 | 구간 개체 수를 단위로 올림(모양 수 제한). 개체 축 연산은 전부 마스크, 패딩 개체 기여 0 |
 
 - 기본값(K515): `train` 진입점이 CUDA이고 환경변수가 없을 때만 켬. 2단계(`train2`)·imagine 비교는 안 켬, 2단계 창은 환경변수가 있어도 torch checkpoint 경로.
-- 체크포인트 메타 `recompute`: 그래프 켬이면 `segment 8 (graph, config 16)`, `kernels`에 스위치 값.
+- 체크포인트 메타 `recompute`: 그래프 켬(CUDA)이면 `segment 8 (graph, config 16)`, CPU나 `manual`이면 `segment 8 (manual, config 16)`·`segment 16 (manual, config 16)`, `kernels`에 스위치 값.
+- 기울기 항 점검 update(`grad_terms_every`, 기본 500): 그래프를 모두 풀고(메모리 반환) 그 update는 eager로, 다음 update부터 모양별로 다시 녹화. 점검 순간 메모리 = 그래프 전 eager 수준 [추정, GPU 측정 예정].
+- 첫 update 뒤 기울기 받는 파라미터가 바뀌면 그래프 경로가 거부(그래프를 풀고 다시 시작해야 함).
 - 녹화 메모리: 예열(warmup)을 그래프 풀·고정 stream 안에서, 녹화마다 캐시 비움(`empty_cache`), 예열 뒤 풀에 산 블록이 새로 생기면 실패.
 - 동기화 출처 제거: 공간 펼침 count 표 장치별 캐시, 코어 sparse 쓰기 대신 dense 쓰기(같은 수식).
 
@@ -77,5 +80,5 @@
 ## 6. 짧은 비교 칸이 이 기본값으로 도는지 확인
 - 대상: 짧은 비교 첫 칸 `config/compare/base_s1.toml`(설정 구간 16, [실행 표](../plan/2026_12_13_02_20_stage1_short_compare_run.md)).
 - 셸에 `URANIUM_TRAIN_GRAPH`·`URANIUM_TRAIN_GRAPH_SEGMENT`·`URANIUM_TRAIN_PAD_ENTITIES`가 없는지(`.env` 포함) 확인 → 칸 학습 명령 그대로 실행.
-- 확인 항목: 공용 드라이브 `runs/<run>/devices.jsonl` 줄과 첫 체크포인트 `train_state.json`의 `kernels`에 `URANIUM_TRAIN_GRAPH=on`·`URANIUM_TRAIN_PAD_ENTITIES=32`, `train_state.json`의 `recompute` = `segment 8 (graph, config 16)`, 설정 지문은 구간 16 그대로(그래프 끔 run과 같음, 시험 `test_graph_on_cpu_segment_8_same_result_same_fingerprint_041_r17`).
-- 표본 섞기 칸(`belief_mix` > 0): `manual`·torch checkpoint는 첫 순전파 표본을 재계산에서 재사용, 그래프 경로는 저장한 난수 상태로 다시 뽑음(같은 값 [추정], 확인 GPU 시험 `test_graph_replay_equals_eager_manual_without_autocast_cache_gpu_032_r19[32-default-8-0.5]`는 학습 PC 반납 뒤 실행). 그래서 그래프 경로는 구간마다 표본을 두 번 뽑아 섞기 칸 시간 증가가 재사용보다 큼 [추정, 미측정].
+- 확인 항목: 공용 드라이브 `runs/<run>/devices.jsonl` 줄과 첫 체크포인트 `train_state.json`의 `kernels`에 `URANIUM_TRAIN_GRAPH=on`·`URANIUM_TRAIN_PAD_ENTITIES=32`, `train_state.json`의 `recompute` = `segment 8 (graph, config 16)`, 설정 지문은 구간 16 그대로(그래프 끔 run과 같음, 시험 `test_graph_on_cpu_segment_8_close_loss_same_fingerprint_041_r17`).
+- 표본 섞기 칸(`belief_mix` > 0): `manual`·torch checkpoint는 첫 순전파 표본을 재계산에서 재사용, 그래프 경로는 저장한 난수 상태로 다시 뽑음(같은 표본 [추정], 확인 GPU 시험 `test_graph_replay_equals_eager_manual_without_autocast_cache_gpu_032_r19[32-default-8-0.5]`는 학습 PC 반납 뒤 실행). 그래서 그래프 경로는 구간마다 표본을 두 번 뽑아 섞기 칸 시간 증가가 재사용보다 큼 [추정, 미측정].
