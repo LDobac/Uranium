@@ -260,8 +260,10 @@ class Belief(nn.Module):
         return (self.value_nll(gr, y) * m).sum() / m.sum().clamp_min(1.0)
 
     @torch.no_grad()
-    def sample(self, gr, m: int = 1, temp: float = 1.0, generator=None):
+    def sample(self, gr, m: int = 1, temp: float = 1.0, generator=None, generators=None):
         n = gr.shape[0]
+        if generators is not None and len(generators) != n:
+            raise ValueError(f"belief sample: {len(generators)} generators for {n} rows")
         rows = n * m
         x0, ckv = self.start(gr.repeat_interleave(m, 0))
         ckvs = [blk.cross_kv(ckv) if ckv is not None else None for blk in self.blocks]
@@ -279,8 +281,12 @@ class Belief(nn.Module):
             if temp <= 0:
                 pick = lg.argmax(-1)
             else:
-                ud = lg.device if generator is None else generator.device
-                u = torch.empty(lg.shape, dtype=torch.float32, device=ud).uniform_(1e-6, 1.0 - 1e-6, generator=generator).to(lg.device)
+                if generators is not None:
+                    u = torch.cat([torch.empty((m,) + tuple(lg.shape[1:]), dtype=torch.float32, device=g.device).uniform_(1e-6, 1.0 - 1e-6, generator=g)
+                                   for g in generators]).to(lg.device)
+                else:
+                    ud = lg.device if generator is None else generator.device
+                    u = torch.empty(lg.shape, dtype=torch.float32, device=ud).uniform_(1e-6, 1.0 - 1e-6, generator=generator).to(lg.device)
                 pick = (F.log_softmax(lg, -1) / temp - torch.log(-torch.log(u))).argmax(-1)
             out[:, a:b] = pick
             if t + 1 < self.n_tok:

@@ -33,6 +33,7 @@ ROLL_SHAPES = (("e_self", (2, J)), ("e_priv", (2, J)), ("lat", (2, J)), ("pers_s
                ("lat_den", (J,)), ("k_self", (2, 2)), ("k_priv", (2, 2)), ("k_lat", (2, 2)))
 ENGAGE, ARRIVE = 0, 1
 ENC_ROWS = 32
+SAMPLE_STARTS = 32
 ENTITY_FIELDS = ("entity_cat", "entity_cont", "entity_mask", "entity_cell", "entity_pos", "unit_cap", "is_building")
 
 
@@ -701,7 +702,7 @@ class GatePass:
         enc = Encoded(e.x.to(device), e.e.to(device), e.s8.to(device), [s.to(device) for s in e.skips], e.c.to(device), e.s_raw.to(device))
         return {"rows": tail["rows"].copy(), "gr": tail["gr"].to(device), "u": tail["u"].to(device), "enc": enc, "obs": tail["obs"].to(device)}
 
-    def _encode(self, obs, encoder=None):
+    def _encode(self, obs, encoder=None, x_only=False):
         import torch
 
         from uranium.device import gate_fast
@@ -711,7 +712,8 @@ class GatePass:
         m = obs.entity_mask
         rows, n = m.shape
         if not gate_fast() or rows <= ENC_ROWS:
-            return net.encode(obs) if encoder is None else encoder(obs)
+            got = net.encode(obs) if encoder is None else encoder(obs)
+            return got.x if x_only else got
         last = (m.long() * torch.arange(1, n + 1, device=m.device)).amax(1)
         order = torch.argsort(last, stable=True)
         tops = last[order].cpu().numpy()
@@ -723,6 +725,11 @@ class GatePass:
             sub = obs.index(idx)
             sub = replace(sub, **{f: getattr(sub, f)[:, :k] for f in ENTITY_FIELDS})
             got = net.encode(sub) if encoder is None else encoder(sub)
+            if x_only:
+                if out is None:
+                    out = got.x.new_empty((rows,) + tuple(got.x.shape[1:]))
+                out[idx] = got.x
+                continue
             if out is None:
                 def blank(t):
                     return t.new_empty((rows,) + tuple(t.shape[1:]))
@@ -807,6 +814,8 @@ class GatePass:
     def _open_loop(self, win, c, starts) -> None:
         import torch
 
+        from uranium.device import gate_fast
+
         bel = self.model.belief
         dev = c["gr"].device
         s0 = c["s0"]
@@ -817,13 +826,12 @@ class GatePass:
         state, gr_t = self._state_at(c, lanes, ts)
         gr_seq = c["gr"][lanes, ts - s0]
         y_t = (win.belief.idx[lanes, ts], win.belief.frac[lanes, ts])
-        z = []
-        for i, s in enumerate(starts):
-            u = int(c["units"][s[0], s[1]])
-            key = self.items[u].key
-            gen = torch.Generator().manual_seed(start_seed(self.cfg.seed, key, int(c["rows"]["step"][s[0], s[1]])))
-            z.append(bel.sample(gr_t[i:i + 1], SAMPLES, 1.0, gen)[0])
-        z = torch.stack(z)
+        gens = [torch.Generator().manual_seed(start_seed(self.cfg.seed, self.items[int(c["units"][s[0], s[1]])].key, int(c["rows"]["step"][s[0], s[1]])))
+                for s in starts]
+        if gate_fast():
+            z = torch.cat([bel.sample(gr_t[i:i + SAMPLE_STARTS], SAMPLES, 1.0, generators=gens[i:i + SAMPLE_STARTS]) for i in range(0, n, SAMPLE_STARTS)])
+        else:
+            z = torch.stack([bel.sample(gr_t[i:i + 1], SAMPLES, 1.0, gens[i])[0] for i in range(n)])
         tg = win.tgt
         rec = {k: np.zeros((n,) + shp, np.float32) for k, shp in ROLL_SHAPES}
         ok = np.zeros((n, J), bool)
@@ -944,7 +952,7 @@ class GatePass:
                 x = self.ema_cache.get(c0)
                 if x is None:
                     c1 = min(c0 + seg, T if c0 < T else T + self.reach)
-                    x = self._encode(win.obs_of(c0, c1), self.model.wm.ema.enc).x.view(L, c1 - c0, -1)
+                    x = self._encode(win.obs_of(c0, c1), self.model.wm.ema.enc, x_only=True).view(L, c1 - c0, -1)
                     self.ema_cache[c0] = x
                 parts.append(x)
             return torch.cat(parts, 1)[:, a - a0:b - a0]

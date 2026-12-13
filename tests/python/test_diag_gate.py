@@ -1026,12 +1026,24 @@ def test_head_event_is_event_columns_032_r19(tiny):
             torch.testing.assert_close(wm.head_event(gr, a, b, k), wm.heads(gr, a, b, k).event, rtol=1e-6, atol=1e-6)
 
 
+def test_belief_sample_generators_same_032_r19(tiny):
+    bel = tiny["loaded"].model.belief
+    gr = torch.randn(5, tiny["loaded"].model.wm.state_width, generator=torch.Generator().manual_seed(4))
+    seeds = [11, 12, 13, 14, 15]
+    one = torch.stack([bel.sample(gr[i:i + 1], 3, 1.0, torch.Generator().manual_seed(s))[0] for i, s in enumerate(seeds)])
+    many = bel.sample(gr, 3, 1.0, generators=[torch.Generator().manual_seed(s) for s in seeds])
+    assert torch.equal(one, many)
+    with pytest.raises(ValueError):
+        bel.sample(gr, 3, 1.0, generators=[torch.Generator()])
+
+
 def test_gate_fast_same_as_reference_032_r19(tiny, ref_run, monkeypatch):
     from uranium.device import GATE_FAST
     from uranium.diag.gate import measure as gm
 
     monkeypatch.setenv(GATE_FAST, "on")
     monkeypatch.setattr(gm, "ENC_ROWS", 8)
+    monkeypatch.setattr(gm, "SAMPLE_STARTS", 2)
     out = tiny["base"] / "fast"
     p = _pass(tiny, out)
     try:
