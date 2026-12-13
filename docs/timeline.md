@@ -997,3 +997,4 @@
 - 19:30 — 발견: Linux ROCm 호스트에서 할당기 `expandable_segments`를 켜면 같은 코드의 GPU 출력이 틀리고 실행마다 달라짐(원인 미확인). 관문 속도 측정 다시, 그 밖의 ROCm 결과는 켜지 않아 그대로. ROCm 진입점에서 거부(spec 060-R9, 사용자 승인) ([근거](report/investigation/2026_12_13_19_30_rocm_expandable.md))
 - 21:16 — 관문 계산 속도 최적화 끝(브랜치 area2-gate-speed): 시작점 없음 6.11 → 3.53 ms/칸(레인 8), 시작점 포함 2,338.7 → 1,114.6 s(×2.10), 기준·재개 모두 f32 허용 안 ([근거](report/bench/2026_12_13_07_18_gate_speed.md))
 - 21:40 — 사용자 결정 반영(K521): 짧은 비교 검증 = 검증 몫 고정 부분집합 400만 step(출처별 step 비례, seed 고정 목록 파일, 모든 칸 같음, 판 단위는 구현 선택). `compare subset --share val`·gate `--val-list`, 판정 도구는 그 목록만 받음. 레인 8 기준 대안 칸 약 10시간·3번 칸 약 19.5시간(시작점 약 1.2시간 별도) ([실행 표](report/plan/2026_12_13_02_20_stage1_short_compare_run.md) 6절 2번)
+- 23:43 — 짧은 비교 검증 목록 생성(공용 드라이브 `datasets/replays/build/hashes/compare_val_subset.txt`, seed 20261213): 971판·4,095,505 step, sha256 `db0d6fb4…7cebca`, 같은 명령 두 번 = 같은 파일 ([실행 표](report/plan/2026_12_13_02_20_stage1_short_compare_run.md) 6절 2번)
