@@ -1358,6 +1358,55 @@ def test_skip_with_nan_grads_graph_on_gpu_041_r3_041_ac13(data, monkeypatch):
         assert torch.isfinite(got).all() and float((got - v).abs().max()) <= 1e-6 * max(float(v.abs().max()), 1e-12), k
 
 
+@pytest.mark.gpu
+def test_skip_diagnostic_graph_on_gpu_replays_window_041_r3_041_ac15_k544(data, tmp_path, monkeypatch):
+    if not torch.cuda.is_available() or torch.version.hip:
+        pytest.skip("CUDA training host check")
+    from uranium import train
+    from uranium.model import stage1
+
+    monkeypatch.setenv(stage1.TRAIN_GRAPH, "on")
+    _force_skips(monkeypatch, (1,))
+    diag, ck = tmp_path / "diag", tmp_path / "ck1"
+    ck.mkdir()
+    torch.cuda.reset_peak_memory_stats()
+    tr = make(data, "cuda", grad_terms_every=0)
+    seen = {}
+    try:
+        tr.diag = diag
+        while tr.step < 3:
+            assert tr.train()
+            seen[tr.step] = (tr.last["loss"], tr.last["grad_norm"], [x.clone() for x in tr.state], tr.pos_before, tr.last.get("diag"), tr.last["skipped"])
+            if tr.step == 1:
+                tr.save(ck)
+        peak = {"train": torch.cuda.max_memory_allocated()}
+    finally:
+        tr.close()
+    assert [seen[u][4:] for u in (1, 2, 3)] == [(None, False), ("skip-00000002", True), (None, False)]
+    d = diag / "skip-00000002"
+    assert [p.name for p in diag.iterdir()] == [d.name]
+    assert sorted(p.name for p in d.iterdir()) == sorted([train.MODEL, train.LANES, train.STATE, train.BINS])
+    loss, norm, state, pos = seen[2][:4]
+    got = {}
+    load_optimizer = train.load_optimizer
+    for name, src in (("checkpoint", ck), ("diag", d)):
+        monkeypatch.setattr(train, "load_optimizer", load_optimizer if name == "checkpoint" else (lambda *a, **k: None))
+        torch.cuda.reset_peak_memory_stats()
+        b = make(data, "cuda", grad_terms_every=0)
+        try:
+            b.load(src)
+            assert b.step == 1 and b.train() and b.last["skipped"] and b.pos_before == pos
+            lanes = max(float((x.float() - y.float()).abs().max()) for x, y in zip(b.state, state))
+            got[name] = (b.last["loss"], b.last["grad_norm"], lanes)
+            peak[name] = torch.cuda.max_memory_allocated()
+        finally:
+            b.close()
+    print(f"GPU_DIAG update 2 train loss {loss!r} grad_norm {norm!r}; replay {got}; peak MiB " + ", ".join(f"{k} {v / 2**20:.1f}" for k, v in peak.items()))
+    for name, (l, n, lanes) in got.items():
+        assert abs(l - loss) <= 1e-5 * max(abs(loss), 1.0), name
+        assert abs(n - norm) <= 1e-3 * max(abs(norm), 1.0) and lanes <= 1e-3, name
+
+
 @pytest.mark.parametrize("prefetch", ["off", "on"])
 def test_skip_diagnostic_saved_and_replays_window_041_r3_041_ac15_k544(data, tmp_path, monkeypatch, prefetch):
     from uranium import train
