@@ -551,18 +551,20 @@ def branch_rows(job: Job, stage: str, play: dict) -> list[dict]:
                       "attempt": (rec["hostd_id"] // run.ATTEMPT_STRIDE) if rec else None, "replay": rel(sd / "replays" / f"g{k}.rep"),
                       "host": rec.get("host") if rec else None, "infer_host": pinfo.get("host"), "backend": pinfo.get("backend"),
                       "precision": pinfo.get("precision"), "infer_seed": (rec or {}).get("infer_seed")},
-             "valid": False, "invalid": None, "prefix": None, "state_check": None, "intervention": None, "samples": None, "metrics": None,
-             "dilution": None, "end": None, "labels": None, "ops": None, "own_horizon": None, "score": None}
+             "valid": False, "invalid": None, "prefix": None, "restore_check": None, "state_check": None, "intervention": None, "samples": None,
+             "metrics": None, "dilution": None, "end": None, "labels": None, "ops": None, "own_horizon": None, "score": None}
         if rec is None or rec.get("outcome") != "Finished" or br is None:
             r["invalid"] = {"reason": "missing_input", "detail": f"game {rec.get('outcome') if rec else 'not played'}"
                             + ("" if br is not None or rec is None else ", no branch session result")}
             out.append(r)
             continue
-        r.update(state_check=br.get("state_check"), intervention=br.get("intervention"), samples=br.get("samples"), dilution=br.get("dilution"),
-                 metrics=metrics_of(row), end=end_result(row, ln["horizon"]))
+        r.update(restore_check=br.get("restore_check"), state_check=br.get("state_check"), intervention=br.get("intervention"),
+                 samples=br.get("samples"), dilution=br.get("dilution"), metrics=metrics_of(row), end=end_result(row, ln["horizon"]))
         e = r["end"]
         r["score"] = None if e is None else (1.0 if e["result"] == "win" else 0.0 if e["result"] == "loss" and e["before_horizon"] else 0.5)
         inv = br.get("invalid")
+        if inv is None and br.get("restore_check") is False:
+            inv = {"reason": "state", "detail": "slot state read after restore differs from the state file (051-R4)"}
         prefix = {"obs": br["prefix"]["obs"], "match": br["prefix"]["match"], "opponent_match": None, "opponent_first_diff_frame": None}
         if inv is None:
             try:
