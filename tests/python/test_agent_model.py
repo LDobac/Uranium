@@ -405,6 +405,22 @@ def run_steps(p: ModelPolicy, steps: int, n: int = 3) -> list:
     return out
 
 
+def test_warmup_leaves_first_game_unchanged_020_r15(tmp_path):
+    ck = save_ckpt(tmp_path / "c", tiny(5))
+
+    def play(warm: bool):
+        p = policy(ck, sample="stochastic", seed=11, batch=4)
+        info = p.warmup() if warm else None
+        return info, run_steps(p, 4)
+
+    info, warmed = play(True)
+    _, cold = play(False)
+    assert info["batches"] == [1, 2, 4] and info["widths"] == list(range(64, feat.N_MAX + 1, 64)) and info["temps"] == [1.0]
+    assert info["shapes"] == 3 * len(info["widths"]) and info["graphs"] is None and info["seconds"] >= 0
+    for (ma, la, pa), (mb, lb, pb) in zip(warmed, cold, strict=True):
+        assert ma == mb and torch.equal(la, lb) and np.array_equal(pa, pb)
+
+
 @pytest.mark.gpu
 def test_device_matches_cpu_032_ac1_k29(tmp_path, monkeypatch):
     gpu_or_skip()

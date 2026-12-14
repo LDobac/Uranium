@@ -13,7 +13,8 @@ import numpy as np
 import torch
 
 from uranium import feat, maps, proto
-from uranium.agent.batch import FeatBatch
+from uranium.agent.batch import TORCH, FeatBatch
+from uranium.agent.batch import fields as batch_fields
 from uranium.agent.policies import act_msg
 from uranium.agent.server import Frame, Game, Result
 from uranium.env import env_choice
@@ -356,6 +357,47 @@ class ModelPolicy:
         more = self.net.zero_state(cap, self.device)
         self.bank = State(*(torch.cat([getattr(self.bank, f.name), getattr(more, f.name)]) for f in fields(State)))
         self.free += list(range(cap, 2 * cap))
+
+    def _dummy_obs(self, b: int, width: int) -> ObsBatch:
+        t = {name: torch.zeros((b,) + shape, dtype=TORCH[dt], device=self.device) for name, dt, shape in batch_fields(self.dims, width)}
+        t["entity_mask"][:, 0] = 1
+        t["unit_cap"][:, 0] = 1
+        t["type_mask"][:] = 1
+        t["loc_class_mask"][:] = 1
+        meta = {"is_building": np.zeros((b, width), np.uint8), "last_action_unknown": np.zeros(b, bool)}
+        return self._obs(t, meta, np.arange(b), np.ones(b, np.int64), width)
+
+    @torch.no_grad()
+    def warmup(self, max_batch: int = 0, temps: tuple = (1.0, 0.0)) -> dict:
+        start = time.perf_counter()
+        cpu_rng = torch.get_rng_state()
+        cuda_rng = torch.cuda.get_rng_state(self.device) if self.device.type == "cuda" else None
+        top = max(1, max_batch or self.fb.batch)
+        sizes = [1]
+        while sizes[-1] < top:
+            sizes.append(sizes[-1] * 2)
+        widths = sorted({entity_width(n, self.fb.n_cap) for n in range(1, self.fb.n_cap + 1)})
+        temps = tuple(temps) if self.graphed is not None else tuple(temps)[:1]
+        failed = []
+        for w in widths:
+            for b in sizes:
+                obs = self._dummy_obs(b, w)
+                for t in temps:
+                    try:
+                        self.forward(obs, self.net.zero_state(b, self.device), float(t))
+                    except torch.OutOfMemoryError as e:
+                        failed.append([b, w, float(t)])
+                        print(f"[agent] WARNING: warm-up shape (batch {b}, width {w}, temp {t}) out of memory: {e}", file=sys.stderr, flush=True)
+                        if self.device.type == "cuda":
+                            torch.cuda.empty_cache()
+        if self.device.type == "cuda":
+            torch.cuda.synchronize(self.device)
+        torch.set_rng_state(cpu_rng)
+        if cuda_rng is not None:
+            torch.cuda.set_rng_state(cuda_rng, self.device)
+        return {"batches": sizes, "widths": widths, "temps": list(temps), "shapes": len(sizes) * len(widths) * len(temps),
+                "graphs": None if self.graphed is None else len(self.graphed.graphs), "out_of_memory": failed,
+                "seconds": round(time.perf_counter() - start, 3)}
 
     def serves(self, name: str) -> bool:
         if name == self.version:

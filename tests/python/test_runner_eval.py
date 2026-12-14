@@ -170,11 +170,13 @@ class FakeServer:
 class FakeStarts:
     def __init__(self, fail=()):
         self.calls: list = []
+        self.warm: list = []
         self.made: dict = {}
         self.fail = set(fail)
 
-    def __call__(self, checkpoint, listen, public, backend, seed, log_path):
+    def __call__(self, checkpoint, listen, public, backend, seed, log_path, warmup_batch=0):
         self.calls.append((checkpoint, listen, public, backend))
+        self.warm.append(warmup_batch)
         if checkpoint in self.fail:
             raise RuntimeError("inference server did not start")
         s = W.Infer(checkpoint, FakeServer(), FakeAgent(public), 1000 + len(self.calls))
@@ -242,6 +244,7 @@ def test_020_r15_model_players_served_per_checkpoint_051_r14(tmp_path):
         w.close()
         srv.close()
     assert starts.calls == [("r/ckpt-1", "127.0.0.1:9100", "127.0.0.2:9100", "cpu"), ("r/ckpt-2", "127.0.0.1:9101", "127.0.0.2:9101", "cpu")]
+    assert starts.warm == [2, 2]
     a, b = starts.made["r/ckpt-1"], starts.made["r/ckpt-2"]
     assert a.server.closed and a.agent.closed and b.server.closed and not w.servers
     by_stage = {J.key_of(s.game_id)[0]: s for s in seen}

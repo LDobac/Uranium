@@ -46,6 +46,8 @@ def build(p) -> None:
     p.add_argument("--feat-threads", type=int, default=1, help="feature extraction threads per batch (062-R7)")
     p.add_argument("--games", type=int, default=None, help="exit after this many finished sessions")
     p.add_argument("--batch", type=int, default=256, help="max frames per batch")
+    p.add_argument("--warmup", action="store_true", help="run every (batch power of two, entity width) model shape once before serving (020-R15 ②)")
+    p.add_argument("--warmup-batch", type=int, default=0, help="largest warm-up batch (0 = --batch)")
     p.add_argument("--min-frames", type=int, default=1, help="wait for this many frames before answering")
     p.add_argument("--wait-ms", type=int, default=0, help="max extra wait for --min-frames")
     p.add_argument("--results", default=None, help="append one JSON line per finished session (results.jsonl)")
@@ -63,6 +65,8 @@ def run(a) -> int:
         if model is not None:
             print(json.dumps({"model": model.checkpoint, "version": model.version, "device": str(model.device), "precision": model.precision,
                               "kernels": model.kernels, "graph": model.graphed is not None}), flush=True)
+            if a.warmup:
+                print(json.dumps({"warmup": model.warmup(a.warmup_batch)}), flush=True)
         control = None
         if a.control:
             from uranium.agent.control import Control

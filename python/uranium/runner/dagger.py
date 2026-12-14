@@ -609,6 +609,7 @@ class InferServer:
         else:
             self.proc = subprocess.Popen(cmd, start_new_session=True, preexec_fn=die_with_parent(os.getpid()), **kw)
         self.addr, self.control = listen, None
+        self.warmup = None
         self.ready = threading.Event()
         self.reader = threading.Thread(target=self._read, daemon=True)
         self.reader.start()
@@ -628,6 +629,8 @@ class InferServer:
                     v = json.loads(line)
                 except ValueError:
                     continue
+                if isinstance(v, dict) and isinstance(v.get("warmup"), dict):
+                    self.warmup = v["warmup"]
                 if isinstance(v, dict) and isinstance(v.get("listen"), str):
                     self.addr = v["listen"]
                 if isinstance(v, dict) and isinstance(v.get("control"), str):

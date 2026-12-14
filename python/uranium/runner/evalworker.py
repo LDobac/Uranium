@@ -41,6 +41,7 @@ class Infer:
     server: object
     agent: object
     seed: int
+    warmup: dict | None = None
 
     @property
     def addr(self) -> str:
@@ -53,15 +54,16 @@ class Infer:
             self.server.close()
 
 
-def start_infer(checkpoint: str, listen: str, public: str, backend: str, seed: int, log_path: Path) -> Infer:
+def start_infer(checkpoint: str, listen: str, public: str, backend: str, seed: int, log_path: Path, warmup_batch: int = 0) -> Infer:
     from uranium.runner import agent as ag
     from uranium.runner.dagger import InferServer
 
     cmd = [sys.executable, "-m", "uranium", "agent", "--listen", listen, "--control", "127.0.0.1:0", "--checkpoint", checkpoint, "--backend", backend,
-           "--sample", "stochastic", "--require-route", "--capacity", str(INFER_CAPACITY), "--seed", str(seed)]
+           "--sample", "stochastic", "--require-route", "--capacity", str(INFER_CAPACITY), "--seed", str(seed),
+           "--warmup", "--warmup-batch", str(warmup_batch)]
     server = InferServer(cmd, log_path)
     try:
-        return Infer(checkpoint, server, ag.RemoteAgent(public, server.control), seed)
+        return Infer(checkpoint, server, ag.RemoteAgent(public, server.control), seed, server.warmup)
     except BaseException:
         server.close()
         raise
@@ -419,6 +421,21 @@ class EvalWorker:
     def stage_models(self, si: int) -> list[str]:
         return [c for c, _ in model_players(self.job.stages[si].plan)]
 
+    def warmup_batch(self, checkpoint: str) -> int:
+        per_game = max((sum(1 for p in (m.p0, m.p1) if p.model() is not None and p.model()[0] == checkpoint)
+                        for s in self.job.stages for m in s.plan.matchups), default=1)
+        try:
+            hosts = load_hosts(self.job.hosts_file)
+        except (OSError, PlanError, ValueError):
+            hosts = []
+        slots = 0
+        for h in hosts:
+            try:
+                slots += rn.host_slots(h, rn.capabilities(h.addr), None) or 0
+            except (OSError, rn.RunError, EOFError, control.ControlError):
+                continue
+        return per_game * slots
+
     def start_models(self, stages: set) -> set:
         need = [c for c in self.checkpoints if any(c in self.stage_models(si) for si in stages)]
         for c in need:
@@ -430,7 +447,11 @@ class EvalWorker:
             log_path = self.job.sub("logs") / f"{self.cfg.host}-infer{k}-{time.strftime('%Y%m%d_%H%M%S')}.log"
             elog(f"[eval] loading model {c} on {self.infer_host}:{port} ({self.backend}, seed {seed}, log {log_path})")
             try:
-                self.servers[c] = self.start_server(c, f"{self.infer_host}:{port}", f"{self.infer_public}:{port}", self.backend, seed, log_path)
+                self.servers[c] = self.start_server(c, f"{self.infer_host}:{port}", f"{self.infer_public}:{port}", self.backend, seed, log_path,
+                                                    self.warmup_batch(c))
+                wu = self.servers[c].warmup or {}
+                elog(f"[eval] model {c} loaded, warm-up {wu.get('shapes')} shapes in {wu.get('seconds')} s"
+                     + (f", WARNING: out of memory at {wu['out_of_memory']}" if wu.get("out_of_memory") else ""))
             except (RuntimeError, OSError, ValueError) as e:
                 elog(f"[eval] ERROR: model {c} not loaded: {e}; its stages get no game (020-R15 ②)")
         return {si for si in range(len(self.job.stages)) if all(c in self.servers for c in self.stage_models(si))}
@@ -526,7 +547,8 @@ class EvalWorker:
                "host_games": hg if hg is not None else source.caps.get(addr)}
         m = next((x for x in job.models if x is not None), None)
         if m is not None and m[0] in self.servers:
-            out.update(precision=PRECISION.get(self.backend), infer_seed=self.servers[m[0]].seed)
+            s = self.servers[m[0]]
+            out.update(precision=PRECISION.get(self.backend), infer_seed=s.seed, infer_warmup_s=(s.warmup or {}).get("seconds"))
         return out
 
     def _finish(self, source: LedgerSource, recorder, job, rec: dict, blob: bytes | None) -> None:

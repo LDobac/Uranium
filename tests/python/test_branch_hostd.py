@@ -38,14 +38,15 @@ def run_once(plan_text: str, out, agent: dict) -> list[dict]:
     return rb.jsonl(out / "games.jsonl")
 
 
-def compare_logs(out, a: int, b: int, players: list[int], replay: bool) -> None:
+def compare_logs(out, a: int, b: int, players: list[int], replay: bool, other=None) -> None:
+    out_b = other or out
     for p in players:
         la, ea = br.read_act_log(out / "acts" / br.act_log_name(a, 0, p))
-        lb, eb = br.read_act_log(out / "acts" / br.act_log_name(b, 0, p))
+        lb, eb = br.read_act_log(out_b / "acts" / br.act_log_name(b, 0, p))
         assert len(la) == len(lb) and ea["end_frame"] == eb["end_frame"]
         assert [(x["frame"], x["digest"], x["act"]) for x in la] == [(y["frame"], y["digest"], y["act"]) for y in lb]
     if replay:
-        assert rb.replay_cmds(out / "replays" / f"g{a}.rep") == rb.replay_cmds(out / "replays" / f"g{b}.rep")
+        assert rb.replay_cmds(out / "replays" / f"g{a}.rep") == rb.replay_cmds(out_b / "replays" / f"g{b}.rep")
 
 
 ZZZ_OURS = "ZZZKBot commands part from frame 3265; our digests part in 15 of 140 same-seed pairs (Linux host, 2026-12-15): AMB-051-10"
@@ -61,6 +62,27 @@ def test_t0_same_seed_games_match_051_ac3_051_r2_amb_051_10(tmp_path, opp, playe
     games = run_once("\n".join(parts) + "\n", out, {"listen": free_addr()})
     assert [g["outcome"] for g in games] == ["Finished"] * 2
     compare_logs(out, 1, 2, players, replay)
+
+
+@pytest.mark.host_env
+def test_t0_same_through_model_server_and_builtin_020_r15(tmp_path):
+    ck = str(save_ckpt(tmp_path / "ck" / "ckpt-1", tiny(4)).resolve())
+    seed = rb.seed_of(rb.SAMPLE_FIRST + 8, rb.seeds.load_ranges(rb.seeds.DEFAULT_TABLE))
+    parts = ['name = "t0-via-servers"', "save_replay = true", "act_log = true", "max_frames = 6000", f"seeds = [{seed}]", "",
+             "[[matchup]]", 'map = "fighting_spirit"', "games = 1", 'p0 = { kind = "t0", race = "terran" }',
+             f"p1 = {toml_side(OPPONENTS[0])}"]
+    text = "\n".join(parts) + "\n"
+    builtin = tmp_path / "builtin"
+    assert [g["outcome"] for g in run_once(text, builtin, {"listen": free_addr()})] == ["Finished"]
+    addr = free_addr()
+    inf = W.start_infer(ck, addr, addr, "cpu", 7, tmp_path / "infer.log", 1)
+    try:
+        assert inf.warmup["shapes"] > 0
+        served = tmp_path / "served"
+        assert [g["outcome"] for g in run_once(text, served, {"addr": inf.addr, "control": inf.server.control})] == ["Finished"]
+    finally:
+        inf.close()
+    compare_logs(builtin, 1, 1, [0, 1], True, other=served)
 
 
 def play_job(tmp_path, job) -> None:
@@ -98,4 +120,5 @@ def test_model_trunk_forced_branch_prefix_eval_job_051_ac3_051_ac5_051_r14(tmp_p
         assert r["prefix"]["obs"] == r["prefix"]["match"] > 0 and r["prefix"]["opponent_match"] is True
         assert r["restore_check"] is True and r["checkpoint_sha256"] and r["game"]["attempt"] == 0
         assert r["game"]["backend"] == "cpu" and r["game"]["precision"] == "f32" and r["game"]["infer_seed"]
+    assert all(g["infer_warmup_s"] > 0 for st in ("trunk-s1", "branch-s1") for g in rb.jsonl(job.dir / st / "games.jsonl"))
     assert rows[0]["state_check"]["max_diff"] < 1e-3 and all(r["state_check"] is None for r in rows[1:])
