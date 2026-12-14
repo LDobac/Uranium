@@ -1,6 +1,6 @@
 # 032 — Model Architecture (PyTorch)
 
-- **Status**: Approved (2026-10-15, **2026-12-05 개정(전면, 세계 모델 기반 새 구조)**: 새 인코더(유닛 4층×384·지도 CNN·scatter·gather·묶음 풀·SimNorm 1024), 빠른 기억 GRU 4096 + 느린 기억 transformer(128토큰·8 step 쓰기), 머리 입력 `[g, r]`, Delay 머리·전략 z·바깥 LSTM·`win_open`·옛 구조 스위치 삭제, 학습 critic 하나, 크기 숫자 상한 없음, 학습은 Windows CUDA 학습 호스트만·ROCm은 추론만, 중단 후 재개. 세계 모델 035, belief 036, 탐색 037과 경계. 2026-12-01까지의 개정 이력은 git 이전 판. **2026-12-11 정정**: 저해상 줄기 CNN 예비 조건 삭제, AC8 기울기 시험 기준 TF32 끈 상태, 중립 묶음 질문 2·폭 128·d_map 512 확정, `[net]` `world`·`belief` 하위 표 추가)
+- **Status**: Approved (2026-10-15, **2026-12-05 개정(전면, 세계 모델 기반 새 구조)**: 새 인코더(유닛 4층×384·지도 CNN·scatter·gather·묶음 풀·SimNorm 1024), 빠른 기억 GRU 4096 + 느린 기억 transformer(128토큰·8 step 쓰기), 머리 입력 `[g, r]`, Delay 머리·전략 z·바깥 LSTM·`win_open`·옛 구조 스위치 삭제, 학습 critic 하나, 크기 숫자 상한 없음, 학습은 Windows CUDA 학습 호스트만·ROCm은 추론만, 중단 후 재개. 세계 모델 035, belief 036, 탐색 037과 경계. 2026-12-01까지의 개정 이력은 git 이전 판. **2026-12-14 개정(사용자 확인 2026-12-14)**: 032-R31 ⑤ SimNorm 앞 LayerNorm(TD-MPC2와 같음, 인코더 +2,048), AC21 ⑦. **2026-12-11 정정**: 저해상 줄기 CNN 예비 조건 삭제, AC8 기울기 시험 기준 TF32 끈 상태, 중립 묶음 질문 2·폭 128·d_map 512 확정, `[net]` `world`·`belief` 하위 표 추가)
 - **Related**: [030](2026_10_15_22_24_030-observation.md), [031](2026_10_15_22_24_031-action-space.md), [033](2026_10_15_22_24_033-reward.md), [034](2026_10_15_22_24_034-action-table.md), 035 세계 모델, 036 belief, 037 탐색, [041](2026_10_15_22_24_041-imitation-learning.md), [042](2026_10_15_22_24_042-rl-training.md), [048](2026_12_05_08_06_048-six-frame-shard.md) 데이터 변환(2프레임 원본)·step 길이·shard 형식, [060](2026_10_15_22_24_060-infra.md), [061](2026_10_15_22_24_061-shared-storage.md)
 
 ## Purpose
@@ -36,7 +36,7 @@ E0 + gather Linear(128→384)(S8[유닛 8×8 칸]) ─► 유닛 transformer 4�
 E ─► 묶음 풀(아군·적·중립 학습 질문 어텐션) ⊕ log(1 + 묶음 토큰 수) ─► p
 S8 ─► 지도 요약 Linear(8192→d_map) ─► m
 scalar, scalar_cat ─► ScalarEncoder ─► c[B,512]
-[p, m, c] ─► Linear(→1024) ─► SimNorm ─► x_t[B,1024]
+[p, m, c] ─► Linear(→1024) ─► LayerNorm ─► SimNorm ─► x_t[B,1024]
 느린 기억 M(최대 128 × 1024) ─► 읽기(질문 g_{t−1}) ─► r_t[B,1024]
 [x_t; r_t] ─► Linear(2048→1024) = u_t ─► GRU(→4096) ─► g_t
 8 step마다: Linear(4096→1024)(g) ─► M에 쓰기(FIFO, 새 토큰만 계산)
@@ -73,7 +73,7 @@ s_t ─► 세계 모델·belief·상상 step 머리(035·036)
 ### 2.4 관측 요약 x
 - 묶음 풀: 아군·적·중립 묶음마다 학습 질문 벡터의 masked attention(대상은 `entity_mask` 안 그 묶음 토큰, 빈 묶음은 0) + 개수 항 `log(1 + 묶음 토큰 수)`. 아군·적 묶음 질문 4개, 아군·적 묶음 풀 출력 합 512(Checkpoint 4 승계). 중립 묶음 질문 2개, 출력 폭 128.
 - 지도 요약: `S8` 펼침(8192) → `Linear(8192→d_map)`. d_map 512.
-- 결합: `[묶음 풀, 지도 요약, c] → Linear(→1024) → SimNorm` = x. SimNorm = 8칸 묶음마다 softmax.
+- 결합: `[묶음 풀, 지도 요약, c] → Linear(→1024) → LayerNorm → SimNorm` = x. SimNorm = 8칸 묶음마다 softmax. LayerNorm(1024, 학습 scale·bias, eps 1e-5) = TD-MPC2 `NormedLinear`와 같은 순서(사용자 확인 2026-12-14): 로짓이 커져 묶음이 one-hot으로 포화하는 것 방지. 파라미터 +2,048.
 - x는 그 step 관측만의 함수. 코어 상태·느린 기억·이전 step 출력을 입력으로 받지 않음.
 - 스칼라 토큰(`ctx_token`) 없음.
 - 세계 모델 정답용 EMA 사본·정답 계산 dropout 끔·관측 요약 복원 손실은 035.
@@ -154,7 +154,7 @@ s_t ─► 세계 모델·belief·상상 step 머리(035·036)
 | 032-R28 | **MUST** `[net]` 크기 표. ① 학습 설정 TOML `[net]`의 하위 표 `entity`·`spatial`·`scalar`·`summary`·`core`·`memory`·`heads`·`critic`이 `UraniumNetConfig`의 같은 이름 절 값을, `world`·`belief`가 세계 모델(035 Interfaces: `hidden`·`recon_hidden`)·belief(036 Interfaces: `size`·`tokens`·`cond`) 크기 설정 값을 정함. 없는 표·키는 코드 기본값(이 spec 값). ② 엄격 파서: 모르는 하위 표·키, 타입 오류, 0 이하 정수(목록 원소 포함), [0, 1) 밖 `entity.dropout`, 정한 값 밖 문자열(`belief.size`·`tokens`·`cond`)은 시작 오류. `input`(관측 크기, 030)은 받지 않음. ③ 새 run은 `[net]` 크기로 만듦. `--init`·`--resume`·run 재개에서 체크포인트 meta(061-R10) 크기와 다르면 오류. `entity.dropout`은 크기가 아님: `[net]`이 주고 체크포인트 값과 다르면 시작 오류, 안 주면 체크포인트 값. ④ 추론 서버·RL·평가는 체크포인트 meta에서 크기를 읽음. RL 설정에 `[net]`이 있으면 시작 오류. ⑤ 설정 지문(041-R10)에 넣지 않고 크기 일치는 ③으로 지킴 |
 | 032-R29 | (삭제 2026-12-05: 패치 공간 경로 삭제, 지도 인코더는 CNN) |
 | 032-R30 | (삭제 2026-12-05: GTrXL 기억 늘려 받기 삭제, 코어 교체) |
-| 032-R31 | **MUST** 인코더(§2.1~§2.4). ① 유닛 transformer 4층×384·12 head(head 차원 32)·거리 bias(소유 같음 2 × log 거리 16). ② 지도 CNN(32 → 64·64·128·128, 128² → 8², 블록 형태 032-R22), 위치 머리 skip. 학습 메모리 부족은 모델 불변 방법(032-R19)으로만. ③ 결합: 유닛 임베딩 scatter → 지도 CNN → `S8` gather(유닛 8×8 칸)를 유닛 입력에 더함 → 유닛 transformer. ④ 스칼라 `MLP(F_s→512→512)` + 범주 임베딩. 직전 행동 입력은 학습되는 "모름" 값 허용. ⑤ 요약: 아군·적·중립 묶음별 학습 질문 어텐션 풀 + `log(1 + 토큰 수)` + 지도 요약 + `c` → `Linear(→1024)` → SimNorm(8칸 묶음 softmax) = x. ⑥ x는 그 step 관측만의 함수(코어·느린 기억 되먹임 없음). ⑦ 출력: x(1024), 유닛 토큰 E, 지도 특징(`S8`·skip). 인코더 출력 중 잠재 예측 대상은 x만(035) |
+| 032-R31 | **MUST** 인코더(§2.1~§2.4). ① 유닛 transformer 4층×384·12 head(head 차원 32)·거리 bias(소유 같음 2 × log 거리 16). ② 지도 CNN(32 → 64·64·128·128, 128² → 8², 블록 형태 032-R22), 위치 머리 skip. 학습 메모리 부족은 모델 불변 방법(032-R19)으로만. ③ 결합: 유닛 임베딩 scatter → 지도 CNN → `S8` gather(유닛 8×8 칸)를 유닛 입력에 더함 → 유닛 transformer. ④ 스칼라 `MLP(F_s→512→512)` + 범주 임베딩. 직전 행동 입력은 학습되는 "모름" 값 허용. ⑤ 요약: 아군·적·중립 묶음별 학습 질문 어텐션 풀 + `log(1 + 토큰 수)` + 지도 요약 + `c` → `Linear(→1024)` → LayerNorm(학습 scale·bias) → SimNorm(8칸 묶음 softmax) = x(TD-MPC2와 같음, 사용자 확인 2026-12-14). ⑥ x는 그 step 관측만의 함수(코어·느린 기억 되먹임 없음). ⑦ 출력: x(1024), 유닛 토큰 E, 지도 특징(`S8`·skip). 인코더 출력 중 잠재 예측 대상은 x만(035) |
 | 032-R32 | **MUST** 코어(§2.5). ① 빠른 기억 GRU 1층, 상태 4096, 입력 `Linear(2048→1024)([x_t; r_t])`. ② 느린 기억 transformer: 토큰 1024·4층·16 head(head 차원 64)·FFN 4배·슬롯 위치 임베딩 128 × 1024(나이 기준), 128토큰, 8 step마다 g로 한 토큰 쓰기, FIFO + 새 토큰만 계산(토큰별·층별 입력 저장). 읽기는 직전 g 질문 교차 어텐션 1회. 기억 쪽 기울기 끊기는 구간 경계에서만. ③ 출력 `s_t = [g_t, r_t]`. ④ 상상 step은 x 자리에 세계 모델 예측 x̂를 넣어 같은 계산(8 step마다 상상 g로 쓰기) |
 | 032-R33 | **MUST** 실제 step 정책 머리(§2.6). ① 입력 `s'_t`(5120)를 투영 없이 그대로. 유닛 토큰 폭 차이는 머리 쪽 선형층. ② 머리 5개(ActionType·Queued·Selected·TargetUnit·Location), Delay 머리 없음. ③ `core_skip`·`bypass` 유지. ④ 상상 step용 `[g, r]`만 읽는 머리는 따로 두고 입출력·크기는 035 |
 | 032-R34 | **MUST** 학습 critic(§2.7). ① 입력 `s'` ⊕ privileged 383(상상 step은 privileged 자리에 세계 모델이 예측한 적 상태, 042), MLP(어림 약 5M). belief 표본 벡터는 입력 아님. 출력: 선형 회귀 값 하나(스칼라). ② 학습 전용, `act()`·추론 graph에 없음. ③ 탐색 잎 가치는 별도 머리 없이 세계 모델 승·패·무 출력 P(승) − P(패)(035). ④ 항복 판단 머리 없음 |
@@ -173,7 +173,7 @@ s_t ─► 세계 모델·belief·상상 step 머리(035·036)
 | 학습 critic | 5.3 |
 | 느린 critic(EMA) 사본(학습 안 함, 042) | 5.3 |
 
-- 어림은 머리 입력 4096 가정의 값(머리 입력 5120 반영 전). 인코더 크기 확정(032-R2) 뒤 다시 계산: TBD(M9).
+- 어림은 머리 입력 4096 가정의 값(머리 입력 5120 반영 전). SimNorm 앞 LayerNorm(2026-12-14)은 인코더·EMA 사본 각 +2,048, 어림 값 그대로. 인코더 크기 확정(032-R2) 뒤 다시 계산: TBD(M9).
 - 세계 모델·belief·상상 step 머리 크기는 035·036.
 
 ## 5. 마스크 파이프라인
@@ -231,7 +231,7 @@ class UraniumNet(nn.Module):
 - 032-AC18: CPU 단위 테스트. ① `[net]`이 없으면 코드 기본값 모델. ② 모르는 하위 표·키, 타입 오류, 0 이하 정수, [0, 1) 밖 `entity.dropout`, `input`, RL 설정의 `[net]`은 시작 오류. ③ 크기가 다른 체크포인트, `[net]`이 준 `entity.dropout`이 다른 체크포인트에서 `--init`·`--resume`·run 재개는 오류. ④ 새 run이 `[net]` 크기로 만들어지고 체크포인트 왕복(meta 크기 → 같은 모델) 성립 ⑤ `world`·`belief` 표: 키 값이 세계 모델·belief 모듈 크기로 가고, 모르는 키·정한 값 밖 문자열(`belief.size`·`tokens`·`cond`)·0 이하 정수는 시작 오류, 체크포인트 meta 왕복 성립
 - 032-AC19: (삭제 2026-12-05: 패치 경로 시험)
 - 032-AC20: (삭제 2026-12-05: 기억 늘려 받기 시험)
-- 032-AC21: 인코더(CPU). ① x의 8칸 묶음마다 합 1(SimNorm). ② 같은 관측이면 코어 상태·느린 기억과 무관하게 같은 x. ③ 빈 묶음(예: 적 미관측)은 풀 출력 0, 개수 항 log 1 = 0. ④ scatter는 gather 전 E0에서, gather는 유닛 8×8 칸의 `S8`. ⑤ 거리 bias 커널 출력·기울기가 순수 PyTorch 기준 구현과 같음(CUDA, `gpu` 마커). ⑥ 지도 CNN stem·다운샘플·ResBlock 출력·기울기가 032-R22 식의 순수 PyTorch 기준 구현과 같음
+- 032-AC21: 인코더(CPU). ① x의 8칸 묶음마다 합 1(SimNorm). ② 같은 관측이면 코어 상태·느린 기억과 무관하게 같은 x. ③ 빈 묶음(예: 적 미관측)은 풀 출력 0, 개수 항 log 1 = 0. ④ scatter는 gather 전 E0에서, gather는 유닛 8×8 칸의 `S8`. ⑤ 거리 bias 커널 출력·기울기가 순수 PyTorch 기준 구현과 같음(CUDA, `gpu` 마커). ⑥ 지도 CNN stem·다운샘플·ResBlock 출력·기울기가 032-R22 식의 순수 PyTorch 기준 구현과 같음. ⑦ SimNorm 입력 = `Linear(→1024)` 출력의 LayerNorm, 그 로짓을 100배 해도 x 묶음 엔트로피 유지(포화 없음)
 - 032-AC22: 코어(CPU). ① step 실행 = 시퀀스 실행(T 1,024, 8 step 쓰기, 128토큰 FIFO 밀어내기, 구간 경계 포함). ② 판 시작 리셋(g 0, 빈 기억). ③ 구간 사이 상태 이어받기와 기울기 끊기(앞 구간 파라미터 gradient 0). ④ 새 토큰만 계산한 결과 = 같은 규칙(FIFO·새 토큰만 계산·층별 입력 유지)의 순수 PyTorch 기준 구현 결과(허용 오차). ⑤ 상상 step에 실제 x를 넣으면 실제 step과 같음
 - 032-AC23: 머리·critic(CPU). ① Delay 머리 없음, 헤드별 log-prob [B,5]. ② `bypass`·`core_skip` 출력 투영이 학습 전 0. ③ 마스크(AC4)·privileged 경로 없음(AC5). ④ critic 기울기가 정책 머리 파라미터에 가지 않음. ⑤ 빈 엔티티 집합에서 `bypass` 교차 어텐션 출력 0, CUDA graph 캡처에서 재컴파일 없음(032-R21 ③, `gpu` 마커)
 - 032-AC24: 추론 상태(CPU). ① 배치 처리 = 세션별 처리(허용 오차), 세션 사이 섞임 없음. ② `state()` → `set_state()` → `state()` 왕복과 그 뒤 `act` 비트 일치. ③ 가중치 교체·되살리기 뒤 저장된 층별 입력에서 다시 계산한 K/V의 출력 = 같은 층별 입력으로 캐시 없이 계산한 출력(허용 오차)

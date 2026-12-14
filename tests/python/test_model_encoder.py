@@ -265,3 +265,46 @@ def test_entity_encoder_kernel_path_matches_reference_032_ac21_5(monkeypatch):
         out[mode] = (y.detach(), x.grad, ent.bias_table.grad.clone())
     for a, b in zip(out["fused"], out["torch"]):
         torch.testing.assert_close(a, b, rtol=1e-3, atol=1e-3)
+
+
+def group_entropy(x, g):
+    p = x.float().view(*x.shape[:-1], -1, g).clamp_min(1e-12)
+    return -(p * p.log()).sum(-1).mean()
+
+
+def test_simnorm_input_is_layernorm_032_ac21_7():
+    from uranium.model.layers import simnorm
+
+    net = kit.tiny_net()
+    enc = net.encoder
+    assert isinstance(enc.x_norm, torch.nn.LayerNorm) and enc.x_norm.normalized_shape == (net.cfg.summary.x,)
+    assert enc.x_norm.elementwise_affine
+    seen = {}
+    h = enc.x.register_forward_hook(lambda m, i, o: seen.__setitem__("logits", o.detach()))
+    with torch.no_grad():
+        x = net.encode(kit.obs(net.cfg, 4, 9, seed=3)).x
+    h.remove()
+    with torch.no_grad():
+        want = simnorm(enc.x_norm(seen["logits"]), net.cfg.summary.simnorm)
+    torch.testing.assert_close(x, want)
+
+
+def test_simnorm_no_saturation_on_large_logits_032_ac21_7():
+    from uranium.model.layers import simnorm
+
+    net = kit.tiny_net()
+    g = net.cfg.summary.simnorm
+    o = kit.obs(net.cfg, 4, 9, seed=4)
+    seen = {}
+    h = net.encoder.x.register_forward_hook(lambda m, i, out: seen.__setitem__("logits", out.detach()))
+    with torch.no_grad():
+        before = group_entropy(net.encode(o).x, g)
+        raw = seen["logits"]
+        net.encoder.x.weight.mul_(100.0)
+        net.encoder.x.bias.mul_(100.0)
+        after = group_entropy(net.encode(o).x, g)
+        bare = group_entropy(simnorm(raw / raw.std() * 100.0, g), g)
+    h.remove()
+    torch.testing.assert_close(after, before, rtol=1e-3, atol=1e-3)
+    assert after > 0.5 * math.log(g)
+    assert bare < 0.5 * after

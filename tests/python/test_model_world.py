@@ -98,6 +98,60 @@ def test_heads_shapes_and_simnorm_035_ac1():
     assert model.recon(torch.randn(rows, net.cfg.summary.x)).shape == (rows, sum(SELF_BINS))
 
 
+def test_heads_simnorm_input_is_layernorm_035_ac1():
+    from uranium.model.layers import simnorm
+
+    net, model = setup()
+    rows, dx = 5, net.cfg.summary.x
+    g = torch.Generator().manual_seed(7)
+    gr = torch.randn(rows, net.cfg.state_width(), generator=g)
+    a = torch.randn(rows, model.cfg.action, generator=g)
+    b = torch.randn(rows, model.cfg.sample, generator=g)
+    for k, head in zip((1, 8, 32), model.heads_k):
+        assert isinstance(head.x_norm, torch.nn.LayerNorm) and head.x_norm.normalized_shape == (dx,)
+        seen = {}
+        h = head.out.register_forward_hook(lambda m, i, o: seen.__setitem__("raw", o.detach()))
+        with torch.no_grad():
+            out = model.heads(gr, a, b, k)
+            want = simnorm(head.x_norm(seen["raw"][:, :dx]), 8)
+        h.remove()
+        torch.testing.assert_close(out.x, want)
+
+
+def test_heads_simnorm_no_saturation_on_large_logits_035_ac1():
+    net, model = setup()
+    rows = 6
+    g = torch.Generator().manual_seed(8)
+    gr = torch.randn(rows, net.cfg.state_width(), generator=g)
+    a = torch.randn(rows, model.cfg.action, generator=g)
+    b = torch.randn(rows, model.cfg.sample, generator=g)
+
+    def ent(x):
+        p = x.view(rows, -1, 8).clamp_min(1e-12)
+        return -(p * p.log()).sum(-1).mean()
+
+    for k, head in zip((1, 8, 32), model.heads_k):
+        with torch.no_grad():
+            before = ent(model.heads(gr, a, b, k).x)
+            head.out.weight.mul_(100.0)
+            head.out.bias.mul_(100.0)
+            after = ent(model.heads(gr, a, b, k).x)
+        torch.testing.assert_close(after, before, rtol=1e-3, atol=1e-3)
+        assert after > 0.5 * torch.log(torch.tensor(8.0))
+
+
+def test_old_checkpoint_without_simnorm_layernorm_refused_032_r31(tmp_path):
+    from safetensors.torch import save_file
+
+    from uranium import train
+
+    net, model = setup()
+    sd = net.state_dict()
+    save_file({k: sd[k].contiguous() for k in sorted(sd) if "x_norm" not in k}, str(tmp_path / "old.safetensors"))
+    with pytest.raises(RuntimeError, match="LayerNorm ahead of SimNorm"):
+        train.load_model(net, tmp_path / "old.safetensors")
+
+
 def test_unknown_action_replaces_whole_input_035_ac1():
     net, model = setup()
     a = torch.randn(4, model.cfg.action)

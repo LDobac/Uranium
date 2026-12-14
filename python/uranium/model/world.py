@@ -151,9 +151,11 @@ class WMHead(nn.Module):
         self.l2 = nn.Linear(d, d)
         self.out = nn.Linear(d, sum(widths))
         self.widths = widths
+        self.x_norm = nn.LayerNorm(widths[0])
 
     def forward(self, z):
-        return self.out(F.relu(self.l2(F.relu(self.l1(z))))).split(self.widths, -1)
+        x, *rest = self.out(F.relu(self.l2(F.relu(self.l1(z))))).split(self.widths, -1)
+        return (self.x_norm(x), *rest)
 
 
 class EmaEncoder(nn.Module):

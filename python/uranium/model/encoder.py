@@ -217,6 +217,7 @@ class Encoder(nn.Module):
         self.pool = GroupPool(cfg)
         self.map = nn.Linear(c8 * side * side, s.map)
         self.x = nn.Linear(s.pool + s.neutral + 3 + s.map + cfg.scalar.hidden, s.x)
+        self.x_norm = nn.LayerNorm(s.x)
         self.simnorm = s.simnorm
         inp = cfg.input
         self.s_raw_cols = (slice(0, 5), slice(inp.scalar - inp.actions - inp.observed_types, inp.scalar - inp.actions))
@@ -235,5 +236,5 @@ class Encoder(nn.Module):
         e = self.entity(e0 + self.entity.gather(g), obs)
         c = self.scalar(obs)
         z = torch.cat([self.pool(e, obs), self.map(s8.flatten(1)), c.to(e.dtype)], 1)
-        x = simnorm(self.x(z), self.simnorm)
+        x = simnorm(self.x_norm(self.x(z)), self.simnorm)
         return Encoded(x=x, e=e, s8=s8, skips=skips, c=c, s_raw=self.s_raw(obs))

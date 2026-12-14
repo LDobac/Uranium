@@ -903,7 +903,10 @@ def save_model(model, path: Path) -> None:
 def load_model(model, path: Path) -> None:
     from safetensors.torch import load_file
 
-    model.load_state_dict(load_file(str(path)))
+    try:
+        model.load_state_dict(load_file(str(path)))
+    except RuntimeError as e:
+        raise RuntimeError(f"{path}: weights do not fit this model; checkpoints from before the LayerNorm ahead of SimNorm (032-R31 ⑤) do not load: {e}") from None
 
 
 def train_items(folders: list[Path], shared_root: Path, subset: frozenset[str] | None = None) -> list:
