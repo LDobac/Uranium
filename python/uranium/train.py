@@ -601,7 +601,7 @@ class Trainer:
         import torch
 
         from uranium.model.core import State
-        from uranium.model.stage1 import train_graph, window_forward, window_loss
+        from uranium.model.stage1 import SIMNORM, simnorm_sites, train_graph, window_forward, window_loss
 
         if self.device.type == "cuda":
             torch.cuda.reset_peak_memory_stats(self.device)
@@ -631,6 +631,7 @@ class Trainer:
                 loss, parts, out, backward = window_forward(m, win, st, drop, self.weights, self._run_segment())
             else:
                 loss, parts, out = window_loss(m, win, st, drop, self.weights, self.cfg.segment, self.recompute)
+        sn = parts.pop(SIMNORM, None)
         vals = {k: float(v) for k, v in parts.items()}
         finite = math.isfinite(float(loss.detach())) and all(math.isfinite(v) for v in vals.values())
         lr = self.lr_now()
@@ -675,6 +676,8 @@ class Trainer:
         self.last = {"update": self.step, "epoch": self.epoch, "loss": float(loss.detach()), "wm": vals.get("wm"), "belief": vals.get("belief"),
                      "recon": vals.get("recon"), "lr": lr, "grad_norm": norm, "skipped": not finite, "data_s": t1 - t0, "update_s": t2 - t0}
         self.last["lane_resets"] = resets
+        if sn is not None:
+            self.last["simnorm"] = simnorm_log(sn, simnorm_sites(m.wm))
         self.last.update(self.extra_log(vals))
         if gt is not None:
             nz = [v for v in gt.values() if v > 0]
@@ -790,6 +793,13 @@ class Trainer:
             self.feed = None
         self.cache.close()
         self.ctx.close()
+
+
+def simnorm_log(sums, sites: list[str]) -> dict:
+    from uranium.model.layers import simnorm_summary
+
+    rows = sums.detach().float().cpu().tolist()
+    return {s: {k: None if v is None else float(f"{v:.6g}") for k, v in simnorm_summary(r).items()} for s, r in zip(sites, rows)}
 
 
 def _param_names(opt, model) -> list[str]:

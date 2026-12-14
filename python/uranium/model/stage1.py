@@ -13,6 +13,7 @@ from uranium.model.batch import ActionBatch, ObsBatch
 from uranium.model.belief import Belief, BeliefConfig, BeliefTarget
 from uranium.model.config import UraniumNetConfig
 from uranium.model.core import State
+from uranium.model.layers import simnorm_sums
 from uranium.model.net import UraniumNet
 from uranium.model.rollout import chunk_scope, plain_chunks
 from uranium.model.world import PARTS, WMActions, WMConfig, WMTarget, WorldModel, loss_counts, wm_loss
@@ -22,6 +23,7 @@ TRAIN_GRAPH = "URANIUM_TRAIN_GRAPH"
 TRAIN_GRAPH_MODES = ("off", "manual", "on")
 TRAIN_GRAPH_SEGMENT = "URANIUM_TRAIN_GRAPH_SEGMENT"
 TRAIN_GRAPH_SEGMENTS = ("8", "16")
+SIMNORM = "simnorm"
 
 
 @dataclass
@@ -148,12 +150,30 @@ def _segment_body(model: Stage1, win: Window, x_target, counts: dict, bel_count,
     for k, p in o["terms"].items():
         for name in PARTS:
             parts[f"{k}.{name}"] = p[name].detach().float()
+    parts.update(simnorm_parts(wm, enc.x, o, win.tgt.valid[:, s0:s1]))
     if win.extra is not None:
         e_loss, e_parts, e_terms = win.extra(model, s0, s1, obs, enc, gr, u, o)
         loss = loss + e_loss
         parts.update(e_parts)
         terms.update(e_terms)
     return loss, parts, terms, out.g, out.h, out.n
+
+
+def simnorm_sites(wm: WorldModel) -> list[str]:
+    return ["enc"] + [f"wm{k}" for k in wm.cfg.distances]
+
+
+@torch.no_grad()
+def simnorm_parts(wm: WorldModel, x, o: dict, valid) -> dict:
+    c = wm.cfg
+    start = valid.bool()
+    xs = [x.view_as(o["x"]["d1"])] + [o["x"][f"d{k}"] for k in c.distances] + [o["x"][f"r{j}"] for j in range(2, c.rollout + 1)]
+    rows = [start] * (1 + len(c.distances)) + [o["g"][f"r{j}"][1].bool() for j in range(2, c.rollout + 1)]
+    sums = simnorm_sums(torch.stack(xs), wm.simnorm, torch.stack(rows))
+    site = list(sums[:1 + len(c.distances)].unbind())
+    if c.rollout > 1:
+        site[1] = site[1] + sums[1 + len(c.distances):].sum(0)
+    return {SIMNORM: torch.stack(site)}
 
 
 def part_terms(wm: WorldModel, terms: dict) -> dict:

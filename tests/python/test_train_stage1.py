@@ -861,6 +861,52 @@ def test_grad_terms_recorded_without_changing_training_035_r5_k254(data):
     assert last["grad_ratio"] > 1.0 and isinstance(last["grad_ratio_over_10"], bool) and n == 2
 
 
+@pytest.mark.parametrize("graph", ["off", "manual"])
+def test_simnorm_log_fields_and_training_bit_equal_035_r13(data, monkeypatch, graph):
+    from uranium.model import stage1
+    from uranium.model.core import State
+
+    monkeypatch.setenv(stage1.TRAIN_GRAPH, graph)
+    real = stage1.simnorm_parts
+    got = {}
+    for on in (True, False):
+        monkeypatch.setattr(stage1, "simnorm_parts", real if on else (lambda *a, **k: {}))
+        tr = make(data)
+        try:
+            win = tr._window()
+            m = tr.model
+            m.zero_grad(set_to_none=True)
+            g, h, n = tr._zero_state()
+            drop = torch.rand(2, 32, generator=torch.Generator().manual_seed(1)) < 0.5
+            torch.manual_seed(7)
+            loss, parts, _ = stage1.window_loss(m, win, State(g, h, h.new_empty(0), h.new_empty(0), n), drop, tr.weights, 16, True)
+            loss.backward()
+            grads = {k: p.grad.clone() for k, p in m.named_parameters() if p.grad is not None}
+            assert (stage1.SIMNORM in parts) == on
+            m.zero_grad(set_to_none=True)
+        finally:
+            tr.close()
+        tr = make(data)
+        try:
+            losses, dg = run(tr, 3)
+            last = dict(tr.last)
+        finally:
+            tr.close()
+        got[on] = (loss.detach(), grads, losses, dg, last)
+    a, b = got[True], got[False]
+    assert torch.equal(a[0], b[0]) and a[1].keys() == b[1].keys()
+    assert all(torch.equal(v, b[1][k]) for k, v in a[1].items())
+    assert a[2] == b[2] and a[3] == b[3]
+    assert "simnorm" not in b[4]
+    sn = a[4]["simnorm"]
+    assert list(sn) == ["enc", "wm1", "wm8", "wm32"]
+    for site in sn.values():
+        assert set(site) == {"max_p", "entropy", "sat", "logit_std"}
+        assert 0.125 - 1e-6 <= site["max_p"] <= 1.0 and 0.0 <= site["entropy"] <= 1.0 + 1e-6 and 0.0 <= site["sat"] <= 1.0
+        assert site["logit_std"] >= 0.0
+    json.dumps(a[4])
+
+
 def test_grad_terms_use_run_segment_041_r17_035_r5(data, monkeypatch):
     from uranium.model import stage1
 

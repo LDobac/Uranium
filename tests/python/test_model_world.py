@@ -140,6 +140,34 @@ def test_heads_simnorm_no_saturation_on_large_logits_035_ac1():
         assert after > 0.5 * torch.log(torch.tensor(8.0))
 
 
+def test_simnorm_stats_one_hot_uniform_mask_and_logit_std_035_r13():
+    from uranium.model.layers import simnorm, simnorm_sums, simnorm_summary
+
+    rows, d = 4, 64
+    one = torch.zeros(rows, d // 8, 8)
+    one[..., 3] = 1.0
+    one = one.view(rows, d)
+    uni = torch.full((rows, d), 1.0 / 8)
+    keep = torch.ones(2, rows, dtype=torch.bool)
+    s = simnorm_sums(torch.stack([one, uni]), 8, keep)
+    assert s.shape == (2, 5) and float(s[0, 0]) == rows * d // 8
+    a, b = simnorm_summary(s[0]), simnorm_summary(s[1])
+    assert a["max_p"] == 1.0 and a["sat"] == 1.0 and a["entropy"] == 0.0 and a["logit_std"] > 20.0
+    assert b["max_p"] == pytest.approx(0.125) and b["sat"] == 0.0 and b["entropy"] == pytest.approx(1.0, abs=1e-6)
+    assert b["logit_std"] == pytest.approx(0.0, abs=1e-6)
+    half = torch.cat([one[:2], uni[2:]])[None]
+    m = simnorm_summary(simnorm_sums(half, 8, torch.tensor([[True, True, False, False]]))[0])
+    assert m["max_p"] == 1.0 and m["sat"] == 1.0
+    assert simnorm_summary(simnorm_sums(half, 8, torch.zeros(1, rows, dtype=torch.bool))[0]) == dict.fromkeys(m)
+    g = torch.Generator().manual_seed(3)
+    z = torch.randn(rows, d, generator=g) * 2.5 + torch.randn(rows, d // 8, 1, generator=g).expand(rows, d // 8, 8).reshape(rows, d) * 5.0
+    want = z.view(rows, -1, 8).var(-1, correction=0).mean().sqrt()
+    got = simnorm_summary(simnorm_sums(simnorm(z, 8)[None], 8, keep[:1])[0])
+    assert got["logit_std"] == pytest.approx(float(want), rel=1e-4)
+    ent = -(simnorm(z, 8).view(rows, -1, 8) * simnorm(z, 8).view(rows, -1, 8).log()).sum(-1).mean() / torch.log(torch.tensor(8.0))
+    assert got["entropy"] == pytest.approx(float(ent), rel=1e-5)
+
+
 def test_old_checkpoint_without_simnorm_layernorm_refused_032_r31(tmp_path):
     from safetensors.torch import save_file
 

@@ -1,3 +1,5 @@
+import math
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -6,6 +8,8 @@ from uranium.kernels import MASKED
 
 GROUP_CHANNELS = 16
 GROUP_NORM_EPS = 1e-5
+SIMNORM_SAT = 0.99
+SIMNORM_STATS = ("max_p", "entropy", "sat", "logit_std")
 
 
 class Mlp(nn.Module):
@@ -134,6 +138,25 @@ def entropy(logp):
 def simnorm(x, group: int):
     shape = x.shape
     return F.softmax(x.float().view(*shape[:-1], shape[-1] // group, group), -1).view(shape)
+
+
+@torch.no_grad()
+def simnorm_sums(p, group: int, rows):
+    s = p.shape[0]
+    q = p.detach().float().reshape(s, -1, p.shape[-1] // group, group)
+    w = rows.detach().reshape(s, -1, 1).to(q.dtype).expand(q.shape[:3])
+    top = q.amax(-1)
+    lp = q.clamp_min(torch.finfo(q.dtype).tiny).log()
+    ent = -(q * lp).sum(-1) / math.log(group)
+    var = lp.var(-1, correction=0)
+    return torch.stack([w, top * w, ent * w, (top > SIMNORM_SAT).to(q.dtype) * w, var * w], -1).sum((1, 2))
+
+
+def simnorm_summary(sums) -> dict:
+    n, top, ent, sat, var = (float(v) for v in sums)
+    if n <= 0:
+        return dict.fromkeys(SIMNORM_STATS)
+    return {"max_p": top / n, "entropy": ent / n, "sat": sat / n, "logit_std": math.sqrt(max(var, 0.0) / n)}
 
 
 def no_simnorm_norm(have, got) -> str | None:

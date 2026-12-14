@@ -80,6 +80,8 @@ def test_stage2_smoke_losses_finite_041_r1_r7_r33(data):
             assert last[k] is not None and math.isfinite(last[k]), k
         assert last["bc"] > 0 and last["imagine"] > 0 and last["critic"] > 0
         assert last["phase"] == "all"
+        assert list(last["simnorm"]) == ["enc", "wm1", "wm8", "wm32"]
+        assert all(0.0 <= v["sat"] <= 1.0 and v["max_p"] > 0.1 for v in last["simnorm"].values())
     finally:
         tr.close()
 
