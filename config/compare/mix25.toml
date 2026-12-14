@@ -10,6 +10,7 @@ checkpoint_every = 407
 checkpoint_minutes = 0.0
 belief = 1.0
 recon = 0.5
+grad_terms_every = 0
 belief_mix = 0.25
 
 [data]

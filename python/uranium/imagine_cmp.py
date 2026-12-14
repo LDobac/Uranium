@@ -1,4 +1,4 @@
-"""Imagine head size comparison on a frozen stage 1 trunk (041-R35 ②·③): train the candidate heads, evaluate them per perspective unit, print the judgment table (noise = paired unit bootstrap, K529)."""
+"""Imagine head size comparison on a frozen stage 1 trunk (041-R35 ②·③): train the candidate heads, evaluate them per game, print the judgment table (noise = paired game bootstrap, K529)."""
 
 import argparse
 import hashlib
@@ -25,7 +25,7 @@ NAMES = {BASE: "6.5M", SMALL: "2.7M", LARGE: "15.0M", ROLLOUT: "6.5M + rolled-ou
 MODES = ("train", "eval")
 REAL = "real"
 EVAL_KEY = "units"
-NOISE_RULE = ("paired perspective-unit bootstrap 95% interval of head - 6.5M on the same validation games (050-R2, K529, user 12-14; no second 6.5M seed head): "
+NOISE_RULE = ("paired game bootstrap 95% interval of head - 6.5M on the same validation games, both perspectives of a game drawn together (050-R2, K529, user 12-14; no second 6.5M seed head): "
               "beyond the noise when the interval excludes 0")
 DATA = ("half_round", "val")
 
@@ -181,8 +181,8 @@ class CompareTrainer(train.Trainer):
     def unit_of(self, item: int) -> str:
         u = self.units.get(item)
         if u is None:
-            k = self.feed.items[item].key
-            u = self.units[item] = f"{k[0]}:{int(k[1])}"
+            it = self.feed.items[item]
+            u = self.units[item] = str(it.meta.get("trunk") or it.key[0])
         return u
 
     def _finish_window(self, win, main: train.Data, raw: dict):
@@ -362,7 +362,7 @@ def nll_table(meta: dict, n_boot: int | None = None, seed: int | None = None) ->
 
     ev = meta["counters"]["eval"]
     if set(ev) & set(HEADS):
-        raise ValueError("the eval checkpoint holds totals, not per-unit sums: run the eval again with this code (K529)")
+        raise ValueError("the eval checkpoint holds totals, not per-game sums: run the eval again with this code (K529)")
     units = sorted(ev)
     n_boot = gs.BOOT if n_boot is None else n_boot
     seed = gs.BOOT_SEED if seed is None else seed
@@ -420,7 +420,7 @@ def markdown(t: dict) -> str:
                    f"{f(loc)} | {f(r['rolled_type'])} | {f(r['rolled_vs_base'], True)}{ci(r.get('rolled_vs_base_ci'))} |")
     ro = t["rollout"]
     n = t["noise"]
-    out += ["", f"- noise: {n['rule']}; {n['units']} units, {n['n_boot']} draws",
+    out += ["", f"- noise: {n['rule']}; {n['units']} games, {n['n_boot']} draws",
             f"- size (041-R35 ③): {t['size_verdict']} (the best of 2.7M, 6.5M, 15.0M only if its interval against 6.5M lies below 0, else 6.5M)",
             f"- rolled-out states cell (041-R35 ②, user decision): real {f(ro['real_vs_base'], True)} "
             f"({'beyond' if ro['real_beyond_noise'] else 'within'} noise), rolled-out {f(ro['rolled_vs_base'], True)} "

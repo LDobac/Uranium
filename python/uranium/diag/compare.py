@@ -1,4 +1,4 @@
-"""Stage 1 short compare cells (041, K203, K204, K258, K260, K263, K496, K497, K501~K504, K521, K529, K530): fixed train and validation subsets, config checks, mid-run stop, judgement table, resume check."""
+"""Stage 1 short compare cells (041, K203, K204, K258, K260, K263, K496, K497, K501~K504, K521, K529~K535): fixed train and validation subsets, config checks, mid-run stop, judgement table, reproduction and resume checks."""
 
 import argparse
 import hashlib
@@ -13,19 +13,22 @@ from pathlib import Path
 import numpy as np
 
 CELLS = Path("config/compare/cells.toml")
-GATE_MID, GATE_END, GATE_SAMPLE, TRAIN_LOG = "gate_mid", "gate_end", "gate_end_sample", "train.jsonl"
+GATE_MID, GATE_END, GATE_SAMPLE, GATE_REPRO, TRAIN_LOG = "gate_mid", "gate_end", "gate_end_sample", "gate_repro", "train.jsonl"
 MAIN = ("explicit", "belief")
-AUX = ("latent", "game_values", "event", "outcome", "recon")
+AUX = ("explicit_all", "latent", "game_values", "event", "outcome", "recon")
 TERM_IDX = {"priv": 0, "self": 1, "event": 2, "outcome": 3}
+EXPLICIT_TERMS = ("priv", "self", "event")
 WORSE, BETTER, WITHIN = "worse", "better", "within"
 TIE_KEEP, TIE_ADOPT = "keep_base", "adopt"
-AXES = ("base", "encoder", "belief_size", "belief_cond", "weight_belief", "weight_recon", "mix")
+REPRO = "repro"
+AXES = ("base", REPRO, "encoder", "belief_size", "belief_cond", "weight_belief", "weight_recon", "mix")
 STRUCTURE = ("encoder", "belief_size", "belief_cond")
 WEIGHTS = ("weight_belief", "weight_recon", "mix")
-WHEN = ("always", "if_adopted", "if_k480_changed", "if_outside_noise")
+WHEN = ("always", "if_adopted", "if_k480_changed", "if_truth_worse")
 KEEP_LATEST = 5
-AXIS_KEYS = {"base": (), "encoder": ("net.entity.", "train.segment"), "belief_size": ("net.belief.size",), "belief_cond": ("net.belief.cond",),
+AXIS_KEYS = {"base": (), REPRO: (), "encoder": ("net.entity.", "train.segment"), "belief_size": ("net.belief.size",), "belief_cond": ("net.belief.cond",),
              "weight_belief": ("train.belief",), "weight_recon": ("train.recon",), "mix": ("train.belief_mix",)}
+NOT_JUDGED = ("train.grad_terms_every",)
 BELIEF_AXES = ("belief_size", "belief_cond")
 Q_SETS = ("human", "public_bot")
 Q_MEASURES = ("calib", "crps", "brier")
@@ -33,16 +36,21 @@ GATE_VAL_LIST = "val-list:"
 SHARES = ("train", "val")
 QUALITY_RULE = "6 measures each against the noise; better if none worse and one better, worse if none better and one worse, else within (K501, user 12-13)"
 X_RULE = "same-encoder cells: x (latent) loss worse than noise -> not adopted (K258, K502, user 12-13); x better alone does not adopt (K517, coordinator reading of K502); encoder cells: x loss left out"
-NOISE_RULE = ("one base cell, no seed reruns (K529, user 12-14). noise = paired unit bootstrap 95% interval of cell - base on the same validation games "
-              "and start points (K321 half-round way): worse if the interval is above 0, better if below 0, else within; noise width = interval half width")
+NOISE_RULE = ("one base cell, no seed reruns (K529, user 12-14). noise = paired game bootstrap 95% interval of cell - base on the same validation games "
+              "(both perspectives and every start point of a game drawn together; K321 half-round way). threshold = max(noise width, reproduction "
+              "difference) (K533, user 12-14): worse if the interval is above 0 and the difference above the reproduction difference, better if "
+              "below 0 and below minus the reproduction difference, else within; noise width = interval half width; no reproduction difference "
+              "yet or for that metric -> bootstrap only")
+EXPLICIT_RULE = "explicit = explicit label loss without the outcome term (K534, user 12-14); explicit_all (with it) and outcome shown beside"
 COMBO = "combo"
 COMBO_CONFIG = "config.toml"
 COMBO_RULE = ("one winner per axis, the best when an axis has several, judged with the K203 rule against base (K263, K503, user 12-13). "
-              "best = lowest sum of diff / noise width over the main metrics (mix axis: sample-condition explicit loss), seed 1 only, "
-              "ties to the earlier cell (K517, coordinator reading of K503; K529)")
+              "best = lowest sum of diff / threshold over the main metrics (mix axis: sample-condition explicit loss), seed 1 only, "
+              "ties to the earlier cell (K517, coordinator reading of K503; K529, K533)")
 RESUME_RULE = ("loss curve mean and max differences over the compared updates reported, no threshold, the user judges (K530, user 12-14; no base seed 2 log, K529); "
-               "weight relative difference next to the pre-kill floor, no threshold (K504, user 12-13)")
-GATE_NEEDS = {GATE_MID: {"cond": "truth"}, GATE_END: {"cond": "truth", "latent": True}, GATE_SAMPLE: {"cond": "sample"}}
+               "weight relative difference next to the pre-kill floor, no threshold (K504, user 12-13); cut run = base config and seed against base (K533)")
+GATE_NEEDS = {GATE_MID: {"cond": "truth"}, GATE_END: {"cond": "truth", "latent": True}, GATE_SAMPLE: {"cond": "sample"},
+              GATE_REPRO: {"cond": "truth", "latent": True}}
 
 
 @dataclass
@@ -66,10 +74,14 @@ class Plan:
     lr: float
     base: str
     val_list: str = ""
+    repro_update: int = 0
     cells: list = field(default_factory=list)
 
     def by_name(self) -> dict:
         return {c.name: c for c in self.cells}
+
+    def repro(self) -> str | None:
+        return next((c.name for c in self.cells if c.axis == REPRO), None)
 
 
 def load_plan(path: Path) -> Plan:
@@ -90,16 +102,21 @@ def load_plan(path: Path) -> Plan:
             raise ValueError(f"{path}: cell {x.name}: when {x.when!r} not in {list(WHEN)}")
         if x.tie not in (TIE_KEEP, TIE_ADOPT):
             raise ValueError(f"{path}: cell {x.name}: tie {x.tie!r}")
-        if x.when in ("if_adopted", "if_outside_noise") and x.after not in names:
+        if x.when in ("if_adopted", "if_truth_worse") and x.after not in names:
             raise ValueError(f"{path}: cell {x.name}: after {x.after!r} is not a cell")
     if not c.get("val_list"):
         raise ValueError(f"{path}: common.val_list missing: the fixed validation subset every cell is measured on (K521)")
     if not isinstance(c.get("base"), str):
         raise ValueError(f"{path}: common.base must name the one base cell (no base seed 2, K529)")
-    plan = Plan(int(c["steps"]), int(c["mid_steps"]), float(c["warmup_share"]), float(c["lr"]), c["base"], str(c["val_list"]), cells)
+    plan = Plan(int(c["steps"]), int(c["mid_steps"]), float(c["warmup_share"]), float(c["lr"]), c["base"], str(c["val_list"]), int(c.get("repro_update", 0)), cells)
     bases = [x.name for x in cells if x.axis == "base"]
     if bases != [plan.base]:
         raise ValueError(f"{path}: base cells {bases}: exactly one, common.base {plan.base!r} (no base seed 2, K529)")
+    rt = [x.name for x in cells if x.axis == REPRO]
+    if len(rt) > 1:
+        raise ValueError(f"{path}: reproduction cells {rt}: at most one (K533)")
+    if rt and plan.repro_update <= 0:
+        raise ValueError(f"{path}: cell {rt[0]} needs common.repro_update, the update both runs are measured at (K533)")
     return plan
 
 
@@ -182,12 +199,22 @@ def check_plan(plan: Plan, root: Path) -> dict:
         bad = check_cell_config(plan, c, root)
         cur = effective(root / c.config)
         diff = {k: (base.get(k), cur.get(k)) for k in sorted(set(base) | set(cur)) if base.get(k) != cur.get(k)}
-        if c.axis != "base" and not diff:
-            bad.append(f"no change from {plan.base}")
-        outside = sorted(k for k in diff if not on_axis(c.axis, k))
-        if c.axis != "base" and outside:
-            bad.append(f"changes outside the {c.axis} axis: {outside} (one axis per cell, K203; encoder cells may change train.segment, K324; "
-                       "every cell keeps the base seed, K529)")
+        judged = {k: v for k, v in diff.items() if k not in NOT_JUDGED}
+        if c.axis == REPRO:
+            if diff:
+                bad.append(f"changes from {plan.base}: {sorted(diff)} (the reproduction run keeps the base config and seed, K533)")
+            every = int(cur["train.checkpoint_every"])
+            if every <= 0 or plan.repro_update % every or plan.repro_update < 2 * every:
+                bad.append(f"repro_update {plan.repro_update} is not a checkpoint after the cut one (checkpoint_every {every}, K533)")
+        elif c.axis != "base":
+            if not judged:
+                bad.append(f"no change from {plan.base}")
+            outside = sorted(k for k in judged if not on_axis(c.axis, k))
+            if outside:
+                bad.append(f"changes outside the {c.axis} axis: {outside} (one axis per cell, K203; encoder cells may change train.segment, K324; "
+                           "every cell keeps the base seed, K529)")
+            if cur.get("train.grad_terms_every"):
+                bad.append("grad_terms_every set: the remaining cells run without the per-term gradient check (K535)")
         out[c.name] = {"problems": bad, "changes": {k: list(v) for k, v in diff.items()}}
     return out
 
@@ -350,8 +377,9 @@ def run_metrics(run, w: np.ndarray) -> dict:
     def terms(idx):
         return lambda ww: _kmean(tot(es[..., idx], ww), tot(ec[..., idx], ww))
 
-    out = {k: (float(us[mid]["value"]), np.asarray(us[mid]["reps"], np.float64)) for k, mid in (("explicit", "①-7"), ("belief", "①-8"), ("recon", "①-10"))}
-    out.update({"game_values": both(terms([TERM_IDX["priv"], TERM_IDX["self"]])),
+    out = {k: (float(us[mid]["value"]), np.asarray(us[mid]["reps"], np.float64)) for k, mid in (("explicit_all", "①-7"), ("belief", "①-8"), ("recon", "①-10"))}
+    out.update({"explicit": both(terms([TERM_IDX[t] for t in EXPLICIT_TERMS])),
+                "game_values": both(terms([TERM_IDX["priv"], TERM_IDX["self"]])),
                 "event": both(terms([TERM_IDX["event"]])),
                 "outcome": both(terms([TERM_IDX["outcome"]]))})
     if "lat_cnt" in a and float(a["lat_cnt"].sum()) > 0:
@@ -419,13 +447,36 @@ def check_gate(meta: dict, where, kind: str, update: int | None = None, digest: 
             raise ValueError(f"{where}: the checkpoint was trained with another config than the combo config now (K503): train and measure the combo again")
 
 
-def verdict(lo: float, hi: float) -> str:
+def verdict(lo: float, hi: float, diff: float = 0.0, repro: float | None = None) -> str:
     if not (math.isfinite(lo) and math.isfinite(hi)):
         return "unknown"
-    return WORSE if lo > 0 else BETTER if hi < 0 else WITHIN
+    r = repro if repro is not None and math.isfinite(repro) else None
+    if lo > 0 and (r is None or diff > r):
+        return WORSE
+    if hi < 0 and (r is None or diff < -r):
+        return BETTER
+    return WITHIN
 
 
-def judge(cell: dict, base: dict, keys) -> dict:
+def game_of(unit: dict) -> str:
+    return str(unit.get("trunk") or unit["rep"])
+
+
+def game_weights(units: list, n: int, seed: int) -> np.ndarray:
+    from uranium.diag.gate import stats as gs
+
+    games = sorted({game_of(u) for u in units})
+    idx = {g: i for i, g in enumerate(games)}
+    return gs.boot_weights(len(games), n, seed)[:, [idx[game_of(u)] for u in units]]
+
+
+def repro_diff(rt: dict | None, base: dict | None) -> dict | None:
+    if rt is None or base is None:
+        return None
+    return {k: abs(rt[k][0] - base[k][0]) for k in rt if k in base}
+
+
+def judge(cell: dict, base: dict, keys, repro: dict | None = None) -> dict:
     from uranium.diag.gate import stats as gs
 
     out = {}
@@ -435,7 +486,10 @@ def judge(cell: dict, base: dict, keys) -> dict:
         v, reps = cell[k]
         b, breps = base[k]
         lo, hi = gs.interval(np.asarray(reps, np.float64) - np.asarray(breps, np.float64))
-        out[k] = {"value": v, "base": b, "diff": v - b, "noise": 0.5 * (hi - lo), "verdict": verdict(lo, hi), "boot_lo": lo, "boot_hi": hi,
+        half = 0.5 * (hi - lo)
+        r = (repro or {}).get(k)
+        out[k] = {"value": v, "base": b, "diff": v - b, "noise": max(half, r) if r is not None else half, "noise_boot": half, "repro": r,
+                  "verdict": verdict(lo, hi, v - b, r), "boot_lo": lo, "boot_hi": hi,
                   "boot_excludes_0": bool(lo > 0 or hi < 0) if math.isfinite(lo) else None}
     return out
 
@@ -567,7 +621,7 @@ class Results:
             if run is not None:
                 if self.keys is None:
                     self.keys = run.keys()
-                    self.w = self.gs.boot_weights(len(run.units), self.n_boot, self.seed)
+                    self.w = game_weights(run.units, self.n_boot, self.seed)
                 elif run.keys() != self.keys:
                     raise ValueError(f"{self.root / name / kind}: validation units differ from the other cells (same fixed set needed, K203)")
             self.runs[key] = run
@@ -595,6 +649,13 @@ class Results:
             self.cache[key] = q
         return self.cache[key]
 
+    def repro(self, plan: Plan) -> dict | None:
+        key = ("repro", "diff")
+        if key not in self.cache:
+            rt = plan.repro()
+            self.cache[key] = None if rt is None else repro_diff(self.metrics(rt, GATE_REPRO), self.metrics(plan.base, GATE_REPRO))
+        return self.cache[key]
+
 
 def config_digest_of(path: Path) -> str:
     from uranium import train
@@ -608,7 +669,7 @@ def judge_cell(res: Results, plan: Plan, name: str, kind: str) -> dict | None:
     c = res.metrics(name, kind)
     if c is None or b is None:
         return None
-    return judge(c, b, MAIN + AUX)
+    return judge(c, b, MAIN + AUX, res.repro(plan))
 
 
 def judge_quality(res: Results, plan: Plan, name: str) -> dict | None:
@@ -616,28 +677,38 @@ def judge_quality(res: Results, plan: Plan, name: str) -> dict | None:
     c = res.quality(name)
     if c is None or b is None:
         return None
-    return judge(c, b, tuple(f"q.{s}.{k}" for s in Q_SETS for k in Q_MEASURES))
+    return judge(c, b, tuple(f"q.{s}.{k}" for s in Q_SETS for k in Q_MEASURES), res.repro(plan))
+
+
+def _gate_runs(paths, kind: str, update: int | None, tag: str, layout: tuple | None = None) -> list:
+    from uranium.diag.gate import report as gr
+
+    metas = [json.loads((Path(p) / gr.gm.STATE).read_text(encoding="utf-8")) for p in paths]
+    layout = layout or gate_layout(metas[0])
+    for p, m in zip(paths, metas):
+        check_gate(m, p, kind, update, data_tag=tag, layout=layout)
+    return [gr.Run(p) for p in paths]
 
 
 def mid_main(a) -> int:
-    from uranium.diag.gate import report as gr
-    from uranium.diag.gate import stats as gs
-
-    tag = val_list_tag(load_plan(a.cells), a.data_root)
-    paths = (a.base, a.cell)
-    metas = [json.loads((Path(p) / gr.gm.STATE).read_text(encoding="utf-8")) for p in paths]
-    for p, m in zip(paths, metas):
-        check_gate(m, p, GATE_MID, a.update, data_tag=tag, layout=gate_layout(metas[0]))
-    runs = [gr.Run(p) for p in paths]
+    plan = load_plan(a.cells)
+    tag = val_list_tag(plan, a.data_root)
+    runs = _gate_runs((a.base, a.cell), GATE_MID, a.update, tag)
     steps = {train_step_of(r.meta) for r in runs}
     if len(steps) != 1 or None in steps:
         raise ValueError(f"mid stop: the two gate passes must measure checkpoints at the same update (K497), got {sorted(steps, key=str)}")
     if runs[0].keys() != runs[1].keys():
         raise ValueError("mid stop: the two gate passes must cover the same validation units")
-    w = gs.boot_weights(len(runs[0].units), a.boot, a.seed)
+    w = game_weights(runs[0].units, a.boot, a.seed)
     m = [run_metrics(r, w) for r in runs]
-    j = judge(m[1], m[0], MAIN)
-    out = {"metrics": j, "stop": mid_stop(j), "update": steps.pop(), "rule": NOISE_RULE}
+    repro = None
+    if a.repro:
+        rr = _gate_runs(a.repro, GATE_REPRO, plan.repro_update or None, tag, gate_layout(runs[0].meta))
+        if any(r.keys() != runs[0].keys() for r in rr):
+            raise ValueError("mid stop: the reproduction gate passes must cover the same validation units")
+        repro = repro_diff(run_metrics(rr[0], w), run_metrics(rr[1], w))
+    j = judge(m[1], m[0], MAIN, repro)
+    out = {"metrics": j, "stop": mid_stop(j), "update": steps.pop(), "repro": "measured" if repro is not None else "none (bootstrap only)", "rule": NOISE_RULE}
     text = json.dumps(out, indent=1)
     if a.out:
         a.out.write_text(text, encoding="utf-8")
@@ -652,7 +723,7 @@ def _cell_sizes(cfg_path: Path, plan: Plan | None = None) -> dict:
     out = {"lanes": cfg.lanes, "T": cfg.steps, "segment": cfg.segment, "warmup": cfg.warmup, "net": net}
     if plan is not None:
         end = updates_for(plan.steps, cfg.lanes, cfg.steps)
-        out["expect"] = {GATE_MID: updates_for(plan.mid_steps, cfg.lanes, cfg.steps), GATE_END: end, GATE_SAMPLE: end}
+        out["expect"] = {GATE_MID: updates_for(plan.mid_steps, cfg.lanes, cfg.steps), GATE_END: end, GATE_SAMPLE: end, GATE_REPRO: plan.repro_update or None}
     return out
 
 
@@ -717,8 +788,8 @@ def build_table(plan: Plan, cfg_root: Path, res: Results, k480_changed: bool | N
         if c.axis in ("encoder", COMBO) and (sizes["segment"], sizes["lanes"], sizes["T"]) != (base_sizes["segment"], base_sizes["lanes"], base_sizes["T"]):
             row["unroll_change"] = {"segment": [base_sizes["segment"], sizes["segment"]], "lanes": [base_sizes["lanes"], sizes["lanes"]],
                                     "T": [base_sizes["T"], sizes["T"]]}
-        if c.axis == "base":
-            for kind in (GATE_END, GATE_MID, GATE_SAMPLE):
+        if c.axis in ("base", REPRO):
+            for kind in (GATE_END, GATE_MID, GATE_SAMPLE, GATE_REPRO) if c.axis == "base" else (GATE_REPRO,):
                 m = res.metrics(c.name, kind)
                 if m is not None:
                     row[kind] = {k: v[0] for k, v in m.items()}
@@ -741,7 +812,8 @@ def build_table(plan: Plan, cfg_root: Path, res: Results, k480_changed: bool | N
             if j_s is not None:
                 row["sample"] = j_s
             ok = mix_rule(j_end, j_s, x) if (j_end is not None and j_s is not None) else None
-            row["outside_noise"] = None if j_s is None else j_s.get("explicit", {}).get("verdict") in (WORSE, BETTER)
+            vs = [j_end[k]["verdict"] for k in MAIN if k in j_end] if j_end is not None else []
+            row["truth_worse"] = True if WORSE in vs else None if len(vs) != len(MAIN) or "unknown" in vs else False
         else:
             jq, qv = quality_of(c.name, belief)
             if belief:
@@ -755,21 +827,29 @@ def build_table(plan: Plan, cfg_root: Path, res: Results, k480_changed: bool | N
     for c in cells:
         row = cell_row(c, c.axis in BELIEF_AXES)
         rows.append(row)
-        if c.axis == "base":
+        if c.axis in ("base", REPRO):
             continue
         if row["adopt"]:
             adopted.append(row)
         verdicts[c.name] = row
-    ran = {c.name for c in cells if res.metrics(c.name, GATE_END) is not None or verdicts.get(c.name, {}).get("mid", {}).get("stop")}
+    rt = plan.repro()
+    ran = {c.name for c in cells if res.metrics(c.name, GATE_REPRO if c.axis == REPRO else GATE_END) is not None
+           or verdicts.get(c.name, {}).get("mid", {}).get("stop")}
+    repro = res.repro(plan)
+    if rt is not None and res.metrics(plan.base, GATE_REPRO) is None:
+        due.append({"cell": plan.base, "why": f"gate run --latent on {plan.base} ckpt-{plan.repro_update} into {GATE_REPRO} (reproduction difference, K533)"})
     for c in cells:
         if c.name in ran or c.axis == "base":
             continue
-        if c.when == "always":
+        if c.axis == REPRO:
+            due.append({"cell": c.name, "why": f"reproduction and resume run: {plan.base} config and seed, cut after the first checkpoint, "
+                                              f"on to update {plan.repro_update}, gate run --latent into {GATE_REPRO} (K533, K530)"})
+        elif c.when == "always":
             due.append({"cell": c.name, "why": "planned"})
         elif c.when == "if_adopted" and verdicts.get(c.after, {}).get("adopt"):
             due.append({"cell": c.name, "why": f"{c.after} better than base (K495)"})
-        elif c.when == "if_outside_noise" and verdicts.get(c.after, {}).get("outside_noise"):
-            due.append({"cell": c.name, "why": f"{c.after} sample-condition loss outside the noise width (K496)"})
+        elif c.when == "if_truth_worse" and verdicts.get(c.after, {}).get("truth_worse"):
+            due.append({"cell": c.name, "why": f"{c.after} makes a truth-condition main metric worse (K532)"})
         elif c.when == "if_k480_changed" and k480_changed:
             due.append({"cell": c.name, "why": "K480 re-decision changed the term scaling (K495)"})
     if k480_changed:
@@ -779,7 +859,7 @@ def build_table(plan: Plan, cfg_root: Path, res: Results, k480_changed: bool | N
         parts = [by[n] for n in combo["cells"]]
         path = res.root / COMBO / COMBO_CONFIG
         want, _ = merge_configs(cfg_root / by[plan.base].config, [cfg_root / p.config for p in parts])
-        undecided = {r["cell"] for r in rows if r["axis"] != "base" and r["cell"] in ran and r.get("adopt") is None}
+        undecided = {r["cell"] for r in rows if r["axis"] not in ("base", REPRO) and r["cell"] in ran and r.get("adopt") is None}
         combo["waiting"] = sorted({d["cell"] for d in due} | undecided)
         mark = len(due)
         if path.exists():
@@ -800,12 +880,17 @@ def build_table(plan: Plan, cfg_root: Path, res: Results, k480_changed: bool | N
         if combo["waiting"]:
             del due[mark:]
     return {"rows": rows, "due": due, "adopted": [r["cell"] for r in adopted], "combo": combo,
-            "rule": {"main": list(MAIN), "x_loss": X_RULE, "noise": NOISE_RULE,
+            "repro": {"cell": rt, "update": plan.repro_update or None, "diff": repro},
+            "rule": {"main": list(MAIN), "explicit": EXPLICIT_RULE, "x_loss": X_RULE, "noise": NOISE_RULE,
                      "adopt": "no main metric worse than noise and one better (K203); tie=adopt cells also when all within (K205, K206)",
                      "belief_quality": "belief axes: belief NLL within noise -> sample quality (①-9, m 32, human and public bot, |calib|, CRPS, Brier) decides (K205, K259, 036 §2)", "quality_merge": QUALITY_RULE,
                      "mix": "sample-condition explicit loss better than noise and truth-condition main metrics not worse (K260, K496)",
-                     "combo": COMBO_RULE, "mid_stop": "at the mid checkpoint both main metrics worse than noise against base at the same update (K497, K529)",
-                     "boot": f"{res.n_boot} paired unit bootstrap 95% (K262, K529)"}}
+                     "mix25": "runs only when mix50 makes a truth-condition main metric worse (K532, user 12-14)",
+                     "combo": COMBO_RULE, "mid_stop": "at the mid checkpoint both main metrics worse than the threshold against base at the same update (K497, K529, K533)",
+                     "boot": f"{res.n_boot} paired game bootstrap 95% (K262, K529)"}}
+
+
+TABLE_KEYS = ("explicit", "explicit_all", "belief", "latent", "game_values", "event", "outcome", "recon")
 
 
 def _fmt(x, nd=4):
@@ -824,25 +909,29 @@ def _cellv(j: dict | None, k: str) -> str:
 
 
 def markdown(t: dict) -> str:
-    head = ["칸", "축", "명시 정답 손실", "belief NLL", "x 손실(같은 인코더)", "게임 값", "사건", "승패", "복원", "ms/step", "최대 할당 GiB", "레인·T·구간",
+    head = ["칸", "축", "명시 정답 손실(승패 뺌)", "명시 정답 손실(승패 포함)", "belief NLL", "x 손실(같은 인코더)", "게임 값", "사건", "승패", "복원", "ms/step", "최대 할당 GiB", "레인·T·구간",
             "중간 멈춤", "판정"]
     lines = ["| " + " | ".join(head) + " |", "|" + "---|" * len(head)]
     for r in t["rows"]:
         tr = r.get("train", {})
-        if r["axis"] == "base":
-            e = r.get(GATE_END, {})
-            vals = [_fmt(e.get(k)) for k in ("explicit", "belief", "latent", "game_values", "event", "outcome", "recon")]
+        if r["axis"] in ("base", REPRO):
+            e = r.get(GATE_END if r["axis"] == "base" else GATE_REPRO, {})
+            vals = [_fmt(e.get(k)) for k in TABLE_KEYS]
             mid = ""
-            adopt = "기준"
+            adopt = "기준" if r["axis"] == "base" else "재현(K533)"
         else:
             j = r.get("end")
-            vals = [_cellv(j, k) for k in ("explicit", "belief", "latent", "game_values", "event", "outcome", "recon")]
+            vals = [_cellv(j, k) for k in TABLE_KEYS]
             mid = "" if "mid" not in r else ("멈춤" if r["mid"]["stop"] else "계속")
             adopt = {True: "채택", False: "기각", None: "대기"}[r.get("adopt")]
         lines.append("| " + " | ".join([r["cell"], r["axis"], *vals, _fmt(tr.get("ms_per_step"), 3), _fmt(tr.get("max_alloc_gib"), 2),
                                           f"{r['lanes']}·{r['T']}·{r['segment']}", mid, adopt]) + " |")
-    out = ("\n".join(lines) + "\n- 칸 값 (차 / 잡음 폭 판정, CI 구간). 잡음 폭 = 기준 한 칸과 같은 검증 판의 짝 부트스트랩 95% 구간 반폭, "
-           "구간이 0보다 위면 나쁨·아래면 나음(K529)\n")
+    rp = t.get("repro") or {}
+    rtxt = ", ".join(f"{k} {_fmt(v)}" for k, v in rp["diff"].items()) if rp.get("diff") is not None else "재현 차 없음(부트스트랩만)"
+    out = ("\n".join(lines) + "\n- 칸 값 (차 / 문턱 판정, CI 구간). 문턱 = max(잡음 폭, 재현 차)(K533). 잡음 폭 = 기준 한 칸과 같은 검증 판의 판 단위 짝 "
+           "부트스트랩 95% 구간 반폭(K529). 나쁨 = 구간이 0보다 위이고 차 > 재현 차, 나음 = 구간이 0보다 아래이고 차 < −재현 차\n"
+           f"- 재현 차(update {rp.get('update')}, 기준과 같은 설정·seed의 두 실행, K533): {rtxt}. 표본 조건·표본 품질은 재현 차를 재지 않아 부트스트랩만\n"
+           "- 명시 정답 손실: 판정은 승패 항 뺀 값, 승패 포함 값·승패 항은 나란히(K534)\n")
     if any(r["axis"] == "mix" and "sample" in r for r in t["rows"]):
         out += "\n| 표본 섞기 칸 | 표본 조건 명시 정답 손실 | 정답 조건 명시 정답 손실 | 정답 조건 belief NLL |\n|---|---|---|---|\n"
         for r in t["rows"]:
@@ -870,7 +959,7 @@ def markdown(t: dict) -> str:
         rest = ", ".join(f"{n} ({_fmt(c['scores'][n], 2)})" for n in c["dropped"])
         head = f"조합 칸(K503): {' + '.join(c['cells'])}" if c["run"] else "조합 칸(K503): 없음(승자 항목 하나)"
         out += (f"\n{head}\n- 항목별 최선: {best}" + (f"\n- 뺀 승자: {rest}" if rest else "")
-                + "\n- 최선 = Σ(차 ÷ 잡음 폭(부트스트랩 구간 반폭)), seed 1 값 하나, 낮을수록 좋음, 같으면 앞 칸(K517 코디네이터 해석, K529)\n"
+                + "\n- 최선 = Σ(차 ÷ 문턱(max(부트스트랩 구간 반폭, 재현 차))), seed 1 값 하나, 낮을수록 좋음, 같으면 앞 칸(K517 코디네이터 해석, K529, K533)\n"
                 + (f"- 대기: 남은 칸 {', '.join(c['waiting'])} 끝난 뒤 조합 칸\n" if c.get("waiting") else ""))
     return out
 
@@ -1026,10 +1115,11 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--data-root", type=Path, help="root of a relative common.val_list (default: the shared folder)")
     s.add_argument("--boot", type=int, default=gs.BOOT)
     s.add_argument("--seed", type=int, default=gs.BOOT_SEED)
+    s.add_argument("--repro", type=Path, nargs=2, help="gate_repro passes of the reproduction run and the base at common.repro_update: threshold = max(noise, reproduction difference) (K533)")
     s.add_argument("--out", type=Path)
     s.set_defaults(fn=mid_main)
 
-    s = sub.add_parser("table", help="judgement table: <root>/<cell>/{gate_mid,gate_end,gate_end_sample,train.jsonl}")
+    s = sub.add_parser("table", help="judgement table: <root>/<cell>/{gate_mid,gate_end,gate_end_sample,gate_repro,train.jsonl}")
     s.add_argument("--cells", type=Path, default=CELLS)
     s.add_argument("--cfg-root", type=Path, default=Path("."))
     s.add_argument("--root", type=Path, required=True)
@@ -1042,7 +1132,7 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--out-md", type=Path)
     s.set_defaults(fn=table_main)
 
-    s = sub.add_parser("resume", help="killed-and-resumed cell vs uninterrupted run: loss curves and weights reported, the user judges (D33, K504, K530)")
+    s = sub.add_parser("resume", help="killed-and-resumed reproduction run vs the uninterrupted base: loss curves and weights reported, the user judges (D33, K504, K530, K533)")
     s.add_argument("--cut", type=Path, required=True, help="--log of the killed and resumed run (later lines win)")
     s.add_argument("--ref", type=Path, required=True, help="--log of the uninterrupted run")
     s.add_argument("--upto", type=int)

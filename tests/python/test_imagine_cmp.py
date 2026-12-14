@@ -183,7 +183,7 @@ def test_train_and_eval_resume_same_041_r40_k529(data, stage1, tmp_path):
     e_got = _run(data, "eval", tmp_path / "e", (1, 3), None, d)
     assert e_got == e_want
     ev = e_want[2]
-    assert len(ev) > 1 and set(ev) <= {f"{it.key[0]}:{int(it.key[1])}" for it in ld.catalog([data])}
+    assert ev and set(ev) <= {str(it.meta.get("trunk") or it.key[0]) for it in ld.catalog([data])}
     assert all(set(v) == set(ic.HEADS) for v in ev.values())
     assert all(sum(v[name]["real"][2] for v in ev.values()) > 0 for name in ic.HEADS)
     t = ic.nll_table({"counters": {"eval": ev}, "heads": {}, "step": 0}, 50, 0)
@@ -246,7 +246,7 @@ def _meta(nll: dict, rolled: dict | None = None, spread: dict | None = None, gam
     return {"counters": {"eval": ev}, "heads": {k: 1 for k in ic.HEADS}, "step": 7, "init_from": None, "sources": ["test"]}
 
 
-def test_judgment_table_paired_unit_bootstrap_041_r35_k529():
+def test_judgment_table_paired_game_bootstrap_041_r35_k529():
     from uranium import imagine_cmp as ic
 
     base = {ic.BASE: 2.00, ic.SMALL: 2.05, ic.LARGE: 1.98, ic.ROLLOUT: 2.005}
@@ -276,7 +276,7 @@ def test_judgment_table_paired_unit_bootstrap_041_r35_k529():
         per[ic.BASE]["real"][2] = 0.0
     with pytest.raises(ValueError, match="no BC label"):
         ic.nll_table(empty)
-    with pytest.raises(ValueError, match="per-unit"):
+    with pytest.raises(ValueError, match="per-game"):
         ic.nll_table({"counters": {"eval": {ic.BASE: {"real": [1.0, 1.0, 1.0]}}}, "step": 0})
 
 

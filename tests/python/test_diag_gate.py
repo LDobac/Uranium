@@ -1055,7 +1055,7 @@ def test_gate_resume_old_saved_run_without_new_keys(tiny, cond_runs):
         np.testing.assert_array_equal(a[k], b[k])
 
 
-def test_compare_metrics_and_mid_from_gate_runs_k258_k497_k521_k529(tiny, cond_runs, ref_run, val_cells, tmp_path):
+def test_compare_metrics_and_mid_from_gate_runs_k258_k497_k521_k529_k533_k534(tiny, cond_runs, ref_run, val_cells, tmp_path):
     import shutil
 
     from uranium.diag import compare as cmp
@@ -1072,16 +1072,27 @@ def test_compare_metrics_and_mid_from_gate_runs_k258_k497_k521_k529(tiny, cond_r
     assert meta["data"] == _ctag(tiny) and meta["train_step"] == 2 and cmp.train_step_of(meta) == 2
     assert meta["train_config"] == tiny["loaded"].meta["train"] and meta["train_net"] == tiny["loaded"].meta["net"]
     m = cmp.run_metrics(gr.Run(cond_runs["latent"]), w)
-    assert set(m) == {"explicit", "game_values", "event", "outcome", "belief", "recon", "latent"}
+    assert set(m) == {"explicit", "explicit_all", "game_values", "event", "outcome", "belief", "recon", "latent"}
     assert "latent" not in cmp.run_metrics(gr.Run(cond_runs["truth"]), w)
     ref = gr.unit_stats(gr.Run(cond_runs["latent"]), w, np.ones(len(tiny["items"]), bool))
-    assert m["explicit"][0] == pytest.approx(ref["①-7"]["value"]) and m["belief"][0] == pytest.approx(ref["①-8"]["value"])
+    assert m["explicit_all"][0] == pytest.approx(ref["①-7"]["value"]) and m["belief"][0] == pytest.approx(ref["①-8"]["value"])
+    assert m["explicit"][0] <= m["explicit_all"][0] and m["explicit_all"][0] - m["explicit"][0] == pytest.approx(m["outcome"][0])
     assert m["latent"][1].shape == (20,) and all(np.isfinite(v[0]) for v in m.values())
     out = tmp_path / "mid.json"
     assert cmp.main(["mid", "--base", str(cond_runs["latent"]), "--cell", str(cond_runs["truth"]), "--boot", "20",
                      "--update", "2", "--out", str(out), *val_cells]) == 0
     res = json.loads(out.read_text(encoding="utf-8"))
     assert res["stop"] is False and set(res["metrics"]) == {"explicit", "belief"} and res["update"] == 2 and "K529" in res["rule"]
+    assert res["repro"].startswith("none") and res["metrics"]["explicit"]["repro"] is None
+    with pytest.raises(ValueError, match="expected 814"):
+        cmp.main(["mid", "--base", str(cond_runs["latent"]), "--cell", str(cond_runs["truth"]), "--boot", "20", "--update", "2",
+                  "--repro", str(cond_runs["latent"]), str(cond_runs["latent"]), *val_cells])
+    cells2 = tmp_path / "cells_rt.toml"
+    cells2.write_text(Path(val_cells[1]).read_text(encoding="utf-8").replace("repro_update = 814", "repro_update = 2"), encoding="utf-8")
+    assert cmp.main(["mid", "--base", str(cond_runs["latent"]), "--cell", str(cond_runs["truth"]), "--boot", "20", "--update", "2", "--out", str(out),
+                     "--repro", str(cond_runs["latent"]), str(cond_runs["latent"]), "--cells", str(cells2), *val_cells[2:]]) == 0
+    res = json.loads(out.read_text(encoding="utf-8"))
+    assert res["repro"] == "measured" and res["metrics"]["explicit"]["repro"] == 0.0
     with pytest.raises(ValueError, match="cond"):
         cmp.main(["mid", "--base", str(cond_runs["sample"]), "--cell", str(cond_runs["truth"]), "--boot", "20", *val_cells])
     with pytest.raises(ValueError, match="update"):
