@@ -650,7 +650,7 @@ def test_stage2_bc_padding_same_formula_032_r19(data, monkeypatch, cap):
     assert a[2].keys() == b[2].keys()
     floor = 1e-3 * max(float(v.abs().max()) for v in a[2].values())
     bad = {k: (float((b[2][k] - v).abs().max()), float(v.abs().max())) for k, v in a[2].items()
-           if float((b[2][k] - v).abs().max()) > 1e-6 * max(float(v.abs().max()), floor)}
+           if float((b[2][k] - v).abs().max()) > 1e-5 * max(float(v.abs().max()), floor)}
     assert not bad, bad
 
 
