@@ -215,9 +215,21 @@ def test_fused_entity_attention_matches_torch_in_window_loss_060_r1_032_r19(monk
             assert float((got[2][k] - v).abs().max() / v.abs().max().clamp_min(1e-6)) < 1e-3, k
         return
     assert float((got[0] - ref[0]).abs() / ref[0].abs()) <= 1e-3
-    top = max(float(v.norm()) for v in ref[2].values())
-    rel = [float((got[2][k] - v).norm() / max(float(v.norm()), 1e-3 * top)) for k, v in ref[2].items()]
-    assert sorted(rel)[len(rel) // 2] <= 0.03
+    f32 = _wm_run(net, model, d, dev, "off", "core", False, monkeypatch, "torch")
+    assert f32[2].keys() == ref[2].keys()
+    torch_err, fused_err = bf16_grad_error(f32[2], ref[2]), bf16_grad_error(f32[2], got[2])
+    for k in ("median", "total"):
+        assert fused_err[k] <= BF16_FUSED_RATIO * torch_err[k], (k, fused_err, torch_err)
+
+
+BF16_FUSED_RATIO = 1.5
+
+
+def bf16_grad_error(f32: dict, bf16: dict) -> dict:
+    top = max(float(v.norm()) for v in f32.values())
+    rel = sorted(float((bf16[k] - v).norm() / max(float(v.norm()), 1e-3 * top)) for k, v in f32.items())
+    diff = sum(float((bf16[k] - v).norm()) ** 2 for k, v in f32.items()) ** 0.5
+    return {"median": rel[len(rel) // 2], "total": diff / sum(float(v.norm()) ** 2 for v in f32.values()) ** 0.5}
 
 
 def _cuda(v):
