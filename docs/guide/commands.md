@@ -221,10 +221,10 @@ URANIUM_BC_FEED_THREADS=2                # 공급 스레드 (이 호스트는 3�
 긴 평가를 추론 장비가 빠졌다 합류하며 이어 감.
 - 공용 드라이브 `eval/<job>/job.toml`: `stages = ["plans/01-<plan>.toml", ...]`(차례대로), `hosts = "hosts.toml"`(둘 다 job 폴더 기준) + plan 사본·hosts 파일.
 - hosts 파일은 모든 작업자가 같이 읽음 → LAN 주소로(127.0.0.1은 작업자마다 다른 PC, 시작 때 경고). 1분마다 다시 읽고 끊긴 호스트도 재확인.
-- 장비마다: `python -m uranium eval-worker --job eval/<job> --priority <n> --backend cuda|rocm|cpu [--local-hostd <hosts 파일의 이 PC 주소> [--hostd]] [--agent-listen <주소>] [--agent-public <주소>] [--log <파일>]`
+- 장비마다: `python -m uranium eval-worker --job eval/<job> --priority <n> --backend cuda|rocm|cpu [--local-hostd <hosts 파일의 이 PC 주소> [--hostd]] [--agent-listen <주소>] [--agent-public <주소>] [--infer-listen <host:port>] [--infer-public <host>] [--log <파일>]`
   - 에이전트 주소: 브리지가 접속할 주소. 게임 호스트가 다른 PC면 `--agent-listen`·`--agent-public`에 LAN 주소(loopback이면 시작 때 경고).
   - `--hostd`: 이 PC hostd(`python -m uranium hostd serve`, `--local-hostd` 주소)를 별도 콘솔 창으로 띄워(Ctrl+C 안 닿음) 판을 다 마친 뒤 끔.
-  - 지금은 T0·공개 봇 단계만(모델 플레이어 단계와 020-R22 키(`act_log` 등) 단계는 시작 때 거부, 이관 전).
+  - 모델 플레이어: 권한을 얻으면 체크포인트마다 추론 서버 하위 프로세스(`--infer-listen <host:port>`, 기본 = 에이전트 listen 호스트:7793, 순번만큼 +1; 브리지 주소 호스트 `--infer-public`), 판을 마치고 권한을 놓으면 내림. 세션 결과 `results/<host>.infer.jsonl`, 판 기록에 `precision`·`infer_seed`. 020-R22 키(`act_log`·`snapshots`·`branches`) 단계도 돎(기록은 `<job>/<단계>/acts/`·`states/`). 세부 [AMB-020-7](../spec/README.md)(기본안 미확정).
   - 판 기록 `games/<host>.jsonl`에 `stage`·`host`·`host_games`·`infer_host`·`backend`. plan `host_games`([020-R11](../spec/2026_10_15_22_24_020-env-orchestration.md) plan 키)가 있으면 호스트마다 그 수로 고정.
   - Linux ROCm 호스트 대기 작업자: ROCm 실행 환경(`LD_LIBRARY_PATH`·`HSA_ENABLE_SDMA=0`)으로 `--backend rocm --priority 2`처럼.
 - 판 배정 권한(`locks/eval-<job>.json`, [061-R16](../spec/2026_10_15_22_24_061-shared-storage.md))을 쥔 작업자만 배정·추론, 모델도 그동안만 올림. 더 높은 우선순위가 오면 새 배정을 멈추고 권한을 넘긴 뒤 진행 중 판은 마침(판 도중 추론 장비 안 바뀜).
@@ -408,11 +408,11 @@ URANIUM_BC_FEED_THREADS=2                # 공급 스레드 (이 호스트는 3�
 `branch_plan.py`·`branch_collect.py`·`explore_plan.py`·`per_action*.py`·`diag`, 모델 plan 단계는 삭제(P3.7)돼 없음 — 줄기·분기·탐색 판 절차는 기록용, 이관 안 됨. `eval-worker`·`eval-status`·`protocol.py`·`tables.py`는 있음.
 
 ### 단계 ② 지는 상황 분기 `python -m uranium branch` ([051-R17](../spec/2026_11_12_12_39_051-branch-games.md), R18)
-- job 폴더(`--job`, 상대 경로는 공용 드라이브 기준): `job.json`(체크포인트·상대·칸당 줄기·반복), 단계 `trunk/s<k>`·`branch/s<k>`(각 `plan.toml`·`info.json`·`play.jsonl`, 판 기록·리플레이·`acts/`·`states/`).
-- 순서: `init --checkpoint <ckpt> [--sample]` → `trunk-plan` → `play --stage trunk/s1 --backend <b> --host <hostd>` → `points`(모자라면 `trunk-plan` → `play` 다시) → `branch-plan [--verify-first n]` → `play --stage branch/s1 ...` → `collect`(`points.jsonl`·`branches.jsonl`·`summary.md`). `status`는 단계별 끝난 판 수.
+- job 폴더(`--job`, 상대 경로는 공용 드라이브 기준) = 평가 작업 폴더([020-R15](../spec/2026_10_15_22_24_020-env-orchestration.md)): `job.json`(체크포인트·상대·칸당 줄기·반복), `job.toml`(단계 목록, plan 단계가 덧붙임), `hosts.toml`(`init --hosts`, 없으면 `URANIUM_HOSTS_FILE` 복사), 단계 폴더 `trunk-s<k>`·`branch-s<k>`(각 `plan.toml`·`info.json`, 합친 판 기록·리플레이·`acts/`·`states/`), 평가 작업 원장 `games/`·`results/`·`inflight/`·`logs/`(추론 서버 로그).
+- 순서: `init --checkpoint <ckpt> --hosts <hosts.toml> [--sample]` → `trunk-plan` → `python -m uranium eval-worker --job <job> --backend <b> --priority <n> [--infer-listen <host:port>] [--infer-public <host>]` → `points`(모자라면 `trunk-plan` → `eval-worker` 다시) → `branch-plan [--verify-first n]` → `eval-worker` → `collect`(`points.jsonl`·`branches.jsonl`·`summary.md`). `points`·`collect`·`status`는 먼저 `eval-status`와 같은 합친 기록을 다시 씀.
 - `--sample`: 줄기 n = 991·992 두 판, 반복 1([051-AC9](../spec/2026_11_12_12_39_051-branch-games.md)).
-- `play`: 이 장비 추론 서버(`--infer-listen` 127.0.0.1:7793, `--infer-control` 127.0.0.1:7794)를 띄우고 공용 드라이브 잠금 `branch-<job>-<단계>`(heartbeat)을 쥔 뒤 `run`으로 둠. 끊기면 같은 명령으로 남은 판만.
-- 기록: `acts/g<판>-a<시도>-p<players 인덱스>.jsonl`, `states/g<판>-a<시도>-o<관측>.state`(판·시도는 plan 판 번호·`games.jsonl` 시도).
+- `eval-worker` 모델 추론: 권한을 얻으면 남은 판이 있는 단계의 체크포인트마다 추론 서버 하위 프로세스(`--infer-listen` 기본 = 에이전트 listen 호스트:7793, 체크포인트 순번만큼 +1), 판이 끝나고 권한을 놓으면 내림. 모델을 못 올리면 그 단계 판 없이 종료 코드 1([AMB-020-7](../spec/README.md), 기본안 미확정). 다른 PC hostd를 쓰면 `--infer-public`에 이 PC LAN 주소.
+- 기록: `acts/g<판>-a<시도>-p<players 인덱스>.jsonl`, `states/g<판>-a<시도>-o<관측>.state`(판·시도는 plan 판 번호·평가 작업 시도 번호).
 - C++ 라이브러리 ABI 3(`ur_fnv1a64` 추가): 이 커밋부터 모든 장비 `tools/cpp/build.sh`(Windows `build.ps1`) 다시 빌드, 옛 빌드는 로드 때 "ABI version 2, expected 3"로 거부.
 
 ### 분기 게임 줄기 판 build ([051-R13](../spec/2026_11_12_12_39_051-branch-games.md) ④)

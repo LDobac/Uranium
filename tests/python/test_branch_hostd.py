@@ -7,8 +7,11 @@ import pytest
 from test_agent_model import save_ckpt, tiny
 from uranium.agent import branch as br
 from uranium.runner import branch as rb
+from uranium.runner import evalworker as W
 from uranium.runner import run
 from uranium.runner.plan import HostEntry
+from uranium.storage.config import StorageConfig
+from uranium.storage.stop import StopState
 
 HOSTD_KEY = "URANIUM_TEST_HOSTD"
 HOSTD = os.environ.get(HOSTD_KEY, "")
@@ -60,30 +63,39 @@ def test_t0_same_seed_games_match_051_ac3_051_r2_amb_051_10(tmp_path, opp, playe
     compare_logs(out, 1, 2, players, replay)
 
 
+def play_job(tmp_path, job) -> None:
+    cfg = StorageConfig(tmp_path / "share", tmp_path / "cache", "h", heartbeat_every=0.5, stale_after=600.0)
+    w = W.EvalWorker(job.dir, cfg, 0, "cpu", None, StopState(), tick=0.2, every=2.0, infer={"listen": free_addr()})
+    try:
+        while w.wait_lease() == "lease":
+            assert w.dispatch() == "done"
+    finally:
+        w.close()
+
+
 @pytest.mark.host_env
-def test_model_trunk_forced_branch_prefix_051_ac3_051_ac5(tmp_path, monkeypatch):
+def test_model_trunk_forced_branch_prefix_eval_job_051_ac3_051_ac5_051_r14(tmp_path, monkeypatch):
     monkeypatch.delenv("URANIUM_SHARED_DIR", raising=False)
+    (tmp_path / "share").mkdir()
     ck = str(save_ckpt(tmp_path / "ck" / "ckpt-1", tiny(4)).resolve())
-    job = rb.init(tmp_path / "job", ck, "zzzkbot", 1, 1, True)
+    hosts = tmp_path / "hosts.toml"
+    hosts.write_text(f'[[host]]\naddr = "{HOSTD}"\n', encoding="utf-8")
+    job = rb.init(tmp_path / "job", ck, "zzzkbot", 1, 1, True, hosts)
     job.cfg.update(horizon=2400, rules=[{"name": "p1", "from_frame": 480, "to_frame": 1440},
                                         {"name": "p2", "from_frame": 720, "to_frame": 1440, "after_rule": "p1", "after_s": 10}],
                    alts=[{"name": "none", "rules": []}, {"name": "force-NoOp", "rules": [{"op": "force", "action": "NoOp", "from_s": 0, "to_s": 0}]}])
     (job.dir / rb.JOB_FILE).write_text(json.dumps(job.cfg), encoding="utf-8")
-    server = rb.Server(ck, free_addr(), free_addr(), "cpu", 4, 7, tmp_path / "infer.log")
-    try:
-        agent = {"addr": server.addr, "control": server.control}
-        stage = rb.trunk_plan(job)
-        assert run.run_plan(job.dir / stage / "plan.toml", job.dir / stage, [HostEntry(HOSTD)], agent, install_signals=False) == 0
-        pts = rb.points(job)["points"]
-        assert len(pts) == 4 and all(p["valid"] for p in pts), [p.get("skip_reason") for p in pts]
-        bstage = rb.branch_plan(job, verify_first=1)
-        assert run.run_plan(job.dir / bstage / "plan.toml", job.dir / bstage, [HostEntry(HOSTD)], agent, install_signals=False) == 0
-    finally:
-        server.close()
+    rb.trunk_plan(job)
+    play_job(tmp_path, job)
+    pts = rb.points(job)["points"]
+    assert len(pts) == 4 and all(p["valid"] for p in pts), [p.get("skip_reason") for p in pts]
+    rb.branch_plan(job, verify_first=1)
+    play_job(tmp_path, job)
     res = rb.collect(job)
     rows = rb.jsonl(job.dir / rb.BRANCHES)
     assert res["games"] == 8 and res["valid"] == 8, [r["invalid"] for r in rows]
     for r in rows:
         assert r["prefix"]["obs"] == r["prefix"]["match"] > 0 and r["prefix"]["opponent_match"] is True
         assert r["restore_check"] is True and r["checkpoint_sha256"] and r["game"]["attempt"] == 0
+        assert r["game"]["backend"] == "cpu" and r["game"]["precision"] == "f32" and r["game"]["infer_seed"]
     assert rows[0]["state_check"]["max_diff"] < 1e-3 and all(r["state_check"] is None for r in rows[1:])

@@ -2,12 +2,13 @@
 
 import argparse
 import os
+import random
 import subprocess
 import sys
 import threading
 import time
 from collections import deque
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from uranium.hostd import control
@@ -28,6 +29,54 @@ WAIT_S = 2.0
 RECORD_TRIES = 5
 RECORD_NOT_WRITTEN = "record not written"
 STATUS_SUFFIX = ".eval"
+INFER_PORT = 7793
+INFER_CAPACITY = 16
+PRECISION = {"cuda": "bf16", "rocm": "f32", "cpu": "f32"}
+MODELS_FAILED = "model load failed"
+
+
+@dataclass
+class Infer:
+    checkpoint: str
+    server: object
+    agent: object
+    seed: int
+
+    @property
+    def addr(self) -> str:
+        return self.agent.addr
+
+    def close(self) -> None:
+        try:
+            self.agent.close()
+        finally:
+            self.server.close()
+
+
+def start_infer(checkpoint: str, listen: str, public: str, backend: str, seed: int, log_path: Path) -> Infer:
+    from uranium.runner import agent as ag
+    from uranium.runner.dagger import InferServer
+
+    cmd = [sys.executable, "-m", "uranium", "agent", "--listen", listen, "--control", "127.0.0.1:0", "--checkpoint", checkpoint, "--backend", backend,
+           "--sample", "stochastic", "--require-route", "--capacity", str(INFER_CAPACITY), "--seed", str(seed)]
+    server = InferServer(cmd, log_path)
+    try:
+        return Infer(checkpoint, server, ag.RemoteAgent(public, server.control), seed)
+    except BaseException:
+        server.close()
+        raise
+
+
+def local_agent_needed(m) -> bool:
+    kinds = (m.p0.kind, m.p1.kind)
+    return any(k != "oss" for k in kinds) and "model" not in kinds
+
+
+def split_addr(addr: str) -> tuple[str, int]:
+    host, _, port = addr.rpartition(":")
+    if not host or not port.isdigit():
+        raise ValueError(f"address {addr!r}: expected host:port")
+    return host, int(port)
 
 
 class LedgerSource:
@@ -50,11 +99,12 @@ class LedgerSource:
         self.caps: dict = {}
         self.leaving: set = set()
         self.warned: set = set()
+        self.ready: set | None = None
 
     def refresh(self, st: LedgerState, fl: Flights) -> None:
         with self.lock:
             busy = set(fl.busy) | set(self.mine) | self.finished
-            self.queue = deque(pending(self.job.keys(), st, busy))
+            self.queue = deque(k for k in pending(self.job.keys(), st, busy) if self.ready is None or k[0] in self.ready)
             for k, a in list(st.attempts.items()) + list(fl.attempts.items()):
                 self.attempts[k] = max(self.attempts.get(k, 0), a)
             for k, n in st.failures.items():
@@ -156,16 +206,31 @@ class LedgerSource:
 
 class EvalWorker:
     def __init__(self, job_dir: Path, cfg: StorageConfig, priority: int, backend: str, local_hostd: str | None, stop, agent: dict | None = None,
-                 tick: float = 5.0, every: float = 60.0):
+                 tick: float = 5.0, every: float = 60.0, infer: dict | None = None, start_server=None):
         self.job = EvalJob.load(job_dir)
         check_name(cfg.host)
-        for s in self.job.stages:
-            ms = model_players(s.plan)
-            if ms:
-                raise JobError(f"stage `{s.name}` has model players ({', '.join(c for c, _ in ms)}): model inference is not ported yet (P6.2, area 2); "
-                               "this worker plays T0 and OSS stages only")
+        self.branches: dict = {}
+        self.checkpoints: list[str] = []
+        for si, s in enumerate(self.job.stages):
+            for c, _ in model_players(s.plan):
+                if c not in self.checkpoints:
+                    self.checkpoints.append(c)
             if s.plan.uses_branch_keys():
-                raise JobError(f"stage `{s.name}` uses act_log / snapshots / branches / verify_state (020-R22): not ported yet")
+                from uranium.runner.branch import BranchConfig, BranchError
+
+                try:
+                    self.branches[si] = BranchConfig.load(s.plan, s.path, self.job.sub(s.name), expand(s.plan, ""))
+                except BranchError as e:
+                    raise JobError(f"stage `{s.name}`: {e}") from None
+        a = agent or {}
+        i = infer or {}
+        env_listen = os.environ.get("URANIUM_AGENT_LISTEN", "").strip()
+        base = a.get("listen") or env_listen or "127.0.0.1:7600"
+        pub = a.get("public") or ("" if a.get("listen") or not env_listen else os.environ.get("URANIUM_AGENT_PUBLIC_ADDR", "").strip())
+        self.infer_host, self.infer_port = split_addr(i.get("listen") or f"{split_addr(base)[0]}:{INFER_PORT}")
+        self.infer_public = i.get("public") or (split_addr(pub)[0] if pub else self.infer_host)
+        self.start_server = start_server or start_infer
+        self.servers: dict[str, Infer] = {}
         self.cfg = cfg
         self.priority = priority
         self.backend = backend
@@ -182,10 +247,9 @@ class EvalWorker:
         self.marked = False
         self.recorded: set = set()
         self.agent = None
-        if any(m.p0.kind != "oss" or m.p1.kind != "oss" for s in self.job.stages for m in s.plan.matchups):
+        if any(local_agent_needed(m) for s in self.job.stages for m in s.plan.matchups):
             from uranium.runner import agent as ag
 
-            a = agent or {}
             results = self.job.sub("results") / f"{cfg.host}.jsonl"
             results.parent.mkdir(parents=True, exist_ok=True)
             if a.get("listen"):
@@ -195,7 +259,8 @@ class EvalWorker:
                 self.agent = ag.LocalAgent(listen, results, a.get("public") or ag.public_addr(listen))
         games = sum(s.games() for s in self.job.stages)
         elog(f"[eval] job {self.job.dir} ({len(self.job.stages)} stages, {games} games), host {cfg.host} priority {priority} backend {backend}"
-             + (f", agent at {self.agent.addr}" if self.agent else ""))
+             + (f", agent at {self.agent.addr}" if self.agent else "")
+             + (f", models {self.checkpoints} served from {self.infer_public}:{self.infer_port}+" if self.checkpoints else ""))
         if local_hostd:
             clear_leaving(self.job, local_hostd)
         try:
@@ -208,6 +273,9 @@ class EvalWorker:
         if self.agent is not None and loopback(self.agent.addr) and any(not loopback(h.addr) for h in hosts):
             elog(f"[eval] WARNING: the bridges connect to {self.agent.addr}, a loopback address, but the hosts file has LAN hosts: "
                  "their games never reach this agent (give --agent-listen / --agent-public a LAN address)")
+        if self.checkpoints and loopback(self.infer_public) and any(not loopback(h.addr) for h in hosts):
+            elog(f"[eval] WARNING: model games connect to {self.infer_public}, a loopback address, but the hosts file has LAN hosts: "
+                 "their games never reach the inference servers (give --infer-listen / --infer-public a LAN address)")
         self.beat = threading.Thread(target=self._heartbeat, daemon=True)
         self.beat.start()
 
@@ -348,20 +416,89 @@ class EvalWorker:
                     elog(f"[eval] could not remove the lease file ({e}); it expires (061-R5)")
             self._status(False)
 
+    def stage_models(self, si: int) -> list[str]:
+        return [c for c, _ in model_players(self.job.stages[si].plan)]
+
+    def start_models(self, stages: set) -> set:
+        need = [c for c in self.checkpoints if any(c in self.stage_models(si) for si in stages)]
+        for c in need:
+            if c in self.servers:
+                continue
+            k = self.checkpoints.index(c)
+            port = self.infer_port + k
+            seed = random.SystemRandom().randrange(1, 1 << 31)
+            log_path = self.job.sub("logs") / f"{self.cfg.host}-infer{k}-{time.strftime('%Y%m%d_%H%M%S')}.log"
+            elog(f"[eval] loading model {c} on {self.infer_host}:{port} ({self.backend}, seed {seed}, log {log_path})")
+            try:
+                self.servers[c] = self.start_server(c, f"{self.infer_host}:{port}", f"{self.infer_public}:{port}", self.backend, seed, log_path)
+            except (RuntimeError, OSError, ValueError) as e:
+                elog(f"[eval] ERROR: model {c} not loaded: {e}; its stages get no game (020-R15 ②)")
+        return {si for si in range(len(self.job.stages)) if all(c in self.servers for c in self.stage_models(si))}
+
+    def stop_models(self) -> None:
+        for c, s in list(self.servers.items()):
+            try:
+                s.close()
+            except (OSError, RuntimeError) as e:
+                elog(f"[eval] closing the inference server of {c}: {e}")
+            elog(f"[eval] model {c} unloaded")
+        self.servers.clear()
+
+    def _infer_of(self, job, index: int) -> Infer | None:
+        m = job.models[index] or next((x for x in job.models if x is not None), None)
+        if m is None:
+            return None
+        s = self.servers.get(m[0])
+        if s is None:
+            raise RuntimeError(f"model {m[0]} is not loaded")
+        return s
+
+    def _agents(self, job, want: list[int]) -> list[tuple[object, list[int]]]:
+        groups: dict = {}
+        for i in want:
+            s = self._infer_of(job, i)
+            a = s.agent if s is not None else self.agent
+            groups.setdefault(id(a), (a, []))[1].append(i)
+        return list(groups.values())
+
+    def _with_addrs(self, job):
+        if not any(m is not None for m in job.models):
+            return job
+        players = [replace(p, agent_addr=self._infer_of(job, i).addr) if p.kind == "bridge" else p for i, p in enumerate(job.spec.players)]
+        return replace(job, spec=replace(job.spec, players=players))
+
+    def _spec(self, job, index: int):
+        si, g = key_of(job.spec.game_id)
+        local = replace(job, spec=replace(job.spec, game_id=g))
+        return rn.policy_spec(self.job.stages[si].plan.concede, local, index, self.branches.get(si))
+
     def dispatch(self) -> str:
         source = LedgerSource(self.job, self.cfg.host, self.agent.addr if self.agent else "")
         source.finished |= self.recorded
         obs = ContentObserver()
+        unready: set = set()
         try:
-            source.refresh(*self.snapshot(obs))
+            st, fl = self.snapshot(obs)
         except (OSError, ValueError) as e:
             elog(f"[eval] ledger unreadable ({e}); no new game until it can be read")
             source.pause(True)
+        else:
+            left = {k[0] for k in pending(self.job.keys(), st, fl.busy)}
+            source.ready = self.start_models(left)
+            unready = left - source.ready
+            source.refresh(st, fl)
+        if source.ready is None:
+            source.ready = self.start_models(set(range(len(self.job.stages))))
+        source.jobs = [[self._with_addrs(j) if si in source.ready else j for j in js] for si, js in enumerate(source.jobs)]
         source.write_inflight()
         recorder = rn.Recorder(self.job.sub("games") / f"{self.cfg.host}.jsonl")
         sh = rn.Shared(source, recorder, self.job.dir, {}, threading.Lock(), threading.Event(), [0], self.agent, False)
         sh.tag = lambda job, addr: self._tag(source, job, addr)
         sh.finish = lambda job, rec, blob: self._finish(source, recorder, job, rec, blob)
+        sh.spec_of = self._spec
+        sh.agents_of = self._agents
+        if self.servers:
+            sh.results = rn.Recorder(self.job.sub("results") / f"{self.cfg.host}.infer.jsonl")
         end: list = [None]
         quit_ = threading.Event()
         t = threading.Thread(target=self._watch, args=(source, sh, end, quit_, obs), daemon=True)
@@ -372,18 +509,25 @@ class EvalWorker:
             quit_.set()
             t.join()
             recorder.close()
+            if sh.results is not None:
+                sh.results.close()
             source.write_inflight()
             self.recorded |= source.finished
-        e = end[0] or ("stopped" if self.stop_level() > 0 else "done")
-        if e == "done":
-            self.release("job complete")
+            self.stop_models()
+        e = end[0] or ("stopped" if self.stop_level() > 0 else MODELS_FAILED if unready else "done")
+        if e in ("done", MODELS_FAILED):
+            self.release("job complete" if e == "done" else MODELS_FAILED)
         return e
 
     def _tag(self, source: LedgerSource, job, addr: str) -> dict:
         si = key_of(job.spec.game_id)[0]
         hg = self.job.stages[si].plan.host_games
-        return {"stage": self.job.stages[si].name, "infer_host": self.cfg.host, "backend": self.backend,
-                "host_games": hg if hg is not None else source.caps.get(addr)}
+        out = {"stage": self.job.stages[si].name, "infer_host": self.cfg.host, "backend": self.backend,
+               "host_games": hg if hg is not None else source.caps.get(addr)}
+        m = next((x for x in job.models if x is not None), None)
+        if m is not None and m[0] in self.servers:
+            out.update(precision=PRECISION.get(self.backend), infer_seed=self.servers[m[0]].seed)
+        return out
 
     def _finish(self, source: LedgerSource, recorder, job, rec: dict, blob: bytes | None) -> None:
         si, g = key_of(job.spec.game_id)
@@ -557,6 +701,7 @@ class EvalWorker:
 
     def close(self) -> None:
         self.closed.set()
+        self.stop_models()
         if self.stop_level() > 0:
             self._mark_leaving()
         self.release("worker stops")
@@ -639,6 +784,8 @@ def worker_main(argv: list[str]) -> int:
     p.add_argument("--hostd", action="store_true", help="start this PC's hostd (`python -m uranium hostd serve` on --local-hostd) in its own console, stopped after its games")
     p.add_argument("--agent-listen", help="built-in agent server listen address (default URANIUM_AGENT_LISTEN, then 127.0.0.1:7600)")
     p.add_argument("--agent-public", help="address the bridges connect to (default: URANIUM_AGENT_PUBLIC_ADDR when the listen address comes from URANIUM_AGENT_LISTEN, else the bound address)")
+    p.add_argument("--infer-listen", help=f"model inference servers listen on host:port, host:port+1, ... one per checkpoint (default: the agent listen host, port {INFER_PORT})")
+    p.add_argument("--infer-public", help="host the bridges connect to for model games (default: the --agent-public host, else the --infer-listen host)")
     p.add_argument("--log", help="also append everything written to stderr to this file")
     a = p.parse_args(argv)
     if a.hostd and not a.local_hostd:
@@ -649,7 +796,8 @@ def worker_main(argv: list[str]) -> int:
     try:
         cfg = StorageConfig.from_env()
         stop = install_drain_handler("eval")
-        w = EvalWorker(job_dir(a.job), cfg, a.priority, a.backend, a.local_hostd, stop, {"listen": a.agent_listen, "public": a.agent_public})
+        w = EvalWorker(job_dir(a.job), cfg, a.priority, a.backend, a.local_hostd, stop, {"listen": a.agent_listen, "public": a.agent_public},
+                       infer={"listen": a.infer_listen, "public": a.infer_public})
     except (JobError, RuntimeError, OSError, ValueError) as e:
         print(f"Error: {e}", file=sys.stderr)
         return 2
@@ -662,7 +810,7 @@ def worker_main(argv: list[str]) -> int:
                 break
             end = w.dispatch()
             elog(f"[eval] lease period ended: {end}")
-            if end in ("done", "stopped"):
+            if end in ("done", "stopped", MODELS_FAILED):
                 break
     finally:
         w.close()
@@ -674,7 +822,7 @@ def worker_main(argv: list[str]) -> int:
             except subprocess.TimeoutExpired:
                 hostd.kill()
             elog("[eval] hostd stopped")
-    return 0
+    return 1 if end == MODELS_FAILED else 0
 
 
 def status_main(argv: list[str]) -> int:

@@ -42,6 +42,8 @@ def wait_results(fetch, want: int) -> list[dict]:
 
 
 class LocalAgent:
+    remote = False
+
     def __init__(self, listen: str, results: Path, public: str | None = None, policies: dict | None = None):
         from uranium.agent import server as sv
         from uranium.agent.policies import Router, T0Policy

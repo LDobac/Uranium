@@ -140,13 +140,143 @@ def test_plan_host_games_key():
     assert run.host_slots(run.HostEntry("a"), caps, 2) == 2 and run.host_slots(run.HostEntry("a", 1), caps, 2) is None
 
 
-def test_020_r15_model_stage_refused(tmp_path):
-    d = make_job(tmp_path, "127.0.0.1:1", (1,), ("",))
-    p = d / "plans" / "0.toml"
-    p.write_text(p.read_text(encoding="utf-8").replace('p0 = { kind = "oss", name = "ub", race = "protoss" }', 'p0 = { kind = "model", checkpoint = "r/ckpt-1" }'),
-                 encoding="utf-8")
-    with pytest.raises(J.JobError, match="model inference is not ported"):
-        worker(tmp_path, d, "h")
+class FakeAgent:
+    def __init__(self, addr: str):
+        self.addr = addr
+        self.routes: list = []
+        self.closed = False
+
+    def route(self, game_id, index, spec):
+        self.routes.append((game_id, index, spec))
+
+    def connected(self, game_id, want):
+        return want
+
+    def results(self, game_id, want):
+        return [{"game_id": game_id, "player_index": i, "end_frame": 100, "policy": s.kind} for g, i, s in self.routes if g == game_id and want]
+
+    def close(self):
+        self.closed = True
+
+
+class FakeServer:
+    def __init__(self):
+        self.closed = False
+
+    def close(self):
+        self.closed = True
+
+
+class FakeStarts:
+    def __init__(self, fail=()):
+        self.calls: list = []
+        self.made: dict = {}
+        self.fail = set(fail)
+
+    def __call__(self, checkpoint, listen, public, backend, seed, log_path):
+        self.calls.append((checkpoint, listen, public, backend))
+        if checkpoint in self.fail:
+            raise RuntimeError("inference server did not start")
+        s = W.Infer(checkpoint, FakeServer(), FakeAgent(public), 1000 + len(self.calls))
+        self.made[checkpoint] = s
+        return s
+
+
+def capture_hostd(tmp_path: Path, seen: list):
+    from test_runner_run import fake_game
+    from uranium.hostd import server
+    from uranium.hostd.config import Config
+
+    inner = fake_game(0.02)
+
+    def play(cfg, platform, spec, stop):
+        seen.append(spec)
+        return inner(cfg, platform, spec, stop)
+
+    c = Config(listen="127.0.0.1:0", bwapi_dir=tmp_path, bridge_lib=tmp_path, data_dir=tmp_path, maps_dir=tmp_path, max_games=2,
+               work_dir=tmp_path / "w", oss_bots_dir=None)
+    h = server.Host(c, None, play)
+    srv = server.listen("127.0.0.1:0")
+
+    def accept():
+        while True:
+            try:
+                sock, _ = srv.accept()
+            except OSError:
+                return
+            threading.Thread(target=server.Connection(h, sock).serve, daemon=True).start()
+
+    threading.Thread(target=accept, daemon=True).start()
+    return srv, f"127.0.0.1:{srv.getsockname()[1]}"
+
+
+MODEL_A = 'p0 = { kind = "model", checkpoint = "r/ckpt-1", sample = "stochastic" }\np1 = { kind = "oss", name = "zz", race = "zerg" }\n'
+MODEL_B = 'p0 = { kind = "model", checkpoint = "r/ckpt-2", sample = "argmax" }\np1 = { kind = "t0", race = "zerg", build = "zerg_rush" }\n'
+
+
+def model_job(tmp_path: Path, addr: str, name="job") -> Path:
+    d = make_job(tmp_path, addr, (2, 2), ("concede = true\nact_log = true\n", ""), name=name)
+    for i, body in enumerate((MODEL_A, MODEL_B)):
+        p = d / "plans" / f"{i}.toml"
+        text = p.read_text(encoding="utf-8")
+        p.write_text(text[:text.index("p0 = ")] + body, encoding="utf-8")
+    return d
+
+
+def model_worker(tmp_path: Path, d: Path, starts: FakeStarts) -> W.EvalWorker:
+    return W.EvalWorker(d, cfg(tmp_path, "h"), 0, "cpu", None, StopState(), tick=0.05, every=0.5,
+                        infer={"listen": "127.0.0.1:9100", "public": "127.0.0.2"}, start_server=starts)
+
+
+def test_020_r15_model_players_served_per_checkpoint_051_r14(tmp_path):
+    seen: list = []
+    srv, addr = capture_hostd(tmp_path, seen)
+    d = model_job(tmp_path, addr)
+    starts = FakeStarts()
+    w = model_worker(tmp_path, d, starts)
+    try:
+        assert w.agent is None and w.checkpoints == ["r/ckpt-1", "r/ckpt-2"]
+        assert w.wait_lease() == "lease"
+        assert w.dispatch() == "done"
+    finally:
+        w.close()
+        srv.close()
+    assert starts.calls == [("r/ckpt-1", "127.0.0.1:9100", "127.0.0.2:9100", "cpu"), ("r/ckpt-2", "127.0.0.1:9101", "127.0.0.2:9101", "cpu")]
+    a, b = starts.made["r/ckpt-1"], starts.made["r/ckpt-2"]
+    assert a.server.closed and a.agent.closed and b.server.closed and not w.servers
+    by_stage = {J.key_of(s.game_id)[0]: s for s in seen}
+    assert [p.agent_addr for p in by_stage[0].players] == ["127.0.0.2:9100", ""]
+    assert [p.agent_addr for p in by_stage[1].players] == ["127.0.0.2:9101", "127.0.0.2:9101"]
+    ra = {(J.key_of(g)[1], i): s for g, i, s in a.agent.routes}
+    rb_ = {(J.key_of(g)[1], i): s for g, i, s in b.agent.routes}
+    assert sorted(ra) == [(1, 0), (2, 0)] and sorted(rb_) == [(1, 0), (1, 1), (2, 0), (2, 1)]
+    assert all(s.kind == "model" and s.surrender and s.sampling == "stochastic" for s in ra.values())
+    assert json.loads(ra[(2, 0)].branch) == {"game": 2, "attempt": 0, "acts": str((d / "a" / "acts").resolve())}
+    assert rb_[(1, 0)].kind == "model" and not rb_[(1, 0)].surrender and rb_[(1, 0)].sampling == "argmax" and rb_[(1, 0)].branch == ""
+    assert rb_[(1, 1)].kind == "t0" and rb_[(1, 1)].build == "zerg_rush"
+    recs = [json.loads(x) for x in (d / "games" / "h.jsonl").read_text(encoding="utf-8").splitlines()]
+    assert {(r["stage"], r["precision"], r["infer_seed"]) for r in recs} == {("a", "f32", a.seed), ("b", "f32", b.seed)}
+    infer = [json.loads(x) for x in (d / "results" / "h.infer.jsonl").read_text(encoding="utf-8").splitlines()]
+    assert len(infer) == 6
+    J.status(d, True)
+    res = [json.loads(x) for x in (d / "b" / "results.jsonl").read_text(encoding="utf-8").splitlines()]
+    assert sorted((r["game_id"], r["player_index"]) for r in res) == [(1, 0), (1, 1), (2, 0), (2, 1)]
+
+
+def test_020_r15_model_load_failure_holds_its_stage(tmp_path):
+    seen: list = []
+    srv, addr = capture_hostd(tmp_path, seen)
+    d = model_job(tmp_path, addr)
+    starts = FakeStarts(fail={"r/ckpt-2"})
+    w = model_worker(tmp_path, d, starts)
+    try:
+        assert w.wait_lease() == "lease"
+        assert w.dispatch() == W.MODELS_FAILED
+    finally:
+        w.close()
+        srv.close()
+    assert sorted(J.key_of(s.game_id) for s in seen) == [(0, 1), (0, 2)]
+    assert not (tmp_path / "share" / "locks" / "eval-job.json").exists()
 
 
 def test_020_r15_050_r9_job_runs_records_host_and_merges(tmp_path):
@@ -455,7 +585,10 @@ def test_050_r9_busy_elsewhere_holds_the_next_stage(tmp_path):
     assert J.key_of(got[0].spec.game_id) == (1, 1)
 
 
-def test_020_r22_keys_refused(tmp_path):
-    d = make_job(tmp_path, "127.0.0.1:1", (1,), ("act_log = true\n",))
+def test_020_r22_branch_list_checked_at_start(tmp_path):
+    d = make_job(tmp_path, "127.0.0.1:1", (1,), ('branches = "missing.jsonl"\n',))
+    p = d / "plans" / "0.toml"
+    text = p.read_text(encoding="utf-8")
+    p.write_text(text[:text.index("p0 = ")] + MODEL_A, encoding="utf-8")
     with pytest.raises(J.JobError, match="020-R22"):
-        worker(tmp_path, d, "h")
+        model_worker(tmp_path, d, FakeStarts())

@@ -1,8 +1,8 @@
-"""Losing-situation branch games (051-R17, 050-R17 ②-4): `python -m uranium branch init|trunk-plan|play|points|branch-plan|collect|status`.
+"""Losing-situation branch games (051-R17, 050-R17 ②-4): `python -m uranium branch init|trunk-plan|points|branch-plan|collect|status`.
 
 init: job folder with the checkpoint and opponent (ZZZKBot), trunk 40 = 2 maps x (adjacent 10 + diagonal 10), repeats 4.
 trunk-plan: next trunk stage: the games each (map, start) cell still lacks, seeds splitmix64(9,500,000 + n) >> 32 outside reserved ranges.
-play: one stage on this inference host (own inference server, hostd hosts), per-game resume (051-R18), stage lock (061-R5).
+run: each stage is a plan of this job folder, an evaluation job (job.toml, 020-R15, 051-R14): `python -m uranium eval-worker --job <job> ...` plays it, per-game resume (051-R18).
 points: points.jsonl from the trunk stages (051-R10 checks), cells filled in seed order, shortage per cell.
 branch-plan: branch stage from the selected points (B1 alternatives, repeat outermost, 051-R10).
 collect: branches.jsonl from the branch stages (051-R9, our digest prefix, opponent prefix record, policy check) and summary.md.
@@ -12,9 +12,7 @@ import argparse
 import hashlib
 import json
 import os
-import random
 import sys
-import time
 import tomllib
 from dataclasses import dataclass
 from pathlib import Path
@@ -23,7 +21,7 @@ from uranium.agent.branch import BranchError, act_log_name, action_id, parse_alt
 from uranium.fsutil import write_durable
 from uranium.replay import header as replay_header
 from uranium.runner import run, seeds
-from uranium.runner.plan import MAPS, HostEntry, Plan, PlanError, hosts_file, load_hosts, load_plan, parse_plan
+from uranium.runner.plan import MAPS, Plan, PlanError, hosts_file, load_plan, parse_plan
 from uranium.runner.start_slots import start_condition
 
 SEED_KEY = 9_500_000
@@ -46,8 +44,8 @@ INFO = "info.json"
 LINES = "branches_plan.jsonl"
 POINTS = "points.jsonl"
 BRANCHES = "branches.jsonl"
-PLAY_LOG = "play.jsonl"
-PRECISION = {"cuda": "bf16", "rocm": "f32", "cpu": "f32"}
+EVAL_FILE = "job.toml"
+HOSTS_FILE = "hosts.toml"
 
 
 def log(msg: str) -> None:
@@ -239,20 +237,44 @@ class Job:
         return cls(Path(d), json.loads(p.read_text(encoding="utf-8")))
 
     def stages(self, kind: str) -> list[str]:
-        base = self.dir / kind
-        if not base.is_dir():
+        if not self.dir.is_dir():
             return []
-        return [f"{kind}/{p.name}" for p in sorted(base.iterdir(), key=lambda p: int(p.name[1:]) if p.name[1:].isdigit() else 0)
-                if (p / INFO).is_file()]
+        found = [p.name for p in self.dir.iterdir() if p.name.startswith(f"{kind}-s") and p.name[len(kind) + 2:].isdigit() and (p / INFO).is_file()]
+        return sorted(found, key=stage_number)
 
     def info(self, stage: str) -> dict:
         return json.loads((self.dir / stage / INFO).read_text(encoding="utf-8"))
 
     def new_stage(self, kind: str) -> str:
-        return f"{kind}/s{len(self.stages(kind)) + 1}"
+        return f"{kind}-s{len(self.stages(kind)) + 1}"
+
+    def eval_stages(self) -> list[str]:
+        p = self.dir / EVAL_FILE
+        if not p.is_file():
+            return []
+        return list(tomllib.loads(p.read_text(encoding="utf-8")).get("stages", []))
+
+    def add_eval_stage(self, stage: str) -> None:
+        st = self.eval_stages()
+        entry = f"{stage}/plan.toml"
+        if entry not in st:
+            st.append(entry)
+        text = f"stages = {plan_value(st)}\nhosts = {plan_value(HOSTS_FILE)}\n"
+        write_durable(self.dir / EVAL_FILE, text.encode("utf-8"))
 
 
-def init(d: Path, checkpoint: str, opponent: str, per_cell: int, repeats: int, sample: bool) -> Job:
+def stage_number(stage: str) -> int:
+    return int(stage.rsplit("-s", 1)[1])
+
+
+def merge(job: Job) -> None:
+    from uranium.runner import evaljob
+
+    if (job.dir / EVAL_FILE).is_file():
+        evaljob.status(job.dir, True)
+
+
+def init(d: Path, checkpoint: str, opponent: str, per_cell: int, repeats: int, sample: bool, hosts: Path | None = None) -> Job:
     cfg = {"checkpoint": checkpoint, "opponent": opponent, "horizon": HORIZON, "per_cell": 1 if sample else per_cell, "repeats": 1 if sample else repeats,
            "sample": sample, "rules": B1_RULES, "alts": [{"name": a, "rules": r} for a, r in B1_ALTS]}
     p = Path(d) / JOB_FILE
@@ -260,10 +282,14 @@ def init(d: Path, checkpoint: str, opponent: str, per_cell: int, repeats: int, s
         held = json.loads(p.read_text(encoding="utf-8"))
         if held != cfg:
             raise BranchError(f"{d} holds another branch job ({held.get('checkpoint')}, per_cell {held.get('per_cell')}); use another --job")
-        return Job(Path(d), held)
-    Path(d).mkdir(parents=True, exist_ok=True)
-    write_durable(p, (json.dumps(cfg, indent=1, ensure_ascii=False) + "\n").encode("utf-8"))
-    return Job(Path(d), cfg)
+        job = Job(Path(d), held)
+    else:
+        Path(d).mkdir(parents=True, exist_ok=True)
+        write_durable(p, (json.dumps(cfg, indent=1, ensure_ascii=False) + "\n").encode("utf-8"))
+        job = Job(Path(d), cfg)
+    if hosts is not None:
+        write_durable(job.dir / HOSTS_FILE, Path(hosts).read_bytes())
+    return job
 
 
 def write_stage(job: Job, stage: str, plan_d: dict, info: dict, extra: dict | None = None, unique: bool = True) -> Path:
@@ -275,6 +301,7 @@ def write_stage(job: Job, stage: str, plan_d: dict, info: dict, extra: dict | No
         write_durable(sd / name, data)
     write_durable(sd / "plan.toml", text.encode("utf-8"))
     write_durable(sd / INFO, (json.dumps(info, indent=1, ensure_ascii=False) + "\n").encode("utf-8"))
+    job.add_eval_stage(stage)
     return sd
 
 
@@ -304,7 +331,7 @@ def trunk_plan(job: Job) -> str | None:
         games = pick(need, used, ranges)
     games.sort(key=lambda g: (MAP_KEYS.index(g["map"]), g["n"]))
     stage = job.new_stage("trunk")
-    d = {"name": f"branch-trunk-{job.dir.name}-{stage.split('/')[1]}", "save_replay": True, "concede": True, "act_log": True,
+    d = {"name": stage, "save_replay": True, "concede": True, "act_log": True,
          "max_frames": cfg["horizon"] + TAIL, "wall_timeout_s": WALL_S, "seeds": [g["seed"] for g in games], "snapshots": cfg["rules"],
          "matchup": matchups([g["map"] for g in games], cfg["checkpoint"], cfg["opponent"])}
     write_stage(job, stage, d, {"kind": "trunk", "games": games})
@@ -324,7 +351,7 @@ def session_rows(sd: Path) -> dict[tuple[int, int], dict]:
     out = {}
     for r in jsonl(sd / "results.jsonl"):
         if isinstance(r.get("game_id"), int) and r.get("player_index") is not None:
-            out[(r["game_id"], int(r["player_index"]))] = r
+            out[(r.get("hostd_id", r["game_id"]), int(r["player_index"]))] = r
     return out
 
 
@@ -372,7 +399,7 @@ def trunk_points(job: Job, stage: str, ref: dict) -> list[dict]:
         base = {"trunk": {"job": rel(job.dir), "stage": stage, "game": k, "n": n, "hostd_id": rec.get("hostd_id") if rec else None,
                           "replay": rel(sd / "replays" / f"g{k}.rep"), "acts": {"p0": rel(acts_of(sd, k, rec, 0)) if rec else None, "p1": None}},
                 "seed": g["seed"], "map": g["map"], "opponent": rec.get("opponent") if rec else None,
-                "condition": {"start": g["start"], "hit": g["hit"]}, "trunk_order": [int(stage.split("/s")[1]), k]}
+                "condition": {"start": g["start"], "hit": g["hit"]}, "trunk_order": [stage_number(stage), k]}
 
         def bad(reason: str, rule: str | None = None) -> None:
             for r in cfg["rules"]:
@@ -429,6 +456,7 @@ def trunk_points(job: Job, stage: str, ref: dict) -> list[dict]:
 
 
 def points(job: Job, write: bool = False) -> dict:
+    merge(job)
     ref: dict = {}
     sha = model_sha(job.cfg["checkpoint"])
     if sha is not None:
@@ -470,7 +498,7 @@ def branch_plan(job: Job, verify_first: int = 0) -> str:
         raise BranchError(f"{job.dir}: branch stage already planned ({job.stages('branch')})")
     res = points(job, write=True)
     if any(res["shortage"].values()):
-        raise BranchError(f"cells short of trunks {res['shortage']}: run `branch trunk-plan` and play it first (051-R11 ①)")
+        raise BranchError(f"cells short of trunks {res['shortage']}: run `branch trunk-plan` and play it with `eval-worker --job` first (051-R11 ①)")
     sel = [p for p in res["points"] if p.get("selected")]
     lines, dropped = [], []
     for rep in range(1, job.cfg["repeats"] + 1):
@@ -491,7 +519,7 @@ def branch_plan(job: Job, verify_first: int = 0) -> str:
                                   "checkpoint_sha256": p["checkpoint_sha256"], "policy": p["policy"], "opponent_id": p["opponent"],
                                   "verify_state": len(lines) < verify_first})
     stage = job.new_stage("branch")
-    d = {"name": f"branch-{job.dir.name}-{stage.split('/')[1]}", "save_replay": True, "concede": True, "act_log": True,
+    d = {"name": stage, "save_replay": True, "concede": True, "act_log": True,
          "max_frames": job.cfg["horizon"] + TAIL, "wall_timeout_s": WALL_S, "seeds": [ln["trunk"]["seed"] for ln in lines], "branches": LINES,
          "matchup": matchups([next(k for k, v in MAPS.items() if v == ln["trunk"]["map"]) for ln in lines], job.cfg["checkpoint"], job.cfg["opponent"])}
     sd = write_stage(job, stage, d, {"kind": "branch", "games": len(lines), "dropped": dropped}, {LINES: dump_lines(lines)}, unique=False)
@@ -555,7 +583,7 @@ def opponent_prefix_acts(trunk_acts: Path, branch_acts: Path, f_t: int) -> dict:
     return {"source": "acts", "match": first is None or first > f_t, "first_diff_frame": first}
 
 
-def branch_rows(job: Job, stage: str, play: dict) -> list[dict]:
+def branch_rows(job: Job, stage: str) -> list[dict]:
     sd = job.dir / stage
     lines = jsonl(sd / LINES)
     games = latest_games(sd)
@@ -565,12 +593,12 @@ def branch_rows(job: Job, stage: str, play: dict) -> list[dict]:
         rec = games.get(k)
         row = rows.get((rec["hostd_id"], 0)) if rec else None
         br = (row or {}).get("branch")
-        pinfo = play.get((rec or {}).get("infer_seed"), {})
+        g = rec or {}
         r = {"point": ln["point"], "alt": ln["alt"], "rules": ln["rules"], "repeat": ln["repeat"],
-             "game": {"job": rel(job.dir), "stage": stage, "game": k, "hostd_id": rec.get("hostd_id") if rec else None,
+             "game": {"job": rel(job.dir), "stage": stage, "game": k, "hostd_id": g.get("hostd_id"),
                       "attempt": (rec["hostd_id"] // run.ATTEMPT_STRIDE) if rec else None, "replay": rel(sd / "replays" / f"g{k}.rep"),
-                      "host": rec.get("host") if rec else None, "infer_host": pinfo.get("host"), "backend": pinfo.get("backend"),
-                      "precision": pinfo.get("precision"), "infer_seed": (rec or {}).get("infer_seed")},
+                      "host": g.get("host"), "infer_host": g.get("infer_host"), "backend": g.get("backend"),
+                      "precision": g.get("precision"), "infer_seed": g.get("infer_seed")},
              "valid": False, "invalid": None, "prefix": None, "restore_check": None, "state_check": None, "intervention": None, "samples": None,
              "metrics": None, "dilution": None, "end": None, "labels": None, "ops": None, "own_horizon": None, "score": None,
              "checkpoint_sha256": (row or {}).get("checkpoint_sha256"), "git": None}
@@ -620,14 +648,11 @@ def branch_rows(job: Job, stage: str, play: dict) -> list[dict]:
     return out
 
 
-def play_info(sd: Path) -> dict:
-    return {r.get("seed"): r for r in jsonl(sd / PLAY_LOG)}
-
-
 def collect(job: Job) -> dict:
+    merge(job)
     allr = []
     for st in job.stages("branch"):
-        allr += branch_rows(job, st, play_info(job.dir / st))
+        allr += branch_rows(job, st)
     write_durable(job.dir / BRANCHES, dump_lines(allr))
     n = len(allr)
     valid = sum(r["valid"] for r in allr)
@@ -658,65 +683,14 @@ def collect(job: Job) -> dict:
     return {"games": n, "valid": valid, "invalid": reasons, "alts": by_alt}
 
 
-class Server:
-    def __init__(self, checkpoint: str, listen: str, control: str, backend: str, capacity: int, seed: int, log_path: Path):
-        from uranium.runner.dagger import InferServer
-
-        cmd = [sys.executable, "-m", "uranium", "agent", "--listen", listen, "--control", control, "--checkpoint", checkpoint, "--backend", backend,
-               "--sample", "stochastic", "--require-route", "--capacity", str(capacity), "--seed", str(seed)]
-        self.inner = InferServer(cmd, log_path)
-        self.addr, self.control = self.inner.addr, self.inner.control
-        self.pid = self.inner.proc.pid
-
-    def close(self) -> None:
-        self.inner.close()
-
-
-def play(job: Job, stage: str, hosts: list[HostEntry], cfg, backend: str, infer: dict, take_over: bool, wait: bool) -> int:
-    from uranium.runner.dagger import Fence, Heartbeat, acquire
-    from uranium.storage.lock import LockBusy
-
-    sd = job.dir / stage
-    if not (sd / INFO).is_file():
-        raise BranchError(f"{sd}: no such stage")
-    plan = load_plan(sd / "plan.toml")
-    if len(latest_games(sd)) >= plan.games():
-        log(f"[branch] {stage}: every game recorded")
-        return 0
-    name = f"branch-{job.dir.name}-{stage.replace('/', '-')}"
-    try:
-        lease = acquire(cfg, name, take_over, wait)
-    except (LockBusy, ValueError) as e:
-        log(f"[branch] {stage} skipped: {e}")
-        return 1
-    fence = Fence(lease, cfg.stale_after)
-    seed = random.SystemRandom().randrange(1, 1 << 31)
-    server = None
-    beat = Heartbeat(lease, cfg.heartbeat_every, fence.mark_lost)
-    try:
-        server = Server(job.cfg["checkpoint"], infer["listen"], infer["control"], backend, plan.host_games or 16, seed,
-                        sd / "logs" / f"{cfg.host}-infer-{time.strftime('%Y%m%d_%H%M%S')}.log")
-        line = {"seed": seed, "host": cfg.host, "backend": backend, "precision": PRECISION.get(backend), "pid": server.pid,
-                "started": time.strftime("%Y-%m-%dT%H:%M:%S")}
-        with open(sd / PLAY_LOG, "a", encoding="utf-8") as f:
-            f.write(json.dumps(line) + "\n")
-        tag = {"infer_host": cfg.host, "backend": backend, "infer_seed": seed}
-        rc = run.run_plan(sd / "plan.toml", sd, hosts, {"addr": server.addr, "control": server.control}, guard=fence, stop=fence.stop, tag=tag)
-    finally:
-        beat.close()
-        if server is not None:
-            server.close()
-        if not fence.lost.is_set():
-            lease.release()
-    return rc
-
-
 def status(job: Job) -> str:
     out = [f"job {job.dir}: checkpoint {job.cfg['checkpoint']}, opponent {job.cfg['opponent']}, per cell {job.cfg['per_cell']}, repeats {job.cfg['repeats']}"]
-    for kind in ("trunk", "branch"):
-        for st in job.stages(kind):
-            plan = load_plan(job.dir / st / "plan.toml")
-            out.append(f"{st}: {len(latest_games(job.dir / st))} of {plan.games()} games recorded")
+    if (job.dir / EVAL_FILE).is_file():
+        from uranium.runner import evaljob
+
+        out.append(evaljob.status(job.dir, True).rstrip())
+    else:
+        out.append(f"no stage planned yet ({EVAL_FILE} written by trunk-plan)")
     return "\n".join(out)
 
 
@@ -725,7 +699,7 @@ def main(argv: list[str]) -> int:
     sub = p.add_subparsers(dest="cmd", required=True)
 
     def jobarg(sp):
-        sp.add_argument("--job", type=Path, required=True, help="job folder; relative paths are under URANIUM_SHARED_DIR (051-R12)")
+        sp.add_argument("--job", type=Path, required=True, help="job folder = evaluation job folder; relative paths are under URANIUM_SHARED_DIR (051-R12)")
 
     sp = sub.add_parser("init")
     jobarg(sp)
@@ -734,26 +708,20 @@ def main(argv: list[str]) -> int:
     sp.add_argument("--per-cell", type=int, default=10, help="trunks per (map, start) cell")
     sp.add_argument("--repeats", type=int, default=4)
     sp.add_argument("--sample", action="store_true", help="pre-run sample (051-AC9): 2 trunks (n 991, 992), 1 repeat")
+    sp.add_argument("--hosts", type=Path, help=f"hosts file copied to the job folder as {HOSTS_FILE} for eval-worker (default URANIUM_HOSTS_FILE)")
     for name in ("trunk-plan", "points", "status", "collect"):
         jobarg(sub.add_parser(name))
     sp = sub.add_parser("branch-plan")
     jobarg(sp)
     sp.add_argument("--verify-first", type=int, default=0, help="first branch games with verify_state = true (051-R6, test only)")
-    sp = sub.add_parser("play")
-    jobarg(sp)
-    sp.add_argument("--stage", required=True, help="trunk/s<k> or branch/s<k>")
-    sp.add_argument("--host", action="append", default=[], help="hostd address (default --hosts or URANIUM_HOSTS_FILE)")
-    sp.add_argument("--hosts", type=Path)
-    sp.add_argument("--backend", choices=("cuda", "rocm", "cpu"), required=True)
-    sp.add_argument("--infer-listen", default="127.0.0.1:7793")
-    sp.add_argument("--infer-control", default="127.0.0.1:7794")
-    sp.add_argument("--take-over", action="store_true")
-    sp.add_argument("--no-wait", action="store_true")
     a = p.parse_args(argv)
     try:
         d = a.job if a.job.is_absolute() or shared_root() is None else shared_root() / a.job
         if a.cmd == "init":
-            job = init(d, a.checkpoint, a.opponent, a.per_cell, a.repeats, a.sample)
+            hosts = a.hosts or hosts_file()
+            if hosts is None and not (d / HOSTS_FILE).is_file():
+                raise BranchError(f"no hosts file: --hosts or URANIUM_HOSTS_FILE ({HOSTS_FILE} of the evaluation job, 020-R15 ①)")
+            job = init(d, a.checkpoint, a.opponent, a.per_cell, a.repeats, a.sample, hosts)
             print(status(job))
             return 0
         job = Job.load(d)
@@ -771,19 +739,8 @@ def main(argv: list[str]) -> int:
         if a.cmd == "collect":
             print(json.dumps(collect(job)))
             return 0
-        if a.cmd == "status":
-            print(status(job))
-            return 0
-        from uranium.storage.config import StorageConfig
-
-        hosts = [HostEntry(h) for h in a.host]
-        if not hosts:
-            f = a.hosts or hosts_file()
-            if f is None:
-                raise BranchError("no hosts: --host, --hosts or URANIUM_HOSTS_FILE (020-R6)")
-            hosts = load_hosts(f)
-        return play(job, a.stage, hosts, StorageConfig.from_env(), a.backend, {"listen": a.infer_listen, "control": a.infer_control},
-                    a.take_over, not a.no_wait)
+        print(status(job))
+        return 0
     except (BranchError, PlanError, seeds.SeedRangeError, run.RunError, OSError, RuntimeError, ValueError) as e:
         print(f"Error: {e}", file=sys.stderr)
         return 2

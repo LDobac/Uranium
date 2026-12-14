@@ -59,6 +59,7 @@ def model_players(plan: Plan) -> list[tuple[str, str]]:
 class Stage:
     name: str
     plan: Plan
+    path: Path | None = None
 
     def games(self) -> int:
         return self.plan.games()
@@ -109,7 +110,7 @@ class EvalJob:
             for s in stages:
                 if any(k in mine for k in model_players(s.plan)) and s.plan.concede != plan.concede:
                     raise JobError(f"stages `{s.name}` and `{plan.name}` share a model but differ in concede")
-            stages.append(Stage(plan.name, plan))
+            stages.append(Stage(plan.name, plan, d / p))
         if len(stages) >= ATTEMPT_BASE // STAGE_BASE:
             raise JobError(f"too many stages ({len(stages)})")
         lease_id = f"eval-{d.name}"

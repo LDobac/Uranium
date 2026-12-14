@@ -227,6 +227,18 @@ class Shared:
     results: object = None
     guard: object = None
     branch: object = None
+    spec_of: object = None
+    agents_of: object = None
+
+    def policy(self, job: Job, index: int):
+        if self.spec_of is not None:
+            return self.spec_of(job, index)
+        return policy_spec(self.concede, job, index, self.branch)
+
+    def agents(self, job: Job, want: list[int]) -> list[tuple[object, list[int]]]:
+        if self.agents_of is not None:
+            return self.agents_of(job, want)
+        return [(self.agent, want)] if want else []
 
     def owned(self) -> bool:
         if self.guard is None or self.guard():
@@ -305,8 +317,10 @@ def play(conn: HostConn, addr: str, oss_ids: dict[str, str], sh: Shared, g: _Gam
     hid = hostd_id(job.spec.game_id, job.attempt)
     want = bridge_players(job)
     try:
-        for i in want:
-            sh.agent.route(hid, i, policy_spec(sh.concede, job, i, sh.branch))
+        agents = sh.agents(job, want)
+        for agent, idx in agents:
+            for i in idx:
+                agent.route(hid, i, sh.policy(job, i))
     except (OSError, RuntimeError, ValueError) as e:
         g.requeue()
         log(f"[run] agent route for game {job.spec.game_id} failed: {e}")
@@ -342,8 +356,8 @@ def play(conn: HostConn, addr: str, oss_ids: dict[str, str], sh: Shared, g: _Gam
         except (OSError, EOFError, control.ControlError) as e:
             with sh.lock:
                 sh.inflight.pop(gid, None)
-            if want:
-                drop_sessions(sh, hid, gid)
+            for agent, _ in agents:
+                drop_sessions(sh, agent, hid, gid)
             g.end(sh.record(job, addr, "Aborted", f"{HOSTD_LOST}: {e}", 0, oss_ids), None)
             log(f"[run] game {gid} Aborted: hostd {addr} lost")
             return False
@@ -355,15 +369,18 @@ def play(conn: HostConn, addr: str, oss_ids: dict[str, str], sh: Shared, g: _Gam
     detail = m.body.get("reason") or None
     missing = 0
     if want:
-        try:
-            got = sh.agent.connected(hid, len(want))
-        except (OSError, RuntimeError, ValueError) as e:
-            log(f"[run] agent session count for game {gid} failed: {e}")
-            got = None
+        counts = []
+        for agent, idx in agents:
+            try:
+                counts.append(agent.connected(hid, len(idx)))
+            except (OSError, RuntimeError, ValueError) as e:
+                log(f"[run] agent session count for game {gid} failed: {e}")
+                counts.append(None)
+        got = None if None in counts else sum(counts)
         lost = never_connected(got, len(want)) if got is not None and outcome == "Finished" else None
         if lost is not None:
             outcome, detail = "Aborted", lost
-        missing = session_results(sh, hid, gid, got or 0)
+        missing = sum(session_results(sh, agent, hid, gid, n or 0) for (agent, _), n in zip(agents, counts))
     rec = sh.record(job, addr, outcome, detail, int(m.body.get("wall_s", 0)), oss_ids)
     if missing:
         rec["session_results_missing"] = missing
@@ -375,13 +392,13 @@ def play(conn: HostConn, addr: str, oss_ids: dict[str, str], sh: Shared, g: _Gam
     return True
 
 
-def session_results(sh: Shared, hid: int, gid: int, got: int) -> int:
+def session_results(sh: Shared, agent, hid: int, gid: int, got: int) -> int:
     try:
-        recs = sh.agent.results(hid, got)
+        recs = agent.results(hid, got)
     except (OSError, RuntimeError, ValueError) as e:
         log(f"[run] agent session results for game {gid} failed: {e}")
         recs = None
-    if sh.results is None or not sh.owned():
+    if sh.results is None or not getattr(agent, "remote", True) or not sh.owned():
         return 0
     from uranium.runner.agent import began
 
@@ -393,12 +410,12 @@ def session_results(sh: Shared, hid: int, gid: int, got: int) -> int:
     return missing
 
 
-def drop_sessions(sh: Shared, hid: int, gid: int) -> None:
+def drop_sessions(sh: Shared, agent, hid: int, gid: int) -> None:
     try:
-        sh.agent.connected(hid, 0)
+        agent.connected(hid, 0)
     except (OSError, RuntimeError, ValueError) as e:
         log(f"[run] agent session count for game {gid} failed: {e}")
-    session_results(sh, hid, gid, 0)
+    session_results(sh, agent, hid, gid, 0)
 
 
 def host_slots(h: HostEntry, caps: dict, host_games: int | None, tag: str = "run") -> int | None:
@@ -429,7 +446,7 @@ def open_agent(plan: Plan, out: Path, agent: dict | None):
     from uranium.runner import agent as ag
 
     if any(m.p0.kind == "model" or m.p1.kind == "model" for m in plan.matchups) and not (agent or {}).get("control"):
-        raise RunError("plan has model players: model inference is not ported yet (P6.2); use a remote inference server with --agent-control")
+        raise RunError("plan has model players: play it as an evaluation job (`eval-worker`, 020-R15) or give a remote inference server with --agent-control")
     a = agent or {}
     if a.get("addr") and not a.get("control"):
         raise RunError("--agent needs --agent-control (route registration on the remote inference server, 020-R11)")

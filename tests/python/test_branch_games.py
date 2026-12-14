@@ -16,6 +16,7 @@ from uranium.agent.model import command_msg
 from uranium.agent.policies import PolicySpec, Router, act_msg, surrender_msg
 from uranium.measure.scout import ScoutTracker, held
 from uranium.runner import branch as rb
+from uranium.runner import evaljob as J
 from uranium.runner import run
 from uranium.runner.plan import PlanError, expand, parse_plan
 from uranium.step import STEP_FRAMES
@@ -334,6 +335,18 @@ def fake_job(root, per_cell=1):
     return job, stage
 
 
+def ledger(job, stage, games, results):
+    si = job.eval_stages().index(f"{stage}/plan.toml")
+    for name, rows in (("games", games), ("results", results)):
+        p = job.dir / name / "h.jsonl"
+        p.parent.mkdir(parents=True, exist_ok=True)
+        with open(p, "a", encoding="utf-8") as f:
+            for r in rows:
+                hid = J.hostd_id(si, r["game_id"], 0)
+                extra = {"hostd_id": hid, "stage": stage, "matchup": 0} if name == "games" else {}
+                f.write(json.dumps({**r, "game_id": hid, **extra}) + "\n")
+
+
 def fake_trunk(job, stage, sha="c" * 64, break_game=None):
     sd = job.dir / stage
     info = job.info(stage)
@@ -362,8 +375,7 @@ def fake_trunk(job, stage, sha="c" * 64, break_game=None):
             end = None
         (sd / "acts").mkdir(parents=True, exist_ok=True)
         (sd / "acts" / f"g{k}-a0-p0.jsonl").write_text("".join(json.dumps(x) + "\n" for x in lines + ([end] if end else [])), encoding="utf-8")
-    (sd / "games.jsonl").write_text("".join(json.dumps(x) + "\n" for x in games), encoding="utf-8")
-    (sd / "results.jsonl").write_text("".join(json.dumps(x) + "\n" for x in results), encoding="utf-8")
+    ledger(job, stage, games, results)
 
 
 def test_trunk_plan_cells_seed_block_051_r17(tmp_path, monkeypatch):
@@ -381,10 +393,10 @@ def test_trunk_plan_cells_seed_block_051_r17(tmp_path, monkeypatch):
     assert plan.snapshots == rb.B1_RULES and all(m.p1.kind == "oss" and m.p1.name == "ZZZKBot" for m in plan.matchups)
     other = rb.init(tmp_path / "j2", CK, "ZZZKBot", 3, 2, False)
     rb.trunk_plan(other)
-    assert (other.dir / "trunk/s1/plan.toml").read_text(encoding="utf-8").replace("j2", "job") == (job.dir / stage / "plan.toml").read_text(encoding="utf-8")
+    assert (other.dir / "trunk-s1/plan.toml").read_text(encoding="utf-8").replace("j2", "job") == (job.dir / stage / "plan.toml").read_text(encoding="utf-8")
     s = rb.init(tmp_path / "s", CK, "ZZZKBot", 10, 4, True)
     rb.trunk_plan(s)
-    assert [g["n"] for g in s.info("trunk/s1")["games"]] == [991, 992]
+    assert [g["n"] for g in s.info("trunk-s1")["games"]] == [991, 992]
 
 
 def test_points_branch_plan_deterministic_and_checks_051_r10_051_ac1(tmp_path, monkeypatch):
@@ -422,7 +434,7 @@ def test_points_refusals_051_r10(tmp_path, monkeypatch, brk, why):
     with pytest.raises(br.BranchError, match="short of trunks"):
         rb.branch_plan(job)
     nxt = rb.trunk_plan(job)
-    assert nxt == "trunk/s2" and len(job.info(nxt)["games"]) == 1
+    assert nxt == "trunk-s2" and len(job.info(nxt)["games"]) == 1
     assert job.info(nxt)["games"][0]["n"] not in {g["n"] for g in job.info(stage)["games"]}
 
 
@@ -451,8 +463,7 @@ def fake_branch(job, stage, ours: dict):
                         "model": {"scv_min_1m": 6}, "branch": rec})
         end = {"end": {"obs": 0, "policy": ln["policy"], "checkpoint_sha256": ln["checkpoint_sha256"], "git": "g"}}
         (sd / "acts" / f"g{k}-a0-p0.jsonl").write_text(json.dumps(end) + "\n", encoding="utf-8")
-    (sd / "games.jsonl").write_text("".join(json.dumps(x) + "\n" for x in games), encoding="utf-8")
-    (sd / "results.jsonl").write_text("".join(json.dumps(x) + "\n" for x in results), encoding="utf-8")
+    ledger(job, stage, games, results)
     return lines
 
 

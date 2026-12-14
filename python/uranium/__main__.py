@@ -117,7 +117,7 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("plan-check", help="plan seed range check (050-R19)", add_help=False)
     sub.add_parser("run", help="run a matchup plan on hostd hosts (020)", add_help=False)
     sub.add_parser("dagger-round", help="DAgger round games: plan, play parts, merge, memory monitor (041-R22)", add_help=False)
-    sub.add_parser("branch", help="losing-situation branch games: trunk and branch plans, play, points, collect (051-R17)", add_help=False)
+    sub.add_parser("branch", help="losing-situation branch games: trunk and branch plans of an evaluation job, points, collect (051-R17)", add_help=False)
     sub.add_parser("cmddump", help="replay command stream as JSON (050-R9)", add_help=False)
     sub.add_parser("opsdump", help="052 ops metrics from 048 shards", add_help=False)
     sub.add_parser("eval-worker", help="play an evaluation job's games while holding its lease (020-R15)", add_help=False)

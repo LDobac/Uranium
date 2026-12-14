@@ -183,7 +183,7 @@ def test_020_r11_r4_t0_routes_and_bridge_never_connected(tmp_path, monkeypatch):
 def test_020_r11_model_plans_need_inference(tmp_path):
     pf = tmp_path / "p.toml"
     pf.write_text(PLAN.replace('p0 = { kind = "oss", name = "ub", race = "protoss" }', 'p0 = { kind = "model", checkpoint = "x/ckpt-1" }'), encoding="utf-8")
-    with pytest.raises(run.RunError, match="model inference"):
+    with pytest.raises(run.RunError, match="evaluation job"):
         run.run_plan(pf, tmp_path / "o", [], install_signals=False)
 
 
@@ -390,13 +390,13 @@ def test_020_r13_missing_session_results_counted_after_wait(monkeypatch):
 
     sh = types.SimpleNamespace(agent=Agent(), results=Sink(), owned=lambda: True)
     t = time.monotonic()
-    assert run.session_results(sh, 5, 1, 2) == 1
+    assert run.session_results(sh, sh.agent, 5, 1, 2) == 1
     assert time.monotonic() - t >= 0.3 and polls.count(False) > 1 and polls[-1] is True
     assert sh.results.rows == [{"game_id": 5, "slot": 0}] and 5 not in held
     held[6] = [{"game_id": 6, "slot": 0}]
-    run.drop_sessions(sh, 6, 2)
+    run.drop_sessions(sh, sh.agent, 6, 2)
     assert 6 not in held and sh.results.rows[-1] == {"game_id": 6, "slot": 0}
-    assert run.session_results(types.SimpleNamespace(agent=Agent(), results=None), 7, 3, 2) == 0
+    assert run.session_results(types.SimpleNamespace(agent=Agent(), results=None), Agent(), 7, 3, 2) == 0
     pl = P.parse_plan({"name": "s", "matchup": [{"map": "fighting_spirit", "games": 1, "p0": {"kind": "t0", "race": "terran"},
                                                   "p1": {"kind": "oss", "name": "b", "race": "zerg"}}]})
     g = {"game_id": 1, "hostd_id": 5, "matchup": 0, "map": "FightingSpirit", "outcome": "Finished", "session_results_missing": 1}
@@ -459,11 +459,11 @@ def test_020_r13_rejected_sessions_do_not_end_the_wait(monkeypatch):
     sh = types.SimpleNamespace(agent=Agent(), results=Sink(), owned=lambda: True)
     later.start()
     t = time.monotonic()
-    assert run.session_results(sh, 9, 1, 1) == 0
+    assert run.session_results(sh, sh.agent, 9, 1, 1) == 0
     assert time.monotonic() - t < 0.3 and sh.results.rows == [rejected, failed, real]
     held.remove(real)
     sh.results.rows.clear()
-    assert run.session_results(sh, 9, 1, 1) == 1 and sh.results.rows == [rejected, failed]
+    assert run.session_results(sh, sh.agent, 9, 1, 1) == 1 and sh.results.rows == [rejected, failed]
 
 
 @pytest.mark.cpp
