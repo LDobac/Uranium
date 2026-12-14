@@ -325,8 +325,6 @@ def make_window(main: Data, la: Data | None, raw: dict, rows: np.ndarray, reach:
 
 
 class Trainer:
-    segment_graphs = True
-
     def __init__(self, cfg: TrainCfg, items: list, device, *, net_sizes: dict | None = None, bins: wt.Bins | None = None, pre_of=None,
                  wm_cfg=None, belief_kw: dict | None = None, inp=None, feed_opt: dict | None = None, recompute: bool = True,
                  provisional: bool = False, subset: str = ""):
@@ -637,7 +635,7 @@ class Trainer:
         amp = torch.autocast(self.device.type, dtype=torch.bfloat16, enabled=self.device.type == "cuda")
         backward = None
         with amp:
-            if self.recompute and self.segment_graphs and train_graph() != "off":
+            if self.recompute and train_graph() != "off":
                 loss, parts, out, backward = window_forward(m, win, st, drop, self.weights, self._run_segment())
             else:
                 loss, parts, out = window_loss(m, win, st, drop, self.weights, self.cfg.segment, self.recompute)
@@ -654,7 +652,7 @@ class Trainer:
             else:
                 backward()
             self.after_backward()
-            norm =float(torch.nn.utils.clip_grad_norm_(self.params, self.cfg.grad_clip))
+            norm = float(torch.nn.utils.clip_grad_norm_(self.params, self.cfg.grad_clip))
             skipped = skip_norm(norm)
             if skipped:
                 self.counters["skipped_norm"] = self.counters.get("skipped_norm", 0) + 1
@@ -735,7 +733,7 @@ class Trainer:
     def _run_segment(self) -> int:
         from uranium.model.stage1 import train_graph, train_segment
 
-        if self.recompute and self.segment_graphs and train_graph() != "off":
+        if self.recompute and train_graph() != "off":
             return train_segment(self.cfg.segment)
         return self.cfg.segment
 
@@ -747,7 +745,7 @@ class Trainer:
 
         if not self.recompute:
             return "none"
-        mode = train_graph() if self.segment_graphs else "off"
+        mode = train_graph()
         if mode == "off":
             return f"segment {self.cfg.segment}"
         path = "graph" if mode == "on" and self.device.type == "cuda" else "manual"

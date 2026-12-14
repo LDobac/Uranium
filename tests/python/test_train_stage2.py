@@ -264,8 +264,8 @@ def test_deferred_bc_label_scored_at_obs_row_041_r1(data, monkeypatch):
             for s0 in range(0, sw.steps, seg):
                 a, b = np.searchsorted(sw.bc_col, [s0, s0 + seg], "left")
                 src, row = sw.bc_src[a:b], sw.bc_row[a:b]
-                cap = m2.bc_cap(int(b - a))
-                assert cap % m2.BC_PAD == 0 and cap >= b - a
+                cap = m2.bc_cap(int(b - a), sw.lanes * seg)
+                assert cap >= b - a and (cap == 0) == (b == a)
                 want.append(m2._padded((src // sw.steps) * seg + (src % sw.steps) % seg, cap))
                 own.append(m2._padded((row // sw.steps) * seg + (row % sw.steps) % seg, cap))
             want, own = torch.cat(want), torch.cat(own)
@@ -588,10 +588,13 @@ def test_stage2_segment_graph_inputs_same_as_window_cpu_032_r19(data):
         m = tr.model
         seg, r, x_target, counts, bel_count, drop = _segment_args(tr, win)
         g, h, n = tr._zero_state()
+        heads_rows = 0
         for s0 in range(0, win.steps, seg):
             inp = seggraph.segment_inputs(win, x_target, counts, bel_count, drop, s0, seg, r)
             static = seggraph._StaticWindow(win.lanes, seg, inp)
-            assert static.extra is not None and inp["extra"]["rows"].numel() % 16 == 0
+            nb = int(inp["extra"]["rows"].numel())
+            assert static.extra is not None and (nb in (0, win.lanes * seg // 2) or nb % (win.lanes * seg) == 0)
+            heads_rows += nb
             out = []
             for w, xt, dr, a in ((static, inp["x_target"], inp["drop"], 0), (win, x_target, drop, s0)):
                 m.zero_grad(set_to_none=True)
@@ -604,8 +607,9 @@ def test_stage2_segment_graph_inputs_same_as_window_cpu_032_r19(data):
             assert pa.keys() == pb.keys() and {"bc", "imagine", "critic"} <= set(pa)
             assert all(torch.equal(v, pb[k]) for k, v in pa.items())
             assert ga.keys() == gb.keys() and all(torch.equal(v, gb[k]) for k, v in ga.items())
-            assert any(k.startswith("net.heads.") for k in ga) and any(k.startswith("net.imagine.") for k in ga)
+            assert any(k.startswith("net.heads.") for k in ga) == (nb > 0) and any(k.startswith("net.imagine.") for k in ga) == (nb > 0)
             g, h, n = gx, hx, nx
+        assert heads_rows > 0
         win.extra = lambda *a, **k: None
         with pytest.raises(RuntimeError, match="fixed-shape"):
             seggraph.segment_inputs(win, x_target, counts, bel_count, drop, 0, seg, r)
@@ -613,27 +617,66 @@ def test_stage2_segment_graph_inputs_same_as_window_cpu_032_r19(data):
         tr.close()
 
 
-@pytest.mark.parametrize("pad", [1, 64])
-def test_stage2_bc_padding_same_formula_032_r19(data, monkeypatch, pad):
+@pytest.mark.parametrize("cap", ["exact", "rows"])
+def test_stage2_bc_padding_same_formula_032_r19(data, monkeypatch, cap):
     from uranium.model import stage2
 
+    real = stage2.bc_cap
+    other = {"exact": lambda n, rows: n, "rows": lambda n, rows: 0 if n <= 0 else -(-n // rows) * rows}[cap]
     out = {}
-    for p in (16, pad):
-        monkeypatch.setattr(stage2, "BC_PAD", p)
+    for name, fn in (("default", real), (cap, other)):
+        monkeypatch.setattr(stage2, "bc_cap", fn)
         tr = make(data)
         try:
             win = tr._window()
             loss, parts = _window_loss(tr, win, tr.weights)
             loss.backward()
-            caps = {int(v["rows"].numel()) for v in tr.last_sw.segs.values()}
-            out[p] = (float(loss.detach()), {k: float(parts[k]) for k in ("bc", "imagine", "critic")}, _grads(tr.model))
+            sw = tr.last_sw
+            for (s0, s1), v in sw.segs.items():
+                a, b = np.searchsorted(sw.bc_col, [s0, s1], "left")
+                n = int(b - a)
+                assert v["rows"].numel() == fn(n, sw.lanes * (s1 - s0)), (name, s0)
+                if v["rows"].numel() > n:
+                    assert bool((v["rows"][n:] == v["rows"][0]).all()) and bool((v["w"][n:] == 0).all())
+                    assert bool((v["labels"].action[n:] == v["labels"].action[0]).all())
+            out[name] = (float(loss.detach()), {k: float(parts[k]) for k in ("bc", "imagine", "critic")}, _grads(tr.model))
         finally:
             tr.close()
-        assert caps and all(c % p == 0 for c in caps)
-    a, b = out[16], out[pad]
+    a, b = out["default"], out[cap]
     assert b[0] == pytest.approx(a[0], rel=1e-6)
     assert all(b[1][k] == pytest.approx(v, rel=1e-6) for k, v in a[1].items()) and a[1]["bc"] > 0
     assert a[2].keys() == b[2].keys() and all(torch.allclose(b[2][k], v, rtol=1e-5, atol=1e-7) for k, v in a[2].items())
+
+
+def test_stage2_bc_cap_levels_032_r19():
+    from uranium.model.stage2 import bc_cap
+
+    assert [bc_cap(n, 64) for n in (0, 1, 32, 33, 64, 65, 128, 129)] == [0, 32, 32, 64, 64, 128, 128, 192]
+    assert [bc_cap(n, 2) for n in (0, 1, 2, 3)] == [0, 1, 2, 4]
+
+
+def test_stage2_padding_never_reads_other_label_rows_032_r19(data):
+    from uranium.model.batch import ActionBatch
+    from uranium.model.stage2 import HEAD_WEIGHTS
+
+    tr = make(data)
+    try:
+        win = tr._window()
+        sw = tr.last_sw
+        base = _window_loss(tr, win, tr.weights)[1]
+        keep = torch.zeros(sw.labels.action.shape[0], dtype=torch.bool)
+        keep[sw.bc_row] = True
+        bad = {k: getattr(sw.labels, k).clone() for k in ("action", "queued", "selected", "target_unit", "target_loc")}
+        for k, v in bad.items():
+            v[~keep] = 10 ** 7
+        sw.labels = ActionBatch(**bad)
+        sw.segs.clear()
+        got = _window_loss(tr, win, tr.weights)[1]
+    finally:
+        tr.close()
+    assert bool((~keep).any())
+    for k in ("bc", "imagine", "critic", *(f"bc.{h}" for h in HEAD_WEIGHTS)):
+        assert torch.equal(got[k], base[k]), k
 
 
 @pytest.mark.parametrize("graph", ["off", "manual"])
@@ -653,7 +696,7 @@ def test_stage2_window_without_bc_rows_leaves_bc_params_041_r1_032_r19(data, mon
         before = [p.detach().clone() for p in bc]
         enc = [p.detach().clone() for p in tr.model.net.encoder.parameters()]
         assert tr.train() and tr.train()
-        assert tr.last_sw.bc_rows == 0 and tr.last["bc"] == 0.0 and tr.last["imagine"] == 0.0 and tr.last["critic"] is not None
+        assert tr.last_sw.bc_n == 0 and tr.last["bc"] == 0.0 and tr.last["imagine"] == 0.0 and tr.last["critic"] is not None
         assert bc and all(torch.equal(p, b) for p, b in zip(bc, before))
         held = {id(k) for k in tr.opt.state}
         assert not any(id(p) in held for p in bc)
@@ -1648,3 +1691,15 @@ def test_train2_main_cell_flags_041_r37(tmp_path, monkeypatch, capsys):
     assert "dagger_shards" in capsys.readouterr().err
     with pytest.raises(_Reached):
         train2.main(["--run", "c", "--init", str(src), "--cell", "mix", *argv])
+
+
+def test_graph_learn_params_keeps_bc_params_without_grad_032_r19():
+    from types import SimpleNamespace
+
+    from uranium.model.seggraph import SegmentGraphs
+
+    a, b, c = (torch.nn.Parameter(torch.ones(2)) for _ in range(3))
+    a.grad = torch.ones(2)
+    g = SimpleNamespace()
+    SegmentGraphs.learn_params(g, [a, b, c], [b])
+    assert [id(p) for p in g.params] == [id(a), id(b)] and len(g.gbuf) == 2 and g.trainable == [id(a), id(b), id(c)]

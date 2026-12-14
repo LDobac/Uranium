@@ -403,7 +403,7 @@ class Stage2Trainer(train.Trainer):
         return win
 
     def after_backward(self) -> None:
-        if self.last_sw is not None and self.last_sw.bc_rows == 0:
+        if self.last_sw is not None and self.last_sw.bc_n == 0:
             for p in bc_params(self.model):
                 p.grad = None
 

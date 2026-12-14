@@ -260,7 +260,7 @@ def window_forward(model: Stage1, win: Window, state: State, drop, weights: Loss
 
         def first_backward():
             back()
-            graphs.learn_params(model.parameters())
+            graphs.learn_params(model.parameters(), win.extra.params(model) if hasattr(win.extra, "params") else ())
 
         return total, parts, out, first_backward
     return _manual_forward(model, win, state, drop, weights, seg, x_target, counts, bel_count, amp)

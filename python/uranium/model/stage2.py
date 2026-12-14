@@ -12,7 +12,6 @@ HEAD_WEIGHTS = {"action": 1.0, "queued": 0.2, "selected": 1.0, "target_unit": 1.
 IMAGINE_WEIGHTS = {"type": 1.0, "loc": 1.0}
 CRITIC_WEIGHT = 0.5
 RESULT_VALUE = {0: 1.0, 1: -1.0, 2: 0.0}
-BC_PAD = 16
 
 
 @dataclass
@@ -37,7 +36,7 @@ class Stage2Window:
     critic_count: torch.Tensor
     priv_of: object
     weights: Stage2Weights
-    bc_rows: int = 0
+    bc_n: int = 0
     segs: dict = field(default_factory=dict)
 
 
@@ -83,12 +82,15 @@ def enc_rows(enc: Encoded, rows) -> Encoded:
     return Encoded(enc.x[rows], enc.e[rows], enc.s8[rows], [s[rows] for s in enc.skips], enc.c[rows], enc.s_raw[rows])
 
 
-def bc_cap(n: int) -> int:
-    return max(1, -(-n // BC_PAD)) * BC_PAD
+def bc_cap(n: int, rows: int) -> int:
+    if n <= 0:
+        return 0
+    half = max(1, rows // 2)
+    return half if n <= half else -(-n // rows) * rows
 
 
 def _padded(t: torch.Tensor, cap: int) -> torch.Tensor:
-    return torch.cat([t, t.new_zeros(cap - t.shape[0])])
+    return torch.cat([t, t[:1].expand(cap - t.shape[0])])
 
 
 def segment_inputs(sw: Stage2Window, s0: int, s1: int) -> dict:
@@ -97,12 +99,13 @@ def segment_inputs(sw: Stage2Window, s0: int, s1: int) -> dict:
         return got
     seg = s1 - s0
     a, b = (int(x) for x in np.searchsorted(sw.bc_col, [s0, s1], "left"))
-    cap = bc_cap(b - a)
+    cap = bc_cap(b - a, sw.lanes * seg)
     src = sw.bc_src[a:b]
+    w = sw.bc_w[a:b]
     rows = _padded((src // sw.steps) * seg + (src % sw.steps - s0), cap)
-    out = {"rows": rows, "w": _padded(sw.bc_w[a:b], cap), "labels": sw.labels.index(_padded(sw.bc_row[a:b], cap)), "bc_count": sw.bc_count,
-           "critic_y": sw.critic_y[:, s0:s1].reshape(-1), "critic_w": sw.critic_w[:, s0:s1].reshape(-1), "critic_count": sw.critic_count,
-           "priv": sw.priv_of(s0, s1), "weights": sw.weights}
+    out = {"rows": rows, "w": torch.cat([w, w.new_zeros(cap - w.shape[0])]), "labels": sw.labels.index(_padded(sw.bc_row[a:b], cap)),
+           "bc_count": sw.bc_count, "critic_y": sw.critic_y[:, s0:s1].reshape(-1), "critic_w": sw.critic_w[:, s0:s1].reshape(-1),
+           "critic_count": sw.critic_count, "priv": sw.priv_of(s0, s1), "weights": sw.weights}
     sw.segs[(s0, s1)] = out
     return out
 
@@ -115,19 +118,21 @@ def segment_loss(model: Stage1, inp: dict, obs, enc, gr, u):
     sp = net.skip(gr_f, u.reshape(rows, -1))
     zero = sp.new_zeros((), dtype=torch.float32)
     r, w, lab = inp["rows"], inp["w"], inp["labels"]
-    den = inp["bc_count"].clamp_min(1.0)
-    e = enc_rows(enc, r)
-    o = obs.index(r)
-    logp = net.heads(sp[r], e, o, lab, 1.0, None)["logp"].float()
-    heads = {}
-    bc_total = zero
-    for j, h in enumerate(HEAD_NAMES):
-        heads[h] = (-logp[:, j] * w).sum() / den
-        bc_total = bc_total + wt.heads[h] * heads[h]
-    cell = coarse_label(lab, net.table, o.entity_cell, net.cfg.input.map_size, net.cfg.heads.imagine_grid, o.entity_mask)
-    ilp = net.imagine(gr_f[r], o.type_mask, {"action": lab.action, "loc": cell})["logp"].float()
-    im = {"type": (-ilp[:, 0] * w).sum() / den, "loc": (-ilp[:, 1] * w).sum() / den}
-    im_total = wt.imagine["type"] * im["type"] + wt.imagine["loc"] * im["loc"]
+    heads = {h: zero for h in HEAD_NAMES}
+    im = {"type": zero, "loc": zero}
+    bc_total, im_total = zero, zero
+    if r.shape[0] > 0:
+        den = inp["bc_count"].clamp_min(1.0)
+        e = enc_rows(enc, r)
+        o = obs.index(r)
+        logp = net.heads(sp[r], e, o, lab, 1.0, None)["logp"].float()
+        for j, h in enumerate(HEAD_NAMES):
+            heads[h] = (-logp[:, j] * w).sum() / den
+            bc_total = bc_total + wt.heads[h] * heads[h]
+        cell = coarse_label(lab, net.table, o.entity_cell, net.cfg.input.map_size, net.cfg.heads.imagine_grid, o.entity_mask)
+        ilp = net.imagine(gr_f[r], o.type_mask, {"action": lab.action, "loc": cell})["logp"].float()
+        im = {"type": (-ilp[:, 0] * w).sum() / den, "loc": (-ilp[:, 1] * w).sum() / den}
+        im_total = wt.imagine["type"] * im["type"] + wt.imagine["loc"] * im["loc"]
     v = net.critic(sp, PrivBatch(inp["priv"]))
     critic = (((v.float() - inp["critic_y"]) ** 2) * inp["critic_w"]).sum() / inp["critic_count"].clamp_min(1.0)
     loss = bc_total + im_total + wt.critic * critic
@@ -152,6 +157,9 @@ class SegmentExtra:
 
     def __init__(self, sw: Stage2Window):
         self.sw = sw
+
+    def params(self, model) -> list:
+        return bc_params(model)
 
     def inputs(self, s0: int, s1: int) -> dict:
         return segment_inputs(self.sw, s0, s1)

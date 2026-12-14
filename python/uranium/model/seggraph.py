@@ -161,9 +161,10 @@ class SegmentGraphs:
     def ready(self) -> bool:
         return self.params is not None
 
-    def learn_params(self, params) -> None:
+    def learn_params(self, params, extra=()) -> None:
         params = list(params)
-        self.params = [p for p in params if p.grad is not None]
+        keep = {id(p) for p in extra}
+        self.params = [p for p in params if p.grad is not None or id(p) in keep]
         self.gbuf = [torch.zeros_like(p) for p in self.params]
         self.trainable = [id(p) for p in params if p.requires_grad]
 
