@@ -580,7 +580,7 @@ def _segment_args(tr, win):
 
 
 def test_stage2_segment_graph_inputs_same_as_window_cpu_032_r19(data):
-    from uranium.model import seggraph, stage1
+    from uranium.model import seggraph, stage1, stage2
 
     tr = make(data)
     try:
@@ -593,7 +593,9 @@ def test_stage2_segment_graph_inputs_same_as_window_cpu_032_r19(data):
             inp = seggraph.segment_inputs(win, x_target, counts, bel_count, drop, s0, seg, r)
             static = seggraph._StaticWindow(win.lanes, seg, inp)
             nb = int(inp["extra"]["rows"].numel())
-            assert static.extra is not None and (nb in (0, win.lanes * seg // 2) or nb % (win.lanes * seg) == 0)
+            sw = tr.last_sw
+            a, b = np.searchsorted(sw.bc_col, [s0, s0 + seg], "left")
+            assert static.extra is not None and nb == stage2.bc_cap(int(b - a), win.lanes * seg) and nb >= b - a
             heads_rows += nb
             out = []
             for w, xt, dr, a in ((static, inp["x_target"], inp["drop"], 0), (win, x_target, drop, s0)):
@@ -651,8 +653,8 @@ def test_stage2_bc_padding_same_formula_032_r19(data, monkeypatch, cap):
 def test_stage2_bc_cap_levels_032_r19():
     from uranium.model.stage2 import bc_cap
 
-    assert [bc_cap(n, 64) for n in (0, 1, 32, 33, 64, 65, 128, 129)] == [0, 32, 32, 64, 64, 128, 128, 192]
-    assert [bc_cap(n, 2) for n in (0, 1, 2, 3)] == [0, 1, 2, 4]
+    assert [bc_cap(n, 64) for n in (0, 1, 32, 33, 64, 65, 72, 73, 129)] == [0, 32, 32, 64, 64, 72, 72, 80, 136]
+    assert [bc_cap(n, 2) for n in (0, 1, 2, 3)] == [0, 1, 2, 3]
 
 
 def test_stage2_padding_never_reads_other_label_rows_032_r19(data):

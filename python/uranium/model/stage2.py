@@ -85,8 +85,12 @@ def enc_rows(enc: Encoded, rows) -> Encoded:
 def bc_cap(n: int, rows: int) -> int:
     if n <= 0:
         return 0
-    half = max(1, rows // 2)
-    return half if n <= half else -(-n // rows) * rows
+    if n <= rows // 2:
+        return max(1, rows // 2)
+    if n <= rows:
+        return rows
+    step = max(1, rows // 8)
+    return -(-n // step) * step
 
 
 def _padded(t: torch.Tensor, cap: int) -> torch.Tensor:
