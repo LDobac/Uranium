@@ -1359,6 +1359,33 @@ def test_skip_diagnostic_saved_and_replays_window_041_r3_041_ac15_k544(data, tmp
         c.close()
 
 
+def test_skip_diagnostic_cap_free_space_and_streak_warning_041_r3_041_ac15_k544(data, tmp_path, monkeypatch, capsys):
+    from uranium import train
+
+    _force_skips(monkeypatch, (1, 2, 3, 4))
+    monkeypatch.setattr(train, "DIAG_MAX", 2)
+    monkeypatch.setattr(train, "SKIP_WARN", 3)
+    diag = tmp_path / "diag"
+    tr = make(data)
+    try:
+        tr.diag = diag
+        logs = {}
+        while tr.step < 4:
+            assert tr.train()
+            logs[tr.step] = (tr.last.get("diag"), tr.last.get("skip_streak"))
+        assert logs == {1: (None, None), 2: ("skip-00000002", 1), 3: ("skip-00000003", 2), 4: (None, 3)}
+        err = capsys.readouterr().err
+        assert "cap 2" in err and "3 updates in a row skipped (update 4" in err
+        monkeypatch.setattr(train, "DIAG_MAX", 10)
+        monkeypatch.setattr(train, "DIAG_RESERVE", 1 << 40)
+        assert tr.train() and tr.last["skipped"] and tr.last["diag"] is None and tr.last["skip_streak"] == 4
+        assert "GiB free" in capsys.readouterr().err
+        assert tr.train() and not tr.last["skipped"] and "skip_streak" not in tr.last
+    finally:
+        tr.close()
+    assert sorted(p.name for p in diag.iterdir()) == ["skip-00000002", "skip-00000003"]
+
+
 def test_outcome_time_limit_and_branch_rows_k233_k452_k234(tmp_path):
     from uranium import wmlabel
 

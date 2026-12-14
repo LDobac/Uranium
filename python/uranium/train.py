@@ -83,6 +83,9 @@ FINGERPRINT_IF_SET = ("belief_mix",)
 DECAY_SHARE = 0.05
 GRAD_RATIO = 10.0
 SKIP_NORM = 1e3
+SKIP_WARN = 5
+DIAG_MAX = 20
+DIAG_RESERVE = 2
 
 
 def skip_norm(norm: float) -> bool:
@@ -407,6 +410,7 @@ class Trainer:
         self.diag: Path | None = None
         self.diag_model: Path | None = None
         self.feed_meta: tuple = (None, None)
+        self.skip_streak = 0
 
     def new_optimizer(self):
         import torch
@@ -674,6 +678,7 @@ class Trainer:
                 m.wm.ema.update(m.net.encoder, m.wm.cfg.ema_tau)
         if skipped:
             self.counters["skipped"] += 1
+        self.skip_streak = self.skip_streak + 1 if skipped else 0
         g2, h2, n2 = out.g.detach().float(), out.h.detach().float(), out.n.detach()
         bad = ~(torch.isfinite(g2).all(1) & torch.isfinite(h2).flatten(1).all(1))
         resets = int(bad.sum())
@@ -709,9 +714,30 @@ class Trainer:
         if self.device.type == "cuda":
             self.last["max_alloc_gib"] = torch.cuda.max_memory_allocated(self.device) / 2**30
             self.last["max_reserved_gib"] = torch.cuda.max_memory_reserved(self.device) / 2**30
+        if self.skip_streak:
+            self.last["skip_streak"] = self.skip_streak
+            if self.skip_streak % SKIP_WARN == 0:
+                from uranium.storage.config import elog
+
+                elog(f"[train] WARNING: {self.skip_streak} updates in a row skipped (update {self.step}, grad_norm {norm:.4g}) (041-R3)")
         if skipped and point is not None:
             self.last["diag"] = self._dump(point, self.last)
         return True
+
+    def _diag_room(self, shared: bool) -> str | None:
+        have = [p for p in self.diag.glob("skip-*") if not p.name.endswith(".part")] if self.diag.is_dir() else []
+        if len(have) >= DIAG_MAX:
+            return f"{len(have)} saved already, cap {DIAG_MAX}"
+        root = self.diag
+        while not root.exists() and root.parent != root:
+            root = root.parent
+        model = sum(t.numel() * t.element_size() for t in self.model.state_dict().values())
+        opt = 2 * sum(p.numel() * p.element_size() for p in self.params)
+        need = (0 if shared else model) + DIAG_RESERVE * (model + opt)
+        free = shutil.disk_usage(root).free
+        if free < need:
+            return f"{free / 2**30:.1f} GiB free on {root}, keeping {need / 2**30:.1f} GiB for this save and {DIAG_RESERVE} checkpoints"
+        return None
 
     def _point(self) -> dict:
         self.start()
@@ -729,11 +755,15 @@ class Trainer:
 
         d = self.diag / f"skip-{point['step'] + 1:08d}"
         part = d.with_name(d.name + ".part")
+        src = self.diag_model if self.diag_model is not None and self.diag_model.is_file() else None
         try:
+            why = self._diag_room(src is not None)
+            if why is not None:
+                elog(f"[train] WARNING: skipped update {point['step'] + 1}: no diagnostic save ({why}); training goes on (041-R3)")
+                return None
             shutil.rmtree(part, ignore_errors=True)
             part.mkdir(parents=True)
-            src = self.diag_model
-            if src is not None and src.is_file():
+            if src is not None:
                 try:
                     os.link(src, part / MODEL)
                 except OSError:
@@ -745,7 +775,7 @@ class Trainer:
             invalid = {**self.known_invalid, **(self.feed.known_invalid() if self.feed is not None else {})}
             meta = self._meta(point["feed"], point["step"], point["epoch"], point["ended"], invalid, None, point["drop_gen"], point["rng"])
             meta["diag"] = {"update": point["step"] + 1, "weights": "before the skipped update; no optimizer state", "counters": "after the skipped update",
-                            "from": src.parent.name if src is not None and src.is_file() else None, "log": last}
+                            "from": src.parent.name if src is not None else None, "log": last}
             (part / BINS).write_text(json.dumps(self.bins.to_dict()), encoding="utf-8")
             (part / STATE).write_text(json.dumps(meta, sort_keys=True, default=float), encoding="utf-8")
             if d.exists():
