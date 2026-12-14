@@ -239,10 +239,10 @@ def test_050_r11_r12_round_report_020_r15_rebuilt_from_completed_games(env):
     refused("accepted NDEBUG build")
     record.write_bytes(saved)
     plan_file = next((current.parent / "plans").iterdir())
-    text = plan_file.read_text(encoding="utf-8")
-    plan_file.write_text(text.replace(f"host_games = {HOST_GAMES}", "host_games = 8"), encoding="utf-8")
+    raw = plan_file.read_bytes()
+    plan_file.write_bytes(raw.replace(f"host_games = {HOST_GAMES}".encode(), b"host_games = 8"))
     refused("content_sha256")
-    plan_file.write_text(text, encoding="utf-8")
+    plan_file.write_bytes(raw)
     assert main(args) == 0 and out.read_bytes() == first
 
 
