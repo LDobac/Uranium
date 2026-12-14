@@ -176,14 +176,15 @@ def attempts(records: list[dict]) -> dict[int, int]:
     return n
 
 
-def policy_spec(plan_concede: bool, job: Job, index: int):
+def policy_spec(plan_concede: bool, job: Job, index: int, branch=None):
     from uranium.agent.policies import PolicySpec
 
     p = job.spec.players[index]
+    extra = branch.spec(job, index) if branch is not None else ""
     if job.models[index] is not None:
         ckpt, sample = job.models[index]
-        return PolicySpec(kind="model", seed=job.spec.seed or 0, name=ckpt, surrender=plan_concede, sampling=sample)
-    return PolicySpec(kind="t0", build=job.t0_builds[index], seed=job.spec.seed or 0, name=p.name or "")
+        return PolicySpec(kind="model", seed=job.spec.seed or 0, name=ckpt, surrender=plan_concede, sampling=sample, branch=extra)
+    return PolicySpec(kind="t0", build=job.t0_builds[index], seed=job.spec.seed or 0, name=p.name or "", branch=extra)
 
 
 def bridge_players(job: Job) -> list[int]:
@@ -225,6 +226,7 @@ class Shared:
     finish: object = None
     results: object = None
     guard: object = None
+    branch: object = None
 
     def owned(self) -> bool:
         if self.guard is None or self.guard():
@@ -304,7 +306,7 @@ def play(conn: HostConn, addr: str, oss_ids: dict[str, str], sh: Shared, g: _Gam
     want = bridge_players(job)
     try:
         for i in want:
-            sh.agent.route(hid, i, policy_spec(sh.concede, job, i))
+            sh.agent.route(hid, i, policy_spec(sh.concede, job, i, sh.branch))
     except (OSError, RuntimeError, ValueError) as e:
         g.requeue()
         log(f"[run] agent route for game {job.spec.game_id} failed: {e}")
@@ -456,7 +458,7 @@ def halt(sh: Shared) -> None:
 
 
 def run_plan(plan_path: Path, out: Path, hosts: list[HostEntry], agent: dict | None = None, install_signals: bool = True, guard=None,
-             stop: threading.Event | None = None) -> int:
+             stop: threading.Event | None = None, tag: dict | None = None) -> int:
     plan = load_plan(plan_path)
     prepare_out(plan_path, out)
     needs_agent = any(m.p0.kind != "oss" or m.p1.kind != "oss" for m in plan.matchups)
@@ -464,6 +466,15 @@ def run_plan(plan_path: Path, out: Path, hosts: list[HostEntry], agent: dict | N
     records = read_records(games_path)
     finished = done_games(records)
     tries = attempts(records)
+    jobs = expand(plan, "")
+    branch = None
+    if plan.uses_branch_keys():
+        from uranium.runner.branch import BranchConfig, BranchError
+
+        try:
+            branch = BranchConfig.load(plan, Path(plan_path), out, jobs)
+        except BranchError as e:
+            raise PlanError(f"{plan_path}: {e}") from None
     agent_conn = open_agent(plan, out, agent) if needs_agent and len(finished) < plan.games() else None
     jobs = expand(plan, agent_conn.addr if agent_conn is not None else "")
     for j in jobs:
@@ -476,6 +487,9 @@ def run_plan(plan_path: Path, out: Path, hosts: list[HostEntry], agent: dict | N
     if agent_conn is not None and (agent or {}).get("control"):
         sh.results = Recorder(out / "results.jsonl")
     sh.guard = guard
+    sh.branch = branch
+    if tag:
+        sh.tag = lambda job, addr: dict(tag)
     presses = [0]
 
     def on_sigint(*_):

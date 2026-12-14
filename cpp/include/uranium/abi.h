@@ -51,6 +51,7 @@ UR_API uint64_t ur_zstd_bound(uint64_t src_size);
 UR_API int64_t ur_zstd_compress(void* dst, uint64_t dst_cap, const void* src, uint64_t src_size, int32_t level);
 UR_API int64_t ur_zstd_decompress(void* dst, uint64_t dst_cap, const void* src, uint64_t src_size);
 UR_API void ur_sha256(const void* data, uint64_t n, uint8_t* out);
+UR_API uint64_t ur_fnv1a64(const void* data, uint64_t n);
 
 #ifdef __cplusplus
 }

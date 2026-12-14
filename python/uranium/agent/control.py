@@ -6,7 +6,7 @@ from dataclasses import asdict, fields
 
 from uranium.agent.policies import PolicySpec, Router
 
-SPEC_TYPES = {"kind": str, "build": str, "seed": int, "name": str, "surrender": bool, "sampling": str}
+SPEC_TYPES = {"kind": str, "build": str, "seed": int, "name": str, "surrender": bool, "sampling": str, "branch": str}
 
 MAX_LINE = 1 << 16
 MAX_REPLY = 1 << 24

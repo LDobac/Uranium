@@ -108,6 +108,7 @@ class PolicySpec:
     name: str = ""
     surrender: bool = False
     sampling: str = ""
+    branch: str = ""
 
 
 def self_race(info: bytes) -> int | None:
@@ -214,6 +215,7 @@ class Router:
         self.started: dict[int, int] = {}
         self.ended: OrderedDict[int, list[dict]] = OrderedDict()
         self.routed: OrderedDict[int, int] = OrderedDict()
+        self.logs: dict = {}
 
     def route(self, game_id: int, index: int, spec: PolicySpec) -> None:
         with self.lock:
@@ -234,7 +236,15 @@ class Router:
             spec = self.default
         game.spec = spec
         self.kind[game.session] = spec.kind
-        self.policies[spec.kind].start(game)
+        if spec.branch:
+            self._open_log(game, spec)
+        try:
+            self.policies[spec.kind].start(game)
+        except Exception:
+            lg = self.logs.pop(game.session, None)
+            if lg is not None:
+                lg.close()
+            raise
         if spec.surrender and spec.kind == "model":
             self.watch[game.session] = Collapse(self.concede)
         with self.lock:
@@ -285,7 +295,38 @@ class Router:
         for kind, idx in groups.items():
             for i, a in zip(idx, self.policies[kind].act([batch[i] for i in idx]), strict=True):
                 out[i] = a
+        if self.logs:
+            for f, a in zip(batch, out):
+                lg = self.logs.get(f.game.session)
+                if lg is not None and a is not None:
+                    tr = getattr(self.policies[self.kind[f.game.session]], "trace", None)
+                    lg.obs(f.msg, a, tr(f.game.session) if tr is not None else None)
         return out
+
+    def _open_log(self, game: Game, spec: PolicySpec) -> None:
+        import json
+        from pathlib import Path
+
+        from uranium.agent.branch import ActLog
+
+        cfg = json.loads(spec.branch)
+        if cfg.get("acts"):
+            self.logs[game.session] = ActLog(Path(cfg["acts"]) / f"g{cfg['game']}-p{game.player_index}.jsonl")
+
+    def _end_log(self, game: Game, result: Result, kind: str, out: dict) -> None:
+        from uranium import feat
+        from uranium.provenance import git_commit
+
+        lg = self.logs.pop(game.session, None)
+        if lg is None:
+            return
+        rec = result.record()
+        _, info, _ = proto.decode(game.info)
+        policy = out.get("policy_version") if kind == "model" else f"t0:{out.get('t0_build', game.spec.build)}"
+        lg.end({"decisions": out.get("decisions", lg.decisions) if kind == "model" else None, "end_frame": rec.get("end_frame"),
+                "reason": rec.get("reason"), "player": int(info["self_player"]), "players_index": game.player_index, "policy": policy,
+                "checkpoint_sha256": out.get("checkpoint_sha256"), "git": git_commit(), "feature_schema": feat.SCHEMA_VERSION,
+                "action_schema": feat.ACTION_SCHEMA_VERSION})
 
     def end(self, game: Game, result: Result) -> dict:
         kind = self.kind.pop(game.session, None)
@@ -300,6 +341,8 @@ class Router:
                     self.live.pop(game.game_id, None)
                     self.games_conceded.discard(game.game_id)
         out = (self.policies[kind].end(game, result) or {}) if kind is not None else {}
+        if kind is not None and game.session in self.logs:
+            self._end_log(game, result, kind, out)
         if frame is not None:
             out = {**out, "conceded": {"frame": frame, "rule": "collapse (042-R14)"}}
         return out

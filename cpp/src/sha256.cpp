@@ -107,3 +107,13 @@ extern "C" UR_API void ur_sha256(const void* data, uint64_t n, uint8_t* out) {
     std::array<uint8_t, 32> d = s.finish();
     std::memcpy(out, d.data(), 32);
 }
+
+extern "C" UR_API uint64_t ur_fnv1a64(const void* data, uint64_t n) {
+    const uint8_t* p = static_cast<const uint8_t*>(data);
+    uint64_t h = 0xcbf29ce484222325ull;
+    for (uint64_t i = 0; i < n; ++i) {
+        h ^= p[i];
+        h *= 0x100000001b3ull;
+    }
+    return h;
+}

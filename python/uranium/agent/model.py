@@ -259,6 +259,12 @@ class Session:
     error: str | None = None
     rejected: dict = field(default_factory=dict)
     act_ms: deque = field(default_factory=lambda: deque(maxlen=ACT_MS_WINDOW))
+    cfg: dict | None = None
+    snap: object = None
+    br: object = None
+    scout: object = None
+    trace: dict | None = None
+    snaps: list = field(default_factory=list)
 
 
 def _pct(xs, q: float) -> float | None:
@@ -375,14 +381,67 @@ class ModelPolicy:
         except Exception:
             fe.close()
             raise
+        try:
+            extra = self._branch_session(spec, game)
+        except Exception:
+            fe.close()
+            raise
         if not self.free:
             self._grow()
         slot = self.free.pop(0)
+        self._reset_slot(slot)
+        self.sessions[game.session] = Session(slot, fe, sampling, SAMPLES[sampling], [[0, self.version]], self.checkpoint, **extra)
+
+    def _branch_session(self, spec, game: Game) -> dict:
+        from uranium.agent import branch as br
+        from uranium.measure.scout import ScoutTracker
+
+        text = getattr(spec, "branch", "") if spec is not None else ""
+        if not text:
+            return {}
+        cfg = json.loads(text)
+        out = {"cfg": cfg, "scout": ScoutTracker.for_game(game.info)}
+        if cfg.get("snapshots"):
+            out["snap"] = br.Snapper(br.parse_rules(cfg["snapshots"]))
+        if cfg.get("line") is not None:
+            out["br"] = br.BranchRun.from_cfg(cfg)
+        return out
+
+    @torch.no_grad()
+    def _reset_slot(self, slot: int) -> None:
         mask = torch.zeros(self.bank.rows, dtype=torch.bool, device=self.device)
         mask[slot] = True
-        with torch.no_grad():
-            self.bank = self.net.reset_rows(self.bank, mask)
-        self.sessions[game.session] = Session(slot, fe, sampling, SAMPLES[sampling], [[0, self.version]], self.checkpoint)
+        self.bank = self.net.reset_rows(self.bank, mask)
+
+    def slot_state(self, slot: int) -> dict:
+        return {f.name: getattr(self.bank, f.name)[slot].detach().float().cpu().numpy().copy() for f in fields(State)}
+
+    @torch.no_grad()
+    def set_slot_state(self, slot: int, parts: dict) -> None:
+        want = {f.name: tuple(getattr(self.bank, f.name)[slot].shape) for f in fields(State)}
+        got = {k: tuple(np.shape(v)) for k, v in parts.items()}
+        if want != got:
+            raise ValueError(f"model state shapes {got} differ from the slot state {want} (051-R4)")
+        for f in fields(State):
+            full = getattr(self.bank, f.name)
+            full[slot].copy_(torch.as_tensor(np.asarray(parts[f.name], np.float32)).to(device=full.device, dtype=full.dtype))
+
+    def state(self, session: int) -> dict:
+        return self.slot_state(self.sessions[session].slot)
+
+    def set_state(self, session: int, parts: dict) -> dict:
+        s = self.sessions[session]
+        self._apply_pending()
+        self._reset_slot(s.slot)
+        self.set_slot_state(s.slot, parts)
+        return self.slot_state(s.slot)
+
+    def trace(self, session: int) -> dict | None:
+        s = self.sessions.get(session)
+        if s is None:
+            return None
+        t, s.trace = s.trace, None
+        return t
 
     def end(self, game: Game, result: Result) -> dict:
         s = self.sessions.pop(game.session, None)
@@ -395,6 +454,15 @@ class ModelPolicy:
                "exec_rejected": dict(sorted(s.rejected.items())), "kernels": self.kernels, "act_ms": _ms(s.act_ms)}
         if s.error is not None:
             out["act_error"] = s.error
+        if s.cfg is not None:
+            from uranium.agent.policies import final_frame
+
+            out["checkpoint_sha256"] = self.sha256
+            out["model"] = s.scout.record(final_frame(result))
+            if s.snap is not None:
+                out["trunk"] = {"snapshots": s.snaps}
+            if s.br is not None:
+                out["branch"] = s.br.record()
         return out
 
     def act(self, batch: list[Frame]) -> list[bytes | None]:
@@ -455,23 +523,128 @@ class ModelPolicy:
             out = self.net.act(obs, state, temp)
         return Step(out.chosen, out.head_logp, out.state)
 
+    def _branch_pre(self, frames: list[Frame], sess: list, rc: np.ndarray, idx: list, frame: np.ndarray, host: dict, out: list) -> tuple:
+        from uranium.agent import branch as br
+        from uranium.agent.policies import surrender_msg
+
+        skip, forced, narrow, snaps = set(), {}, {}, {}
+        for i, (f, s) in enumerate(zip(frames, sess)):
+            if s.cfg is None:
+                continue
+            s.trace = {"decision": None, "forced": False}
+            s.scout.step(f.msg)
+            b = s.br
+            if b is None:
+                if s.snap is not None and rc[i] == 0:
+                    hit = s.snap.step(int(frame[i]), host[i][0])
+                    if hit:
+                        snaps[i] = hit
+                continue
+            j = idx[i]
+            if b.invalid is None and j <= b.i_t and not b.check(j, br.frame_of(f.msg), br.digest(f.msg)):
+                pass
+            elif b.invalid is None and j < b.i_t:
+                forced[i] = b.recorded(j)
+                if not b.verify:
+                    skip.add(i)
+                continue
+            elif b.invalid is None and j == b.i_t:
+                self._restore(s, b, j, rc[i])
+            if b.invalid is not None:
+                out[i] = surrender_msg(b"")
+                skip.add(i)
+                continue
+            if rc[i] == 0:
+                try:
+                    narrow[i] = b.intervention.narrow(int(frame[i]), host[i][0])
+                except br.BranchError as e:
+                    b.errors.append(str(e))
+        return skip, forced, narrow, snaps
+
+    def _restore(self, s: Session, b, j: int, rc: int) -> None:
+        from uranium.agent import branch as br
+
+        if rc != 0:
+            b.invalid = {"reason": "missing_input", "i": j, "frame": b.f_t, "detail": "feature extraction failed at t"}
+            return
+        try:
+            parts = br.read_state(b.state_path, b.state_sha)
+        except (OSError, br.BranchError) as e:
+            b.invalid = {"reason": "state", "i": j, "frame": b.f_t, "detail": str(e)}
+            return
+        if b.verify:
+            b.state_check = br.compare_state(self.slot_state(s.slot), parts)
+        try:
+            self._reset_slot(s.slot)
+            self.set_slot_state(s.slot, parts)
+        except ValueError as e:
+            b.invalid = {"reason": "state", "i": j, "frame": b.f_t, "detail": str(e)}
+            return
+        b.restore_check = br.compare_state(self.slot_state(s.slot), parts)["bit_equal"]
+        b.restored = True
+
+    def _snapshot(self, s: Session, gi: int, i: int, names: list, host: dict) -> dict:
+        from uranium.agent import branch as br
+
+        cfg = s.cfg
+        sid = f"g{cfg['game']}-o{i}"
+        parts = self.slot_state(s.slot)
+        sha = br.write_state(Path(cfg["states"]) / f"{sid}.state", parts)
+        mask, scalar = host[gi]
+        s.snaps.append({"i": i, "state": sid, "state_sha256": sha, "rules": list(names)})
+        return {"state": sid, "state_sha256": sha, "snapshots": list(names), "type_mask": [int(a) for a in np.flatnonzero(mask)],
+                "scalar": [float(x) for x in scalar], "_parts": parts}
+
+    @torch.no_grad()
+    def _type_logp(self, obs: ObsBatch, j: int, parts: dict) -> np.ndarray:
+        st = State(*(torch.as_tensor(np.asarray(parts[f.name], np.float32))[None].to(self.device, getattr(self.bank, f.name).dtype)
+                     for f in fields(State)))
+        o = obs.index(torch.as_tensor([j], device=self.device))
+        with autocast(self.device, self.precision):
+            enc = self.net.encode(o)
+            sp, u, _ = self.net.core_step(enc.x, st)
+            x = self.net.skip(sp, u)
+            lp = self.net.heads.action_logp(x, enc.c, o.type_mask, self.net.heads.bypass(x, enc, o.entity_mask))
+        return lp[0].float().cpu().numpy()
+
     def _run(self, frames: list[Frame], temp: float) -> list[bytes]:
         sess = [self.sessions[f.game.session] for f in frames]
+        k0 = self.fb.slot
         rc = self.fb.write([s.fe for s in sess], [f.msg for f in frames])
-        ns = self.fb.views[self.fb.slot]["n"][:len(frames)].copy()
+        ns = self.fb.views[k0]["n"][:len(frames)].copy()
+        hv = self.fb.views[k0]
+        host = {i: (hv["type_mask"][i].astype(bool), hv["scalar"][i].copy()) for i, s in enumerate(sess) if s.cfg is not None and rc[i] == 0}
         t, meta = self.fb.upload()
         out = [act_msg(STEP_FRAMES) for _ in frames]
+        idx = []
         for s, r in zip(sess, rc):
+            idx.append(s.observations)
             s.observations += 1
             if r != 0:
                 s.feature_errors += 1
-        ok = np.flatnonzero(rc == 0)
+        skip, forced, narrow, snaps = set(), {}, {}, {}
+        if any(s.cfg is not None for s in sess):
+            skip, forced, narrow, snaps = self._branch_pre(frames, sess, rc, idx, meta["frame"], host, out)
+        for i, (act, dec) in forced.items():
+            s = sess[i]
+            out[i] = act
+            if rc[i] == 0 and dec is not None:
+                s.fe.record(int(dec["action"]), [int(u) for u in dec["units"]])
+                s.decisions += 1
+            s.trace = {"decision": dec, "forced": True}
+        ok = np.array([i for i in range(len(frames)) if rc[i] == 0 and i not in skip], np.int64)
         if not len(ok):
             return out
+        snap_info = {i: self._snapshot(sess[i], i, idx[i], names, host) for i, names in snaps.items()}
         width = entity_width(int(ns[ok].max()), self.fb.n_cap)
         t0 = time.perf_counter()
         with torch.no_grad():
             obs = self._obs(t, meta, ok, ns, width)
+            if narrow:
+                pos = [j for j, i in enumerate(ok) if i in narrow]
+                if pos:
+                    obs.type_mask[torch.as_tensor(pos, device=self.device)] = torch.as_tensor(np.stack([narrow[int(ok[j])] for j in pos]),
+                                                                                             device=self.device)
             rows = torch.as_tensor([sess[i].slot for i in ok], device=self.device)
             step = self.forward(obs, self.bank.index(rows), temp)
             state_put_(self.bank, rows, step.state)
@@ -487,6 +660,8 @@ class ModelPolicy:
         k = self.net.cfg.heads.max_select
         for j, i in enumerate(ok):
             s = sess[i]
+            if i in forced:
+                continue
             p = packed[j]
             action, queued, sel, tu, tl = int(p[0]), bool(p[1]), [int(c) for c in p[2:2 + k] if c < width], int(p[2 + k]), int(p[3 + k])
             ids = [int(x) for x in meta["entity_id"][i][sel]]
@@ -501,7 +676,32 @@ class ModelPolicy:
                 s.rejected[status] = s.rejected.get(status, 0) + 1
             elif cmd is not None:
                 out[i] = command_msg(cmd)
+            if s.cfg is not None:
+                self._branch_post(s, obs, j, i, idx[i], int(meta["frame"][i]), action, ids, status, host, narrow, snap_info)
         return out
+
+    def _branch_post(self, s: Session, obs: ObsBatch, j: int, i: int, oi: int, frame: int, action: int, ids: list, status: str, host: dict,
+                     narrow: dict, snap_info: dict) -> None:
+        from uranium.agent import branch as br
+
+        tr = {"decision": {"action": action, "units": ids, "rejected": status != "ok"}, "forced": False}
+        if i in snap_info:
+            info = dict(snap_info[i])
+            parts = info.pop("_parts")
+            info["policy_top"] = br.policy_top(self._type_logp(obs, j, parts), host[i][0])
+            tr.update(info)
+        s.trace = tr
+        b = s.br
+        if b is None or not b.restored:
+            return
+        if i in narrow and not narrow[i][action]:
+            b.errors.append(f"frame {frame}: action {action} outside the narrowed mask")
+        if oi == b.i_t:
+            b.intervention.decided(action, status != "ok")
+            return
+        sent = action != br.NOOP and status == "ok"
+        o = b.outcome
+        o.step(frame, host[i][1] if o.needs_scalar(frame) else (), action, sent)
 
     def stats(self) -> dict:
         return {"batches": self.batches, "rows": self.rows, "swaps": self.swaps, "version": self.version,
