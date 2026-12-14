@@ -5,7 +5,7 @@ trunk-plan: next trunk stage: the games each (map, start) cell still lacks, seed
 play: one stage on this inference host (own inference server, hostd hosts), per-game resume (051-R18), stage lock (061-R5).
 points: points.jsonl from the trunk stages (051-R10 checks), cells filled in seed order, shortage per cell.
 branch-plan: branch stage from the selected points (B1 alternatives, repeat outermost, 051-R10).
-collect: branches.jsonl from the branch stages (051-R9, opponent prefix, policy check) and summary.md.
+collect: branches.jsonl from the branch stages (051-R9, our digest prefix, opponent prefix record, policy check) and summary.md.
 """
 
 import argparse
@@ -589,18 +589,15 @@ def branch_rows(job: Job, stage: str, play: dict) -> list[dict]:
         if inv is None and br.get("restore_check") is False:
             inv = {"reason": "state", "detail": "slot state read after restore differs from the state file (051-R4)"}
         prefix = {"obs": br["prefix"]["obs"], "match": br["prefix"]["match"], "opponent_match": None, "opponent_first_diff_frame": None}
-        if inv is None:
-            try:
-                rep_t, rep_b = resolve(ln["trunk"]["replay"]), sd / "replays" / f"g{k}.rep"
-                if ln["trunk"]["acts"].get("p1"):
-                    op = opponent_prefix_acts(resolve(ln["trunk"]["acts"]["p1"]), acts_of(sd, k, rec, 1), ln["f_t"])
-                else:
-                    op = opponent_prefix_replay(rep_t, rep_b, ln["f_t"])
-                prefix.update(opponent_match=op["match"], opponent_first_diff_frame=op["first_diff_frame"], opponent_source=op["source"])
-                if op["match"] is False:
-                    inv = {"reason": "digest", "side": "opponent", "frame": op["first_diff_frame"]}
-            except (OSError, BranchError, ValueError) as ex:
-                inv = {"reason": "missing_input", "detail": f"opponent prefix: {ex}"}
+        try:
+            rep_t, rep_b = resolve(ln["trunk"]["replay"]), sd / "replays" / f"g{k}.rep"
+            if ln["trunk"]["acts"].get("p1"):
+                op = opponent_prefix_acts(resolve(ln["trunk"]["acts"]["p1"]), acts_of(sd, k, rec, 1), ln["f_t"])
+            else:
+                op = opponent_prefix_replay(rep_t, rep_b, ln["f_t"])
+            prefix.update(opponent_match=op["match"], opponent_first_diff_frame=op["first_diff_frame"], opponent_source=op["source"])
+        except (OSError, BranchError, ValueError) as ex:
+            prefix["opponent_detail"] = f"opponent prefix: {ex}"
         try:
             _, end = read_act_log(acts_of(sd, k, rec, 0))
             r["git"] = end.get("git")

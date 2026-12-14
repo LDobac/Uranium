@@ -35,28 +35,29 @@ def run_once(plan_text: str, out, agent: dict) -> list[dict]:
     return rb.jsonl(out / "games.jsonl")
 
 
-def compare_logs(out, a: int, b: int, players: list[int]) -> None:
+def compare_logs(out, a: int, b: int, players: list[int], replay: bool) -> None:
     for p in players:
         la, ea = br.read_act_log(out / "acts" / br.act_log_name(a, 0, p))
         lb, eb = br.read_act_log(out / "acts" / br.act_log_name(b, 0, p))
         assert len(la) == len(lb) and ea["end_frame"] == eb["end_frame"]
         assert [(x["frame"], x["digest"], x["act"]) for x in la] == [(y["frame"], y["digest"], y["act"]) for y in lb]
-    assert rb.replay_cmds(out / "replays" / f"g{a}.rep") == rb.replay_cmds(out / "replays" / f"g{b}.rep")
+    if replay:
+        assert rb.replay_cmds(out / "replays" / f"g{a}.rep") == rb.replay_cmds(out / "replays" / f"g{b}.rep")
 
 
-ZZZ_DIVERGES = "ZZZKBot same-seed games part at frames 3265-5331 (Linux host, 2026-12-15): AMB-051-10, 051-R1 ①"
+ZZZ_OURS = "ZZZKBot commands part at frames 3265-5331; our digests stay equal in 27 of 28 same-seed pairs (Linux host, 2026-12-15): AMB-051-10"
 
 
-@pytest.mark.parametrize("opp, players", [(OPPONENTS[0], [0, 1]),
-                                          pytest.param(OPPONENTS[1], [0], marks=pytest.mark.xfail(strict=False, reason=ZZZ_DIVERGES))])
-def test_t0_same_seed_games_match_051_ac3_051_r2(tmp_path, opp, players):
+@pytest.mark.parametrize("opp, players, replay", [(OPPONENTS[0], [0, 1], True),
+                                                  pytest.param(OPPONENTS[1], [0], False, marks=pytest.mark.xfail(strict=False, reason=ZZZ_OURS))])
+def test_t0_same_seed_games_match_051_ac3_051_r2_amb_051_10(tmp_path, opp, players, replay):
     seed = rb.seed_of(rb.SAMPLE_FIRST + 9, rb.seeds.load_ranges(rb.seeds.DEFAULT_TABLE))
     parts = ['name = "branch-ac3-t0"', "save_replay = true", "act_log = true", "max_frames = 6000", f"seeds = [{seed}, {seed}]", "",
              "[[matchup]]", 'map = "fighting_spirit"', "games = 2", 'p0 = { kind = "t0", race = "terran" }', f"p1 = {toml_side(opp)}"]
     out = tmp_path / "t0"
     games = run_once("\n".join(parts) + "\n", out, {"listen": free_addr()})
     assert [g["outcome"] for g in games] == ["Finished"] * 2
-    compare_logs(out, 1, 2, players)
+    compare_logs(out, 1, 2, players, replay)
 
 
 @pytest.mark.host_env

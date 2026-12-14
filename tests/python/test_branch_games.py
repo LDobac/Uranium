@@ -437,6 +437,49 @@ def test_opponent_select_order_ignored_051_ac5():
     assert rb.first_diff(x, y) == 20
 
 
+def fake_branch(job, stage, ours: dict):
+    sd = job.dir / stage
+    lines = rb.jsonl(sd / rb.LINES)
+    games, results = [], []
+    (sd / "acts").mkdir(parents=True, exist_ok=True)
+    for k, ln in enumerate(lines, 1):
+        games.append({"game_id": k, "hostd_id": k, "seed": ln["trunk"]["seed"], "outcome": "Finished", "opponent": ln["opponent_id"]})
+        inv = ours.get(k)
+        rec = {"valid": inv is None, "invalid": inv, "prefix": {"obs": ln["i_t"], "match": ln["i_t"] if inv is None else ln["i_t"] - 1},
+               "restore_check": True, "state_check": None, "intervention": [], "samples": [], "dilution": None}
+        results.append({"game_id": k, "player_index": 0, "policy": "model", "won": None, "end_frame": 2000, "reason": "TimeLimitDraw",
+                        "model": {"scv_min_1m": 6}, "branch": rec})
+        end = {"end": {"obs": 0, "policy": ln["policy"], "checkpoint_sha256": ln["checkpoint_sha256"], "git": "g"}}
+        (sd / "acts" / f"g{k}-a0-p0.jsonl").write_text(json.dumps(end) + "\n", encoding="utf-8")
+    (sd / "games.jsonl").write_text("".join(json.dumps(x) + "\n" for x in games), encoding="utf-8")
+    (sd / "results.jsonl").write_text("".join(json.dumps(x) + "\n" for x in results), encoding="utf-8")
+    return lines
+
+
+def test_prefix_validity_by_our_digests_only_amb_051_10_051_ac5(tmp_path, monkeypatch):
+    monkeypatch.delenv("URANIUM_SHARED_DIR", raising=False)
+    job, stage = fake_job(tmp_path)
+    fake_trunk(job, stage)
+    bstage = rb.branch_plan(job)
+    ours = {3: {"reason": "digest", "side": "own", "frame": 4100}}
+    lines = fake_branch(job, bstage, ours)
+
+    def opp(trunk_rep, branch_rep, f_t):
+        k = int(branch_rep.stem[1:])
+        if k == 2:
+            raise ValueError("bad replay")
+        return {"source": "replay", "match": k != 1, "first_diff_frame": f_t - 100 if k == 1 else None}
+
+    monkeypatch.setattr(rb, "opponent_prefix_replay", opp)
+    res = rb.collect(job)
+    rows = rb.jsonl(job.dir / rb.BRANCHES)
+    assert len(rows) == len(lines) > 3 and res["valid"] == len(lines) - 1 and res["invalid"] == {"digest": 1}
+    assert rows[0]["valid"] and rows[0]["prefix"]["opponent_match"] is False and rows[0]["prefix"]["opponent_first_diff_frame"] == lines[0]["f_t"] - 100
+    assert rows[1]["valid"] and rows[1]["prefix"]["opponent_match"] is None and "bad replay" in rows[1]["prefix"]["opponent_detail"]
+    assert not rows[2]["valid"] and rows[2]["invalid"] == ours[3] and rows[2]["prefix"]["match"] == rows[2]["prefix"]["obs"] - 1
+    assert all(r["valid"] and r["prefix"]["opponent_match"] is True for r in rows[3:])
+
+
 def capture(p) -> list:
     seen = []
     orig = p.forward
