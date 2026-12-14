@@ -3,7 +3,7 @@
 옵션·동작·운영 주의. 요구사항은 괄호 안 spec ID.
 
 ## 0. 명령 현황 (2026-12-06, Rust 삭제 뒤)
-`python -m uranium <명령> --help`로 확인한 명령: `ladder`·`hostd serve`·`agent`·`supervise`·`worker`·`manifest`·`devices`·`plan-check`·`run`·`cmddump`·`opsdump`·`eval-worker`·`eval-status`·`calibrate`. 그 밖에 `python -m uranium.shard.{build,teacher,model_games,automation,remeta,split,relabel,dagger}`, `tools/eval/{protocol,tables,granularity,rush_check_plan,iron_botgen_plan}.py`.
+`python -m uranium <명령> --help`로 확인한 명령: `ladder`·`hostd serve`·`agent`·`supervise`·`worker`·`manifest`·`devices`·`plan-check`·`run`·`cmddump`·`opsdump`·`eval-worker`·`eval-status`·`calibrate`·`branch`. 그 밖에 `python -m uranium.shard.{build,teacher,model_games,automation,remeta,split,relabel,dagger}`, `tools/eval/{protocol,tables,granularity,rush_check_plan,iron_botgen_plan}.py`.
 
 | 옛 명령 (Rust, 삭제) | 지금 |
 |---|---|
@@ -406,6 +406,12 @@ URANIUM_BC_FEED_THREADS=2                # 공급 스레드 (이 호스트는 3�
 ## 5. 분기 게임·경로 측정
 
 `branch_plan.py`·`branch_collect.py`·`explore_plan.py`·`per_action*.py`·`diag`, 모델 plan 단계는 삭제(P3.7)돼 없음 — 줄기·분기·탐색 판 절차는 기록용, 이관 안 됨. `eval-worker`·`eval-status`·`protocol.py`·`tables.py`는 있음.
+
+### 단계 ② 지는 상황 분기 `python -m uranium branch` ([051-R17](../spec/2026_11_12_12_39_051-branch-games.md), R18)
+- job 폴더(`--job`, 상대 경로는 공용 드라이브 기준): `job.json`(체크포인트·상대·칸당 줄기·반복), 단계 `trunk/s<k>`·`branch/s<k>`(각 `plan.toml`·`info.json`·`play.jsonl`, 판 기록·리플레이·`acts/`·`states/`).
+- 순서: `init --checkpoint <ckpt> [--sample]` → `trunk-plan` → `play --stage trunk/s1 --backend <b> --host <hostd>` → `points`(모자라면 `trunk-plan` → `play` 다시) → `branch-plan [--verify-first n]` → `play --stage branch/s1 ...` → `collect`(`points.jsonl`·`branches.jsonl`·`summary.md`). `status`는 단계별 끝난 판 수.
+- `--sample`: 줄기 n = 991·992 두 판, 반복 1([051-AC9](../spec/2026_11_12_12_39_051-branch-games.md)).
+- `play`: 이 장비 추론 서버(`--infer-listen` 127.0.0.1:7793, `--infer-control` 127.0.0.1:7794)를 띄우고 공용 드라이브 잠금 `branch-<job>-<단계>`(heartbeat)을 쥔 뒤 `run`으로 둠. 끊기면 같은 명령으로 남은 판만.
 
 ### 분기 게임 줄기 판 build ([051-R13](../spec/2026_11_12_12_39_051-branch-games.md) ④)
 - 삭제된 `uranium-replay build <job>/<단계>/replays --src branch --out <shared>/eval/branch-<날짜>/shards/trunks --records <shared>/eval/branch-<날짜>/build/branch_build.jsonl --memory-log <job>/<단계>/acts --time-limit 11568`(재레이블 없음, 레이블은 리플레이 명령 그대로)
