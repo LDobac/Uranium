@@ -349,10 +349,54 @@ class Row:
         return Row(c[0], c[1], c[2], int(c[3]), opt(c[4]), opt(c[5]), c[6].strip(), c[7].strip(), c[8].strip(), bc, opt(c[10]), opt(c[11]))
 
 
+@dataclass
+class TeacherLabel:
+    blob: bytes
+    meta: dict
+    info: dict
+
+
+class TeacherLabels:
+    def __init__(self, folder: Path):
+        self.folder = Path(folder)
+        p = self.folder / "done.jsonl"
+        if not p.is_file():
+            raise ShardError(f"{p} not found: relabel the list first (041-R22 ②)")
+        data = p.read_bytes()
+        self.done: dict[str, dict] = {}
+        for n, line in enumerate(data[:data.rfind(b"\n") + 1].decode("utf-8").splitlines(), 1):
+            if not line.strip():
+                continue
+            try:
+                d = json.loads(line)
+            except ValueError:
+                raise ShardError(f"{p}:{n}: not JSON") from None
+            self.done[d["key"]] = d
+
+    def label(self, sha_hex: str, player_id: int) -> TeacherLabel | str:
+        key = f"{sha_hex.lower()}_{player_id}"
+        rec = self.done.get(key)
+        if rec is None:
+            raise ShardError(f"perspective {key} is not relabeled in {self.folder}: relabel first (041-R22 ②)")
+        if rec["status"] != "written":
+            return f"relabel {rec['status']}: {rec.get('why')}"
+        d = self.folder / "games" / key
+        blob, meta_b = (d / "teacher.zst").read_bytes(), (d / "teacher.json").read_bytes()
+        if hashlib.sha256(blob).hexdigest() != rec["teacher_sha256"] or hashlib.sha256(meta_b).hexdigest() != rec["meta_sha256"]:
+            raise ShardError(f"{d}: teacher.zst or teacher.json differs from its done.jsonl sha256 (041-R22 ②)")
+        meta = json.loads(meta_b)
+        info = {"teacher_sha256": rec["teacher_sha256"], "meta_sha256": rec["meta_sha256"], "kept": meta["kept"],
+                "repeats_dropped": meta["repeats_dropped"]}
+        return TeacherLabel(blob, meta, info)
+
+
 def build_perspective(rep_bytes: bytes, src: str, player_id: int, folder: BundleFolder, cfg: PlayConfig, work: Path,
                       check: bool, time_limit: int | None = None, recorded_winner_id: int | None = None, after_data=None,
                       teacher: str = "", plan: dict | None = None, trunk: str = "", accounts: frozenset[str] | None = None,
-                      bc_excluded: str = "", branch_frame: int | None = None, record_delay: int | None = None) -> dict:
+                      bc_excluded: str = "", branch_frame: int | None = None, record_delay: int | None = None,
+                      teacher_label: "TeacherLabel | None" = None) -> dict:
+    if teacher_label is not None and not teacher:
+        raise ShardError("teacher column without a teacher kind (041-R22 ②, 048-R7)")
     if branch_frame is not None and (not is_source(src, BRANCH_SOURCES) or branch_frame < 2):
         raise ShardError(f"branch decision frame {branch_frame} needs a branch source and a frame >= 2 (040-R5, 048-R13)")
     if record_delay is not None and (branch_frame is None or record_delay not in RECORD_DELAY_OF_PROTOCOL.values()):
@@ -369,6 +413,11 @@ def build_perspective(rep_bytes: bytes, src: str, player_id: int, folder: Bundle
         raise ShardError("branch decision frame on a trunk game: only branch games have one (040-R5, 048-R13)")
     rep = rp.parse(rep_bytes)
     slot = slot_of(rep, player_id)
+    if teacher_label is not None:
+        m = teacher_label.meta
+        if (m.get("rep_sha256"), m.get("perspective"), m.get("perspective_player_id"), m.get("teacher")) != (sha.hex(), slot, player_id, teacher):
+            raise ShardError(f"relabel record {m.get('rep_sha256')} slot {m.get('perspective')} teacher {m.get('teacher')!r} is not this perspective "
+                             f"(slot {slot}, teacher {teacher!r}; 041-R22 ②)")
     if (sha.hex(), slot) in folder.done():
         return {"status": "done"}
     active = [p for p, _ in rep.active_players()]
@@ -453,7 +502,10 @@ def build_perspective(rep_bytes: bytes, src: str, player_id: int, folder: Bundle
                      "unknown_orders": {str(k): v for k, v in sorted(tracker.cov.unknown_orders.items())}},
         "events": {"self": r.get("events_s", 0), "opp": r.get("events_o", 0)}, **res,
     }
-    d = PerspectiveData(sha, slot, enemy_slot, r["steps"], bundles, cmd_blob(tracker.raws), (run / "event.bin").read_bytes(), meta)
+    if teacher_label is not None:
+        meta["relabel"] = teacher_label.info
+    d = PerspectiveData(sha, slot, enemy_slot, r["steps"], bundles, cmd_blob(tracker.raws), (run / "event.bin").read_bytes(), meta,
+                        teacher_label.blob if teacher_label is not None else b"")
     e = folder.append(d, after_data)
     size = sum(len(b[2]) + len(b[3]) for b in bundles)
     return {"status": "written", "steps": r["steps"], "bytes_obs": size, "bytes_grid": sum(len(b[2]) for b in bundles),
@@ -738,6 +790,9 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--retry-skipped", action="store_true", help="replay rows logged as filtered or desync again")
     p.add_argument("--publish", type=Path, default=None, help="shared folder: verified copy when every row is final (040-R17)")
     p.add_argument("--allow-errors", action="store_true", help="publish without the rows that ended in error; they are listed in publish.json")
+    p.add_argument("--teacher", type=Path, default=None,
+                   help="relabel output folder (games/<sha256>_<player>/teacher.zst, done.jsonl): rows with a teacher kind get its teacher "
+                        "column (041-R22 ②, 048-R7, index format 2)")
     p.add_argument("--limit", type=int, default=None)
     a = p.parse_args(argv)
     part, parts = (int(x) for x in a.part.split("/"))
@@ -773,6 +828,12 @@ def main(argv: list[str] | None = None) -> int:
         xdup = other_copies(rows, keys, commands_reader(rows, keys, root))
     except (ShardError, cpp.NativeError) as e:
         p.error(str(e))
+    teachers = None
+    if a.teacher is not None:
+        try:
+            teachers = TeacherLabels(a.teacher)
+        except (ShardError, OSError, KeyError) as e:
+            p.error(str(e))
     skip = {} if a.retry_skipped else logged_final(log)
     errors: list[dict] = []
     picked = [i for i in range(len(rows)) if i % parts == part][:a.limit]
@@ -794,13 +855,19 @@ def main(argv: list[str] | None = None) -> int:
                     data = (root / rel).read_bytes()
                     if hashlib.sha256(data).hexdigest() != sha_hex:
                         raise ShardError("sha256 differs from manifest")
-                    plan = {}
-                    if row.plan:
-                        plan = {"path": row.plan, "sha256": hashlib.sha256((root / row.plan).read_bytes()).hexdigest()}
-                    out = build_perspective(data, src, pid, folder, cfg, a.work / "p", check_selected(sha_hex, a.check_rate), row.time_limit,
-                                            row.recorded_winner_id, teacher=row.teacher, plan=plan, trunk=row.trunk, bc_excluded=row.bc_excluded,
-                                            branch_frame=row.branch_frame, record_delay=row.record_delay,
-                                            accounts=accounts)
+                    if teachers is not None and is_source(src, ("dagger",)) and not row.teacher:
+                        raise ShardError("DAgger row without a teacher kind (041-R22 ②)")
+                    label = teachers.label(sha_hex, pid) if teachers is not None and row.teacher else None
+                    if isinstance(label, str):
+                        out = {"status": "filtered", "why": label}
+                    else:
+                        plan = {}
+                        if row.plan:
+                            plan = {"path": row.plan, "sha256": hashlib.sha256((root / row.plan).read_bytes()).hexdigest()}
+                        out = build_perspective(data, src, pid, folder, cfg, a.work / "p", check_selected(sha_hex, a.check_rate), row.time_limit,
+                                                row.recorded_winner_id, teacher=row.teacher, plan=plan, trunk=row.trunk,
+                                                bc_excluded=row.bc_excluded, branch_frame=row.branch_frame, record_delay=row.record_delay,
+                                                accounts=accounts, teacher_label=label)
                 except rp.ReplayError as e:
                     out = {"status": "filtered", "why": f"unplayable replay (040-R30): {e}"}
                 except PER_ROW_ERRORS as e:

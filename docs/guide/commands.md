@@ -3,7 +3,7 @@
 옵션·동작·운영 주의. 요구사항은 괄호 안 spec ID.
 
 ## 0. 명령 현황 (2026-12-06, Rust 삭제 뒤)
-`python -m uranium <명령> --help`로 확인한 명령: `ladder`·`hostd serve`·`agent`·`supervise`·`worker`·`manifest`·`devices`·`plan-check`·`run`·`cmddump`·`opsdump`·`eval-worker`·`eval-status`·`calibrate`. 그 밖에 `python -m uranium.shard.{build,teacher,model_games,automation,remeta,split,relabel}`, `tools/eval/{protocol,tables,granularity,rush_check_plan,iron_botgen_plan}.py`.
+`python -m uranium <명령> --help`로 확인한 명령: `ladder`·`hostd serve`·`agent`·`supervise`·`worker`·`manifest`·`devices`·`plan-check`·`run`·`cmddump`·`opsdump`·`eval-worker`·`eval-status`·`calibrate`. 그 밖에 `python -m uranium.shard.{build,teacher,model_games,automation,remeta,split,relabel,dagger}`, `tools/eval/{protocol,tables,granularity,rush_check_plan,iron_botgen_plan}.py`.
 
 | 옛 명령 (Rust, 삭제) | 지금 |
 |---|---|
@@ -318,7 +318,13 @@ URANIUM_BC_FEED_THREADS=2                # 공급 스레드 (이 호스트는 3�
   - 실제 라운드 전 점검: 공용 드라이브 `dagger/` 폴더(맨 위가 쓰기 막혀 있으면 미리 만듦), 두 대 hostd 최대 판 ≥ `host_games`, 체크포인트 manifest.
   - 메모리 감시: `play` 중 2초마다 `<폴더>/memory/<장비>.tsv`(MemAvailable·GPU 남은 메모리(nvidia-smi 있을 때)·VRAM·GTT 사용·추론 서버 RSS), 4,096 MiB 아래면 경고(1분에 한 번), 끝에 최솟값. 따로 `dagger-round monitor --out <tsv> [--pid <추론 서버>]`.
   - `merge`·`status --round R [--dir]`: 몫 기록 → 라운드 `games.jsonl`(라운드 판 번호, `part`·`part_game_id`)·`results.jsonl`·`replays/g<판>.rep`·`summary.md`(장비별 메모리 표), 모든 판 최종 기록·seed 집합 같으면 `DONE`.
-  - 폴더 기본값 `<URANIUM_SHARED_DIR>/dagger/r<R>/`([061](../spec/2026_10_15_22_24_061-shared-storage.md) 구조에 정해진 곳 없음). 공용 드라이브 맨 위가 쓰기 막혀 있으면 `dagger/`를 한 번 만들어 둠.
+  - 폴더 기본값 `<URANIUM_SHARED_DIR>/dagger/r<R>/`([061](../spec/2026_10_15_22_24_061-shared-storage.md) 구조). 공용 드라이브 맨 위가 쓰기 막혀 있으면 `dagger/`를 한 번 만들어 둠.
+- 자기 판 shard `python -m uranium.shard.dagger`([041-R22](../spec/2026_10_15_22_24_041-imitation-learning.md) ②, [048](../spec/2026_12_05_08_06_048-six-frame-shard.md) Interfaces, 라운드 `DONE` 뒤, CPU 장비, 단계마다 공용 잠금 `locks/dagger-r<R>-{list,relabel,shard-p<i>}.json`):
+  - `list --round R`: Finished·리플레이 있는 판의 모델 관점(players[0]) → `dagger/r<R>/shard_list.tsv`(출처 `dagger`, 시간 상한 = plan `max_frames`, 교사 = 상대 종족, plan 열 = 라운드 `plan.toml`), 판마다 고른/뺀 이유 `shard_list.jsonl`. 다시 돌려도 같은 목록(다르면 거부).
+  - `relabel --round R --work <로컬> [--jobs N]`: 목록 재레이블 → `dagger/r<R>/relabel/`(`uranium.shard.relabel`과 같음, 판 단위 재개). 남은 판이 있으면 종료 코드 1.
+  - `build --round R --work <로컬> [--part i/n] [--check-rate x]`: 재레이블이 목록 전부 끝난 뒤 `shard.build --teacher dagger/r<R>/relabel --publish dagger/r<R>/shard/part_<i>`(로컬 build → 게시, 관점 단위 재개, 이미 게시면 건너뜀). 재레이블 `filtered` 관점은 build 기록 `filtered`(`relabel filtered: …`).
+  - 학습 설정 `[stage2] dagger_shards`에 `dagger/r<R>/shard`(아래 `part_<i>` 전부) 또는 파트 폴더 하나.
+  - `shard.build --teacher <재레이블 출력>`: 교사 종류 열이 있는 줄에 그 관점 `teacher.zst`(done.jsonl sha256·관점 슬롯·교사 종류 대조)를 붙여 색인 형식 2로 씀, 메타 `relabel`(교사 열·재레이블 메타 sha256, `kept`, `repeats_dropped`). `--teacher`가 있으면 교사 종류 없는 `dagger` 줄은 오류.
 - 옛 라운드 판 생성 plan(기록용: Checkpoint 1·모델 2 경로 옛 라운드 방식, `--dagger` 인자는 삭제됨, 아래 600 폭 seed는 새 라운드에 쓰지 않음): `python tools/eval/rush_check_plan.py --dagger --round R [--half] [--checkpoint <ckpt>]` → `config/plans/dagger_r<R>.toml`(기본 모델 `checkpoints/bc-mix-e10/ckpt-1053` stochastic, 10분 상한, 리플레이 저장).
   - 기본 러시 4상대 × 2맵 × 40 + 운영형 5상대 × 2맵 × 28 = 600판, `--half` × 20·× 14 = 300판.
   - seed 판 번호는 라운드마다 600 폭: 라운드 R은 n = (R − 1) × 600 + 1부터(2라운드 `--half` 601..900). 다른 plan(`--out-dir` 안 전부)과 겹침 검사.

@@ -4,6 +4,7 @@ import argparse
 import hashlib
 import json
 import math
+import re
 import sys
 import tomllib
 from dataclasses import asdict, dataclass, field, fields, replace
@@ -11,6 +12,7 @@ from pathlib import Path
 
 from uranium import maps, train
 from uranium.model.stage2 import CRITIC_WEIGHT, HEAD_WEIGHTS, IMAGINE_WEIGHTS, Stage2Weights, bind, make_stage2_window
+from uranium.shard import INDEX
 from uranium.shard import loader as ld
 from uranium.shard import trainfeed as tf
 
@@ -155,8 +157,17 @@ def dagger_items(names: list, root: Path) -> dict:
         d = Path(n) if Path(n).is_absolute() else Path(root) / n
         if not d.is_dir():
             raise FileNotFoundError(f"[stage2] dagger_shards folder {d} not found (041-R22 ④)")
-        out[n] = train.train_items([d], root)
+        out[n] = train.train_items(dagger_folders(d), root)
     return out
+
+
+def dagger_folders(d: Path) -> list[Path]:
+    if (d / INDEX).is_file():
+        return [d]
+    parts = sorted((p for p in d.iterdir() if p.is_dir() and re.fullmatch(r"part_[0-9]+", p.name)), key=lambda p: int(p.name[5:]))
+    if not parts or any(not (p / INDEX).is_file() for p in parts):
+        raise FileNotFoundError(f"[stage2] dagger_shards folder {d} is neither a shard folder nor a folder of published part_<i> shard folders (041-R22 ④)")
+    return parts
 
 
 def stage1_mix(d: Path, meta: dict, cfg: train.TrainCfg) -> None:
