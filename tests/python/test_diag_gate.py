@@ -926,19 +926,19 @@ def test_k521_compare_val_subset_through_gate_to_judge(tiny, capsys):
     with pytest.raises(ValueError, match="start points drawn on"):
         run(tiny["base"] / "valsub_wrong_run_full", "--data", "val", "--starts", str(starts))
     judge_root = tiny["base"] / "valsub_cmp"
-    assert run(judge_root / "base_s1" / cmp.GATE_END, "--val-list", str(root / "val_subset.txt"), "--starts", str(starts)) == 0
-    plan = cmp.Plan(1, 1, 0.05, 3e-4, "base_s1", "val_subset.txt")
+    assert run(judge_root / "base" / cmp.GATE_END, "--val-list", str(root / "val_subset.txt"), "--starts", str(starts)) == 0
+    plan = cmp.Plan(1, 1, 0.05, 3e-4, "base", "val_subset.txt")
     res = cmp.Results(judge_root, 8, 0, cmp.val_list_tag(plan, root))
-    got = res.run("base_s1", cmp.GATE_END)
+    got = res.run("base", cmp.GATE_END)
     assert got.meta["data"] == printed["data"] and {u["rep"] for u in got.units} == listed and got.meta["starts"] == len(drawn)
     assert got.meta["starts_data"] == printed["data"]
-    assert {"explicit", "belief", "latent"} <= set(res.metrics("base_s1", cmp.GATE_END))
+    assert {"explicit", "belief", "latent"} <= set(res.metrics("base", cmp.GATE_END))
     other_tag = round_eval.list_tag(set(listed) - {min(listed)})
     for n, (key, val, want) in enumerate((("data", "val", "fixed validation subset"), ("data", other_tag, "not the validation subset"),
                                           ("starts_data", "val", "start points drawn on"), ("starts_data", other_tag, "start points drawn on"),
                                           ("starts_data", "", "start points drawn on"))):
         other = judge_root / f"cell{n}" / cmp.GATE_END
-        shutil.copytree(judge_root / "base_s1" / cmp.GATE_END, other)
+        shutil.copytree(judge_root / "base" / cmp.GATE_END, other)
         m = json.loads((other / gm.STATE).read_text(encoding="utf-8"))
         m[key] = val
         (other / gm.STATE).write_text(json.dumps(m), encoding="utf-8")

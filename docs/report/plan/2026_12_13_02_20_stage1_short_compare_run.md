@@ -1,6 +1,6 @@
 # 단계 ① 짧은 비교 실행 표
 
-- 상태: 준비(실행 전). 칸 목록·조건은 확정 결정 그대로([032-R2](../../spec/2026_10_15_22_24_032-model-architecture.md), [035 §4·§6.5](../../spec/2026_12_11_16_23_035-world-model.md), [036 §2·§4](../../spec/2026_12_11_16_23_036-belief.md), [041](../../spec/2026_10_15_22_24_041-imitation-learning.md), 사용자 확인 2026-12-13). 2026-12-14: seed 재실행 없음·잡음 폭 = 판 단위 짝 부트스트랩 구간(K529), 재개 시험 보고만(K530), 가중 0.5 칸 뺌(K531), mix25 조건(K532), 재현 run·문턱 max(잡음 폭, 재현 차)(K533), 명시 정답 손실 승패 항 뺌(K534)(사용자 확인 2026-12-14), 남은 칸 기울기 점검 끔(K535, 코디네이터). 옛 base_s1은 멈춤, 기준 칸은 고른 eps·clip로 다시(K536, 값은 시험 뒤). 지표 식은 [관문 지표 정의서](2026_12_05_01_44_gate_metrics.md) ①-7·①-8·①-10.
+- 상태: 준비(실행 전). 칸 목록·조건은 확정 결정 그대로([032-R2](../../spec/2026_10_15_22_24_032-model-architecture.md), [035 §4·§6.5](../../spec/2026_12_11_16_23_035-world-model.md), [036 §2·§4](../../spec/2026_12_11_16_23_036-belief.md), [041](../../spec/2026_10_15_22_24_041-imitation-learning.md), 사용자 확인 2026-12-13). 2026-12-14: seed 재실행 없음·잡음 폭 = 판 단위 짝 부트스트랩 구간(K529), 재개 시험 보고만(K530), 가중 0.5 칸 뺌(K531), mix25 조건(K532), 재현 run·문턱 max(잡음 폭, 재현 차)(K533), 명시 정답 손실 승패 항 뺌(K534)(사용자 확인 2026-12-14), 남은 칸 기울기 점검 끔(K535, 코디네이터). 옛 base_s1은 멈춤(run `cmp-base_s1` 체크포인트·로그는 eps 1e-5 비교 자료로 그대로 보관), 기준 칸은 이름 base·run id `cmp-base`로 고른 eps·clip 다시(K536, 값은 시험 뒤). 지표 식은 [관문 지표 정의서](2026_12_05_01_44_gate_metrics.md) ①-7·①-8·①-10.
 - 기계용 표: `config/compare/cells.toml`, 칸 설정: `config/compare/<칸>.toml`. 도구: `python -m uranium compare`(`python/uranium/diag/compare.py`).
 - 이 PC 학습은 구간 전체 CUDA 그래프 작업 반영 뒤 시작.
 
@@ -22,7 +22,7 @@
 
 | 순서 | 칸 | 바꾸는 것 | 언제 | 같음 판정(잡음 폭 안) |
 |---|---|---|---|---|
-| 1 | base_s1 | 새 기준 칸(4층×384, belief M 묶음, 1조각 교차, 고른 eps·clip(K536, 값은 시험 뒤)) seed 1 | 늘 | — |
+| 1 | base | 새 기준 칸(4층×384, belief M 묶음, 1조각 교차, 고른 eps·clip) seed 1. run id `cmp-base`, 설정 `config/compare/base.toml`(옛 base_s1.toml). `[train] adam_eps`·`grad_clip` 값은 K536 시험 뒤 넣음(그때 모든 칸 설정에 같은 값, 안 그러면 `compare check`가 축 밖 변경으로 막음) | 늘 | — |
 | 2 | base_rt | 재현·재개 run: 기준 설정·같은 seed, 407 체크포인트 뒤 강제 종료 → 이어서 814 update까지(5절). 814 검증 값 차 = 재현 차(K533) | 늘. 기준 칸 다음 첫 run | — |
 | 3 | enc4x512 | 유닛 인코더 4층×512(16 head·head 폭 32·ffn 2048) | 늘(인코더 칸 순서는 별도 확인 중) | 기준 유지 |
 | 4 | belief_s | belief S(d 512, 2블록) | 늘 | 싼 쪽(S) 채택 |
@@ -53,11 +53,11 @@
 | 0. 설정 검사 | 아무 곳 | `python -m uranium compare check`(실패하면 칸 시작 안 함) |
 | 1. 학습 | Windows CUDA 학습 호스트 | `python -m uranium train --run cmp-<칸> --config config/compare/<칸>.toml --log <R>/<칸>/train.jsonl`(셸·`.env`에 `URANIUM_TRAIN_GRAPH*`·`URANIUM_TRAIN_PAD_ENTITIES` 없이. 재개도 같은 조건, 실행 구간·패딩이 다르면 재개 거부. 큰 인코더 칸은 설정 `segment = 8`이라 체크포인트 `recompute` = `segment 8 (graph, config 8)`) |
 | 2. 중간 검증 | Linux ROCm 호스트(학습과 병행) | ckpt-1221이 push되면 로컬로 복사 뒤 `python -m uranium.diag.gate run --ckpt <복사본> --val-list <V> --device cuda --out <R>/<칸>/gate_mid`(`<V>` = `<S>/datasets/replays/build/hashes/compare_val_subset.txt`) |
-| 3. 중간 멈춤 판정 | 아무 곳 | `python -m uranium compare mid --base <R>/base_s1/gate_mid --cell <R>/<칸>/gate_mid --update 1221` → `"stop": true`이면 그 칸 run 폴더에 `STOP` 파일(041-R40) |
+| 3. 중간 멈춤 판정 | 아무 곳 | `python -m uranium compare mid --base <R>/base/gate_mid --cell <R>/<칸>/gate_mid --update 1221` → `"stop": true`이면 그 칸 run 폴더에 `STOP` 파일(041-R40) |
 | 4. 끝 검증 | Linux ROCm 호스트 | `... gate run --ckpt <S>/checkpoints/cmp-<칸>/ckpt-2442 --val-list <V> --latent --device cuda --out <R>/<칸>/gate_end`. 기준 칸·belief 축 칸(belief_s·belief_l·belief_prepend·belief_cross5)은 + `--starts <R>/starts_val.jsonl`(①-9 표본 품질) |
 | 4'. 표본 조건 | Linux ROCm 호스트 | 기준 칸·표본 섞기 칸만: 4의 명령(`--starts` 없이) + `--cond sample`, `--out <R>/<칸>/gate_end_sample` |
 | 5. 판정 표 | 아무 곳 | `python -m uranium compare table --root <R> --k480 same\|changed\|unknown [--extra <bc250 표본 지연 JSON>] --out-md <R>/table.md --out-json <R>/table.json` |
-| 6. 조합 칸 설정 | 아무 곳 | 표의 "다음 칸"에 combo가 나오면 `python -m uranium compare combine --base config/compare/base_s1.toml --table <R>/table.json --out <R>/combo/config.toml` → 1~5를 `--config <R>/combo/config.toml`, 칸 이름 combo로. 다른 칸(재실행·조건부 칸·판정 대기 칸)이 남아 있으면 combo를 내놓지 않음("대기"로 표시). 승자가 바뀌어 설정이 어긋나거나, combo gate pass의 체크포인트 학습 설정(gate 기록 `train_config`) 지문이 지금 combo 설정과 다르면 `compare table`이 멈춤 |
+| 6. 조합 칸 설정 | 아무 곳 | 표의 "다음 칸"에 combo가 나오면 `python -m uranium compare combine --base config/compare/base.toml --table <R>/table.json --out <R>/combo/config.toml` → 1~5를 `--config <R>/combo/config.toml`, 칸 이름 combo로. 다른 칸(재실행·조건부 칸·판정 대기 칸)이 남아 있으면 combo를 내놓지 않음("대기"로 표시). 승자가 바뀌어 설정이 어긋나거나, combo gate pass의 체크포인트 학습 설정(gate 기록 `train_config`) 지문이 지금 combo 설정과 다르면 `compare table`이 멈춤 |
 
 - 학습 중 검증: 학습 루프에는 검증 평가가 없다(확인). 중간·끝 검증은 체크포인트 위 gate pass로만, 학습 호스트와 다른 장비에서.
 - 기준 칸의 gate_mid가 있어야 다른 칸의 중간 판정 가능 → 기준 칸을 먼저.
@@ -112,7 +112,7 @@
 | 주 지표 | 명시 정답 손실(①-7, 거리 1·8·32 평균, 승패 항 뺀 값(사용자 확인 2026-12-14). 승패 포함 값·승패 항은 표에 나란히)·belief NLL(①-8) | K203, K258, K534 |
 | x(잠재) 예측 손실 | 같은 인코더 칸(인코더 칸 밖 전부, 표본 섞기 칸·같은 인코더끼리의 조합 칸 포함): 잡음 폭보다 나쁘면 채택 안 함. x만 나은 것은 채택 근거로 안 셈(K517 코디네이터 해석). 인코더 칸은 표에서 뺌(6절 4번) | K258, K502 |
 | 보조 지표 | 게임 값(적 실제 + 자기 상태 CE)·사건 BCE·승패·복원(①-10), ms/step(update 중앙값 ÷ 4,096, warmup·기울기 기록 update 제외), 최대 할당 GiB(update마다 잰 최고치, 기울기 기록 update 제외) | K203 |
-| 잡음 폭·문턱 | 잡음 폭 = 기준 한 칸(base_s1)과 같은 검증 판·시작점의 판 단위 짝 부트스트랩 95%(500회) 구간(칸 − 기준, 한 판의 두 관점·모든 시작점을 한 묶음). 문턱 = max(잡음 폭, 재현 차)(재현 차 = base_rt와 기준의 814 update 검증 값 차, 6절 12번). 나쁨 = 구간이 0보다 위이고 차 > 재현 차, 나음 = 구간이 0보다 아래이고 차 < −재현 차, 그 밖은 같음. 재현 차를 재기 전·재현 차가 없는 지표(표본 조건·표본 품질)는 잡음 폭만, 표에 "재현 차 없음". 잡음 폭 값 = 구간 반폭. seed 재실행 없음(사용자 확인 2026-12-14) | K203, K321, K529, K533 |
+| 잡음 폭·문턱 | 잡음 폭 = 기준 한 칸(base)과 같은 검증 판·시작점의 판 단위 짝 부트스트랩 95%(500회) 구간(칸 − 기준, 한 판의 두 관점·모든 시작점을 한 묶음). 문턱 = max(잡음 폭, 재현 차)(재현 차 = base_rt와 기준의 814 update 검증 값 차, 6절 12번). 나쁨 = 구간이 0보다 위이고 차 > 재현 차, 나음 = 구간이 0보다 아래이고 차 < −재현 차, 그 밖은 같음. 재현 차를 재기 전·재현 차가 없는 지표(표본 조건·표본 품질)는 잡음 폭만, 표에 "재현 차 없음". 잡음 폭 값 = 구간 반폭. seed 재실행 없음(사용자 확인 2026-12-14) | K203, K321, K529, K533 |
 | 채택 | 주 지표 둘 다 나쁘지 않고 하나가 나음. "같음 판정 채택" 칸(belief S·앞에 붙이기)은 둘 다 잡음 폭 안이어도 채택 | K203, K205, K206 |
 | belief 축 표본 품질 | belief 크기·조건 방식 칸: belief NLL이 잡음 폭 안이면 표본 품질(①-9, 표본 32개, 사람 판·공개 봇 판)이 belief 쪽 판정을 대신함. 표본 품질 판정 = 보정 오차 절댓값·CRPS형·Brier(모두 낮을수록 좋음) 각각 잡음 폭 판정 → 나쁨 없이 나음이 있으면 나음, 나음 없이 나쁨이 있으면 나쁨, 그 밖은 같음(6절 11번). ①-9가 없으면 판정 대기 | K205, K206, K259, 036 §2, K501 |
 | 부트스트랩 | 위 잡음 폭 구간이 판정에 쓰임(표에 구간 함께) | K321, K529 |
@@ -127,11 +127,11 @@
 
 | 단계 | 내용 |
 |---|---|
-| 0 | 새 기준 칸(고른 eps·clip, K536)의 `<S>/checkpoints/cmp-base_s1/ckpt-407`을 그 칸 끝(2,442) 전에 `<R>/base_s1/ckpt-407`로 복사(끝 체크포인트를 쓰면 최근 5개 유지로 407이 지워짐, 061). 814는 끝까지 남음 |
-| 1 | `python -m uranium train --run cmp-base_rt --config config/compare/base_s1.toml --total 814 --log <R>/base_rt/train.jsonl`(기준 칸과 같은 설정·seed, 같은 학습 호스트·같은 실행 조건) → ckpt-407 push 뒤 약 450 update에서 프로세스 강제 종료(자기 pid만) |
+| 0 | 새 기준 칸(고른 eps·clip, K536)의 `<S>/checkpoints/cmp-base/ckpt-407`을 그 칸 끝(2,442) 전에 `<R>/base/ckpt-407`로 복사(끝 체크포인트를 쓰면 최근 5개 유지로 407이 지워짐, 061). 814는 끝까지 남음 |
+| 1 | `python -m uranium train --run cmp-base_rt --config config/compare/base.toml --total 814 --log <R>/base_rt/train.jsonl`(기준 칸과 같은 설정·seed, 같은 학습 호스트·같은 실행 조건) → ckpt-407 push 뒤 약 450 update에서 프로세스 강제 종료(자기 pid만) |
 | 2 | 같은 명령으로 다시 시작 → ckpt-407에서 이어 814까지. 로그는 같은 파일에 이어 쓰고, 같은 update는 뒤 줄이 이김. 체크포인트 407·814 둘이라 지워지지 않음 |
-| 3 | `python -m uranium compare resume --cut <R>/base_rt/train.jsonl --ref <R>/base_s1/train.jsonl --upto 814 --ckpt <S>/checkpoints/cmp-base_rt/ckpt-814 <S>/checkpoints/cmp-base_s1/ckpt-814 --floor <S>/checkpoints/cmp-base_rt/ckpt-407 <R>/base_s1/ckpt-407` |
-| 4 | 재현 차: Linux ROCm 호스트에서 두 814 체크포인트를 `... gate run --ckpt <ckpt-814> --val-list <V> --latent --device cuda --out <R>/<base_s1 또는 base_rt>/gate_repro`. `compare table`이 두 값의 차를 지표마다 재현 차로 쓰고, 중간 멈춤은 `compare mid --repro <R>/base_rt/gate_repro <R>/base_s1/gate_repro` |
+| 3 | `python -m uranium compare resume --cut <R>/base_rt/train.jsonl --ref <R>/base/train.jsonl --upto 814 --ckpt <S>/checkpoints/cmp-base_rt/ckpt-814 <S>/checkpoints/cmp-base/ckpt-814 --floor <S>/checkpoints/cmp-base_rt/ckpt-407 <R>/base/ckpt-407` |
+| 4 | 재현 차: Linux ROCm 호스트에서 두 814 체크포인트를 `... gate run --ckpt <ckpt-814> --val-list <V> --latent --device cuda --out <R>/<base 또는 base_rt>/gate_repro`. `compare table`이 두 값의 차를 지표마다 재현 차로 쓰고, 중간 멈춤은 `compare mid --repro <R>/base_rt/gate_repro <R>/base/gate_repro` |
 | 판정 | 재개 시험: 문턱 없음. 손실 곡선 1~814 update 평균 차·최대 차와 가중치 상대 차(끊기 전 407 지점 차 = GPU 비결정성 바닥과 나란히)를 보고만, 통과 여부는 사용자가 판단(사용자 확인 2026-12-14, K530; 가중치 쪽 K504). 재현 차는 칸 판정 문턱(4절 "잡음 폭·문턱", K533) |
 
 - 코드 수준 재개 시험(CPU 비트 동일)은 학습 코드 시험이 이미 맡음([041-R40](../../spec/2026_10_15_22_24_041-imitation-learning.md)).
@@ -141,7 +141,7 @@
 
 | 번호 | 항목 | 상태 |
 |---|---|---|
-| 1 | 표본 섞기(R5) 학습 구현: 묶음 전체를 한 번에 뽑고 기울기 끊음, 가치 머리도 같은 섞기(036 §4, K260). 구간 재계산은 첫 순전파의 표본·고른 행·난수 상태를 재사용. 비율 0이면 지금 경로·지문 그대로. 속도(Windows CUDA 학습 호스트, base_s1 설정, 30 update, 첫 update 제외 29개, 1차 최적화 전 코드): update 중앙값 비율 0 = 60.4초, 0.5 = 77.6초(+17.4초, +30%), 최대 할당 같음 [확인: 로그 `local/work/area2/cmpprep/speed/`]. 1차 최적화 뒤·재계산 표본 재사용 코드(bb84bc55 기점): 비율 0 = 27.9초, 0.5 = 38.4초(+10.5초, +37%), 최대 할당 같음(10.3 GiB) [확인: 로그 `local/work/area2/cmpprep/speed3/`]. 표본은 비율과 무관하게 구간마다 묶음 전체를 뽑으므로 25%도 같은 비용 [추정]. 표본 섞기 칸 학습 시간 약 1.37배 [계산] | 구현됨 |
+| 1 | 표본 섞기(R5) 학습 구현: 묶음 전체를 한 번에 뽑고 기울기 끊음, 가치 머리도 같은 섞기(036 §4, K260). 구간 재계산은 첫 순전파의 표본·고른 행·난수 상태를 재사용. 비율 0이면 지금 경로·지문 그대로. 속도(Windows CUDA 학습 호스트, base 설정, 30 update, 첫 update 제외 29개, 1차 최적화 전 코드): update 중앙값 비율 0 = 60.4초, 0.5 = 77.6초(+17.4초, +30%), 최대 할당 같음 [확인: 로그 `local/work/area2/cmpprep/speed/`]. 1차 최적화 뒤·재계산 표본 재사용 코드(bb84bc55 기점): 비율 0 = 27.9초, 0.5 = 38.4초(+10.5초, +37%), 최대 할당 같음(10.3 GiB) [확인: 로그 `local/work/area2/cmpprep/speed3/`]. 표본은 비율과 무관하게 구간마다 묶음 전체를 뽑으므로 25%도 같은 비용 [추정]. 표본 섞기 칸 학습 시간 약 1.37배 [계산] | 구현됨 |
 | 2 | 검증 데이터: 검증 몫 전체(4,464판, 1,683만 step)는 비교 전체 약 23~42일(옛 측정, 3절). → 검증 몫에서 고정 부분집합 400만 step(출처별 step 비례, 모든 칸 같음, seed 20261213 목록 파일 `compare_val_subset.txt`)만 잼. 판 단위로 뽑음은 작업자 구현 선택 → 1·3절. 구현: `compare subset --share val`(검증 몫 밖 판 거부, `val-list:` 태그 출력), `cells.toml` `common.val_list`, gate `run`·`starts` `--val-list`, 판정 도구(`compare table`·`compare mid`)는 그 목록 태그만 받음(`--data val`·`--list` 거부, K234). 기준 칸 뒤 크기별 실제 정밀도 다시 계산(3절) | 확정(사용자 12-13 결정, K521). seed 값은 작업자 지정(K402 선례) |
 | 3 | 부분집합 크기·seed: 칸 한 번 분량(10,002,432 step, 반복 없음), seed 20261213(K402 선례, 목록 파일로 고정) → 1절 | 코디네이터 해석(K203 "고정 부분집합" 문구, seed는 K402 선례) |
 | 4 | x 예측 손실: 같은 인코더 칸끼리 채택 판정에 넣음, 잡음 폭보다 나빠지면 채택 안 함(옵션 없이 늘 켬, 인코더 칸은 보고에서도 뺌) → 4절. x만 나은 칸은 채택 근거로 안 셈("나빠지면 채택 안 함" 문구 그대로, K517 코디네이터 해석) | 확정(사용자 12-13 결정, K502). 세부는 K517 코디네이터 해석 |

@@ -3,19 +3,19 @@ steps = 10000000
 mid_steps = 5000000
 warmup_share = 0.05
 lr = 0.0003
-base = "base_s1"
+base = "base"
 val_list = "datasets/replays/build/hashes/compare_val_subset.txt"
 repro_update = 814
 
 [[cell]]
-name = "base_s1"
-config = "config/compare/base_s1.toml"
+name = "base"
+config = "config/compare/base.toml"
 axis = "base"
 order = 1
 
 [[cell]]
 name = "base_rt"
-config = "config/compare/base_s1.toml"
+config = "config/compare/base.toml"
 axis = "repro"
 order = 2
 note = "reproduction and resume run (K533, K530)"
