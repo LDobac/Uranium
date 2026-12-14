@@ -13,7 +13,7 @@ from uranium.runner import dagger as D
 from uranium.shard import INDEX, ShardError, TransientError
 from uranium.shard import build as B
 from uranium.shard import dagger as S
-from uranium.shard import relabel as R
+from uranium.shard import relabel as RL
 from uranium.shard import teacher as T
 from uranium.storage.config import StorageConfig
 from uranium.storage.lock import LockInfo, lock_path
@@ -271,7 +271,7 @@ def relabel_rows(tmp_path: Path, n: int) -> list:
     for i in range(n):
         data = f"game{i}".encode()
         (tmp_path / "in" / f"g{i}.rep").write_bytes(data)
-        rows.append(R.Row("dagger", f"g{i}.rep", hashlib.sha256(data).hexdigest(), 0))
+        rows.append(RL.Row("dagger", f"g{i}.rep", hashlib.sha256(data).hexdigest(), 0))
     return rows
 
 
@@ -293,10 +293,10 @@ def test_041_r22_relabel_game_errors_end_filtered_or_retried(tmp_path, monkeypat
             raise errs[n - 1]
         return {"status": "written", "blob": b"b" + data, "meta": {"rep_sha256": row.sha}}
 
-    monkeypatch.setattr(R, "relabel_game", fake)
-    r = R.run(rows, tmp_path / "in", tmp_path / "o", tmp_path / "w", None)
+    monkeypatch.setattr(RL, "relabel_game", fake)
+    r = RL.run(rows, tmp_path / "in", tmp_path / "o", tmp_path / "w", None)
     assert r["left"] == 0 and r["processed"] == {"filtered": 2, "written": 3}
-    done = {d["key"]: d for d in map(json.loads, (tmp_path / "o" / R.DONE).read_text(encoding="utf-8").splitlines())}
+    done = {d["key"]: d for d in map(json.loads, (tmp_path / "o" / RL.DONE).read_text(encoding="utf-8").splitlines())}
     assert "unplayable replay" in done[rows[0].key]["why"] and calls[rows[0].key] == 1
     assert done[rows[1].key]["why"] == "same error on two tries: ShardError: bad slot" and calls[rows[1].key] == 2
     assert done[rows[2].key]["status"] == "written" and calls[rows[2].key] == 2
@@ -305,12 +305,12 @@ def test_041_r22_relabel_game_errors_end_filtered_or_retried(tmp_path, monkeypat
     calls.clear()
     script = {rows[0].key: [TransientError("t1"), TransientError("t2"), TransientError("t3"), TransientError("t4")]}
     with pytest.raises(TransientError, match="t3"):
-        R.run(rows[:1], tmp_path / "in", tmp_path / "o2", tmp_path / "w2", None)
-    assert calls[rows[0].key] == R.ATTEMPTS and not (tmp_path / "o2" / R.DONE).exists()
+        RL.run(rows[:1], tmp_path / "in", tmp_path / "o2", tmp_path / "w2", None)
+    assert calls[rows[0].key] == RL.ATTEMPTS and not (tmp_path / "o2" / RL.DONE).exists()
     calls.clear()
     script = {rows[0].key: [ValueError("a"), ValueError("b"), ValueError("c")]}
     with pytest.raises(ValueError, match="c"):
-        R.run(rows[:1], tmp_path / "in", tmp_path / "o3", tmp_path / "w3", None)
+        RL.run(rows[:1], tmp_path / "in", tmp_path / "o3", tmp_path / "w3", None)
 
 
 def test_041_r22_build_row_errors_filtered_only_when_repeated():
@@ -355,11 +355,11 @@ def test_061_r5_dagger_relabel_stops_between_games_when_the_lock_is_taken(tmp_pa
             write_durable(path, LockInfo("hB", 1, 1, 1).pretty())
         return {"status": "written", "blob": b"b" + data, "meta": {"rep_sha256": row.sha}}
 
-    monkeypatch.setattr(R, "relabel_game", fake)
+    monkeypatch.setattr(RL, "relabel_game", fake)
     argv = ["--round", "1", "--dir", str(rd), "--root", str(root)]
     assert S.main(["list", *argv]) == 0
     assert S.main(["relabel", *argv, "--work", str(tmp_path / "w")]) == 3
-    done = (rd / S.RELABEL / R.DONE).read_text(encoding="utf-8").splitlines()
+    done = (rd / S.RELABEL / RL.DONE).read_text(encoding="utf-8").splitlines()
     assert len(seen) == 2 and [json.loads(x)["key"] for x in done] == seen[:1]
     assert LockInfo.parse(path.read_bytes()).host == "hB"
     path.unlink()
@@ -381,7 +381,7 @@ def test_061_r5_build_stops_before_publish_and_resume_skips_filtered(tmp_path, m
     (root / "list.tsv").write_text("".join(T.manifest_line(x) for x in rows), encoding="utf-8")
     relabel_out(tmp_path / "rl", [{"key": f"{x['sha256']}_0", "status": "filtered", "why": "same error on two tries: x"} for x in rows], {})
     monkeypatch.setattr(B.PlayConfig, "from_env", staticmethod(lambda: None))
-    monkeypatch.setattr(R, "versions", lambda cfg: {})
+    monkeypatch.setattr(RL, "versions", lambda cfg: {})
     calls = []
 
     def guard_until(n):
@@ -430,8 +430,8 @@ def test_041_r22_relabel_then_build_teacher_end_to_end_resume_048_r7(tmp_path, c
              for pid in pids]
     lst = root / "list.tsv"
     lst.write_text("".join(T.manifest_line(x) for x in items), encoding="utf-8")
-    rows = [R.Row.parse(x) for x in lst.read_text(encoding="utf-8").splitlines()]
-    r = R.run(rows, root, tmp_path / "rl", tmp_path / "rw", pcfg)
+    rows = [RL.Row.parse(x) for x in lst.read_text(encoding="utf-8").splitlines()]
+    r = RL.run(rows, root, tmp_path / "rl", tmp_path / "rw", pcfg)
     assert r["left"] == 0 and r["processed"] == {"written": 2}
     labels = B.TeacherLabels(tmp_path / "rl")
 
