@@ -188,7 +188,7 @@ class Core(nn.Module):
         return out.reshape(b, -1)
 
     def read(self, g, kc, vc, pk, pv, wc, ok, ext=None, ext_age=None):
-        q = self.read_q(g)
+        q = self.read_q(g.detach())
         lv = self.levels - 1
         r = self.attend_mem(q, kc[:, lv], vc[:, lv], pk[lv], pv[lv], wc, ok, self.read_heads, ext, ext_age)
         return self.read_o(r)

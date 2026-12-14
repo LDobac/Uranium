@@ -184,6 +184,61 @@ def test_core_memory_gradient_flows_inside_segment_032_r5():
     assert x.grad[0, m.write_every - 1].abs().sum() > 0
 
 
+def _read_with_query_grad(self, g, kc, vc, pk, pv, wc, ok, ext=None, ext_age=None):
+    q = self.read_q(g)
+    lv = self.levels - 1
+    return self.read_o(self.attend_mem(q, kc[:, lv], vc[:, lv], pk[lv], pv[lv], wc, ok, self.read_heads, ext, ext_age))
+
+
+def _filled(net, b, seed):
+    m = net.cfg.memory
+    torch.manual_seed(seed)
+    with torch.no_grad():
+        _, _, s = net.core_seq(torch.randn(b, m.write_every * 2 + 3, net.cfg.summary.x), net.zero_state(b))
+    return s
+
+
+def test_read_query_input_gets_no_gradient_032_r32_032_ac22_6_k551(monkeypatch):
+    net, core = setup()
+    net.train()
+    s = _filled(net, 2, 8)
+    x = torch.randn(2, net.cfg.summary.x)
+
+    def run():
+        core.zero_grad()
+        g0 = s.g.detach().clone().requires_grad_(True)
+        out, _, _ = net.core_step(x, type(s)(g0, s.h, s.k, s.v, s.n))
+        out[:, core.hidden:].square().sum().backward()
+        return g0.grad, core.read_q.weight.grad.clone()
+
+    g_grad, q_grad = run()
+    assert g_grad is None or not g_grad.any()
+    assert q_grad.abs().sum() > 0 and torch.isfinite(q_grad).all()
+    monkeypatch.setattr(type(core), "read", _read_with_query_grad)
+    g_ref, q_ref = run()
+    assert g_ref is not None and g_ref.abs().sum() > 0
+    torch.testing.assert_close(q_grad, q_ref, rtol=0, atol=0)
+
+
+def test_read_query_cut_keeps_forward_bits_032_r32_032_ac22_6_k551(monkeypatch):
+    net, core = setup()
+    net.train()
+    s = _filled(net, 2, 9)
+    torch.manual_seed(10)
+    x = torch.randn(2, 13, net.cfg.summary.x)
+    out, u, s2 = net.core_seq(x, s)
+    monkeypatch.setattr(type(core), "read", _read_with_query_grad)
+    ref, u_ref, s_ref = net.core_seq(x, s)
+    for a, b in ((out, ref), (u, u_ref), (s2.g, s_ref.g), (s2.h, s_ref.h), (s2.k, s_ref.k), (s2.v, s_ref.v)):
+        torch.testing.assert_close(a, b, rtol=0, atol=0)
+    with torch.no_grad():
+        o1, _, _ = net.core_step(x[:, 0], s)
+    monkeypatch.undo()
+    with torch.no_grad():
+        o2, _, _ = net.core_step(x[:, 0], s)
+    torch.testing.assert_close(o1, o2, rtol=0, atol=0)
+
+
 def test_imagined_step_with_real_x_equals_real_step_032_ac22_5():
     net, core = setup()
     o = kit.obs(net.cfg, 2, 5, seed=7)
