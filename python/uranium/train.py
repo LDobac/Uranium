@@ -65,6 +65,7 @@ class TrainCfg:
     grad_terms_every: int = 500
     keep_half: bool = True
     belief_mix: float = 0.0
+    adam_eps: float = EPS
 
 
 @dataclass
@@ -77,6 +78,7 @@ class DataCfg:
 FINGERPRINT_SKIP = ("total", "epochs", "checkpoint_every", "checkpoint_minutes", "label_threads", "game_workers", "decay_start", "decay_updates",
                     "grad_terms_every", "keep_half")
 FINGERPRINT_IF_SET = ("belief_mix",)
+FINGERPRINT_IF_NOT_DEFAULT = {"adam_eps": EPS}
 DECAY_SHARE = 0.05
 GRAD_RATIO = 10.0
 
@@ -116,7 +118,8 @@ def lr_at(c: TrainCfg, u: int, decay: int | None = None) -> float:
 
 
 def fingerprint_train(d: dict) -> dict:
-    return {k: v for k, v in d.items() if k not in FINGERPRINT_SKIP and not (k in FINGERPRINT_IF_SET and not v)}
+    return {k: v for k, v in d.items() if k not in FINGERPRINT_SKIP and not (k in FINGERPRINT_IF_SET and not v)
+            and not (k in FINGERPRINT_IF_NOT_DEFAULT and v == FINGERPRINT_IF_NOT_DEFAULT[k])}
 
 
 def config_digest(train_cfg: dict, net: dict) -> str:
@@ -401,7 +404,7 @@ class Trainer:
         import torch
 
         kw = {"fused": True} if self.device.type == "cuda" else {}
-        return torch.optim.AdamW(self.params, lr=lr_at(self.cfg, 0, self.decay), betas=BETAS, eps=EPS, weight_decay=self.cfg.weight_decay, **kw)
+        return torch.optim.AdamW(self.params, lr=lr_at(self.cfg, 0, self.decay), betas=BETAS, eps=self.cfg.adam_eps, weight_decay=self.cfg.weight_decay, **kw)
 
     def lr_now(self) -> float:
         return lr_at(self.cfg, self.step, self.decay) * self.lr_scale
@@ -747,6 +750,9 @@ class Trainer:
         have = (meta.get("feature_schema"), meta.get("action_schema"))
         if have != (feat.SCHEMA_VERSION, feat.ACTION_SCHEMA_VERSION):
             raise RuntimeError(f"{d / STATE}: feature/action schema {have}, this code has {(feat.SCHEMA_VERSION, feat.ACTION_SCHEMA_VERSION)} (032-R6)")
+        saved_eps = float(meta.get("train", {}).get("adam_eps", EPS))
+        if saved_eps != self.cfg.adam_eps:
+            raise RuntimeError(f"{d / STATE}: Adam eps {saved_eps} in the checkpoint, this run {self.cfg.adam_eps}: resume refused (041-R40)")
         if meta["fingerprint"] != self.fp:
             raise RuntimeError(f"{d / STATE}: config or bin table differs from the checkpoint (041-R40): resume refused")
         cur = json.loads(json.dumps(model_meta(self.model, self.belief_kw), sort_keys=True))

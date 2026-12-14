@@ -164,7 +164,7 @@ class CompareTrainer(train.Trainer):
         self.heads = self.model.cmp
         self.params = list(self.heads.parameters())
         okw = {"fused": True} if self.device.type == "cuda" else {}
-        self.opt = torch.optim.AdamW(self.params, lr=train.lr_at(cfg, 0, self.decay), betas=train.BETAS, eps=train.EPS, weight_decay=cfg.weight_decay,
+        self.opt = torch.optim.AdamW(self.params, lr=train.lr_at(cfg, 0, self.decay), betas=train.BETAS, eps=cfg.adam_eps, weight_decay=cfg.weight_decay,
                                      **okw)
         self.cc = cc
         self.sources = list(sources)

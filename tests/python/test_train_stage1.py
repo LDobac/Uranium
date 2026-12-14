@@ -439,7 +439,7 @@ def test_belief_mix_range_and_fingerprint_r5_k260_k203():
     from uranium import train
 
     c = train.TrainCfg()
-    d = {k: v for k, v in asdict(c).items() if k not in train.FINGERPRINT_SKIP and k != "belief_mix"}
+    d = {k: v for k, v in asdict(c).items() if k not in train.FINGERPRINT_SKIP and k not in ("belief_mix", "adam_eps")}
     old = hashlib.sha256(json.dumps({"train": d, "net": {}, "bins": {}}, sort_keys=True).encode()).hexdigest()
     assert train.fingerprint(c, {}, {}) == old
     assert train.fingerprint(train.TrainCfg(belief_mix=0.5), {}, {}) != old
@@ -450,6 +450,72 @@ def test_belief_mix_range_and_fingerprint_r5_k260_k203():
     for bad in (-0.1, 1.5):
         with pytest.raises(ValueError, match="belief_mix"):
             train.Trainer(train.TrainCfg(belief_mix=bad), [], "cpu", provisional=True)
+
+
+def test_adam_eps_default_keeps_fingerprint_other_value_changes_it_041_r3():
+    import hashlib
+    from dataclasses import asdict
+
+    from uranium import train
+
+    c = train.TrainCfg()
+    assert c.adam_eps == 1e-5
+    d = {k: v for k, v in asdict(c).items() if k not in train.FINGERPRINT_SKIP and k not in ("belief_mix", "adam_eps")}
+    old = hashlib.sha256(json.dumps({"train": d, "net": {}, "bins": {}}, sort_keys=True).encode()).hexdigest()
+    assert train.fingerprint(train.TrainCfg(adam_eps=1e-5), {}, {}) == old
+    a, b = train.fingerprint(train.TrainCfg(adam_eps=1e-8), {}, {}), train.fingerprint(train.TrainCfg(adam_eps=1e-6), {}, {})
+    assert len({old, a, b}) == 3
+    assert train.config_digest(asdict(c), {}) == train.config_digest({**asdict(c), "adam_eps": 1e-5}, {})
+    assert train.config_digest(asdict(c), {}) != train.config_digest({**asdict(c), "adam_eps": 1e-8}, {})
+
+
+def test_adam_eps_reaches_optimizer_and_resume_refuses_other_eps_041_r3_041_r40(data, tmp_path):
+    a = make(data, adam_eps=1e-8)
+    try:
+        assert all(g["eps"] == 1e-8 for g in a.opt.param_groups)
+        run(a, 1)
+        a.save(tmp_path)
+        assert json.loads((tmp_path / "train_state.json").read_text(encoding="utf-8"))["train"]["adam_eps"] == 1e-8
+    finally:
+        a.close()
+    b = make(data)
+    try:
+        assert all(g["eps"] == 1e-5 for g in b.opt.param_groups)
+        with pytest.raises(RuntimeError, match="Adam eps 1e-08 in the checkpoint, this run 1e-05"):
+            b.load(tmp_path)
+    finally:
+        b.close()
+    c = make(data, adam_eps=1e-8)
+    try:
+        c.load(tmp_path)
+        assert c.step == 1 and all(g["eps"] == 1e-8 for g in c.opt.param_groups)
+    finally:
+        c.close()
+
+
+def test_resume_of_checkpoint_without_adam_eps_is_default_041_r40(data, tmp_path):
+    a = make(data)
+    try:
+        run(a, 1)
+        a.save(tmp_path)
+    finally:
+        a.close()
+    st = tmp_path / "train_state.json"
+    meta = json.loads(st.read_text(encoding="utf-8"))
+    del meta["train"]["adam_eps"]
+    st.write_text(json.dumps(meta, sort_keys=True), encoding="utf-8")
+    b = make(data)
+    try:
+        b.load(tmp_path)
+        assert b.step == 1
+    finally:
+        b.close()
+    c = make(data, adam_eps=1e-8)
+    try:
+        with pytest.raises(RuntimeError, match="Adam eps 1e-05 in the checkpoint, this run 1e-08"):
+            c.load(tmp_path)
+    finally:
+        c.close()
 
 
 def test_belief_mix_trains_resumes_and_recomputes_r5_k260_k203(data, tmp_path):
