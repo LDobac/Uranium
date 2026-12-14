@@ -71,6 +71,15 @@ def test_candidate_head_sizes_041_r35_k207_k529():
         assert h.type_out.out_features + h.loc_out.out_features == 166
 
 
+def test_optimizer_eps_from_train_config_041_r3(data):
+    for over, want in (({}, 1e-8), ({"adam_eps": 1e-6}, 1e-6)):
+        tr = make(data, **over)
+        try:
+            assert tr.opt.param_groups and all(g["eps"] == want for g in tr.opt.param_groups)
+        finally:
+            tr.close()
+
+
 def test_trunk_frozen_heads_learn_041_r35_k279_k529(data, stage1):
     from uranium import imagine_cmp as ic
 

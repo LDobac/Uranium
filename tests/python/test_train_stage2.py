@@ -324,6 +324,7 @@ def test_resume_across_map_phase_boundary_041_r4_r40_ac10(data, tmp_path):
         assert tr.phase == "target" and tr.lr_scale == pytest.approx(0.1) and tr.epochs_cap == 1
         assert tr.phase_start == n_all and tr.keep_due() is None
         assert tr.opt is not old_opt and len(tr.opt.state) == 0
+        assert all(g["eps"] == 1e-8 for g in [*old_opt.param_groups, *tr.opt.param_groups])
         h_target = tr.half_updates()
         fams = {str(it.meta["map_family"]) for it in tr.feed.items}
         assert fams <= set(TARGET) and len(tr.feed.items) == 8

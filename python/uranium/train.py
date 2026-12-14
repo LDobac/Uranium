@@ -27,7 +27,7 @@ OPTIM = "optim-adamw.safetensors"
 LANES = "lanes.safetensors"
 MODEL = "model.safetensors"
 BINS = "bins.json"
-EPS, BETAS = 1e-5, (0.9, 0.999)
+EPS, BETAS = 1e-8, (0.9, 0.999)
 PHASE = "stage1"
 LOG_EVERY = 1
 ALLOC_CONF = "PYTORCH_CUDA_ALLOC_CONF"
@@ -78,7 +78,6 @@ class DataCfg:
 FINGERPRINT_SKIP = ("total", "epochs", "checkpoint_every", "checkpoint_minutes", "label_threads", "game_workers", "decay_start", "decay_updates",
                     "grad_terms_every", "keep_half")
 FINGERPRINT_IF_SET = ("belief_mix",)
-FINGERPRINT_IF_NOT_DEFAULT = {"adam_eps": EPS}
 DECAY_SHARE = 0.05
 GRAD_RATIO = 10.0
 
@@ -118,8 +117,7 @@ def lr_at(c: TrainCfg, u: int, decay: int | None = None) -> float:
 
 
 def fingerprint_train(d: dict) -> dict:
-    return {k: v for k, v in d.items() if k not in FINGERPRINT_SKIP and not (k in FINGERPRINT_IF_SET and not v)
-            and not (k in FINGERPRINT_IF_NOT_DEFAULT and v == FINGERPRINT_IF_NOT_DEFAULT[k])}
+    return {k: v for k, v in d.items() if k not in FINGERPRINT_SKIP and not (k in FINGERPRINT_IF_SET and not v)}
 
 
 def config_digest(train_cfg: dict, net: dict) -> str:
@@ -750,7 +748,7 @@ class Trainer:
         have = (meta.get("feature_schema"), meta.get("action_schema"))
         if have != (feat.SCHEMA_VERSION, feat.ACTION_SCHEMA_VERSION):
             raise RuntimeError(f"{d / STATE}: feature/action schema {have}, this code has {(feat.SCHEMA_VERSION, feat.ACTION_SCHEMA_VERSION)} (032-R6)")
-        saved_eps = float(meta.get("train", {}).get("adam_eps", EPS))
+        saved_eps = meta.get("train", {}).get("adam_eps")
         if saved_eps != self.cfg.adam_eps:
             raise RuntimeError(f"{d / STATE}: Adam eps {saved_eps} in the checkpoint, this run {self.cfg.adam_eps}: resume refused (041-R40)")
         if meta["fingerprint"] != self.fp:
