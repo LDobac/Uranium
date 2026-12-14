@@ -1386,6 +1386,39 @@ def test_skip_diagnostic_cap_free_space_and_streak_warning_041_r3_041_ac15_k544(
     assert sorted(p.name for p in diag.iterdir()) == ["skip-00000002", "skip-00000003"]
 
 
+def test_skip_diagnostic_sweeps_parts_and_copies_when_link_fails_041_r3_041_ac15_k544(data, tmp_path, monkeypatch):
+    from uranium import train
+
+    _force_skips(monkeypatch, (1, 2))
+    diag = tmp_path / "diag"
+    (diag / "skip-00000009.part").mkdir(parents=True)
+    (diag / "keep.part").mkdir()
+    calls = []
+    room = train.Trainer._diag_room
+
+    def spy(self, shared, lanes):
+        calls.append((shared, lanes))
+        return room(self, shared, lanes)
+
+    def no_link(*a, **k):
+        raise OSError("no hard links here")
+
+    monkeypatch.setattr(train.Trainer, "_diag_room", spy)
+    monkeypatch.setattr(train.os, "link", no_link)
+    tr = make(data)
+    try:
+        tr.diag = diag
+        while tr.step < 3:
+            assert tr.train()
+        lanes = sum(t.numel() * t.element_size() for t in tr.state)
+    finally:
+        tr.close()
+    assert sorted(p.name for p in diag.iterdir()) == ["keep.part", "skip-00000002", "skip-00000003"]
+    assert calls == [(False, lanes), (True, lanes), (False, lanes)]
+    a, b = diag / "skip-00000002" / train.MODEL, diag / "skip-00000003" / train.MODEL
+    assert a.read_bytes() == b.read_bytes() and b.stat().st_nlink == 1
+
+
 def test_outcome_time_limit_and_branch_rows_k233_k452_k234(tmp_path):
     from uranium import wmlabel
 

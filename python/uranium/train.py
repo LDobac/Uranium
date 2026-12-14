@@ -5,6 +5,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import shutil
 import sys
 import time
@@ -86,6 +87,7 @@ SKIP_NORM = 1e3
 SKIP_WARN = 5
 DIAG_MAX = 20
 DIAG_RESERVE = 2
+DIAG_PART = re.compile(r"skip-\d{8}\.part")
 
 
 def skip_norm(norm: float) -> bool:
@@ -411,6 +413,7 @@ class Trainer:
         self.diag_model: Path | None = None
         self.feed_meta: tuple = (None, None)
         self.skip_streak = 0
+        self.diag_swept = False
 
     def new_optimizer(self):
         import torch
@@ -724,7 +727,7 @@ class Trainer:
             self.last["diag"] = self._dump(point, self.last)
         return True
 
-    def _diag_room(self, shared: bool) -> str | None:
+    def _diag_room(self, shared: bool, lanes: int) -> str | None:
         have = [p for p in self.diag.glob("skip-*") if not p.name.endswith(".part")] if self.diag.is_dir() else []
         if len(have) >= DIAG_MAX:
             return f"{len(have)} saved already, cap {DIAG_MAX}"
@@ -733,13 +736,26 @@ class Trainer:
             root = root.parent
         model = sum(t.numel() * t.element_size() for t in self.model.state_dict().values())
         opt = 2 * sum(p.numel() * p.element_size() for p in self.params)
-        need = (0 if shared else model) + DIAG_RESERVE * (model + opt)
+        need = (0 if shared else model) + lanes + DIAG_RESERVE * (model + opt)
         free = shutil.disk_usage(root).free
         if free < need:
             return f"{free / 2**30:.1f} GiB free on {root}, keeping {need / 2**30:.1f} GiB for this save and {DIAG_RESERVE} checkpoints"
         return None
 
+    def _diag_sweep(self) -> None:
+        self.diag_swept = True
+        try:
+            old = [p for p in self.diag.iterdir() if p.is_dir() and DIAG_PART.fullmatch(p.name)] if self.diag.is_dir() else []
+            for p in old:
+                shutil.rmtree(p)
+        except OSError as e:
+            from uranium.storage.config import elog
+
+            elog(f"[train] WARNING: could not clear unfinished diagnostic folders in {self.diag} ({e}) (041-R3)")
+
     def _point(self) -> dict:
+        if not self.diag_swept:
+            self._diag_sweep()
         self.start()
         if self.feed_meta[0] is not self.feed:
             self.feed_meta = (self.feed, self.feed.state())
@@ -756,8 +772,9 @@ class Trainer:
         d = self.diag / f"skip-{point['step'] + 1:08d}"
         part = d.with_name(d.name + ".part")
         src = self.diag_model if self.diag_model is not None and self.diag_model.is_file() else None
+        lanes = sum(t.numel() * t.element_size() for t in point["lanes"])
         try:
-            why = self._diag_room(src is not None)
+            why = self._diag_room(src is not None, lanes)
             if why is not None:
                 elog(f"[train] WARNING: skipped update {point['step'] + 1}: no diagnostic save ({why}); training goes on (041-R3)")
                 return None
@@ -767,6 +784,11 @@ class Trainer:
                 try:
                     os.link(src, part / MODEL)
                 except OSError:
+                    why = self._diag_room(False, lanes)
+                    if why is not None:
+                        elog(f"[train] WARNING: skipped update {point['step'] + 1}: no diagnostic save ({why}); training goes on (041-R3)")
+                        shutil.rmtree(part, ignore_errors=True)
+                        return None
                     shutil.copyfile(src, part / MODEL)
             else:
                 save_model(self.model, part / MODEL)
