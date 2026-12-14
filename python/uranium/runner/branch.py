@@ -430,10 +430,11 @@ def points(job: Job, write: bool = False) -> dict:
     trunks: dict = {}
     for p in allp:
         trunks.setdefault(p["trunk"]["job"] + "/" + p["trunk"]["stage"] + "/" + str(p["trunk"]["game"]), []).append(p)
-    filled = {(m, s): 0 for m in MAP_KEYS for s in STARTS}
+    starts = ("any",) if job.cfg["sample"] else STARTS
+    filled = {(m, s): 0 for m in MAP_KEYS for s in starts}
     for key in sorted(trunks, key=lambda k: trunks[k][0]["trunk_order"]):
         ps = trunks[key]
-        cell = (ps[0]["map"], ps[0]["condition"]["start"])
+        cell = (ps[0]["map"], "any" if job.cfg["sample"] else ps[0]["condition"]["start"])
         ok = len(ps) == len(job.cfg["rules"]) and all(p["valid"] for p in ps)
         sel = ok and filled[cell] < job.cfg["per_cell"]
         if sel:
