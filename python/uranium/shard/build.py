@@ -25,7 +25,8 @@ from uranium.replay import cmd as rcmd
 from uranium.replay import header as rheader
 from uranium.replay.select import UNKNOWN_ACTION, Tracker, own_of
 
-from . import FILTER_STREAK, FORMAT_TAG, INDEX, INDEX_MAGIC, BundleFolder, FilterStreak, PerspectiveData, ReplayFault, ShardError, TransientError
+from . import (FILTER_STREAK, FORMAT_TAG, INDEX, INDEX_MAGIC, RESUME_HINT, BundleFolder, FilterStreak, PerspectiveData, ReplayFault, ShardError,
+               TransientError)
 from . import automation
 from .loader import RECORD_DELAY_OF_PROTOCOL
 
@@ -827,8 +828,8 @@ def main(argv: list[str] | None = None, guard=None) -> int:
                         "column (041-R22 ②, 048-R7, index format 2)")
     p.add_argument("--stop-on-error", action="store_true",
                    help=f"a replay's own fault (unreadable replay, player slots) ends the row filtered, a timeout or file error is tried "
-                        f"{ATTEMPTS} times, any other error stops the build; {FILTER_STREAK} faults of the same reason in a row stop it too, "
-                        "unrecorded (041-R22 ②)")
+                        f"{ATTEMPTS} times, any other error stops the build; {FILTER_STREAK} replayed rows in a row not written for the same reason "
+                        "(replay fault, filtered, desync) stop it too, unrecorded (041-R22 ②)")
     p.add_argument("--limit", type=int, default=None)
     a = p.parse_args(argv)
     part, parts = (int(x) for x in a.part.split("/"))
@@ -900,6 +901,7 @@ def main(argv: list[str] | None = None, guard=None) -> int:
             row = rows[i]
             src, rel, sha_hex, pid = row.src, row.rel, row.sha256, row.player_id
             t0 = time.monotonic()
+            played = False
             if i in xdup:
                 out = {"status": "filtered", "why": xdup[i]}
             elif i in dup:
@@ -929,6 +931,7 @@ def main(argv: list[str] | None = None, guard=None) -> int:
                                 row.recorded_winner_id, teacher=row.teacher, plan=plan, trunk=row.trunk, bc_excluded=row.bc_excluded,
                                 branch_frame=row.branch_frame, record_delay=row.record_delay, accounts=accounts, teacher_label=label)
 
+                        played = True
                         out = tries(one) if a.stop_on_error else one()
                 except rp.ReplayError as e:
                     out = {"status": "filtered", "why": f"unplayable replay (040-R30): {e}"}
@@ -940,10 +943,12 @@ def main(argv: list[str] | None = None, guard=None) -> int:
                 continue
             if out["status"] == "error":
                 emit(out)
-                print(json.dumps({"stopped": "row error (041-R22 ②)", "at": i, "why": out["why"]}, ensure_ascii=False), flush=True)
+                print(json.dumps({"stopped": f"row error, not a replay fault: {RESUME_HINT}", "at": i, "why": out["why"]}, ensure_ascii=False),
+                      flush=True)
                 return 1
             try:
-                held = streak.hold(out["why"], out) if out.pop("fault", False) else streak.release() + [out]
+                counted = out.pop("fault", False) or (played and out["status"] not in ("written", "done"))
+                held = streak.hold(f"{out['status']}: {out['why']}", out) if counted else streak.release() + [out]
             except ShardError as e:
                 print(json.dumps({"stopped": str(e), "at": i}, ensure_ascii=False), flush=True)
                 return 1

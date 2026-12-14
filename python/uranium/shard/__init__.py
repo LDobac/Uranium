@@ -44,7 +44,9 @@ class ReplayFault(ShardError):
     pass
 
 
-FILTER_STREAK = 5
+FILTER_STREAK = 3
+RESUME_HINT = ("find the cause in the log (C++ library, bridge or OpenBW build, maps, teacher, replays), fix it, then run the same command "
+               "again: it resumes at the first game not recorded (041-R22 ②)")
 
 
 def reason_kind(why: str) -> str:
@@ -65,8 +67,8 @@ class FilterStreak:
             out = []
         self.held.append(item)
         if len(self.held) >= self.limit:
-            raise ShardError(f"{len(self.held)} games in a row filtered for the same reason ({why}): a host setup fault is likelier than "
-                             f"{len(self.held)} bad replays; nothing of them recorded, fix the host and run again (041-R22 ②)")
+            raise ShardError(f"stopped: {len(self.held)} games in a row ended for the same reason ({why}); a host setup fault is likelier "
+                             f"than {len(self.held)} bad replays, so none of them is recorded. {RESUME_HINT}")
         return out
 
     def release(self) -> list:

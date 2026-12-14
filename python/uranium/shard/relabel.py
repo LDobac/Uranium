@@ -657,6 +657,8 @@ def run(rows: list[Row], root: Path, out: Path, work: Path, cfg: PlayConfig, job
 def main(argv: list[str] | None = None) -> int:
     from uranium import env
 
+    from .dagger import host_ready
+
     env.load()
     p = argparse.ArgumentParser(prog="python -m uranium.shard.relabel", description=__doc__)
     p.add_argument("--list", type=Path, required=True, help="build list TSV (048 Interfaces): src, path, sha256, player id, ..., teacher")
@@ -668,6 +670,7 @@ def main(argv: list[str] | None = None) -> int:
     a = p.parse_args(argv)
     root = a.root or Path(os.environ.get("URANIUM_SHARED_DIR", ""))
     rows = [Row.parse(x) for x in a.list.read_text(encoding="utf-8").splitlines() if x.strip()]
+    host_ready()
     r = run(rows, root, a.out, a.work, PlayConfig.from_env(), a.jobs, a.limit)
     print(json.dumps(r), flush=True)
     return 0

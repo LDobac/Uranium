@@ -4,7 +4,7 @@ list: the model perspective (players[0]) of every Finished round game with a rep
       reasons per game shard_list.jsonl. The same round gives the same list.
 relabel: C++ T0 teacher relabel of the list -> relabel/ (resume per game). Only a replay's own fault (unreadable replay, player slots)
          ends a game filtered with its reason; a timeout or file error is tried three times, any other error (host setup) stops the step,
-         and so do 5 faults of the same reason in a row, none of them recorded.
+         and so do 3 games in a row ended for the same reason, none of them recorded; fix the cause and run again to resume.
 build: replay build with the relabel teacher columns (index format 2, build --stop-on-error: the same rules) into <work>/r<R>_p<i>of<n>,
        published to shard/part_<i>; shard/parts.json holds n and the list sha256, every part of a round uses the same.
 Each step holds a shared drive lock (061-R5) on one host; when it is lost, relabel stops between games and build before publishing (exit 3).
@@ -20,7 +20,7 @@ from pathlib import Path
 from uranium.fsutil import write_durable
 from uranium.replay import header as rheader
 
-from . import INDEX, ShardError
+from . import INDEX, RESUME_HINT, ShardError
 
 SRC = "dagger"
 LIST = "shard_list.tsv"
@@ -147,10 +147,21 @@ def local_dir(work: Path, stamp: dict, name: str) -> Path:
     return d
 
 
+def host_ready() -> None:
+    from uranium import cpp
+
+    try:
+        cpp.load()
+    except (cpp.NativeError, OSError) as e:
+        raise ShardError(f"C++ library not usable on this host ({e}): no game started, nothing recorded; build it "
+                         "(tools/cpp/build.sh or build.ps1) and run the same command again (041-R22 ②)") from None
+
+
 def relabel_round(rd: Path, root: Path, work: Path, jobs: int, limit: int | None = None, guard=None) -> dict:
     from . import relabel
     from .build import PlayConfig
 
+    host_ready()
     stamp = {"round": str(rd.resolve()), "list_sha256": list_sha(rd), "step": "relabel"}
     w = local_dir(work, stamp, f"{rd.name}_relabel")
     rows = [relabel.Row.parse(x) for x in (rd / LIST).read_text(encoding="utf-8").splitlines() if x.strip()]
@@ -201,6 +212,7 @@ def build_part(rd: Path, root: Path, work: Path, part: int, parts: int, check_ra
     left = relabel_left(rd)
     if left:
         raise ShardError(f"{len(left)} list perspectives are not relabeled yet (first {left[0]}): run `relabel` first (041-R22 ②)")
+    host_ready()
     want = parts_record(rd, parts)
     pub = part_dir(rd, part)
     if (pub / INDEX).is_file():
@@ -305,8 +317,13 @@ def main(argv: list[str] | None = None) -> int:
         with Held(lock_cfg, f"dagger-r{a.round}-shard-p{part}", a.take_over) as h:
             rc = build_part(rd, root, a.work.resolve(), part, parts, a.check_rate, guard=h.guard)
             return 3 if h.lost else rc
-    except (ShardError, OSError, RuntimeError, ValueError, KeyError, LockBusy) as e:
+    except LockBusy as e:
         print(f"Error: {e}", file=sys.stderr)
+        return 2
+    except (ShardError, OSError, RuntimeError, ValueError, KeyError) as e:
+        print(f"Error: {type(e).__name__}: {e}", file=sys.stderr)
+        if RESUME_HINT not in str(e):
+            print(f"Stopped. {RESUME_HINT}", file=sys.stderr)
         return 2
 
 

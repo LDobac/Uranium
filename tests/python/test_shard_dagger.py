@@ -162,6 +162,7 @@ def test_041_r22_build_perspective_refuses_mismatched_relabel_record():
         B.build_perspective(b"", "dagger", 0, None, None, Path("."), False, teacher_label=label)
 
 
+@pytest.mark.cpp
 def test_041_r22_relabel_left_and_build_needs_full_relabel(tmp_path, monkeypatch):
     monkeypatch.setattr(T, "scan_bytes", fake_scan)
     rd = round_dir(tmp_path, {1: "Finished", 5: "Finished"})
@@ -342,7 +343,7 @@ def test_041_r22_relabel_same_fault_in_a_row_stops_unrecorded(tmp_path, monkeypa
     script.clear()
     script.update({rows[k].key: [ReplayFault(f"player slots do not match the header at slot {k}")] for k in (1, 2, 3)})
     calls.clear()
-    with pytest.raises(ShardError, match="3 games in a row filtered for the same reason"):
+    with pytest.raises(ShardError, match="3 games in a row ended for the same reason"):
         RL.run(rows, tmp_path / "in", tmp_path / "o2", tmp_path / "w2", None, streak_limit=3)
     done = [json.loads(x) for x in (tmp_path / "o2" / RL.DONE).read_text(encoding="utf-8").splitlines()]
     assert [(d["key"], d["status"]) for d in done] == [(rows[0].key, "written")]
@@ -371,7 +372,7 @@ def test_041_r22_build_row_tries_filter_only_replay_faults():
 
 
 @pytest.mark.cpp
-def test_041_r22_build_stop_on_error_stops_on_setup_error_and_fault_streak(tmp_path, monkeypatch):
+def test_041_r22_build_stop_on_error_stops_on_setup_error_and_same_reason_streak(tmp_path, monkeypatch, capsys):
     root = tmp_path / "share"
     rows = []
     for i in range(7):
@@ -382,13 +383,14 @@ def test_041_r22_build_stop_on_error_stops_on_setup_error_and_fault_streak(tmp_p
                      "teacher": "", "plan": ""})
     (root / "list.tsv").write_text("".join(T.manifest_line(x) for x in rows), encoding="utf-8")
     monkeypatch.setattr(B.PlayConfig, "from_env", staticmethod(lambda: None))
-    plan: dict[int, Exception] = {}
+    plan: dict = {}
+    default = [{"status": "filtered", "why": "not 1v1 with the perspective player active (040-R30)"}]
 
     def fake(data, *a, **k):
-        n = int(data.split()[1])
-        if n in plan:
-            raise plan[n]
-        return {"status": "filtered", "why": "not 1v1 with the perspective player active (040-R30)"}
+        v = plan.get(int(data.split()[1]), default[0])
+        if isinstance(v, Exception):
+            raise v
+        return dict(v)
 
     monkeypatch.setattr(B, "build_perspective", fake)
 
@@ -402,18 +404,45 @@ def test_041_r22_build_stop_on_error_stops_on_setup_error_and_fault_streak(tmp_p
     plan.update({1: ReplayFault("slots 1"), 2: cpp.NativeError("t0 library")})
     assert build("setup") == (1, [(0, "filtered"), (2, "error")])
     plan.clear()
-    plan.update({k: ReplayFault(f"player slots do not match the header at {k}") for k in (1, 2, 4, 5, 6)})
+    plan.update({k: ReplayFault(f"player slots do not match the header at {k}") for k in (1, 2, 4, 5)})
     plan[3] = rp.ReplayError("cut")
-    assert build("broken") == (0, [(0, "filtered"), (1, "filtered"), (2, "filtered"), (3, "filtered"), (4, "filtered"), (5, "filtered"),
-                                   (6, "filtered")])
+    assert build("broken") == (0, [(k, "filtered") for k in range(7)])
     plan[3] = ReplayFault("player slots do not match the header at 3")
     assert build("streak") == (1, [(0, "filtered")])
+    plan.clear()
+    default[0] = {"status": "desync", "why": "self view differs at step 12"}
+    plan.update({k: {"status": "written"} for k in (2, 5)})
+    assert build("desync") == (0, [(0, "desync"), (1, "desync"), (2, "written"), (3, "desync"), (4, "desync"), (5, "written"), (6, "desync")])
+    plan.clear()
+    capsys.readouterr()
+    assert build("all_desync") == (1, [])
+    assert "3 games in a row ended for the same reason (desync: self view differs at step 12)" in capsys.readouterr().out
 
 
 def lock_cfg(tmp_path: Path) -> StorageConfig:
     return StorageConfig(tmp_path / "share", tmp_path / "cache", "hA", heartbeat_every=0.2, stale_after=30.0)
 
 
+def test_041_r22_dagger_relabel_needs_the_cpp_library_before_the_first_game(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(T, "scan_bytes", fake_scan)
+    rd = round_dir(tmp_path, {1: "Finished", 5: "Finished"})
+    root = tmp_path / "share"
+    calls: dict[str, int] = {}
+    monkeypatch.setattr(RL, "relabel_game", scripted({}, calls))
+
+    def no_lib():
+        raise cpp.NativeError("C++ library not found: x")
+
+    monkeypatch.setattr(cpp, "load", no_lib)
+    argv = ["--round", "1", "--dir", str(rd), "--root", str(root), "--no-lock"]
+    assert S.main(["list", *argv]) == 0
+    assert S.main(["relabel", *argv, "--work", str(tmp_path / "w")]) == 2
+    err = capsys.readouterr().err
+    assert "C++ library not usable on this host" in err and "run the same command again" in err
+    assert not calls and not (rd / S.RELABEL / RL.DONE).exists()
+
+
+@pytest.mark.cpp
 def test_061_r5_dagger_relabel_stops_between_games_when_the_lock_is_taken(tmp_path, monkeypatch):
     monkeypatch.setattr(T, "scan_bytes", fake_scan)
     rd = round_dir(tmp_path, {1: "Finished", 2: "Finished", 5: "Finished"})
