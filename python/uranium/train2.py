@@ -779,6 +779,7 @@ def main(argv: list[str] | None = None) -> int:
 
     tr.train = logged
     tr.on_save = train.label_logger("train2", a.log)
+    tr.diag = sc.cache / train.DIAG / a.run
     big = total if total > 0 else 1 << 62
     s = TrainSession(sc, a.run, big, cfg.checkpoint_every, cfg.checkpoint_minutes,
                      {"backend": a.backend, "precision": "bf16-mixed" if a.backend == "cuda" else "f32", "bins": tr.bins.source, "phase": tr.phase,

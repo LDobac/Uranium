@@ -5,6 +5,7 @@ import hashlib
 import json
 import math
 import os
+import shutil
 import sys
 import time
 import tomllib
@@ -27,6 +28,7 @@ OPTIM = "optim-adamw.safetensors"
 LANES = "lanes.safetensors"
 MODEL = "model.safetensors"
 BINS = "bins.json"
+DIAG = "diag"
 EPS, BETAS = 1e-8, (0.9, 0.999)
 PHASE = "stage1"
 LOG_EVERY = 1
@@ -402,6 +404,9 @@ class Trainer:
         self.lanes_of = None
         self.fp = fingerprint(cfg, self.net_sizes, self.bins.to_dict(), subset)
         self.last = {}
+        self.diag: Path | None = None
+        self.diag_model: Path | None = None
+        self.feed_meta: tuple = (None, None)
 
     def new_optimizer(self):
         import torch
@@ -614,6 +619,7 @@ class Trainer:
         if self.device.type == "cuda":
             torch.cuda.reset_peak_memory_stats(self.device)
         t0 = time.perf_counter()
+        point = self._point() if self.diag is not None else None
         win = self._window()
         if win is None:
             return False
@@ -661,6 +667,7 @@ class Trainer:
                     grp["lr"] = lr
                 before = [p.detach().clone() for p in self.params] if check else None
                 self.opt.step()
+                self.diag_model = None
                 if before is not None:
                     sizes = self._update_sizes(before, lr)
                     del before
@@ -702,7 +709,64 @@ class Trainer:
         if self.device.type == "cuda":
             self.last["max_alloc_gib"] = torch.cuda.max_memory_allocated(self.device) / 2**30
             self.last["max_reserved_gib"] = torch.cuda.max_memory_reserved(self.device) / 2**30
+        if skipped and point is not None:
+            self.last["diag"] = self._dump(point, self.last)
         return True
+
+    def _point(self) -> dict:
+        self.start()
+        if self.feed_meta[0] is not self.feed:
+            self.feed_meta = (self.feed, self.feed.state())
+        fs = dict(self.feed_meta[1])
+        fs["pos"] = list(self.pos_before) if self.pos_before is not None else self.feed.position()
+        return {"step": self.step, "epoch": self.epoch, "ended": self.ended and self.held is None, "feed": fs, "lanes": tuple(x.clone() for x in self.state),
+                "drop_gen": self.drop_gen.get_state(), "rng": ckpt.rng_state()}
+
+    def _dump(self, point: dict, last: dict) -> str | None:
+        from safetensors.torch import save_file
+
+        from uranium.storage.config import elog
+
+        d = self.diag / f"skip-{point['step'] + 1:08d}"
+        part = d.with_name(d.name + ".part")
+        try:
+            shutil.rmtree(part, ignore_errors=True)
+            part.mkdir(parents=True)
+            src = self.diag_model
+            if src is not None and src.is_file():
+                try:
+                    os.link(src, part / MODEL)
+                except OSError:
+                    shutil.copyfile(src, part / MODEL)
+            else:
+                save_model(self.model, part / MODEL)
+            g, h, n = point["lanes"]
+            save_file({"g": g.detach().cpu().contiguous(), "h": h.detach().cpu().contiguous(), "n": n.detach().cpu().contiguous()}, str(part / LANES))
+            invalid = {**self.known_invalid, **(self.feed.known_invalid() if self.feed is not None else {})}
+            meta = self._meta(point["feed"], point["step"], point["epoch"], point["ended"], invalid, None, point["drop_gen"], point["rng"])
+            meta["diag"] = {"update": point["step"] + 1, "weights": "before the skipped update; no optimizer state", "counters": "after the skipped update",
+                            "from": src.parent.name if src is not None and src.is_file() else None, "log": last}
+            (part / BINS).write_text(json.dumps(self.bins.to_dict()), encoding="utf-8")
+            (part / STATE).write_text(json.dumps(meta, sort_keys=True, default=float), encoding="utf-8")
+            if d.exists():
+                shutil.rmtree(d)
+            part.rename(d)
+        except OSError as e:
+            elog(f"[train] WARNING: skipped update {point['step'] + 1}: diagnostic save to {d} failed ({e}); training goes on (041-R3)")
+            self.diag_model = None
+            return None
+        self.diag_model = d / MODEL
+        return d.name
+
+    def _meta(self, fs: dict, step: int, epoch: int, ended: bool, invalid: dict, groups, drop_state, rng: dict) -> dict:
+        return {"version": VERSION, "step": step, "epoch": epoch, "ended": ended, "feed": fs,
+                "counters": self.counters, "known_invalid": [[k[0], int(k[1]), bool(v)] for k, v in sorted(invalid.items())],
+                "fingerprint": self.fp, "train": asdict(self.cfg), "net": self.net_sizes, "net_config": self.model.net.cfg.to_dict(),
+                "feature_schema": feat.SCHEMA_VERSION, "action_schema": feat.ACTION_SCHEMA_VERSION, "bins_source": self.bins.source,
+                "precision": "bf16-mixed" if self.device.type == "cuda" else "f32", "recompute": self._recompute_meta(),
+                "optimizer_groups": groups, "drop_gen": rng_json(drop_state), "rng": rng_to_json(rng),
+                **model_meta(self.model, self.belief_kw), "bins_sha256": bins_digest(self.bins), "kernels": self.kernels,
+                **self.extra_meta()}
 
     def save(self, d: Path) -> None:
         from safetensors.torch import save_file
@@ -717,14 +781,7 @@ class Trainer:
         fs = self.feed.state()
         if self.pos_before is not None:
             fs["pos"] = list(self.pos_before)
-        meta = {"version": VERSION, "step": self.step, "epoch": self.epoch, "ended": self.ended and self.held is None, "feed": fs,
-                "counters": self.counters, "known_invalid": [[k[0], int(k[1]), bool(v)] for k, v in sorted(self.known_invalid.items())],
-                "fingerprint": self.fp, "train": asdict(self.cfg), "net": self.net_sizes, "net_config": self.model.net.cfg.to_dict(),
-                "feature_schema": feat.SCHEMA_VERSION, "action_schema": feat.ACTION_SCHEMA_VERSION, "bins_source": self.bins.source,
-                "precision": "bf16-mixed" if self.device.type == "cuda" else "f32", "recompute": self._recompute_meta(),
-                "optimizer_groups": groups, "drop_gen": rng_json(self.drop_gen.get_state()), "rng": rng_to_json(ckpt.rng_state()),
-                **model_meta(self.model, self.belief_kw), "bins_sha256": bins_digest(self.bins), "kernels": self.kernels,
-                **self.extra_meta()}
+        meta = self._meta(fs, self.step, self.epoch, self.ended and self.held is None, self.known_invalid, groups, self.drop_gen.get_state(), ckpt.rng_state())
         (d / BINS).write_text(json.dumps(self.bins.to_dict()), encoding="utf-8")
         (d / STATE).write_text(json.dumps(meta, sort_keys=True), encoding="utf-8")
         if self.on_save is not None:
@@ -790,6 +847,7 @@ class Trainer:
         self.ended = bool(meta.get("ended", False))
         self.pos_before = None
         ckpt.set_rng_state(rng_from_json(meta["rng"]))
+        self.diag_model = None
 
     def close(self) -> None:
         if self.device.type == "cuda":
@@ -1172,6 +1230,7 @@ def main(argv: list[str] | None = None) -> int:
 
     tr.train = logged
     tr.on_save = label_logger("train", a.log)
+    tr.diag = sc.cache / DIAG / a.run
     big = total if total > 0 else 1 << 62
     s = TrainSession(sc, a.run, big, cfg.checkpoint_every, cfg.checkpoint_minutes,
                      {"backend": a.backend, "precision": "bf16-mixed" if a.backend == "cuda" else "f32", "bins": tr.bins.source, "kernels": tr.kernels},

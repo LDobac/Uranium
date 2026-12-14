@@ -1221,17 +1221,9 @@ def test_bad_grad_norm_skips_whole_update_041_r3_041_ac13_k545(data, monkeypatch
         tr.close()
 
 
-@pytest.mark.parametrize("graph", ["off", "manual"])
-def test_resume_with_skipped_updates_bit_equal_041_r3_041_ac13_041_r40(data, tmp_path, monkeypatch, graph):
+def _force_skips(monkeypatch, steps):
     from uranium import train
-    from uranium.model import stage1
 
-    monkeypatch.setenv(stage1.TRAIN_GRAPH, graph)
-    plain = make(data)
-    try:
-        base = run(plain, 5)
-    finally:
-        plain.close()
     cur = {}
     lr_now, rule = train.Trainer.lr_now, train.skip_norm
 
@@ -1240,7 +1232,20 @@ def test_resume_with_skipped_updates_bit_equal_041_r3_041_ac13_041_r40(data, tmp
         return lr_now(self)
 
     monkeypatch.setattr(train.Trainer, "lr_now", tracked)
-    monkeypatch.setattr(train, "skip_norm", lambda norm: cur["step"] in (1, 3) or rule(norm))
+    monkeypatch.setattr(train, "skip_norm", lambda norm: cur["step"] in steps or rule(norm))
+
+
+@pytest.mark.parametrize("graph", ["off", "manual"])
+def test_resume_with_skipped_updates_bit_equal_041_r3_041_ac13_041_r40(data, tmp_path, monkeypatch, graph):
+    from uranium.model import stage1
+
+    monkeypatch.setenv(stage1.TRAIN_GRAPH, graph)
+    plain = make(data)
+    try:
+        base = run(plain, 5)
+    finally:
+        plain.close()
+    _force_skips(monkeypatch, (1, 3))
 
     def finish(tr):
         return (*run(tr, 5), tr.counters["skipped"], tr.counters["skipped_norm"])
@@ -1267,6 +1272,56 @@ def test_resume_with_skipped_updates_bit_equal_041_r3_041_ac13_041_r40(data, tmp
         finally:
             b.close()
         assert got == want, n
+
+
+def test_skip_diagnostic_saved_and_replays_window_041_r3_041_ac15_k544(data, tmp_path, monkeypatch):
+    from uranium import train
+
+    _force_skips(monkeypatch, (1, 2))
+    ref = make(data)
+    try:
+        want = run(ref, 4)
+    finally:
+        ref.close()
+    diag = tmp_path / "diag"
+    tr = make(data)
+    seen = {}
+    try:
+        tr.diag = diag
+        while tr.step < 4:
+            assert tr.train()
+            seen[tr.step] = (tr.last["loss"], tr.last["grad_norm"], [x.clone() for x in tr.state], tr.pos_before, tr.last.get("diag"))
+        got = (list(tr.counters["loss"]), digest(tr))
+    finally:
+        tr.close()
+    assert got == want
+    assert sorted(p.name for p in diag.iterdir()) == ["skip-00000002", "skip-00000003"]
+    assert [seen[u][4] for u in (1, 2, 3, 4)] == [None, "skip-00000002", "skip-00000003", None]
+    metas = {u: json.loads((diag / f"skip-{u:08d}" / train.STATE).read_text(encoding="utf-8")) for u in (2, 3)}
+    assert [metas[u]["step"] for u in (2, 3)] == [1, 2] and metas[2]["fingerprint"] == metas[3]["fingerprint"]
+    assert metas[2]["diag"]["from"] is None and metas[3]["diag"]["from"] == "skip-00000002"
+    assert metas[3]["diag"]["log"]["skipped"] and metas[3]["diag"]["update"] == 3
+    assert not (diag / "skip-00000002" / train.OPTIM).exists()
+    assert (diag / "skip-00000002" / train.MODEL).read_bytes() == (diag / "skip-00000003" / train.MODEL).read_bytes()
+    monkeypatch.setattr(train, "load_optimizer", lambda *a, **k: None)
+    for u in (2, 3):
+        b = make(data)
+        try:
+            b.load(diag / f"skip-{u:08d}")
+            assert b.step == u - 1 and b.train()
+            loss, norm, state, pos, _ = seen[u]
+            assert b.last["skipped"] and (b.last["loss"], b.last["grad_norm"], b.pos_before) == (loss, norm, pos)
+            assert all(torch.equal(x, y) for x, y in zip(b.state, state))
+        finally:
+            b.close()
+    blocker = tmp_path / "blocker"
+    blocker.write_text("x")
+    c = make(data)
+    try:
+        c.diag = blocker / "diag"
+        assert run(c, 4) == want and c.counters["skipped"] == 2
+    finally:
+        c.close()
 
 
 def test_outcome_time_limit_and_branch_rows_k233_k452_k234(tmp_path):
