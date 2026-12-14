@@ -33,6 +33,8 @@ INFER_PORT = 7793
 INFER_CAPACITY = 16
 PRECISION = {"cuda": "bf16", "rocm": "f32", "cpu": "f32"}
 MODELS_FAILED = "model load failed"
+AGENT_LOST = "inference server lost"
+NEXT_CHECKPOINT = "checkpoint done"
 
 
 @dataclass
@@ -54,14 +56,14 @@ class Infer:
             self.server.close()
 
 
-def start_infer(checkpoint: str, listen: str, public: str, backend: str, seed: int, log_path: Path, warmup_batch: int = 0) -> Infer:
+def start_infer(checkpoint: str, listen: str, public: str, backend: str, seed: int, log_path: Path, warmup_batch: int = 0, abort=None) -> Infer:
     from uranium.runner import agent as ag
     from uranium.runner.dagger import InferServer
 
     cmd = [sys.executable, "-m", "uranium", "agent", "--listen", listen, "--control", "127.0.0.1:0", "--checkpoint", checkpoint, "--backend", backend,
            "--sample", "stochastic", "--require-route", "--capacity", str(INFER_CAPACITY), "--seed", str(seed),
            "--warmup", "--warmup-batch", str(warmup_batch)]
-    server = InferServer(cmd, log_path)
+    server = InferServer(cmd, log_path, abort=abort)
     try:
         return Infer(checkpoint, server, ag.RemoteAgent(public, server.control), seed, server.warmup)
     except BaseException:
@@ -214,6 +216,10 @@ class EvalWorker:
         self.branches: dict = {}
         self.checkpoints: list[str] = []
         for si, s in enumerate(self.job.stages):
+            mine = {c for c, _ in model_players(s.plan)}
+            if len(mine) > 1:
+                raise JobError(f"stage `{s.name}` has players of {len(mine)} checkpoints {sorted(mine)}: an inference server serves one checkpoint, "
+                               "so a stage plays one checkpoint (060-R5)")
             for c, _ in model_players(s.plan):
                 if c not in self.checkpoints:
                     self.checkpoints.append(c)
@@ -232,7 +238,7 @@ class EvalWorker:
         self.infer_host, self.infer_port = split_addr(i.get("listen") or f"{split_addr(base)[0]}:{INFER_PORT}")
         self.infer_public = i.get("public") or (split_addr(pub)[0] if pub else self.infer_host)
         self.start_server = start_server or start_infer
-        self.servers: dict[str, Infer] = {}
+        self.server: Infer | None = None
         self.cfg = cfg
         self.priority = priority
         self.backend = backend
@@ -262,7 +268,7 @@ class EvalWorker:
         games = sum(s.games() for s in self.job.stages)
         elog(f"[eval] job {self.job.dir} ({len(self.job.stages)} stages, {games} games), host {cfg.host} priority {priority} backend {backend}"
              + (f", agent at {self.agent.addr}" if self.agent else "")
-             + (f", models {self.checkpoints} served from {self.infer_public}:{self.infer_port}+" if self.checkpoints else ""))
+             + (f", models {self.checkpoints} served one at a time from {self.infer_public}:{self.infer_port}" if self.checkpoints else ""))
         if local_hostd:
             clear_leaving(self.job, local_hostd)
         try:
@@ -434,45 +440,51 @@ class EvalWorker:
                 slots += rn.host_slots(h, rn.capabilities(h.addr), None) or 0
             except (OSError, rn.RunError, EOFError, control.ControlError):
                 continue
-        return per_game * slots
+        return min(per_game * slots, INFER_CAPACITY) or INFER_CAPACITY
 
-    def start_models(self, stages: set) -> set:
-        need = [c for c in self.checkpoints if any(c in self.stage_models(si) for si in stages)]
-        for c in need:
-            if c in self.servers:
-                continue
-            k = self.checkpoints.index(c)
-            port = self.infer_port + k
-            seed = random.SystemRandom().randrange(1, 1 << 31)
-            log_path = self.job.sub("logs") / f"{self.cfg.host}-infer{k}-{time.strftime('%Y%m%d_%H%M%S')}.log"
-            elog(f"[eval] loading model {c} on {self.infer_host}:{port} ({self.backend}, seed {seed}, log {log_path})")
-            try:
-                self.servers[c] = self.start_server(c, f"{self.infer_host}:{port}", f"{self.infer_public}:{port}", self.backend, seed, log_path,
-                                                    self.warmup_batch(c))
-                wu = self.servers[c].warmup or {}
-                elog(f"[eval] model {c} loaded, warm-up {wu.get('shapes')} shapes in {wu.get('seconds')} s"
-                     + (f", WARNING: out of memory at {wu['out_of_memory']}" if wu.get("out_of_memory") else ""))
-            except (RuntimeError, OSError, ValueError) as e:
-                elog(f"[eval] ERROR: model {c} not loaded: {e}; its stages get no game (020-R15 ②)")
-        return {si for si in range(len(self.job.stages)) if all(c in self.servers for c in self.stage_models(si))}
+    def pick_checkpoint(self, left: set) -> str | None:
+        return next((c for c in self.checkpoints if any(c in self.stage_models(si) for si in left)), None)
+
+    def playable(self, checkpoint: str | None) -> set:
+        return {si for si in range(len(self.job.stages)) if set(self.stage_models(si)) <= ({checkpoint} if checkpoint and self.server else set())}
+
+    def start_model(self, c: str, abort=None) -> bool:
+        seed = random.SystemRandom().randrange(1, 1 << 31)
+        log_path = self.job.sub("logs") / f"{self.cfg.host}-infer-{time.strftime('%Y%m%d_%H%M%S')}.log"
+        addr = f"{self.infer_host}:{self.infer_port}"
+        elog(f"[eval] loading model {c} on {addr} ({self.backend}, seed {seed}, log {log_path})")
+        try:
+            self.server = self.start_server(c, addr, f"{self.infer_public}:{self.infer_port}", self.backend, seed, log_path, self.warmup_batch(c),
+                                            abort=abort)
+        except (RuntimeError, OSError, ValueError) as e:
+            if abort is not None and abort():
+                elog(f"[eval] model {c} load cancelled")
+                return False
+            elog(f"[eval] ERROR: model {c} not loaded: {e}; its stages get no game (020-R15 ②). If another program holds {addr}, "
+                 "give another address with --infer-listen")
+            return False
+        wu = self.server.warmup or {}
+        elog(f"[eval] model {c} loaded, warm-up {wu.get('shapes')} shapes in {wu.get('seconds')} s"
+             + (f", WARNING: out of memory at {wu['out_of_memory']} (those shapes run without a graph)" if wu.get("out_of_memory") else ""))
+        return True
 
     def stop_models(self) -> None:
-        for c, s in list(self.servers.items()):
-            try:
-                s.close()
-            except (OSError, RuntimeError) as e:
-                elog(f"[eval] closing the inference server of {c}: {e}")
-            elog(f"[eval] model {c} unloaded")
-        self.servers.clear()
+        s, self.server = self.server, None
+        if s is None:
+            return
+        try:
+            s.close()
+        except (OSError, RuntimeError) as e:
+            elog(f"[eval] closing the inference server of {s.checkpoint}: {e}")
+        elog(f"[eval] model {s.checkpoint} unloaded")
 
     def _infer_of(self, job, index: int) -> Infer | None:
         m = job.models[index] or next((x for x in job.models if x is not None), None)
         if m is None:
             return None
-        s = self.servers.get(m[0])
-        if s is None:
+        if self.server is None or self.server.checkpoint != m[0]:
             raise RuntimeError(f"model {m[0]} is not loaded")
-        return s
+        return self.server
 
     def _agents(self, job, want: list[int]) -> list[tuple[object, list[int]]]:
         groups: dict = {}
@@ -493,39 +505,62 @@ class EvalWorker:
         local = replace(job, spec=replace(job.spec, game_id=g))
         return rn.policy_spec(self.job.stages[si].plan.concede, local, index, self.branches.get(si))
 
+    def _left(self, st: LedgerState) -> set:
+        return {k[0] for k in pending(self.job.keys(), st, set())}
+
+    def _readable(self, obs: ContentObserver):
+        said = False
+        while self.stop_level() == 0 and not self.lost.is_set():
+            try:
+                return self.snapshot(obs)
+            except (OSError, ValueError) as e:
+                if not said:
+                    elog(f"[eval] ledger unreadable ({e}); no game until it can be read")
+                    said = True
+                self._sleep(self.tick * 2)
+        return None
+
+    def _outcome(self, obs: ContentObserver, failed: bool) -> str:
+        if failed:
+            return MODELS_FAILED
+        try:
+            st, _ = self.snapshot(obs)
+        except (OSError, ValueError):
+            return NEXT_CHECKPOINT
+        return NEXT_CHECKPOINT if self._left(st) else "done"
+
     def dispatch(self) -> str:
         source = LedgerSource(self.job, self.cfg.host, self.agent.addr if self.agent else "")
         source.finished |= self.recorded
+        source.ready = set()
         obs = ContentObserver()
-        unready: set = set()
-        try:
-            st, fl = self.snapshot(obs)
-        except (OSError, ValueError) as e:
-            elog(f"[eval] ledger unreadable ({e}); no new game until it can be read")
-            source.pause(True)
-        else:
-            left = {k[0] for k in pending(self.job.keys(), st, fl.busy)}
-            source.ready = self.start_models(left)
-            unready = left - source.ready
-            source.refresh(st, fl)
-        if source.ready is None:
-            source.ready = self.start_models(set(range(len(self.job.stages))))
-        source.jobs = [[self._with_addrs(j) if si in source.ready else j for j in js] for si, js in enumerate(source.jobs)]
-        source.write_inflight()
         recorder = rn.Recorder(self.job.sub("games") / f"{self.cfg.host}.jsonl")
         sh = rn.Shared(source, recorder, self.job.dir, {}, threading.Lock(), threading.Event(), [0], self.agent, False)
         sh.tag = lambda job, addr: self._tag(source, job, addr)
         sh.finish = lambda job, rec, blob: self._finish(source, recorder, job, rec, blob)
         sh.spec_of = self._spec
         sh.agents_of = self._agents
-        if self.servers:
-            sh.results = rn.Recorder(self.job.sub("results") / f"{self.cfg.host}.infer.jsonl")
         end: list = [None]
         quit_ = threading.Event()
         t = threading.Thread(target=self._watch, args=(source, sh, end, quit_, obs), daemon=True)
         t.start()
+        failed = False
         try:
-            self._run_hosts(source, sh)
+            snap = self._readable(obs)
+            if snap is not None and source.is_open():
+                st, fl = snap
+                ckpt = self.pick_checkpoint(self._left(st))
+                if ckpt is not None:
+                    failed = not self.start_model(ckpt, abort=lambda: not source.is_open())
+                ready = self.playable(ckpt)
+                source.jobs = [[self._with_addrs(j) if si in ready and self.stage_models(si) else j for j in js] for si, js in enumerate(source.jobs)]
+                if self.server is not None:
+                    sh.results = rn.Recorder(self.job.sub("results") / f"{self.cfg.host}.infer.jsonl")
+                with source.lock:
+                    source.ready = ready
+                source.refresh(st, fl)
+                source.write_inflight()
+                self._run_hosts(source, sh)
         finally:
             quit_.set()
             t.join()
@@ -535,9 +570,11 @@ class EvalWorker:
             source.write_inflight()
             self.recorded |= source.finished
             self.stop_models()
-        e = end[0] or ("stopped" if self.stop_level() > 0 else MODELS_FAILED if unready else "done")
-        if e in ("done", MODELS_FAILED):
-            self.release("job complete" if e == "done" else MODELS_FAILED)
+        if end[0] is None and sh.agent_lost:
+            elog(f"[eval] ERROR: the inference server stopped answering ({sh.agent_lost[0]}); its games are played again by the next run")
+        e = end[0] or ("stopped" if self.stop_level() > 0 else AGENT_LOST if sh.agent_lost else self._outcome(obs, failed))
+        if e in ("done", MODELS_FAILED, AGENT_LOST, NEXT_CHECKPOINT):
+            self.release("job complete" if e == "done" else e)
         return e
 
     def _tag(self, source: LedgerSource, job, addr: str) -> dict:
@@ -546,9 +583,12 @@ class EvalWorker:
         out = {"stage": self.job.stages[si].name, "infer_host": self.cfg.host, "backend": self.backend,
                "host_games": hg if hg is not None else source.caps.get(addr)}
         m = next((x for x in job.models if x is not None), None)
-        if m is not None and m[0] in self.servers:
-            s = self.servers[m[0]]
-            out.update(precision=PRECISION.get(self.backend), infer_seed=s.seed, infer_warmup_s=(s.warmup or {}).get("seconds"))
+        s = self.server
+        if m is not None and s is not None and s.checkpoint == m[0]:
+            wu = s.warmup or {}
+            out.update(precision=PRECISION.get(self.backend), infer_seed=s.seed, infer_warmup_s=wu.get("seconds"))
+            if wu.get("out_of_memory"):
+                out["infer_warmup_oom"] = wu["out_of_memory"]
         return out
 
     def _finish(self, source: LedgerSource, recorder, job, rec: dict, blob: bytes | None) -> None:
@@ -806,7 +846,7 @@ def worker_main(argv: list[str]) -> int:
     p.add_argument("--hostd", action="store_true", help="start this PC's hostd (`python -m uranium hostd serve` on --local-hostd) in its own console, stopped after its games")
     p.add_argument("--agent-listen", help="built-in agent server listen address (default URANIUM_AGENT_LISTEN, then 127.0.0.1:7600)")
     p.add_argument("--agent-public", help="address the bridges connect to (default: URANIUM_AGENT_PUBLIC_ADDR when the listen address comes from URANIUM_AGENT_LISTEN, else the bound address)")
-    p.add_argument("--infer-listen", help=f"model inference servers listen on host:port, host:port+1, ... one per checkpoint (default: the agent listen host, port {INFER_PORT})")
+    p.add_argument("--infer-listen", help=f"the model inference server (one checkpoint at a time, 060-R5) listens on host:port (default: the agent listen host, port {INFER_PORT})")
     p.add_argument("--infer-public", help="host the bridges connect to for model games (default: the --agent-public host, else the --infer-listen host)")
     p.add_argument("--log", help="also append everything written to stderr to this file")
     a = p.parse_args(argv)
@@ -832,7 +872,7 @@ def worker_main(argv: list[str]) -> int:
                 break
             end = w.dispatch()
             elog(f"[eval] lease period ended: {end}")
-            if end in ("done", "stopped", MODELS_FAILED):
+            if end in ("done", "stopped", MODELS_FAILED, AGENT_LOST):
                 break
     finally:
         w.close()
@@ -844,7 +884,7 @@ def worker_main(argv: list[str]) -> int:
             except subprocess.TimeoutExpired:
                 hostd.kill()
             elog("[eval] hostd stopped")
-    return 1 if end == MODELS_FAILED else 0
+    return 1 if end in (MODELS_FAILED, AGENT_LOST) else 0
 
 
 def status_main(argv: list[str]) -> int:

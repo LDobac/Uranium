@@ -30,9 +30,9 @@ def make_job(tmp: Path, addr: str, games=(3, 2), extra=("", ""), name="job") -> 
     return d
 
 
-def cfg(tmp: Path, host: str) -> StorageConfig:
+def cfg(tmp: Path, host: str, stale_after: float = 600.0) -> StorageConfig:
     (tmp / "share").mkdir(exist_ok=True)
-    return StorageConfig(tmp / "share", tmp / f"cache-{host}", host, heartbeat_every=0.2, stale_after=600.0)
+    return StorageConfig(tmp / "share", tmp / f"cache-{host}", host, heartbeat_every=0.2, stale_after=stale_after)
 
 
 def worker(tmp: Path, d: Path, host: str, priority: int = 0, stop: StopState | None = None) -> W.EvalWorker:
@@ -141,12 +141,15 @@ def test_plan_host_games_key():
 
 
 class FakeAgent:
-    def __init__(self, addr: str):
+    def __init__(self, addr: str, dead: bool = False):
         self.addr = addr
         self.routes: list = []
         self.closed = False
+        self.dead = dead
 
     def route(self, game_id, index, spec):
+        if self.dead:
+            raise OSError("inference server connection refused")
         self.routes.append((game_id, index, spec))
 
     def connected(self, game_id, want):
@@ -168,18 +171,28 @@ class FakeServer:
 
 
 class FakeStarts:
-    def __init__(self, fail=()):
+    def __init__(self, fail=(), dead=False, slow=False):
         self.calls: list = []
         self.warm: list = []
         self.made: dict = {}
         self.fail = set(fail)
+        self.dead = dead
+        self.slow = slow
+        self.cancelled = 0
 
-    def __call__(self, checkpoint, listen, public, backend, seed, log_path, warmup_batch=0):
+    def __call__(self, checkpoint, listen, public, backend, seed, log_path, warmup_batch=0, abort=None):
         self.calls.append((checkpoint, listen, public, backend))
         self.warm.append(warmup_batch)
+        if self.slow:
+            end = time.monotonic() + 10
+            while not (abort is not None and abort()) and time.monotonic() < end:
+                time.sleep(0.05)
+            self.cancelled += 1
+            raise RuntimeError("inference server start cancelled")
         if checkpoint in self.fail:
             raise RuntimeError("inference server did not start")
-        s = W.Infer(checkpoint, FakeServer(), FakeAgent(public), 1000 + len(self.calls))
+        oom = [[16, 512, 1.0]] if checkpoint == "r/ckpt-2" else []
+        s = W.Infer(checkpoint, FakeServer(), FakeAgent(public, self.dead), 1000 + len(self.calls), {"seconds": 0.1, "out_of_memory": oom})
         self.made[checkpoint] = s
         return s
 
@@ -230,7 +243,7 @@ def model_worker(tmp_path: Path, d: Path, starts: FakeStarts) -> W.EvalWorker:
                         infer={"listen": "127.0.0.1:9100", "public": "127.0.0.2"}, start_server=starts)
 
 
-def test_020_r15_model_players_served_per_checkpoint_051_r14(tmp_path):
+def test_020_r15_one_checkpoint_per_lease_060_r5_k566_051_r14(tmp_path):
     seen: list = []
     srv, addr = capture_hostd(tmp_path, seen)
     d = model_job(tmp_path, addr)
@@ -239,17 +252,22 @@ def test_020_r15_model_players_served_per_checkpoint_051_r14(tmp_path):
     try:
         assert w.agent is None and w.checkpoints == ["r/ckpt-1", "r/ckpt-2"]
         assert w.wait_lease() == "lease"
+        assert w.dispatch() == W.NEXT_CHECKPOINT
+        assert sorted(J.key_of(s.game_id)[0] for s in seen) == [0, 0] and w.server is None
+        assert not (tmp_path / "share" / "locks" / "eval-job.json").exists()
+        assert w.wait_lease() == "lease"
         assert w.dispatch() == "done"
+        assert w.wait_lease() == "done"
     finally:
         w.close()
         srv.close()
-    assert starts.calls == [("r/ckpt-1", "127.0.0.1:9100", "127.0.0.2:9100", "cpu"), ("r/ckpt-2", "127.0.0.1:9101", "127.0.0.2:9101", "cpu")]
+    assert starts.calls == [("r/ckpt-1", "127.0.0.1:9100", "127.0.0.2:9100", "cpu"), ("r/ckpt-2", "127.0.0.1:9100", "127.0.0.2:9100", "cpu")]
     assert starts.warm == [2, 2]
     a, b = starts.made["r/ckpt-1"], starts.made["r/ckpt-2"]
-    assert a.server.closed and a.agent.closed and b.server.closed and not w.servers
+    assert a.server.closed and a.agent.closed and b.server.closed and w.server is None
     by_stage = {J.key_of(s.game_id)[0]: s for s in seen}
     assert [p.agent_addr for p in by_stage[0].players] == ["127.0.0.2:9100", ""]
-    assert [p.agent_addr for p in by_stage[1].players] == ["127.0.0.2:9101", "127.0.0.2:9101"]
+    assert [p.agent_addr for p in by_stage[1].players] == ["127.0.0.2:9100", "127.0.0.2:9100"]
     ra = {(J.key_of(g)[1], i): s for g, i, s in a.agent.routes}
     rb_ = {(J.key_of(g)[1], i): s for g, i, s in b.agent.routes}
     assert sorted(ra) == [(1, 0), (2, 0)] and sorted(rb_) == [(1, 0), (1, 1), (2, 0), (2, 1)]
@@ -259,6 +277,7 @@ def test_020_r15_model_players_served_per_checkpoint_051_r14(tmp_path):
     assert rb_[(1, 1)].kind == "t0" and rb_[(1, 1)].build == "zerg_rush"
     recs = [json.loads(x) for x in (d / "games" / "h.jsonl").read_text(encoding="utf-8").splitlines()]
     assert {(r["stage"], r["precision"], r["infer_seed"]) for r in recs} == {("a", "f32", a.seed), ("b", "f32", b.seed)}
+    assert all(r["infer_warmup_oom"] == [[16, 512, 1.0]] for r in recs if r["stage"] == "b") and all("infer_warmup_oom" not in r for r in recs if r["stage"] == "a")
     infer = [json.loads(x) for x in (d / "results" / "h.infer.jsonl").read_text(encoding="utf-8").splitlines()]
     assert len(infer) == 6
     J.status(d, True)
@@ -274,12 +293,112 @@ def test_020_r15_model_load_failure_holds_its_stage(tmp_path):
     w = model_worker(tmp_path, d, starts)
     try:
         assert w.wait_lease() == "lease"
+        assert w.dispatch() == W.NEXT_CHECKPOINT
+        assert w.wait_lease() == "lease"
         assert w.dispatch() == W.MODELS_FAILED
     finally:
         w.close()
         srv.close()
     assert sorted(J.key_of(s.game_id) for s in seen) == [(0, 1), (0, 2)]
     assert not (tmp_path / "share" / "locks" / "eval-job.json").exists()
+
+
+def test_020_r15_two_checkpoints_in_a_stage_refused_060_r5(tmp_path):
+    d = make_job(tmp_path, "127.0.0.1:1", (1,), ("",))
+    p = d / "plans" / "0.toml"
+    text = p.read_text(encoding="utf-8")
+    p.write_text(text[:text.index("p0 = ")] + MODEL_A.split("\n")[0] + '\np1 = { kind = "model", checkpoint = "r/ckpt-2", sample = "argmax" }\n',
+                 encoding="utf-8")
+    with pytest.raises(J.JobError, match="060-R5"):
+        model_worker(tmp_path, d, FakeStarts())
+
+
+def test_020_r15_warmup_batch_capped_when_hosts_unknown(tmp_path):
+    d = model_job(tmp_path, "127.0.0.1:1")
+    w = model_worker(tmp_path, d, FakeStarts())
+    try:
+        assert w.warmup_batch("r/ckpt-1") == W.INFER_CAPACITY
+    finally:
+        w.close()
+
+
+@pytest.mark.parametrize("how", ["aborted", "dead"])
+def test_020_r15_model_stage_busy_elsewhere_loads_and_takes_back_its_games(tmp_path, how):
+    seen: list = []
+    srv, addr = capture_hostd(tmp_path, seen)
+    d = make_job(tmp_path, addr, (2,), ("",))
+    p = d / "plans" / "0.toml"
+    text = p.read_text(encoding="utf-8")
+    p.write_text(text[:text.index("p0 = ")] + MODEL_A, encoding="utf-8")
+    ids = [J.hostd_id(0, g, 0) for g in (1, 2)]
+    (d / "inflight").mkdir()
+    (d / "inflight" / "o.json").write_text(json.dumps({"host": "o", "pid": 1, "time": 1, "games": ids}), encoding="utf-8")
+    starts = FakeStarts()
+    w = W.EvalWorker(d, cfg(tmp_path, "h", 1.0 if how == "dead" else 600.0), 0, "cpu", None, StopState(), tick=0.05, every=0.5,
+                     infer={"listen": "127.0.0.1:9100", "public": "127.0.0.2"}, start_server=starts)
+    got: list = []
+    try:
+        assert w.wait_lease() == "lease"
+        t = threading.Thread(target=lambda: got.append(w.dispatch()), daemon=True)
+        t.start()
+        deadline = time.monotonic() + 5
+        while not starts.calls and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert [c[0] for c in starts.calls] == ["r/ckpt-1"], "the stage's model is loaded although its games are in flight elsewhere"
+        if how == "aborted":
+            (d / "games").mkdir(exist_ok=True)
+            (d / "games" / "o.jsonl").write_text("".join(json.dumps({"game_id": i, "hostd_id": i, "stage": "a", "outcome": "Aborted",
+                                                                     "detail": "hostd lost: eof"}) + "\n" for i in ids), encoding="utf-8")
+            (d / "inflight" / "o.json").unlink()
+        t.join(30)
+        assert got == ["done"]
+    finally:
+        w.close()
+        srv.close()
+    assert sorted((J.key_of(s.game_id), J.split_id(s.game_id)[0]) for s in seen) == [((0, 1), 1), ((0, 2), 1)]
+
+
+def test_020_r15_inference_server_lost_ends_with_its_own_code_and_resumes(tmp_path):
+    seen: list = []
+    srv, addr = capture_hostd(tmp_path, seen)
+    d = make_job(tmp_path, addr, (2,), ("",))
+    p = d / "plans" / "0.toml"
+    text = p.read_text(encoding="utf-8")
+    p.write_text(text[:text.index("p0 = ")] + MODEL_A, encoding="utf-8")
+    dead = FakeStarts(dead=True)
+    w = model_worker(tmp_path, d, dead)
+    try:
+        assert w.wait_lease() == "lease"
+        assert w.dispatch() == W.AGENT_LOST
+        assert not (tmp_path / "share" / "locks" / "eval-job.json").exists() and w.server is None
+    finally:
+        w.close()
+    assert seen == []
+    w = model_worker(tmp_path, d, FakeStarts())
+    try:
+        assert w.wait_lease() == "lease"
+        assert w.dispatch() == "done"
+    finally:
+        w.close()
+        srv.close()
+    assert sorted(J.key_of(s.game_id) for s in seen) == [(0, 1), (0, 2)]
+
+
+def test_020_r15_ctrl_c_while_the_model_loads(tmp_path):
+    d = model_job(tmp_path, "127.0.0.1:1")
+    stop = StopState()
+    starts = FakeStarts(slow=True)
+    w = W.EvalWorker(d, cfg(tmp_path, "h"), 0, "cpu", None, stop, tick=0.05, every=0.5,
+                     infer={"listen": "127.0.0.1:9100", "public": "127.0.0.2"}, start_server=starts)
+    try:
+        assert w.wait_lease() == "lease"
+        threading.Timer(0.3, stop.press).start()
+        t0 = time.monotonic()
+        assert w.dispatch() == "stopped"
+        assert time.monotonic() - t0 < 10 and starts.cancelled == 1 and w.server is None
+        assert not (tmp_path / "share" / "locks" / "eval-job.json").exists()
+    finally:
+        w.close()
 
 
 def test_020_r15_050_r9_job_runs_records_host_and_merges(tmp_path):

@@ -596,7 +596,7 @@ def infer_cmd(checkpoint: str, listen: str, control: str, backend: str, capacity
 
 
 class InferServer:
-    def __init__(self, cmd: list[str], log_path: Path, ready_s: float = INFER_READY_S):
+    def __init__(self, cmd: list[str], log_path: Path, ready_s: float = INFER_READY_S, abort=None):
         log_path.parent.mkdir(parents=True, exist_ok=True)
         self.log = open(log_path, "ab")
         listen = cmd[cmd.index("--listen") + 1]
@@ -618,6 +618,9 @@ class InferServer:
             if self.proc.poll() is not None or time.monotonic() > end:
                 self.close()
                 raise RoundError(f"inference server did not start (exit {self.proc.returncode}); log {log_path}")
+            if abort is not None and abort():
+                self.close()
+                raise RoundError("inference server start cancelled")
         log(f"[dagger] inference server pid {self.proc.pid}: bridges {self.addr}, control {self.control}")
 
     def _read(self) -> None:

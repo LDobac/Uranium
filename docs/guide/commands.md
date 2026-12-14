@@ -120,7 +120,8 @@ cp -n <shared>/datasets/replays/build/maps/*.toml <URANIUM_MAPS_DIR>/     # Wind
 | `URANIUM_BIN_CE` | 세계 모델·belief 구간 CE: `fused` = 칸 수를 몇 개 묶음(최대 8)으로 채워 한 번에, `groups` = 칸 수 종류별 묶음(기준·끄는 설정). T 1,024·레인 4 학습 30 update 95.0 → 51.3 s, 최대 할당 같음([train_t1024](../report/bench/2026_12_12_11_14_train_t1024.md) 3절) | `fused` | `fused` |
 | `URANIUM_ENTITY_ATTN` | 엔티티 attention 직접 작성 커널([060-R1](../spec/2026_10_15_22_24_060-infra.md)) | `fused` | `fused` |
 | `URANIUM_INFER_GRAPH` | 추론 `act`를 CUDA/HIP graph로 | `on` | `on` |
-| `URANIUM_INFER_GRAPH_MAX_BATCH` | graph 최대 배치(넘으면 eager) | 제한 없음 | 제한 없음(새 모델 예산 TBD(M10), [060-R3](../spec/2026_10_15_22_24_060-infra.md)) |
+| `URANIUM_INFER_GRAPH_MAX_BATCH` | graph 최대 배치(넘으면 eager) | 제한 없음 | 제한 없음(추론 서버 메모리 상한 없음, [060-R3](../spec/2026_10_15_22_24_060-infra.md)) |
+| `URANIUM_INFER_GRAPH_SHARE` | graph 입출력 버퍼를 모든 모양이 최대 모양 저장소 하나로 공유(같은 값) | `off`(GPU 비트 시험 뒤 켬) | `on`([infer_latency](../report/bench/2026_12_12_02_52_infer_latency.md) 7절) |
 | `URANIUM_H2D` | 호스트→GPU 복사를 page-locked에서 비동기로(BC는 collate 스레드에서 준비) | 학습 `pinned` | `sync` |
 | `URANIUM_CHANNELS_LAST` | 공간 인코더·위치 헤드 activation·conv 가중치 channels-last | 학습 `on` | `off` |
 | `URANIUM_SPATIAL_BF16` | 관측 평면을 호스트에서 bf16으로(bf16 autocast만, 비트 동일) | 학습 `on` | `off`(f32) |
@@ -224,7 +225,7 @@ URANIUM_BC_FEED_THREADS=2                # 공급 스레드 (이 호스트는 3�
 - 장비마다: `python -m uranium eval-worker --job eval/<job> --priority <n> --backend cuda|rocm|cpu [--local-hostd <hosts 파일의 이 PC 주소> [--hostd]] [--agent-listen <주소>] [--agent-public <주소>] [--infer-listen <host:port>] [--infer-public <host>] [--log <파일>]`
   - 에이전트 주소: 브리지가 접속할 주소. 게임 호스트가 다른 PC면 `--agent-listen`·`--agent-public`에 LAN 주소(loopback이면 시작 때 경고).
   - `--hostd`: 이 PC hostd(`python -m uranium hostd serve`, `--local-hostd` 주소)를 별도 콘솔 창으로 띄워(Ctrl+C 안 닿음) 판을 다 마친 뒤 끔.
-  - 모델 플레이어: 권한을 얻으면 체크포인트마다 추론 서버 하위 프로세스(`--infer-listen <host:port>`, 기본 = 에이전트 listen 호스트:7793, 순번만큼 +1; 브리지 주소 호스트 `--infer-public`), 판을 마치고 권한을 놓으면 내림. 세션 결과 `results/<host>.infer.jsonl`, 판 기록에 `precision`·`infer_seed`. 020-R22 키(`act_log`·`snapshots`·`branches`) 단계도 돎(기록은 `<job>/<단계>/acts/`·`states/`). 세부 [020-R15](../spec/2026_10_15_22_24_020-env-orchestration.md) ②(코디네이터 결정 K561). 서버마다 warm-up(배치 2의 거듭제곱 × 엔티티 폭 64…512, 판 기록 `infer_warmup_s`) 뒤 판 배정.
+  - 모델 플레이어: 권한을 쥔 동안 체크포인트 하나만 맡음(060-R5): 결과 없는 판이 남은 단계의 체크포인트 중 job에 먼저 나온 하나를 추론 서버 하위 프로세스(`--infer-listen <host:port>`, 기본 = 에이전트 listen 호스트:7793; 브리지 주소 호스트 `--infer-public`)로 올리고 그 단계와 모델 없는 단계를 돌린 뒤 권한을 놓고 다시 기다림(다음 체크포인트). 한 단계에 체크포인트 둘이면 거부. 추론 서버가 응답하지 않으면 진행 중 판을 마치고 종료 코드 1(다시 실행하면 이어 감). 세션 결과 `results/<host>.infer.jsonl`, 판 기록에 `precision`·`infer_seed`. 020-R22 키(`act_log`·`snapshots`·`branches`) 단계도 돎(기록은 `<job>/<단계>/acts/`·`states/`). 세부 [020-R15](../spec/2026_10_15_22_24_020-env-orchestration.md) ②(코디네이터 결정 K561·K566). 서버 warm-up(배치 2의 거듭제곱, 상한 16 × 엔티티 폭 64…512, 큰 모양부터, CPU는 가장 작은 모양 하나, 판 기록 `infer_warmup_s`) 뒤 판 배정. Ctrl+C·양보는 모델을 올리는 중에도 받음.
   - 판 기록 `games/<host>.jsonl`에 `stage`·`host`·`host_games`·`infer_host`·`backend`. plan `host_games`([020-R11](../spec/2026_10_15_22_24_020-env-orchestration.md) plan 키)가 있으면 호스트마다 그 수로 고정.
   - Linux ROCm 호스트 대기 작업자: ROCm 실행 환경(`LD_LIBRARY_PATH`·`HSA_ENABLE_SDMA=0`)으로 `--backend rocm --priority 2`처럼.
 - 판 배정 권한(`locks/eval-<job>.json`, [061-R16](../spec/2026_10_15_22_24_061-shared-storage.md))을 쥔 작업자만 배정·추론, 모델도 그동안만 올림. 더 높은 우선순위가 오면 새 배정을 멈추고 권한을 넘긴 뒤 진행 중 판은 마침(판 도중 추론 장비 안 바뀜).
@@ -411,7 +412,7 @@ URANIUM_BC_FEED_THREADS=2                # 공급 스레드 (이 호스트는 3�
 - job 폴더(`--job`, 상대 경로는 공용 드라이브 기준) = 평가 작업 폴더([020-R15](../spec/2026_10_15_22_24_020-env-orchestration.md)): `job.json`(체크포인트·상대·칸당 줄기·반복), `job.toml`(단계 목록, plan 단계가 덧붙임), `hosts.toml`(`init --hosts`, 없으면 `URANIUM_HOSTS_FILE` 복사), 단계 폴더 `trunk-s<k>`·`branch-s<k>`(각 `plan.toml`·`info.json`, 합친 판 기록·리플레이·`acts/`·`states/`), 평가 작업 원장 `games/`·`results/`·`inflight/`·`logs/`(추론 서버 로그).
 - 순서: `init --checkpoint <ckpt> --hosts <hosts.toml> [--sample]` → `trunk-plan` → `python -m uranium eval-worker --job <job> --backend <b> --priority <n> [--infer-listen <host:port>] [--infer-public <host>]` → `points`(모자라면 `trunk-plan` → `eval-worker` 다시) → `branch-plan [--verify-first n]` → `eval-worker` → `collect`(`points.jsonl`·`branches.jsonl`·`summary.md`). `points`·`collect`·`status`는 먼저 `eval-status`와 같은 합친 기록을 다시 씀.
 - `--sample`: 줄기 n = 991·992 두 판, 반복 1([051-AC9](../spec/2026_11_12_12_39_051-branch-games.md)).
-- `eval-worker` 모델 추론: 권한을 얻으면 남은 판이 있는 단계의 체크포인트마다 추론 서버 하위 프로세스(`--infer-listen` 기본 = 에이전트 listen 호스트:7793, 체크포인트 순번만큼 +1), 판이 끝나고 권한을 놓으면 내림. 모델을 못 올리면 그 단계 판 없이 종료 코드 1([020-R15](../spec/2026_10_15_22_24_020-env-orchestration.md) ②), 올린 뒤 warm-up 시간은 판 기록 `infer_warmup_s`. 다른 PC hostd를 쓰면 `--infer-public`에 이 PC LAN 주소.
+- `eval-worker` 모델 추론: 권한을 쥔 동안 체크포인트 하나의 추론 서버 하위 프로세스(`--infer-listen` 기본 = 에이전트 listen 호스트:7793), 그 체크포인트 판이 끝나면 내리고 권한을 놓음(다음 체크포인트는 다음 권한). 포트가 겹치면 `--infer-listen`으로 다른 주소. 모델을 못 올리면 그 단계 판 없이 종료 코드 1([020-R15](../spec/2026_10_15_22_24_020-env-orchestration.md) ②), 올린 뒤 warm-up 시간은 판 기록 `infer_warmup_s`. 다른 PC hostd를 쓰면 `--infer-public`에 이 PC LAN 주소.
 - 기록: `acts/g<판>-a<시도>-p<players 인덱스>.jsonl`, `states/g<판>-a<시도>-o<관측>.state`(판·시도는 plan 판 번호·평가 작업 시도 번호).
 - C++ 라이브러리 ABI 3(`ur_fnv1a64` 추가): 이 커밋부터 모든 장비 `tools/cpp/build.sh`(Windows `build.ps1`) 다시 빌드, 옛 빌드는 로드 때 "ABI version 2, expected 3"로 거부.
 

@@ -229,6 +229,7 @@ class Shared:
     branch: object = None
     spec_of: object = None
     agents_of: object = None
+    agent_lost: list = field(default_factory=list)
 
     def policy(self, job: Job, index: int):
         if self.spec_of is not None:
@@ -324,6 +325,7 @@ def play(conn: HostConn, addr: str, oss_ids: dict[str, str], sh: Shared, g: _Gam
     except (OSError, RuntimeError, ValueError) as e:
         g.requeue()
         log(f"[run] agent route for game {job.spec.game_id} failed: {e}")
+        sh.agent_lost.append(str(e))
         sh.queue.stopping.set()
         return False
     try:
