@@ -53,7 +53,7 @@ def trunk(tr) -> dict:
     return {k: v.detach().clone() for k, v in tr.model.state_dict().items() if not k.startswith("cmp.")}
 
 
-def test_candidate_head_sizes_041_r35_k207():
+def test_candidate_head_sizes_041_r35_k207_k529():
     from uranium import imagine_cmp as ic
     from uranium.model.config import new_net_config
     from uranium.model.heads import ActionTable, ImagineHead, table_columns
@@ -61,7 +61,8 @@ def test_candidate_head_sizes_041_r35_k207():
     cfg = new_net_config()
     assert cfg.state_width() == 5120
     table = ActionTable(table_columns())
-    want = {ic.BASE: 6.5e6, ic.SMALL: 2.7e6, ic.LARGE: 15.0e6, ic.SEED2: 6.5e6, ic.ROLLOUT: 6.5e6}
+    want = {ic.BASE: 6.5e6, ic.SMALL: 2.7e6, ic.LARGE: 15.0e6, ic.ROLLOUT: 6.5e6}
+    assert set(ic.HEADS) == set(want)
     for name, hidden in ic.HEADS.items():
         h = ImagineHead(cfg, table, hidden)
         n = sum(p.numel() for p in h.parameters())
@@ -69,7 +70,7 @@ def test_candidate_head_sizes_041_r35_k207():
         assert h.type_out.out_features + h.loc_out.out_features == 166
 
 
-def test_trunk_frozen_heads_learn_041_r35_k279(data, stage1):
+def test_trunk_frozen_heads_learn_041_r35_k279_k529(data, stage1):
     from uranium import imagine_cmp as ic
 
     tr = make(data)
@@ -77,7 +78,7 @@ def test_trunk_frozen_heads_learn_041_r35_k279(data, stage1):
         tr.init_weights(stage1)
         h = tr.heads
         same = lambda a, b: all(torch.equal(x, y) for x, y in zip(a.parameters(), b.parameters()))  # noqa: E731
-        assert same(h[ic.BASE], h[ic.ROLLOUT]) and not same(h[ic.BASE], h[ic.SEED2])
+        assert same(h[ic.BASE], h[ic.ROLLOUT]) and set(h) == set(ic.HEADS)
         assert all(not p.requires_grad for n, p in tr.model.named_parameters() if not n.startswith("cmp."))
         assert {id(p) for p in tr.params} == {id(p) for p in h.parameters()}
         assert not tr.cfg.keep_half and all(tr.keep_due_at(k * tr.half_updates()) is None for k in range(1, 5))
@@ -159,7 +160,7 @@ def _run(data, mode, tmp_path, cuts, limit=None, init=None):
         tr.close()
 
 
-def test_train_and_eval_resume_same_041_r40(data, stage1, tmp_path):
+def test_train_and_eval_resume_same_041_r40_k529(data, stage1, tmp_path):
     from uranium import imagine_cmp as ic
     from uranium import train
 
@@ -182,8 +183,11 @@ def test_train_and_eval_resume_same_041_r40(data, stage1, tmp_path):
     e_got = _run(data, "eval", tmp_path / "e", (1, 3), None, d)
     assert e_got == e_want
     ev = e_want[2]
-    assert set(ev) == set(ic.HEADS)
-    assert all(v["real"][2] > 0 for v in ev.values())
+    assert len(ev) > 1 and set(ev) <= {f"{it.key[0]}:{int(it.key[1])}" for it in ld.catalog([data])}
+    assert all(set(v) == set(ic.HEADS) for v in ev.values())
+    assert all(sum(v[name]["real"][2] for v in ev.values()) > 0 for name in ic.HEADS)
+    t = ic.nll_table({"counters": {"eval": ev}, "heads": {}, "step": 0}, 50, 0)
+    assert t["noise"]["units"] == len(ev) and all(len(r["vs_base_ci"]) == 2 for r in t["rows"].values())
 
 
 def test_eval_leaves_heads_unchanged_and_refusals(data, stage1, tmp_path):
@@ -224,43 +228,56 @@ def test_eval_leaves_heads_unchanged_and_refusals(data, stage1, tmp_path):
     assert json.loads((d / train.STATE).read_text(encoding="utf-8"))["heads"][ic.LARGE] > 0
 
 
-def _meta(nll: dict, rolled: dict | None = None) -> dict:
+def _meta(nll: dict, rolled: dict | None = None, spread: dict | None = None, games: int = 20) -> dict:
     from uranium import imagine_cmp as ic
 
+    spread = spread or {}
     ev = {}
-    for name in ic.HEADS:
-        ev[name] = {"real": [nll[name] * 10.0, 2.0 * 10.0, 10.0]}
-        if rolled is not None:
-            ev[name]["r2"] = [rolled[name] * 4.0, 4.0, 4.0]
-            ev[name]["r3"] = [rolled[name] * 2.0, 2.0, 2.0]
+    for g in range(games):
+        sign = 1.0 if g % 2 == 0 else -1.0
+        per = {}
+        for name in ic.HEADS:
+            v = nll[name] + sign * spread.get(name, 0.0)
+            per[name] = {"real": [v * 10.0, 2.0 * 10.0, 10.0]}
+            if rolled is not None:
+                per[name]["r2"] = [rolled[name] * 4.0, 4.0, 4.0]
+                per[name]["r3"] = [rolled[name] * 2.0, 2.0, 2.0]
+        ev[f"{g:064x}"] = per
     return {"counters": {"eval": ev}, "heads": {k: 1 for k in ic.HEADS}, "step": 7, "init_from": None, "sources": ["test"]}
 
 
-def test_judgment_table_041_r35():
+def test_judgment_table_paired_unit_bootstrap_041_r35_k529():
     from uranium import imagine_cmp as ic
 
-    base = {ic.BASE: 2.00, ic.SEED2: 2.01, ic.SMALL: 2.05, ic.LARGE: 1.98, ic.ROLLOUT: 2.005}
-    t = ic.nll_table(_meta(base, {k: v + 0.5 for k, v in base.items()} | {ic.ROLLOUT: 2.3}))
-    assert t["noise"] == pytest.approx(0.01)
+    base = {ic.BASE: 2.00, ic.SMALL: 2.05, ic.LARGE: 1.98, ic.ROLLOUT: 2.005}
+    t = ic.nll_table(_meta(base, {k: v + 0.5 for k, v in base.items()} | {ic.ROLLOUT: 2.3}, {ic.ROLLOUT: 0.05}))
+    assert t["noise"]["units"] == 20 and t["noise"]["n_boot"] == 500 and "K529" in t["noise"]["rule"]
     assert t["size_verdict"] == "15.0M"
-    assert t["rows"][ic.LARGE]["vs_base"] == pytest.approx(-0.02)
-    assert t["rows"][ic.BASE]["by_state"]["real"]["loc"] == pytest.approx(2.0)
+    assert t["rows"][ic.LARGE]["vs_base"] == pytest.approx(-0.02) and t["rows"][ic.LARGE]["vs_base_ci"] == pytest.approx([-0.02, -0.02])
+    assert t["rows"][ic.BASE]["by_state"]["real"]["loc"] == pytest.approx(2.0) and t["rows"][ic.BASE]["type"] == pytest.approx(2.0)
     assert t["rows"][ic.BASE]["rolled_type"] == pytest.approx(2.5)
-    assert t["rollout"]["real_beyond_noise"] is False and t["rollout"]["rolled_beyond_noise"] is True
+    lo, hi = t["rows"][ic.ROLLOUT]["vs_base_ci"]
+    assert lo < 0 < hi and t["rollout"]["real_beyond_noise"] is False and t["rollout"]["rolled_beyond_noise"] is True
     assert t["rollout"]["rolled_vs_base"] == pytest.approx(-0.2)
-    t2 = ic.nll_table(_meta(base | {ic.LARGE: 1.995}))
+    t2 = ic.nll_table(_meta(base | {ic.LARGE: 1.995}, spread={ic.LARGE: 0.05}))
     assert t2["size_verdict"] == "6.5M" and t2["rows"][ic.BASE]["rolled_type"] is None
     t3 = ic.nll_table(_meta(base | {ic.LARGE: 2.2}))
     assert t3["size_verdict"] == "6.5M"
-    for over, want in (({ic.SMALL: 1.97}, "2.7M"), ({ic.SMALL: 1.995, ic.LARGE: 2.1}, "6.5M"), ({ic.SMALL: 1.97, ic.LARGE: 1.96}, "15.0M"),
-                       ({ic.SMALL: 1.95, ic.LARGE: 1.96}, "2.7M"), ({ic.SMALL: 2.1, ic.LARGE: 2.1}, "6.5M")):
-        assert ic.nll_table(_meta(base | over))["size_verdict"] == want, over
+    for over, spread, want in (({ic.SMALL: 1.97}, {}, "2.7M"), ({ic.SMALL: 1.995, ic.LARGE: 2.1}, {ic.SMALL: 0.05}, "6.5M"),
+                               ({ic.SMALL: 1.97, ic.LARGE: 1.96}, {}, "15.0M"), ({ic.SMALL: 1.95, ic.LARGE: 1.96}, {}, "2.7M"),
+                               ({ic.SMALL: 2.1, ic.LARGE: 2.1}, {}, "6.5M"),
+                               ({ic.SMALL: 1.99, ic.LARGE: 2.1}, {ic.BASE: 0.05, ic.SMALL: 0.05}, "2.7M"),
+                               ({ic.SMALL: 1.99, ic.LARGE: 2.1}, {ic.BASE: 0.05}, "6.5M")):
+        assert ic.nll_table(_meta(base | over, spread=spread))["size_verdict"] == want, (over, spread)
     md = ic.markdown(t)
-    assert "15.0M" in md and "noise width" in md and md.count("\n|") >= 6
+    assert "15.0M" in md and "K529" in md and "seed 2" not in md and md.count("\n|") >= 5
     empty = _meta(base)
-    empty["counters"]["eval"][ic.BASE]["real"][2] = 0.0
+    for per in empty["counters"]["eval"].values():
+        per[ic.BASE]["real"][2] = 0.0
     with pytest.raises(ValueError, match="no BC label"):
         ic.nll_table(empty)
+    with pytest.raises(ValueError, match="per-unit"):
+        ic.nll_table({"counters": {"eval": {ic.BASE: {"real": [1.0, 1.0, 1.0]}}}, "step": 0})
 
 
 def test_config_and_cell_length_041_r37(tmp_path):
@@ -269,7 +286,7 @@ def test_config_and_cell_length_041_r37(tmp_path):
     p = tmp_path / "c.toml"
     p.write_text('[train]\nlanes = 4\nsteps = 1024\n[data]\nsources = ["community"]\n[compare]\nseed = 3\nwarmup = 7\n', encoding="utf-8")
     cfg, data, _, cc = ic.load_config(p)
-    assert ic.cell_updates(cfg) == 2442 and data.sources == ["community"] and cc.seeds()[ic.SEED2] == 4 and cc.warmup == 7
+    assert ic.cell_updates(cfg) == 2442 and data.sources == ["community"] and cc.seeds() == dict.fromkeys(ic.HEADS, 3) and cc.warmup == 7
     p.write_text('[compare]\nimagine = {type = 1.0}\n[data]\nsources = ["community"]\n', encoding="utf-8")
     with pytest.raises(ValueError, match="imagine"):
         ic.load_config(p)

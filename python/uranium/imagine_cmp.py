@@ -1,4 +1,4 @@
-"""Imagine head size comparison on a frozen stage 1 trunk (041-R35 ②·③): train the candidate heads, evaluate them, print the judgment table."""
+"""Imagine head size comparison on a frozen stage 1 trunk (041-R35 ②·③): train the candidate heads, evaluate them per perspective unit, print the judgment table (noise = paired unit bootstrap, K529)."""
 
 import argparse
 import hashlib
@@ -19,11 +19,14 @@ from uranium.shard import trainfeed as tf
 STAGE = "imagine-compare"
 CELL_STEPS = 10_000_000
 CELL_WARMUP_PCT = 5
-BASE, SMALL, LARGE, SEED2, ROLLOUT = "h6_5m", "h2_7m", "h15_0m", "h6_5m_seed2", "h6_5m_rollout"
-HEADS = {BASE: [1024, 1024], SMALL: [512], LARGE: [2048, 2048], SEED2: [1024, 1024], ROLLOUT: [1024, 1024]}
-NAMES = {BASE: "6.5M", SMALL: "2.7M", LARGE: "15.0M", SEED2: "6.5M seed 2", ROLLOUT: "6.5M + rolled-out states"}
+BASE, SMALL, LARGE, ROLLOUT = "h6_5m", "h2_7m", "h15_0m", "h6_5m_rollout"
+HEADS = {BASE: [1024, 1024], SMALL: [512], LARGE: [2048, 2048], ROLLOUT: [1024, 1024]}
+NAMES = {BASE: "6.5M", SMALL: "2.7M", LARGE: "15.0M", ROLLOUT: "6.5M + rolled-out states"}
 MODES = ("train", "eval")
 REAL = "real"
+EVAL_KEY = "units"
+NOISE_RULE = ("paired perspective-unit bootstrap 95% interval of head - 6.5M on the same validation games (050-R2, K529, user 12-14; no second 6.5M seed head): "
+              "beyond the noise when the interval excludes 0")
 DATA = ("half_round", "val")
 
 
@@ -39,7 +42,7 @@ class CompareCfg:
         return self
 
     def seeds(self) -> dict:
-        return {BASE: self.seed, SMALL: self.seed, LARGE: self.seed, SEED2: self.seed + 1, ROLLOUT: self.seed}
+        return {name: self.seed for name in HEADS}
 
 
 def load_config(path: Path) -> tuple[train.TrainCfg, train2.DataCfg2, dict, CompareCfg]:
@@ -81,6 +84,7 @@ class CmpWindow:
     bc_w: object
     bc_col: np.ndarray
     bc_count: object
+    bc_item: np.ndarray
 
 
 def cmp_window(main: train.Data, device) -> CmpWindow:
@@ -95,7 +99,7 @@ def cmp_window(main: train.Data, device) -> CmpWindow:
 
     lanes, steps = valid.shape
     return CmpWindow(lanes, steps, main.bc_actions(0, main.steps), T(row, torch.long), T(src, torch.long), T(w, torch.float32), col,
-                     torch.tensor(float(w.sum()), device=device))
+                     torch.tensor(float(w.sum()), device=device), rows["item"].reshape(-1)[row].astype(np.int64))
 
 
 def rollout_rows(lane, i, j: int, live):
@@ -124,7 +128,7 @@ def head_states(cw: CmpWindow, net, s0: int, s1: int, obs, gr, wm_out, rollout: 
         for key, (g_j, live) in wm_out["g"].items():
             pc, ok = rollout_rows(lane, i, int(key[1:]), live)
             states[key] = (g_j[lane, pc], w * ok.to(w.dtype))
-    return lab, cell, o.type_mask, states
+    return lab, cell, o.type_mask, states, cw.bc_item[a:b]
 
 
 def head_nll(head, s, type_mask, lab, cell):
@@ -167,11 +171,19 @@ class CompareTrainer(train.Trainer):
         self.init_from: dict | None = None
         self.cw: CmpWindow | None = None
         self.counters["eval"] = {}
+        self.units: dict = {}
         blob = json.dumps({"base": self.fp, "compare": asdict(cc), "sources": sorted(self.sources), "mode": mode}, sort_keys=True).encode()
         self.fp = hashlib.sha256(blob).hexdigest()
 
     def head_params(self) -> dict:
         return {k: sum(p.numel() for p in h.parameters()) for k, h in self.heads.items()}
+
+    def unit_of(self, item: int) -> str:
+        u = self.units.get(item)
+        if u is None:
+            k = self.feed.items[item].key
+            u = self.units[item] = f"{k[0]}:{int(k[1])}"
+        return u
 
     def _finish_window(self, win, main: train.Data, raw: dict):
         self.cw = cmp_window(main, self.device)
@@ -234,14 +246,16 @@ class CompareTrainer(train.Trainer):
             got = head_states(cw, net, s0, s1, obs, gr, wm_out, True)
             if got is None:
                 return zero, {}, {}
-            lab, cell, tm, states = got
+            lab, cell, tm, states, items = got
             if evaluate:
+                units, inv = np.unique(np.asarray([self.unit_of(int(i)) for i in items]), return_inverse=True)
+                idx = torch.from_numpy(inv.astype(np.int64)).to(gr.device)
                 for name, head in self.heads.items():
                     for key, (s, w) in states.items():
                         t, loc = head_nll(head, s, tm, lab, cell)
-                        v = torch.stack([(t * w).sum(), (loc * w).sum(), w.sum()]).double()
-                        k = (name, key)
-                        acc[k] = v if k not in acc else acc[k] + v
+                        v = torch.zeros(len(units), 3, dtype=torch.float64, device=gr.device)
+                        v.index_add_(0, idx, torch.stack([t * w, loc * w, w], 1).double())
+                        acc.setdefault(EVAL_KEY, []).append((units.tolist(), name, key, v))
                 return zero, {}, {}
             den = cw.bc_count.clamp_min(1.0)
             with torch.enable_grad():
@@ -287,10 +301,11 @@ class CompareTrainer(train.Trainer):
         last = {"update": self.step + 1, "epoch": self.epoch, "mode": self.mode, "wm": float(parts["wm"]), "bc_rows": float(self.cw.bc_count)}
         if self.mode == "eval":
             ev = self.counters["eval"]
-            for (name, key), v in acc.items():
-                cur = ev.setdefault(name, {}).setdefault(key, [0.0, 0.0, 0.0])
-                for j, x in enumerate(v.tolist()):
-                    cur[j] += x
+            for units, name, key, v in acc.get(EVAL_KEY, []):
+                for unit, row in zip(units, v.tolist()):
+                    cur = ev.setdefault(unit, {}).setdefault(name, {}).setdefault(key, [0.0, 0.0, 0.0])
+                    for j, x in enumerate(row):
+                        cur[j] += x
             self.counters["loss"].append(None)
         else:
             losses = {k: float(v.detach()) for k, v in acc.items()}
@@ -331,32 +346,62 @@ class CompareTrainer(train.Trainer):
         return True
 
 
-def nll_table(meta: dict) -> dict:
+def _sums(ev: dict, units: list, name: str, key: str) -> np.ndarray:
+    return np.array([ev[u].get(name, {}).get(key, (0.0, 0.0, 0.0)) for u in units], np.float64).reshape(len(units), 3)
+
+
+def _rate(s: np.ndarray, bw: np.ndarray, col: int = 0) -> tuple[float | None, np.ndarray]:
+    tot = s.sum(0)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        reps = (bw @ s[:, col]) / (bw @ s[:, 2])
+    return (float(tot[col] / tot[2]) if tot[2] > 0 else None), reps
+
+
+def nll_table(meta: dict, n_boot: int | None = None, seed: int | None = None) -> dict:
+    from uranium.diag.gate import stats as gs
+
     ev = meta["counters"]["eval"]
+    if set(ev) & set(HEADS):
+        raise ValueError("the eval checkpoint holds totals, not per-unit sums: run the eval again with this code (K529)")
+    units = sorted(ev)
+    n_boot = gs.BOOT if n_boot is None else n_boot
+    seed = gs.BOOT_SEED if seed is None else seed
+    bw = gs.boot_weights(len(units), n_boot, seed)
     params = meta.get("heads", {})
-    rows = {}
+    rows, reps = {}, {}
     for name in HEADS:
-        per = {}
-        for key, (t, loc, w) in sorted(ev.get(name, {}).items()):
-            per[key] = {"type": t / w if w > 0 else None, "loc": loc / w if w > 0 else None, "weight": w}
-        rolled = [v["type"] for k, v in per.items() if k != REAL and v["type"] is not None]
+        per, rolled = {}, []
+        for key in sorted({k for u in units for k in ev[u].get(name, {})}):
+            s = _sums(ev, units, name, key)
+            t, t_reps = _rate(s, bw)
+            per[key] = {"type": t, "loc": _rate(s, bw, 1)[0], "weight": float(s[:, 2].sum())}
+            if key == REAL:
+                reps[(name, "type")] = t_reps
+            elif t is not None:
+                rolled.append((t, t_reps))
         rows[name] = {"head": NAMES[name], "params": params.get(name), "by_state": per, "type": per.get(REAL, {}).get("type"),
-                      "rolled_type": sum(rolled) / len(rolled) if rolled else None}
-    base, seed2 = rows[BASE]["type"], rows[SEED2]["type"]
-    if base is None or seed2 is None:
+                      "rolled_type": sum(v for v, _ in rolled) / len(rolled) if rolled else None}
+        if rolled:
+            reps[(name, "rolled_type")] = np.mean([r for _, r in rolled], 0)
+    if rows[BASE]["type"] is None:
         raise ValueError("no BC label weight in the evaluation: nothing to judge")
-    noise = abs(base - seed2)
-    for r in rows.values():
-        r["vs_base"] = None if r["type"] is None else r["type"] - base
-        r["rolled_vs_base"] = None if r["rolled_type"] is None or rows[BASE]["rolled_type"] is None else r["rolled_type"] - rows[BASE]["rolled_type"]
+    for name, r in rows.items():
+        for kind, out in (("type", "vs_base"), ("rolled_type", "rolled_vs_base")):
+            a, b = r[kind], rows[BASE][kind]
+            r[out] = None if a is None or b is None else a - b
+            lo, hi = gs.interval(reps[(name, kind)] - reps[(BASE, kind)]) if r[out] is not None else (float("nan"), float("nan"))
+            r[out + "_ci"] = [lo, hi]
     sizes = [(rows[k]["type"], k) for k in (SMALL, BASE, LARGE) if rows[k]["type"] is not None]
-    best_nll, best = min(sizes)
-    size = NAMES[best] if best != BASE and base - best_nll > noise else NAMES[BASE]
+    best = min(sizes)[1]
+    size = NAMES[best] if best != BASE and rows[best]["vs_base_ci"][1] < 0 else NAMES[BASE]
     roll = rows[ROLLOUT]
-    return {"rows": rows, "noise": noise, "size_verdict": size,
+
+    def beyond(ci) -> bool:
+        return bool(ci[0] > 0 or ci[1] < 0)
+
+    return {"rows": rows, "noise": {"rule": NOISE_RULE, "units": len(units), "n_boot": n_boot, "seed": seed}, "size_verdict": size,
             "rollout": {"real_vs_base": roll["vs_base"], "rolled_vs_base": roll["rolled_vs_base"],
-                        "real_beyond_noise": roll["vs_base"] is not None and abs(roll["vs_base"]) > noise,
-                        "rolled_beyond_noise": roll["rolled_vs_base"] is not None and abs(roll["rolled_vs_base"]) > noise},
+                        "real_beyond_noise": beyond(roll["vs_base_ci"]), "rolled_beyond_noise": beyond(roll["rolled_vs_base_ci"])},
             "eval": {"step": meta["step"], "init_from": meta.get("init_from"), "sources": meta.get("sources")}}
 
 
@@ -364,15 +409,19 @@ def markdown(t: dict) -> str:
     def f(v, sign=False):
         return "-" if v is None else (f"{v:+.4f}" if sign else f"{v:.4f}")
 
-    out = ["| head | params | action type NLL (real) | vs 6.5M | location NLL (real) | action type NLL (rolled-out, mean) | vs 6.5M |",
+    def ci(c):
+        return "" if c is None or not all(math.isfinite(x) for x in c) else f" [{c[0]:+.4f}, {c[1]:+.4f}]"
+
+    out = ["| head | params | action type NLL (real) | vs 6.5M [95%] | location NLL (real) | action type NLL (rolled-out, mean) | vs 6.5M [95%] |",
            "|---|---|---|---|---|---|---|"]
     for r in t["rows"].values():
         loc = r["by_state"].get(REAL, {}).get("loc")
-        out.append(f"| {r['head']} | {r['params'] if r['params'] is not None else '-'} | {f(r['type'])} | {f(r['vs_base'], True)} | {f(loc)} | "
-                   f"{f(r['rolled_type'])} | {f(r['rolled_vs_base'], True)} |")
+        out.append(f"| {r['head']} | {r['params'] if r['params'] is not None else '-'} | {f(r['type'])} | {f(r['vs_base'], True)}{ci(r.get('vs_base_ci'))} | "
+                   f"{f(loc)} | {f(r['rolled_type'])} | {f(r['rolled_vs_base'], True)}{ci(r.get('rolled_vs_base_ci'))} |")
     ro = t["rollout"]
-    out += ["", f"- noise width (|6.5M - 6.5M seed 2|, action type NLL, real states): {t['noise']:.4f}",
-            f"- size (041-R35 ③): {t['size_verdict']} (the best of 2.7M, 6.5M, 15.0M only if it beats 6.5M by more than the noise width, else 6.5M)",
+    n = t["noise"]
+    out += ["", f"- noise: {n['rule']}; {n['units']} units, {n['n_boot']} draws",
+            f"- size (041-R35 ③): {t['size_verdict']} (the best of 2.7M, 6.5M, 15.0M only if its interval against 6.5M lies below 0, else 6.5M)",
             f"- rolled-out states cell (041-R35 ②, user decision): real {f(ro['real_vs_base'], True)} "
             f"({'beyond' if ro['real_beyond_noise'] else 'within'} noise), rolled-out {f(ro['rolled_vs_base'], True)} "
             f"({'beyond' if ro['rolled_beyond_noise'] else 'within'} noise)"]
@@ -468,7 +517,7 @@ def report_main(a) -> int:
     if meta.get("stage") != STAGE or meta.get("mode") != "eval":
         print(f"{a.eval}: not a {STAGE} eval checkpoint", file=sys.stderr)
         return 2
-    t = nll_table(meta)
+    t = nll_table(meta, a.boot, a.seed)
     if a.out:
         Path(a.out).write_text(json.dumps(t, indent=1, sort_keys=True), encoding="utf-8")
     sys.stdout.write(markdown(t))
@@ -498,6 +547,8 @@ def main(argv: list[str] | None = None) -> int:
     q = sub.add_parser("report", help="judgment table from an eval checkpoint")
     q.add_argument("--eval", type=Path, required=True, help="eval run checkpoint folder (its last checkpoint)")
     q.add_argument("--out", type=Path, default=None, help="also write the table as JSON")
+    q.add_argument("--boot", type=int, default=None, help="bootstrap draws (default the gate default)")
+    q.add_argument("--seed", type=int, default=None, help="bootstrap seed (default the gate default)")
     a = p.parse_args(argv)
     if a.cmd == "report":
         return report_main(a)

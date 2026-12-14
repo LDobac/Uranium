@@ -927,7 +927,7 @@ def test_k521_compare_val_subset_through_gate_to_judge(tiny, capsys):
         run(tiny["base"] / "valsub_wrong_run_full", "--data", "val", "--starts", str(starts))
     judge_root = tiny["base"] / "valsub_cmp"
     assert run(judge_root / "base_s1" / cmp.GATE_END, "--val-list", str(root / "val_subset.txt"), "--starts", str(starts)) == 0
-    plan = cmp.Plan(1, 1, 0.05, 3e-4, ["base_s1", "base_s2"], "val_subset.txt")
+    plan = cmp.Plan(1, 1, 0.05, 3e-4, "base_s1", "val_subset.txt")
     res = cmp.Results(judge_root, 8, 0, cmp.val_list_tag(plan, root))
     got = res.run("base_s1", cmp.GATE_END)
     assert got.meta["data"] == printed["data"] and {u["rep"] for u in got.units} == listed and got.meta["starts"] == len(drawn)
@@ -1055,7 +1055,7 @@ def test_gate_resume_old_saved_run_without_new_keys(tiny, cond_runs):
         np.testing.assert_array_equal(a[k], b[k])
 
 
-def test_compare_metrics_and_mid_from_gate_runs_k258_k497_k521(tiny, cond_runs, ref_run, val_cells, tmp_path):
+def test_compare_metrics_and_mid_from_gate_runs_k258_k497_k521_k529(tiny, cond_runs, ref_run, val_cells, tmp_path):
     import shutil
 
     from uranium.diag import compare as cmp
@@ -1078,16 +1078,16 @@ def test_compare_metrics_and_mid_from_gate_runs_k258_k497_k521(tiny, cond_runs, 
     assert m["explicit"][0] == pytest.approx(ref["①-7"]["value"]) and m["belief"][0] == pytest.approx(ref["①-8"]["value"])
     assert m["latent"][1].shape == (20,) and all(np.isfinite(v[0]) for v in m.values())
     out = tmp_path / "mid.json"
-    assert cmp.main(["mid", "--base", str(cond_runs["latent"]), str(cond_runs["truth"]), "--cell", str(cond_runs["truth"]), "--boot", "20",
+    assert cmp.main(["mid", "--base", str(cond_runs["latent"]), "--cell", str(cond_runs["truth"]), "--boot", "20",
                      "--update", "2", "--out", str(out), *val_cells]) == 0
     res = json.loads(out.read_text(encoding="utf-8"))
-    assert res["stop"] is False and set(res["metrics"]) == {"explicit", "belief"} and res["update"] == 2
+    assert res["stop"] is False and set(res["metrics"]) == {"explicit", "belief"} and res["update"] == 2 and "K529" in res["rule"]
     with pytest.raises(ValueError, match="cond"):
-        cmp.main(["mid", "--base", str(cond_runs["latent"]), str(cond_runs["sample"]), "--cell", str(cond_runs["truth"]), "--boot", "20", *val_cells])
+        cmp.main(["mid", "--base", str(cond_runs["sample"]), "--cell", str(cond_runs["truth"]), "--boot", "20", *val_cells])
     with pytest.raises(ValueError, match="update"):
-        cmp.main(["mid", "--base", str(cond_runs["latent"]), str(cond_runs["truth"]), "--cell", str(cond_runs["truth"]), "--update", "3", *val_cells])
+        cmp.main(["mid", "--base", str(cond_runs["latent"]), "--cell", str(cond_runs["truth"]), "--update", "3", *val_cells])
     with pytest.raises(FileNotFoundError, match="compare subset --share val"):
-        cmp.main(["mid", "--base", str(cond_runs["latent"]), str(cond_runs["truth"]), "--cell", str(cond_runs["truth"]), val_cells[0], val_cells[1],
+        cmp.main(["mid", "--base", str(cond_runs["latent"]), "--cell", str(cond_runs["truth"]), val_cells[0], val_cells[1],
                   "--data-root", str(tmp_path)])
     for n, (key, val, want) in enumerate((("data", "test", "fixed validation subset"), ("data", "val", "fixed validation subset"),
                                           ("data", "list:sub.txt", "fixed validation subset"),
@@ -1098,7 +1098,7 @@ def test_compare_metrics_and_mid_from_gate_runs_k258_k497_k521(tiny, cond_runs, 
         m[key] = val
         (bad / gm.STATE).write_text(json.dumps(m), encoding="utf-8")
         with pytest.raises(ValueError, match=want):
-            cmp.main(["mid", "--base", str(cond_runs["latent"]), str(cond_runs["truth"]), "--cell", str(bad), "--boot", "20", *val_cells])
+            cmp.main(["mid", "--base", str(cond_runs["latent"]), "--cell", str(bad), "--boot", "20", *val_cells])
     for n, key in enumerate(("lanes", "steps")):
         bad = tmp_path / f"bad_layout_{n}"
         shutil.copytree(cond_runs["truth"], bad)
@@ -1106,9 +1106,9 @@ def test_compare_metrics_and_mid_from_gate_runs_k258_k497_k521(tiny, cond_runs, 
         m["cfg"][key] *= 2
         (bad / gm.STATE).write_text(json.dumps(m), encoding="utf-8")
         with pytest.raises(ValueError, match="same --lanes and --steps"):
-            cmp.main(["mid", "--base", str(cond_runs["latent"]), str(cond_runs["truth"]), "--cell", str(bad), "--boot", "20", *val_cells])
+            cmp.main(["mid", "--base", str(cond_runs["latent"]), "--cell", str(bad), "--boot", "20", *val_cells])
         with pytest.raises(ValueError, match="same --lanes and --steps"):
-            cmp.main(["mid", "--base", str(bad), str(cond_runs["truth"]), "--cell", str(cond_runs["truth"]), "--boot", "20", *val_cells])
+            cmp.main(["mid", "--base", str(bad), "--cell", str(cond_runs["truth"]), "--boot", "20", *val_cells])
 
 
 def _sorted_part(d):

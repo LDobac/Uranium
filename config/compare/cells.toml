@@ -3,7 +3,7 @@ steps = 10000000
 mid_steps = 5000000
 warmup_share = 0.05
 lr = 0.0003
-base = ["base_s1", "base_s2"]
+base = "base_s1"
 val_list = "datasets/replays/build/hashes/compare_val_subset.txt"
 
 [[cell]]
@@ -13,16 +13,10 @@ axis = "base"
 order = 1
 
 [[cell]]
-name = "base_s2"
-config = "config/compare/base_s2.toml"
-axis = "base"
-order = 2
-
-[[cell]]
 name = "enc4x512"
 config = "config/compare/enc4x512.toml"
 axis = "encoder"
-order = 3
+order = 2
 same_encoder = false
 note = "resume test cell (D33, K498)"
 
@@ -30,33 +24,33 @@ note = "resume test cell (D33, K498)"
 name = "belief_s"
 config = "config/compare/belief_s.toml"
 axis = "belief_size"
-order = 4
+order = 3
 tie = "adopt"
 
 [[cell]]
 name = "belief_l"
 config = "config/compare/belief_l.toml"
 axis = "belief_size"
-order = 5
+order = 4
 
 [[cell]]
 name = "belief_prepend"
 config = "config/compare/belief_prepend.toml"
 axis = "belief_cond"
-order = 6
+order = 5
 tie = "adopt"
 
 [[cell]]
 name = "belief_cross5"
 config = "config/compare/belief_cross5.toml"
 axis = "belief_cond"
-order = 7
+order = 6
 
 [[cell]]
 name = "enc6x512"
 config = "config/compare/enc6x512.toml"
 axis = "encoder"
-order = 8
+order = 7
 when = "if_adopted"
 after = "enc4x512"
 same_encoder = false
@@ -65,25 +59,25 @@ same_encoder = false
 name = "w_belief05"
 config = "config/compare/w_belief05.toml"
 axis = "weight_belief"
-order = 9
+order = 8
 
 [[cell]]
 name = "w_belief2"
 config = "config/compare/w_belief2.toml"
 axis = "weight_belief"
-order = 10
+order = 9
 
 [[cell]]
 name = "mix50"
 config = "config/compare/mix50.toml"
 axis = "mix"
-order = 11
+order = 10
 
 [[cell]]
 name = "mix25"
 config = "config/compare/mix25.toml"
 axis = "mix"
-order = 12
+order = 11
 when = "if_outside_noise"
 after = "mix50"
 
@@ -91,12 +85,12 @@ after = "mix50"
 name = "w_recon01"
 config = "config/compare/w_recon01.toml"
 axis = "weight_recon"
-order = 13
+order = 12
 when = "if_k480_changed"
 
 [[cell]]
 name = "w_recon1"
 config = "config/compare/w_recon1.toml"
 axis = "weight_recon"
-order = 14
+order = 13
 when = "if_k480_changed"
