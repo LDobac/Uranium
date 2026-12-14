@@ -184,6 +184,11 @@ class EmaEncoder(nn.Module):
         self.enc.eval()
         return self.enc(obs).x
 
+    @torch.no_grad()
+    def grouped(self, obs: ObsBatch, n, group: int):
+        self.enc.eval()
+        return self.enc.grouped_x(obs, n, group)
+
 
 class WorldModel(nn.Module):
     def __init__(self, net_cfg: UraniumNetConfig, table: ActionTable, self_bins: list[int], priv_bins: list[int], cfg: WMConfig | None = None):

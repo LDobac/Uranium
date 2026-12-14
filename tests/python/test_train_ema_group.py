@@ -45,22 +45,31 @@ def test_ema_group_targets_close_and_truncated_032_r19(data, monkeypatch):
     tr = make(data, lanes=4)
     try:
         win = tr._window()
-        widths = []
-        real = tr.model.wm.ema.forward
+        enc = tr.model.wm.ema.enc
+        widths, spatial = [], []
+        real_entity, real_spatial = enc.entity.forward, enc.spatial.forward
 
-        def spy(obs):
-            widths.append((obs.entity_mask.shape[0], obs.entity_mask.shape[1]))
-            return real(obs)
+        def spy_entity(e0, obs):
+            widths.append((e0.shape[0], e0.shape[1]))
+            return real_entity(e0, obs)
 
-        monkeypatch.setattr(tr.model.wm.ema, "forward", spy)
+        def spy_spatial(e0, obs):
+            spatial.append(obs.spatial.shape[0])
+            return real_spatial(e0, obs)
+
+        monkeypatch.setattr(enc.entity, "forward", spy_entity)
+        monkeypatch.setattr(enc.spatial, "forward", spy_spatial)
         base = _targets(tr, win, monkeypatch, "off")
-        full = list(widths)
+        full, full_spatial = list(widths), list(spatial)
         assert all(r == 4 * tr.cfg.segment for r, _ in full)
+        assert full_spatial and all(r == 4 * tr.cfg.segment for r in full_spatial)
         got = {}
         for g in ("16", "32"):
             widths.clear()
+            spatial.clear()
             got[g] = _targets(tr, win, monkeypatch, g)
             assert {r for r, _ in widths} == {int(g)}
+            assert spatial == full_spatial
             assert sum(r * w for r, w in widths) <= sum(r * w for r, w in full)
             assert max(w for _, w in widths) == max(w for _, w in full)
         for g, x in got.items():

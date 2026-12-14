@@ -1,12 +1,13 @@
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
+import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
 from uranium.kernels import MASKED, entity_attn_requested
-from uranium.model.batch import ObsBatch
+from uranium.model.batch import PER_ENTITY, ObsBatch
 from uranium.model.config import UraniumNetConfig
 from uranium.model.layers import DownBlock, FeedForward, Mlp, ResBlock, Stem, simnorm
 
@@ -225,7 +226,7 @@ class Encoder(nn.Module):
     def s_raw(self, obs: ObsBatch):
         return torch.cat([obs.scalar[:, c] for c in self.s_raw_cols], 1)
 
-    def forward(self, obs: ObsBatch) -> Encoded:
+    def front(self, obs: ObsBatch):
         e0 = self.entity.embed(obs)
         s8, skips = self.spatial(e0, obs)
         side = obs.spatial.shape[-1]
@@ -233,8 +234,37 @@ class Encoder(nn.Module):
         flat = s8.flatten(2)
         idx = cell8(obs.entity_cell.long(), side)
         g = flat.gather(2, idx[:, None, :].expand(b, ch, idx.shape[1])).transpose(1, 2)
-        e = self.entity(e0 + self.entity.gather(g), obs)
+        return e0 + self.entity.gather(g), s8, skips
+
+    def summary(self, pooled, s8, c, dtype):
+        z = torch.cat([pooled, self.map(s8.flatten(1)), c.to(dtype)], 1)
+        return simnorm(self.x_norm(self.x(z)), self.simnorm)
+
+    def forward(self, obs: ObsBatch) -> Encoded:
+        e_in, s8, skips = self.front(obs)
+        e = self.entity(e_in, obs)
         c = self.scalar(obs)
-        z = torch.cat([self.pool(e, obs), self.map(s8.flatten(1)), c.to(e.dtype)], 1)
-        x = simnorm(self.x_norm(self.x(z)), self.simnorm)
+        x = self.summary(self.pool(e, obs), s8, c, e.dtype)
         return Encoded(x=x, e=e, s8=s8, skips=skips, c=c, s_raw=self.s_raw(obs))
+
+    def grouped_x(self, obs: ObsBatch, n: np.ndarray, group: int):
+        rows, width = obs.entity_mask.shape
+        k_all = min(width, max(1, int(n.max())))
+        obs = replace(obs, **{f: getattr(obs, f)[:, :k_all] for f in PER_ENTITY})
+        e_in, s8, _ = self.front(obs)
+        c = self.scalar(obs)
+        order = np.argsort(n, kind="stable")
+        dev = obs.entity_mask.device
+        pooled, dtype = None, None
+        for a in range(0, rows, group):
+            pick = order[a:a + group]
+            k = min(k_all, max(1, int(n[pick[-1]])))
+            idx = torch.from_numpy(np.ascontiguousarray(pick, dtype=np.int64))
+            idx = idx.pin_memory().to(dev, non_blocking=True) if dev.type == "cuda" else idx
+            sub = replace(obs, **{f: getattr(obs, f)[idx, :k] for f in PER_ENTITY})
+            e = self.entity(e_in[idx, :k], sub)
+            p = self.pool(e, sub)
+            if pooled is None:
+                pooled, dtype = p.new_empty((rows,) + tuple(p.shape[1:])), e.dtype
+            pooled[idx] = p
+        return self.summary(pooled, s8, c, dtype)

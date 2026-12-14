@@ -1,6 +1,6 @@
 import contextlib
 from collections.abc import Callable
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from functools import partial
 
 import numpy as np
@@ -10,7 +10,7 @@ from torch.utils.checkpoint import checkpoint
 
 from uranium.device import train_parts, train_scope
 from uranium.env import env_choice
-from uranium.model.batch import PER_ENTITY, ActionBatch, ObsBatch
+from uranium.model.batch import ActionBatch, ObsBatch
 from uranium.model.belief import Belief, BeliefConfig, BeliefTarget
 from uranium.model.config import UraniumNetConfig
 from uranium.model.core import State
@@ -85,26 +85,6 @@ def ema_group() -> int:
     return 0 if v == "off" else int(v)
 
 
-def encode_grouped(fn, obs: ObsBatch, n: np.ndarray, group: int):
-    rows, width = obs.entity_mask.shape
-    if rows <= group:
-        return fn(obs)
-    order = np.argsort(n, kind="stable")
-    dev = obs.entity_mask.device
-    out = None
-    for a in range(0, rows, group):
-        pick = order[a:a + group]
-        k = min(width, max(1, int(n[pick[-1]])))
-        idx = torch.from_numpy(np.ascontiguousarray(pick, dtype=np.int64))
-        idx = idx.pin_memory().to(dev, non_blocking=True) if dev.type == "cuda" else idx
-        sub = obs.index(idx)
-        x = fn(replace(sub, **{f: getattr(sub, f)[:, :k] for f in PER_ENTITY}))
-        if out is None:
-            out = x.new_empty((rows,) + tuple(x.shape[1:]))
-        out[idx] = x
-    return out
-
-
 @torch.no_grad()
 def ema_targets(wm: WorldModel, win: Window, length: int, seg: int):
     group = ema_group() if win.n_of is not None else 0
@@ -112,7 +92,7 @@ def ema_targets(wm: WorldModel, win: Window, length: int, seg: int):
     for s0 in range(0, length, seg):
         s1 = min(length, s0 + seg)
         obs = win.obs_of(s0, s1)
-        x = encode_grouped(wm.ema, obs, np.asarray(win.n_of(s0, s1)).reshape(-1), group) if group else wm.ema(obs)
+        x = wm.ema.grouped(obs, np.asarray(win.n_of(s0, s1)).reshape(-1), group) if group else wm.ema(obs)
         out.append(x.view(win.lanes, s1 - s0, -1))
     return torch.cat(out, 1)
 
