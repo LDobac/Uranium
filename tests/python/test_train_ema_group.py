@@ -139,3 +139,19 @@ def test_ema_group_bad_value_refused(monkeypatch):
         stage1.ema_group()
     monkeypatch.setenv(stage1.EMA_GROUP, "")
     assert stage1.ema_group() == 0
+
+
+@pytest.mark.gpu
+def test_ema_group_targets_close_bf16_gpu_032_r19(data, monkeypatch):
+    if not torch.cuda.is_available():
+        pytest.skip("no CUDA")
+    tr = make(data, device="cuda", lanes=4)
+    try:
+        win = tr._window()
+        with torch.autocast("cuda", dtype=torch.bfloat16):
+            base = _targets(tr, win, monkeypatch, "off").float()
+            for g in ("16", "32"):
+                x = _targets(tr, win, monkeypatch, g).float()
+                torch.testing.assert_close(x, base, rtol=2e-2, atol=2e-2, msg=lambda m, g=g: f"group {g}: {m}")
+    finally:
+        tr.close()

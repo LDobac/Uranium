@@ -234,3 +234,25 @@ def test_merge_tally_adds_like_tally_rows_048_r10():
     assert a["x"]["games"] == 3 and a["x"]["rows"] == 4
     assert a["x"]["record"] == {"steps": 7, "delay_hist": [1, 6]} and a["x"]["bc_reason"] == {"valid": 4, "cap": 2}
     assert a["y"]["rows"] == 4 and a["y"]["teacher"] == {"steps": 1} and a["y"]["games"] == 0
+
+
+@pytest.mark.gpu
+def test_prefetch_same_as_sync_graph_on_gpu_032_r19(data1, monkeypatch):
+    from uranium.device import FEED_HOST
+    from uranium.model import stage1
+
+    if not torch.cuda.is_available():
+        pytest.skip("no CUDA")
+    monkeypatch.setenv(stage1.TRAIN_GRAPH, "on")
+    monkeypatch.setenv(FEED_HOST, "on")
+    out = []
+    for on in (False, True):
+        _mode(monkeypatch, on)
+        tr = make1(data1, device="cuda")
+        try:
+            assert tr.host
+            lines = _to_end(tr, 5)
+            out.append(([{k: v for k, v in x.items() if not k.startswith("max_")} for x in lines], _state(tr)))
+        finally:
+            tr.close()
+    assert out[1] == out[0]
