@@ -244,7 +244,7 @@ class Results:
         _gate_check(meta, path, self.data_tag, self.layout, exp is not None, None if exp is None else exp["update"])
         ts = meta.get("train_stage") or {}
         if exp is None:
-            if ts.get("stage", 1) != 1:
+            if (ts.get("stage") or 1) != 1:
                 raise ValueError(f"{path}: {STAGE1} must be a pass over the stage 1 end checkpoint, not stage {ts.get('stage')} (041-R37)")
             self.stage1_fp = ts.get("fingerprint")
         else:
