@@ -2,16 +2,18 @@
 
 list: the model perspective (players[0]) of every Finished round game with a replay -> shard_list.tsv, teacher = enemy race (relabel.TEACHERS),
       reasons per game shard_list.jsonl. The same round gives the same list.
-relabel: C++ T0 teacher relabel of the list -> relabel/ (resume per game). A game that cannot be replayed, or fails twice with the
-         same error, ends filtered with its reason; a timeout or file error that lasts three tries stops the step.
-build: replay build with the relabel teacher columns (index format 2) into <work>/r<R>_p<i>of<n>, published to shard/part_<i>;
-       shard/parts.json holds n and the list sha256, every part of a round uses the same.
+relabel: C++ T0 teacher relabel of the list -> relabel/ (resume per game). Only a replay's own fault (unreadable replay, player slots)
+         ends a game filtered with its reason; a timeout or file error is tried three times, any other error (host setup) stops the step,
+         and so do 5 faults of the same reason in a row, none of them recorded.
+build: replay build with the relabel teacher columns (index format 2, build --stop-on-error: the same rules) into <work>/r<R>_p<i>of<n>,
+       published to shard/part_<i>; shard/parts.json holds n and the list sha256, every part of a round uses the same.
 Each step holds a shared drive lock (061-R5) on one host; when it is lost, relabel stops between games and build before publishing (exit 3).
 """
 
 import argparse
 import hashlib
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -172,13 +174,22 @@ def part_dir(rd: Path, part: int) -> Path:
 def parts_record(rd: Path, parts: int) -> dict:
     want = {"parts": parts, "list_sha256": list_sha(rd)}
     p = rd / SHARD / PARTS
-    if p.is_file():
-        have = json.loads(p.read_text(encoding="utf-8"))
-        if have != want:
-            raise ShardError(f"{p} says {have}, this build {want}: every part of a round uses the same n and list (041-R22 ④)")
-        return want
     p.parent.mkdir(parents=True, exist_ok=True)
-    write_durable(p, (json.dumps(want, sort_keys=True) + "\n").encode("utf-8"))
+    try:
+        fd = os.open(p, os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_BINARY", 0), 0o644)
+    except FileExistsError:
+        pass
+    else:
+        with os.fdopen(fd, "wb") as f:
+            f.write((json.dumps(want, sort_keys=True) + "\n").encode("utf-8"))
+            f.flush()
+            os.fsync(f.fileno())
+    try:
+        have = json.loads(p.read_text(encoding="utf-8"))
+    except ValueError:
+        raise ShardError(f"{p} is being written by another build or was cut: check it, remove it if cut, and run again (041-R22 ④)") from None
+    if have != want:
+        raise ShardError(f"{p} says {have}, this build {want}: every part of a round uses the same n and list (041-R22 ④)")
     return want
 
 
@@ -187,18 +198,18 @@ def build_part(rd: Path, root: Path, work: Path, part: int, parts: int, check_ra
 
     if not 0 <= part < parts:
         raise ShardError("--part must be i/n with 0 <= i < n")
+    left = relabel_left(rd)
+    if left:
+        raise ShardError(f"{len(left)} list perspectives are not relabeled yet (first {left[0]}): run `relabel` first (041-R22 ②)")
     want = parts_record(rd, parts)
     pub = part_dir(rd, part)
     if (pub / INDEX).is_file():
         log(f"[dagger-shard] {pub} already published")
         return 0
-    left = relabel_left(rd)
-    if left:
-        raise ShardError(f"{len(left)} list perspectives are not relabeled yet (first {left[0]}): run `relabel` first (041-R22 ②)")
     stamp = {"round": str(rd.resolve()), "list_sha256": want["list_sha256"], "step": "build", "part": f"{part}/{parts}"}
     w = local_dir(work, stamp, f"{rd.name}_p{part}of{parts}")
     argv = ["--manifest", str(rd / LIST), "--root", str(root), "--out", str(w / "out"), "--work", str(w / "build"),
-            "--part", f"{part}/{parts}", "--teacher", str(rd / RELABEL), "--publish", str(pub), "--filter-repeated"]
+            "--part", f"{part}/{parts}", "--teacher", str(rd / RELABEL), "--publish", str(pub), "--stop-on-error"]
     if check_rate is not None:
         argv += ["--check-rate", repr(check_rate)]
     try:

@@ -1,5 +1,6 @@
 import json
 import os
+import re
 import struct
 import zlib
 from dataclasses import dataclass, field, replace
@@ -37,6 +38,40 @@ class ShardError(RuntimeError):
 
 class TransientError(ShardError):
     pass
+
+
+class ReplayFault(ShardError):
+    pass
+
+
+FILTER_STREAK = 5
+
+
+def reason_kind(why: str) -> str:
+    return re.sub(r"[0-9]+", "#", why)
+
+
+class FilterStreak:
+    def __init__(self, limit: int = FILTER_STREAK):
+        self.limit = limit
+        self.kind: str | None = None
+        self.held: list = []
+
+    def hold(self, why: str, item) -> list:
+        kind = reason_kind(why)
+        if kind != self.kind:
+            out, self.held, self.kind = self.held, [], kind
+        else:
+            out = []
+        self.held.append(item)
+        if len(self.held) >= self.limit:
+            raise ShardError(f"{len(self.held)} games in a row filtered for the same reason ({why}): a host setup fault is likelier than "
+                             f"{len(self.held)} bad replays; nothing of them recorded, fix the host and run again (041-R22 ②)")
+        return out
+
+    def release(self) -> list:
+        out, self.held, self.kind = self.held, [], None
+        return out
 
 
 def grid_step_of_frame(frame: int) -> int:

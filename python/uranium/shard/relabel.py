@@ -23,7 +23,7 @@ from uranium.replay import cmd as rcmd
 from uranium.replay import header as rheader
 from uranium.replay.select import MAX_SELECT, Tracker, own_of
 
-from . import TEACHER_REPEAT, ShardError, TransientError
+from . import FILTER_STREAK, TEACHER_REPEAT, FilterStreak, ReplayFault, ShardError, TransientError
 from .build import PlayConfig, cmd_blob, file_tag, slot_of, tree_tag
 
 FORMAT = "relabel-v1"
@@ -564,28 +564,20 @@ class Output:
 
 
 ATTEMPTS = 3
-GAME_ERRORS = (ShardError, ValueError, KeyError, IndexError, struct.error, cpp.NativeError)
 
 
 def relabel_tries(data: bytes, row: Row, cfg: PlayConfig, work: Path, attempts: int = ATTEMPTS) -> dict:
-    seen = None
     for n in range(1, attempts + 1):
         try:
             return relabel_game(data, row, cfg, work)
         except rp.ReplayError as e:
-            return {"status": "filtered", "why": f"unplayable replay (040-R30): {e}"}
+            return {"status": "filtered", "why": f"unplayable replay (040-R30): {e}", "fault": True}
+        except ReplayFault as e:
+            return {"status": "filtered", "why": f"replay fault (040-R30): {e}", "fault": True}
         except (TransientError, OSError) as e:
             if n == attempts:
                 raise
             log_line(f"[relabel] {row.key}: {type(e).__name__}: {e}; retry {n + 1} of {attempts}")
-        except GAME_ERRORS as e:
-            what = f"{type(e).__name__}: {e}"
-            if what == seen:
-                return {"status": "filtered", "why": f"same error on two tries: {what}"}
-            if n == attempts:
-                raise
-            seen = what
-            log_line(f"[relabel] {row.key}: {what}; retry {n + 1} of {attempts}")
     raise ShardError(f"{row.key}: no relabel result")
 
 
@@ -593,7 +585,8 @@ def log_line(msg: str) -> None:
     print(msg, file=sys.stderr, flush=True)
 
 
-def run(rows: list[Row], root: Path, out: Path, work: Path, cfg: PlayConfig, jobs: int = 1, limit: int | None = None, guard=None) -> dict:
+def run(rows: list[Row], root: Path, out: Path, work: Path, cfg: PlayConfig, jobs: int = 1, limit: int | None = None, guard=None,
+        streak_limit: int = FILTER_STREAK) -> dict:
     out, work = out.resolve(), work.resolve()
     o = Output(out)
     done = o.done()
@@ -605,8 +598,8 @@ def run(rows: list[Row], root: Path, out: Path, work: Path, cfg: PlayConfig, job
     lock = threading.Lock()
     stop = threading.Event()
     it = iter(todo)
-
     lost = threading.Event()
+    streak = FilterStreak(streak_limit)
 
     def owned() -> bool:
         if guard is None or guard():
@@ -614,6 +607,12 @@ def run(rows: list[Row], root: Path, out: Path, work: Path, cfg: PlayConfig, job
         lost.set()
         stop.set()
         return False
+
+    def record(items: list) -> None:
+        for row, res in items:
+            o.write(row, res)
+            o.log(row, res)
+            counts[res["status"]] = counts.get(res["status"], 0) + 1
 
     def worker(i: int) -> None:
         while not stop.is_set():
@@ -629,10 +628,8 @@ def run(rows: list[Row], root: Path, out: Path, work: Path, cfg: PlayConfig, job
             res = relabel_tries(data, row, cfg, work / f"w{i}")
             if not owned():
                 return
-            o.write(row, res)
-            o.log(row, res)
             with lock:
-                counts[res["status"]] = counts.get(res["status"], 0) + 1
+                record(streak.hold(res["why"], (row, res)) if res.get("fault") else streak.release() + [(row, res)])
 
     errors: list = []
 
@@ -652,6 +649,7 @@ def run(rows: list[Row], root: Path, out: Path, work: Path, cfg: PlayConfig, job
         raise errors[0]
     if lost.is_set():
         return {"done_before": len(done), "processed": counts, "left": len([r for r in rows if r.key not in o.done()]), "lost": True}
+    record(streak.release())
     o.settle()
     return {"done_before": len(done), "processed": counts, "left": len([r for r in rows if r.key not in o.done()])}
 

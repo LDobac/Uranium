@@ -5,12 +5,13 @@ from pathlib import Path
 
 import pytest
 
+from uranium import cpp, maps
 from uranium import replay as rp
 from uranium import train2
 from uranium.fsutil import write_durable
 from uranium.replay import header as rheader
 from uranium.runner import dagger as D
-from uranium.shard import INDEX, ShardError, TransientError
+from uranium.shard import INDEX, ReplayFault, ShardError, TransientError
 from uranium.shard import build as B
 from uranium.shard import dagger as S
 from uranium.shard import relabel as RL
@@ -171,6 +172,8 @@ def test_041_r22_relabel_left_and_build_needs_full_relabel(tmp_path, monkeypatch
     assert S.relabel_left(rd) == keys[1:]
     with pytest.raises(ShardError, match="not relabeled yet"):
         S.build_part(rd, tmp_path / "share", tmp_path / "work", 0, 1)
+    assert not (rd / S.SHARD / S.PARTS).exists()
+    relabel_out(rd / S.RELABEL, [{"key": k, "status": "filtered", "why": "x"} for k in keys], {})
     S.part_dir(rd, 0).mkdir(parents=True)
     (S.part_dir(rd, 0) / INDEX).write_bytes(b"")
     assert S.build_part(rd, tmp_path / "share", tmp_path / "work", 0, 1) == 0
@@ -249,6 +252,9 @@ def test_041_r22_dagger_build_parts_record_one_n_per_round(tmp_path, monkeypatch
     assert S.parts_record(rd, 2) == want
     with pytest.raises(ShardError, match="same n and list"):
         S.parts_record(rd, 3)
+    (rd / S.SHARD / S.PARTS).write_bytes(b'{"parts": 2')
+    with pytest.raises(ShardError, match="being written by another build or was cut"):
+        S.parts_record(rd, 2)
 
 
 def test_041_r22_local_work_folder_per_round_part_and_list(tmp_path):
@@ -275,45 +281,75 @@ def relabel_rows(tmp_path: Path, n: int) -> list:
     return rows
 
 
-def test_041_r22_relabel_game_errors_end_filtered_or_retried(tmp_path, monkeypatch):
-    rows = relabel_rows(tmp_path, 5)
-    calls: dict[str, int] = {}
-    script = {
-        rows[0].key: [rp.ReplayError("cut")],
-        rows[1].key: [ShardError("bad slot"), ShardError("bad slot")],
-        rows[2].key: [TransientError("replay session timed out")],
-        rows[3].key: [OSError("share gone")],
-        rows[4].key: [],
-    }
-
+def scripted(script: dict, calls: dict):
     def fake(data, row, cfg, work, *a, **k):
         n = calls[row.key] = calls.get(row.key, 0) + 1
-        errs = script[row.key]
+        errs = script.get(row.key, [])
         if n <= len(errs):
             raise errs[n - 1]
         return {"status": "written", "blob": b"b" + data, "meta": {"rep_sha256": row.sha}}
 
-    monkeypatch.setattr(RL, "relabel_game", fake)
+    return fake
+
+
+def test_041_r22_relabel_only_replay_faults_end_filtered(tmp_path, monkeypatch):
+    rows = relabel_rows(tmp_path, 5)
+    calls: dict[str, int] = {}
+    script = {
+        rows[0].key: [rp.ReplayError("cut")],
+        rows[1].key: [ReplayFault("player slots do not match the header")],
+        rows[2].key: [TransientError("replay session timed out")],
+        rows[3].key: [OSError("share gone")],
+    }
+    monkeypatch.setattr(RL, "relabel_game", scripted(script, calls))
     r = RL.run(rows, tmp_path / "in", tmp_path / "o", tmp_path / "w", None)
     assert r["left"] == 0 and r["processed"] == {"filtered": 2, "written": 3}
     done = {d["key"]: d for d in map(json.loads, (tmp_path / "o" / RL.DONE).read_text(encoding="utf-8").splitlines())}
     assert "unplayable replay" in done[rows[0].key]["why"] and calls[rows[0].key] == 1
-    assert done[rows[1].key]["why"] == "same error on two tries: ShardError: bad slot" and calls[rows[1].key] == 2
+    assert done[rows[1].key]["why"] == "replay fault (040-R30): player slots do not match the header" and calls[rows[1].key] == 1
     assert done[rows[2].key]["status"] == "written" and calls[rows[2].key] == 2
     assert done[rows[3].key]["status"] == "written" and calls[rows[3].key] == 2
 
     calls.clear()
-    script = {rows[0].key: [TransientError("t1"), TransientError("t2"), TransientError("t3"), TransientError("t4")]}
+    script.clear()
+    script[rows[0].key] = [TransientError("t1"), TransientError("t2"), TransientError("t3"), TransientError("t4")]
     with pytest.raises(TransientError, match="t3"):
         RL.run(rows[:1], tmp_path / "in", tmp_path / "o2", tmp_path / "w2", None)
     assert calls[rows[0].key] == RL.ATTEMPTS and not (tmp_path / "o2" / RL.DONE).exists()
+
+
+@pytest.mark.parametrize("err", [ShardError("teacher start: no map precompute"), ShardError("no map precompute for the terran_tp teacher"),
+                                 ShardError("bridge: 011-R25: BWAPI without patch 0018"), cpp.NativeError("t0_new failed"),
+                                 maps.MapRefused("refusing the game on target map family fighting_spirit"), ValueError("x")])
+def test_041_r22_relabel_host_setup_errors_stop_unrecorded(tmp_path, monkeypatch, err):
+    rows = relabel_rows(tmp_path, 3)
+    calls: dict[str, int] = {}
+    monkeypatch.setattr(RL, "relabel_game", scripted({rows[1].key: [err, err]}, calls))
+    with pytest.raises(type(err)):
+        RL.run(rows, tmp_path / "in", tmp_path / "o", tmp_path / "w", None)
+    done = [json.loads(x)["key"] for x in (tmp_path / "o" / RL.DONE).read_text(encoding="utf-8").splitlines()]
+    assert done == [rows[0].key] and calls[rows[1].key] == 1 and rows[2].key not in calls
+
+
+def test_041_r22_relabel_same_fault_in_a_row_stops_unrecorded(tmp_path, monkeypatch):
+    rows = relabel_rows(tmp_path, 8)
+    calls: dict[str, int] = {}
+    script = {rows[k].key: [ReplayFault(f"player slots do not match the header at slot {k}")] for k in (1, 2, 5, 6)}
+    script[rows[3].key] = [rp.ReplayError("cut")]
+    monkeypatch.setattr(RL, "relabel_game", scripted(script, calls))
+    r = RL.run(rows, tmp_path / "in", tmp_path / "o", tmp_path / "w", None, streak_limit=3)
+    assert r["processed"] == {"filtered": 5, "written": 3} and r["left"] == 0
+    script.clear()
+    script.update({rows[k].key: [ReplayFault(f"player slots do not match the header at slot {k}")] for k in (1, 2, 3)})
     calls.clear()
-    script = {rows[0].key: [ValueError("a"), ValueError("b"), ValueError("c")]}
-    with pytest.raises(ValueError, match="c"):
-        RL.run(rows[:1], tmp_path / "in", tmp_path / "o3", tmp_path / "w3", None)
+    with pytest.raises(ShardError, match="3 games in a row filtered for the same reason"):
+        RL.run(rows, tmp_path / "in", tmp_path / "o2", tmp_path / "w2", None, streak_limit=3)
+    done = [json.loads(x) for x in (tmp_path / "o2" / RL.DONE).read_text(encoding="utf-8").splitlines()]
+    assert [(d["key"], d["status"]) for d in done] == [(rows[0].key, "written")]
+    assert set(calls) == {rows[k].key for k in range(4)}
 
 
-def test_041_r22_build_row_errors_filtered_only_when_repeated():
+def test_041_r22_build_row_tries_filter_only_replay_faults():
     def raising(*errs):
         it = iter(errs)
 
@@ -325,14 +361,53 @@ def test_041_r22_build_row_errors_filtered_only_when_repeated():
 
         return f
 
-    assert B.tries(raising(ShardError("x")), 1) == {"status": "error", "why": "ShardError: x"}
-    assert B.tries(raising(TransientError("x")), 1) == {"status": "error", "why": "TransientError: x"}
-    assert B.tries(raising(rp.ReplayError("cut")), 1)["status"] == "filtered"
-    assert B.tries(raising(ShardError("x"), ShardError("x")), 3) == {"status": "filtered", "why": "same error on two tries: ShardError: x"}
-    assert B.tries(raising(ShardError("x"), ShardError("y"), ShardError("z")), 3) == {"status": "error", "why": "ShardError: z"}
-    assert B.tries(raising(TransientError("t"), TransientError("t")), 3) == {"status": "written"}
-    assert B.tries(raising(TransientError("t"), TransientError("t"), TransientError("t")), 3) == {"status": "error", "why": "TransientError: t"}
-    assert B.tries(raising(ValueError("v")), 3) == {"status": "written"}
+    assert B.tries(raising(rp.ReplayError("cut")))["status"] == "filtered"
+    assert B.tries(raising(ReplayFault("slots"))) == {"status": "filtered", "why": "replay fault (040-R30): slots", "fault": True}
+    assert B.tries(raising(TransientError("t"), TransientError("t"))) == {"status": "written"}
+    assert B.tries(raising(TransientError("t"), TransientError("t"), TransientError("t"))) == {"status": "error", "why": "TransientError: t"}
+    for e in (ShardError("bridge: x"), cpp.NativeError("x"), maps.MapRefused("x"), ValueError("x")):
+        with pytest.raises(type(e)):
+            B.tries(raising(e, e))
+
+
+@pytest.mark.cpp
+def test_041_r22_build_stop_on_error_stops_on_setup_error_and_fault_streak(tmp_path, monkeypatch):
+    root = tmp_path / "share"
+    rows = []
+    for i in range(7):
+        data = f"game {i}".encode()
+        (root / "r").mkdir(parents=True, exist_ok=True)
+        (root / "r" / f"g{i}.rep").write_bytes(data)
+        rows.append({"src": "self", "rel": f"r/g{i}.rep", "sha256": hashlib.sha256(data).hexdigest(), "player_id": 0, "time_limit": None,
+                     "teacher": "", "plan": ""})
+    (root / "list.tsv").write_text("".join(T.manifest_line(x) for x in rows), encoding="utf-8")
+    monkeypatch.setattr(B.PlayConfig, "from_env", staticmethod(lambda: None))
+    plan: dict[int, Exception] = {}
+
+    def fake(data, *a, **k):
+        n = int(data.split()[1])
+        if n in plan:
+            raise plan[n]
+        return {"status": "filtered", "why": "not 1v1 with the perspective player active (040-R30)"}
+
+    monkeypatch.setattr(B, "build_perspective", fake)
+
+    def build(name):
+        argv = ["--manifest", str(root / "list.tsv"), "--root", str(root), "--out", str(tmp_path / name / "out"),
+                "--work", str(tmp_path / name / "w"), "--stop-on-error"]
+        rc = B.main(argv)
+        p = tmp_path / name / "w" / "build_log.jsonl"
+        return rc, [(x["i"], x["status"]) for x in map(json.loads, p.read_text(encoding="utf-8").splitlines())] if p.is_file() else []
+
+    plan.update({1: ReplayFault("slots 1"), 2: cpp.NativeError("t0 library")})
+    assert build("setup") == (1, [(0, "filtered"), (2, "error")])
+    plan.clear()
+    plan.update({k: ReplayFault(f"player slots do not match the header at {k}") for k in (1, 2, 4, 5, 6)})
+    plan[3] = rp.ReplayError("cut")
+    assert build("broken") == (0, [(0, "filtered"), (1, "filtered"), (2, "filtered"), (3, "filtered"), (4, "filtered"), (5, "filtered"),
+                                   (6, "filtered")])
+    plan[3] = ReplayFault("player slots do not match the header at 3")
+    assert build("streak") == (1, [(0, "filtered")])
 
 
 def lock_cfg(tmp_path: Path) -> StorageConfig:
@@ -379,7 +454,7 @@ def test_061_r5_build_stops_before_publish_and_resume_skips_filtered(tmp_path, m
         rows.append({"src": "dagger", "rel": f"r/g{i}.rep", "sha256": hashlib.sha256(data).hexdigest(), "player_id": 0, "time_limit": None,
                      "teacher": "terran_tp", "plan": ""})
     (root / "list.tsv").write_text("".join(T.manifest_line(x) for x in rows), encoding="utf-8")
-    relabel_out(tmp_path / "rl", [{"key": f"{x['sha256']}_0", "status": "filtered", "why": "same error on two tries: x"} for x in rows], {})
+    relabel_out(tmp_path / "rl", [{"key": f"{x['sha256']}_0", "status": "filtered", "why": "replay fault (040-R30): x"} for x in rows], {})
     monkeypatch.setattr(B.PlayConfig, "from_env", staticmethod(lambda: None))
     monkeypatch.setattr(RL, "versions", lambda cfg: {})
     calls = []
@@ -392,7 +467,7 @@ def test_061_r5_build_stops_before_publish_and_resume_skips_filtered(tmp_path, m
         return g
 
     argv = ["--manifest", str(root / "list.tsv"), "--root", str(root), "--out", str(tmp_path / "out"), "--work", str(tmp_path / "w"),
-            "--teacher", str(tmp_path / "rl"), "--publish", str(tmp_path / "pub"), "--filter-repeated"]
+            "--teacher", str(tmp_path / "rl"), "--publish", str(tmp_path / "pub"), "--stop-on-error"]
     assert B.main(argv, guard=guard_until(2)) == 3
     log = [json.loads(x) for x in (tmp_path / "w" / "build_log.jsonl").read_text(encoding="utf-8").splitlines()]
     assert [(x["i"], x["status"]) for x in log] == [(0, "filtered")]
@@ -437,7 +512,7 @@ def test_041_r22_relabel_then_build_teacher_end_to_end_resume_048_r7(tmp_path, c
 
     def build(name, extra=(), guard=None, teacher="rl"):
         argv = ["--manifest", str(lst), "--root", str(root), "--out", str(tmp_path / name / "out"), "--work", str(tmp_path / name / "w"),
-                "--teacher", str(tmp_path / teacher), "--publish", str(tmp_path / name / "pub"), "--filter-repeated", "--check-rate", "0", *extra]
+                "--teacher", str(tmp_path / teacher), "--publish", str(tmp_path / name / "pub"), "--stop-on-error", "--check-rate", "0", *extra]
         return B.main(argv, guard=guard)
 
     calls = []
@@ -473,10 +548,14 @@ def test_041_r22_relabel_then_build_teacher_end_to_end_resume_048_r7(tmp_path, c
     shutil.copytree(tmp_path / "rl", tmp_path / "rl2")
     tj = tmp_path / "rl2" / "games" / f"{sha}_{pids[1]}" / "teacher.json"
     m = json.loads(tj.read_bytes())
-    m["versions"]["bridge"] = "other"
+    m["versions"]["bridge"] = m["versions"]["cpp"] = "other-host-build"
+    tj.write_bytes(json.dumps(m, sort_keys=True).encode() + b"\n")
+    keys = [f"{sha}_{p}" for p in pids]
+    assert B.TeacherLabels(tmp_path / "rl2").stale(keys, RL.versions(pcfg)) == []
+    m["versions"]["src"] = "other-source"
     tj.write_bytes(json.dumps(m, sort_keys=True).encode() + b"\n")
     capsys.readouterr()
     with pytest.raises(SystemExit):
         build("stale", teacher="rl2")
     err = capsys.readouterr().err
-    assert "another bridge" in err and f"{sha}_{pids[1]} (bridge)" in err
+    assert "another relabel format or source" in err and f"{sha}_{pids[1]} (src)" in err
