@@ -56,6 +56,7 @@ def test_t0_same_seed_games_match_051_ac3_051_r2(tmp_path):
     compare_logs(out, 3, 4, [0])
 
 
+@pytest.mark.host_env
 def test_model_trunk_forced_branch_prefix_051_ac3_051_ac5(tmp_path, monkeypatch):
     monkeypatch.delenv("URANIUM_SHARED_DIR", raising=False)
     ck = str(save_ckpt(tmp_path / "ck" / "ckpt-1", tiny(4)).resolve())
