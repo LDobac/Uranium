@@ -717,7 +717,7 @@ def main(argv: list[str] | None = None) -> int:
     big = total if total > 0 else 1 << 62
     s = TrainSession(sc, a.run, big, cfg.checkpoint_every, cfg.checkpoint_minutes,
                      {"backend": a.backend, "precision": "bf16-mixed" if a.backend == "cuda" else "f32", "bins": tr.bins.source, "phase": tr.phase,
-                      "cell": tr.cell, "kernels": tr.kernels},
+                      "cell": a.cell, "kernels": tr.kernels},
                      take=TakeOver.force() if a.take_over else NO_TAKE_OVER, tag="train2")
     tr.limit = total if total > 0 else None
     try:
