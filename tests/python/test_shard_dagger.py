@@ -1,6 +1,7 @@
 import hashlib
 import json
 import shutil
+import threading
 from pathlib import Path
 
 import pytest
@@ -162,9 +163,9 @@ def test_041_r22_build_perspective_refuses_mismatched_relabel_record():
         B.build_perspective(b"", "dagger", 0, None, None, Path("."), False, teacher_label=label)
 
 
-@pytest.mark.cpp
 def test_041_r22_relabel_left_and_build_needs_full_relabel(tmp_path, monkeypatch):
     monkeypatch.setattr(T, "scan_bytes", fake_scan)
+    monkeypatch.setattr(S, "host_ready", lambda: None)
     rd = round_dir(tmp_path, {1: "Finished", 5: "Finished"})
     S.write_list(rd, tmp_path / "share")
     keys = S.list_keys(rd)
@@ -287,6 +288,8 @@ def scripted(script: dict, calls: dict):
         n = calls[row.key] = calls.get(row.key, 0) + 1
         errs = script.get(row.key, [])
         if n <= len(errs):
+            if isinstance(errs[n - 1], dict):
+                return dict(errs[n - 1])
             raise errs[n - 1]
         return {"status": "written", "blob": b"b" + data, "meta": {"rep_sha256": row.sha}}
 
@@ -338,16 +341,74 @@ def test_041_r22_relabel_same_fault_in_a_row_stops_unrecorded(tmp_path, monkeypa
     script = {rows[k].key: [ReplayFault(f"player slots do not match the header at slot {k}")] for k in (1, 2, 5, 6)}
     script[rows[3].key] = [rp.ReplayError("cut")]
     monkeypatch.setattr(RL, "relabel_game", scripted(script, calls))
-    r = RL.run(rows, tmp_path / "in", tmp_path / "o", tmp_path / "w", None, streak_limit=3)
+    r = RL.run(rows, tmp_path / "in", tmp_path / "o", tmp_path / "w", None)
     assert r["processed"] == {"filtered": 5, "written": 3} and r["left"] == 0
     script.clear()
     script.update({rows[k].key: [ReplayFault(f"player slots do not match the header at slot {k}")] for k in (1, 2, 3)})
     calls.clear()
-    with pytest.raises(ShardError, match="3 games in a row ended for the same reason"):
-        RL.run(rows, tmp_path / "in", tmp_path / "o2", tmp_path / "w2", None, streak_limit=3)
+    with pytest.raises(ShardError, match="3 games in a row ended for the same reason") as e:
+        RL.run(rows, tmp_path / "in", tmp_path / "o2", tmp_path / "w2", None)
+    assert "run the same command again" in str(e.value)
     done = [json.loads(x) for x in (tmp_path / "o2" / RL.DONE).read_text(encoding="utf-8").splitlines()]
     assert [(d["key"], d["status"]) for d in done] == [(rows[0].key, "written")]
     assert set(calls) == {rows[k].key for k in range(4)}
+    script.clear()
+    calls.clear()
+    r = RL.run(rows, tmp_path / "in", tmp_path / "o2", tmp_path / "w2", None)
+    assert r == {"done_before": 1, "processed": {"written": 7}, "left": 0}
+    done = [json.loads(x)["key"] for x in (tmp_path / "o2" / RL.DONE).read_text(encoding="utf-8").splitlines()]
+    assert sorted(done) == sorted(x.key for x in rows) and len(done) == len(set(done)) and rows[0].key not in calls
+
+
+def test_041_r22_relabel_filtered_games_count_in_the_same_reason_streak(tmp_path, monkeypatch):
+    rows = relabel_rows(tmp_path, 6)
+    calls: dict[str, int] = {}
+    not_terran = {"status": "filtered", "why": "perspective is not Terran (040-R30)"}
+    script = {rows[1].key: [not_terran], rows[2].key: [ReplayFault("player slots do not match the header")], rows[3].key: [not_terran],
+              rows[4].key: [not_terran]}
+    monkeypatch.setattr(RL, "relabel_game", scripted(script, calls))
+    r = RL.run(rows, tmp_path / "in", tmp_path / "o", tmp_path / "w", None)
+    assert r["processed"] == {"filtered": 4, "written": 2} and r["left"] == 0
+    script[rows[2].key] = [not_terran]
+    calls.clear()
+    with pytest.raises(ShardError, match=r"3 games in a row ended for the same reason \(perspective is not Terran"):
+        RL.run(rows, tmp_path / "in", tmp_path / "o2", tmp_path / "w2", None)
+    done = [json.loads(x)["key"] for x in (tmp_path / "o2" / RL.DONE).read_text(encoding="utf-8").splitlines()]
+    assert done == [rows[0].key] and rows[4].key not in calls
+
+
+def test_041_r22_relabel_streak_stop_with_two_jobs_records_none_of_the_streak(tmp_path, monkeypatch):
+    rows = relabel_rows(tmp_path, 6)
+    calls: dict[str, int] = {}
+    tripped = threading.Event()
+
+    class Spy(RL.FilterStreak):
+        def hold(self, why, item):
+            try:
+                return super().hold(why, item)
+            except ShardError:
+                tripped.set()
+                raise
+
+    script = {rows[k].key: [ReplayFault(f"player slots do not match the header at slot {k}")] for k in (1, 2, 3)}
+    fake = scripted(script, calls)
+
+    def slow_first(data, row, cfg, work, *a, **k):
+        if row.key == rows[0].key:
+            assert tripped.wait(30)
+        return fake(data, row, cfg, work)
+
+    monkeypatch.setattr(RL, "FilterStreak", Spy)
+    monkeypatch.setattr(RL, "relabel_game", slow_first)
+    with pytest.raises(ShardError, match="3 games in a row ended for the same reason"):
+        RL.run(rows, tmp_path / "in", tmp_path / "o", tmp_path / "w", None, jobs=2)
+    done = [json.loads(x) for x in (tmp_path / "o" / RL.DONE).read_text(encoding="utf-8").splitlines()]
+    assert [(d["key"], d["status"]) for d in done] == [(rows[0].key, "written")]
+    script.clear()
+    r = RL.run(rows, tmp_path / "in", tmp_path / "o", tmp_path / "w", None, jobs=2)
+    assert r["processed"] == {"written": 5} and r["left"] == 0
+    done = [json.loads(x)["key"] for x in (tmp_path / "o" / RL.DONE).read_text(encoding="utf-8").splitlines()]
+    assert sorted(done) == sorted(x.key for x in rows) and len(done) == len(set(done))
 
 
 def test_041_r22_build_row_tries_filter_only_replay_faults():
@@ -408,15 +469,23 @@ def test_041_r22_build_stop_on_error_stops_on_setup_error_and_same_reason_streak
     plan[3] = rp.ReplayError("cut")
     assert build("broken") == (0, [(k, "filtered") for k in range(7)])
     plan[3] = ReplayFault("player slots do not match the header at 3")
-    assert build("streak") == (1, [(0, "filtered")])
-    plan.clear()
-    default[0] = {"status": "desync", "why": "self view differs at step 12"}
-    plan.update({k: {"status": "written"} for k in (2, 5)})
-    assert build("desync") == (0, [(0, "desync"), (1, "desync"), (2, "written"), (3, "desync"), (4, "desync"), (5, "written"), (6, "desync")])
-    plan.clear()
     capsys.readouterr()
-    assert build("all_desync") == (1, [])
-    assert "3 games in a row ended for the same reason (desync: self view differs at step 12)" in capsys.readouterr().out
+    assert build("streak") == (1, [(0, "filtered")])
+    assert "3 games in a row ended for the same reason (filtered: replay fault" in capsys.readouterr().out
+    plan.clear()
+    default[0] = {"status": "written"}
+    rc, log = build("streak")
+    assert rc == 0 and log == [(0, "filtered"), (0, "skipped")] + [(k, "written") for k in range(1, 7)]
+    default[0] = {"status": "filtered", "why": "perspective is not Terran (040-R30)"}
+    plan.update({k: {"status": "written"} for k in (0, 4)})
+    assert build("filtered") == (1, [(0, "written")])
+    plan.clear()
+    default[0] = {"status": "written"}
+    plan[2] = {"status": "desync", "why": "self view differs at step 12"}
+    capsys.readouterr()
+    assert build("desync") == (1, [(0, "written"), (1, "written")])
+    out = capsys.readouterr().out
+    assert "desync, not a replay fault, so the row is not recorded" in out and "run the same command again" in out
 
 
 def lock_cfg(tmp_path: Path) -> StorageConfig:
@@ -442,9 +511,57 @@ def test_041_r22_dagger_relabel_needs_the_cpp_library_before_the_first_game(tmp_
     assert not calls and not (rd / S.RELABEL / RL.DONE).exists()
 
 
-@pytest.mark.cpp
+def test_041_r22_dagger_build_needs_the_cpp_library_before_the_first_game(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(T, "scan_bytes", fake_scan)
+    rd = round_dir(tmp_path, {1: "Finished", 5: "Finished"})
+    root = tmp_path / "share"
+    argv = ["--round", "1", "--dir", str(rd), "--root", str(root), "--no-lock"]
+    assert S.main(["list", *argv]) == 0
+    relabel_out(rd / S.RELABEL, [{"key": k, "status": "filtered", "why": "x"} for k in S.list_keys(rd)], {})
+    built = []
+    monkeypatch.setattr(B, "main", lambda *a, **k: built.append(a) or 0)
+
+    def no_lib():
+        raise cpp.NativeError("C++ library not found: x")
+
+    monkeypatch.setattr(cpp, "load", no_lib)
+    capsys.readouterr()
+    assert S.main(["build", *argv, "--work", str(tmp_path / "w")]) == 2
+    err = capsys.readouterr().err
+    assert "C++ library not usable on this host" in err and "run the same command again" in err
+    assert not built and not (rd / S.SHARD / S.PARTS).exists() and not (tmp_path / "w").exists()
+
+
+def test_041_r22_dagger_argument_and_list_errors_carry_no_resume_hint(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(T, "scan_bytes", fake_scan)
+    monkeypatch.setattr(S, "host_ready", lambda: None)
+    rd = round_dir(tmp_path, {1: "Finished", 5: "Finished"})
+    root = tmp_path / "share"
+    argv = ["--round", "1", "--dir", str(rd), "--root", str(root), "--no-lock"]
+    assert S.main(["list", *argv]) == 0
+    capsys.readouterr()
+    assert S.main(["build", *argv, "--work", str(tmp_path / "w")]) == 2
+    err = capsys.readouterr().err
+    assert "not relabeled yet" in err and "resumes at the first game" not in err
+    S.parts_record(rd, 2)
+    relabel_out(rd / S.RELABEL, [{"key": k, "status": "filtered", "why": "x"} for k in S.list_keys(rd)], {})
+    assert S.main(["build", *argv, "--work", str(tmp_path / "w"), "--part", "0/3"]) == 2
+    err = capsys.readouterr().err
+    assert "same n and list" in err and "resumes at the first game" not in err
+    monkeypatch.setattr(B.PlayConfig, "from_env", staticmethod(lambda: None))
+
+    def timed_out(*a, **k):
+        raise TransientError("replay session timed out")
+
+    monkeypatch.setattr(RL, "run", timed_out)
+    assert S.main(["relabel", *argv, "--work", str(tmp_path / "w")]) == 2
+    err = capsys.readouterr().err
+    assert "TransientError: replay session timed out" in err and "resumes at the first game" in err
+
+
 def test_061_r5_dagger_relabel_stops_between_games_when_the_lock_is_taken(tmp_path, monkeypatch):
     monkeypatch.setattr(T, "scan_bytes", fake_scan)
+    monkeypatch.setattr(S, "host_ready", lambda: None)
     rd = round_dir(tmp_path, {1: "Finished", 2: "Finished", 5: "Finished"})
     root = tmp_path / "share"
     cfg = lock_cfg(tmp_path)

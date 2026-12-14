@@ -629,7 +629,7 @@ def run(rows: list[Row], root: Path, out: Path, work: Path, cfg: PlayConfig, job
             if not owned():
                 return
             with lock:
-                record(streak.hold(res["why"], (row, res)) if res.get("fault") else streak.release() + [(row, res)])
+                record(streak.hold(res["why"], (row, res)) if res["status"] == "filtered" else streak.release() + [(row, res)])
 
     errors: list = []
 
@@ -670,7 +670,11 @@ def main(argv: list[str] | None = None) -> int:
     a = p.parse_args(argv)
     root = a.root or Path(os.environ.get("URANIUM_SHARED_DIR", ""))
     rows = [Row.parse(x) for x in a.list.read_text(encoding="utf-8").splitlines() if x.strip()]
-    host_ready()
+    try:
+        host_ready()
+    except ShardError as e:
+        print(f"Error: {e}", file=sys.stderr)
+        return 2
     r = run(rows, root, a.out, a.work, PlayConfig.from_env(), a.jobs, a.limit)
     print(json.dumps(r), flush=True)
     return 0

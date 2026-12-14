@@ -828,8 +828,8 @@ def main(argv: list[str] | None = None, guard=None) -> int:
                         "column (041-R22 ②, 048-R7, index format 2)")
     p.add_argument("--stop-on-error", action="store_true",
                    help=f"a replay's own fault (unreadable replay, player slots) ends the row filtered, a timeout or file error is tried "
-                        f"{ATTEMPTS} times, any other error stops the build; {FILTER_STREAK} replayed rows in a row not written for the same reason "
-                        "(replay fault, filtered, desync) stop it too, unrecorded (041-R22 ②)")
+                        f"{ATTEMPTS} times, any other error or a desync stops the build, that row unrecorded; {FILTER_STREAK} replayed rows "
+                        "in a row filtered for the same reason (replay fault or filter) stop it too, unrecorded (041-R22 ②)")
     p.add_argument("--limit", type=int, default=None)
     a = p.parse_args(argv)
     part, parts = (int(x) for x in a.part.split("/"))
@@ -946,8 +946,12 @@ def main(argv: list[str] | None = None, guard=None) -> int:
                 print(json.dumps({"stopped": f"row error, not a replay fault: {RESUME_HINT}", "at": i, "why": out["why"]}, ensure_ascii=False),
                       flush=True)
                 return 1
+            if out["status"] == "desync":
+                print(json.dumps({"stopped": f"desync, not a replay fault, so the row is not recorded: {RESUME_HINT}", "at": i,
+                                  "why": out["why"]}, ensure_ascii=False), flush=True)
+                return 1
             try:
-                counted = out.pop("fault", False) or (played and out["status"] not in ("written", "done"))
+                counted = out.pop("fault", False) or (played and out["status"] == "filtered")
                 held = streak.hold(f"{out['status']}: {out['why']}", out) if counted else streak.release() + [out]
             except ShardError as e:
                 print(json.dumps({"stopped": str(e), "at": i}, ensure_ascii=False), flush=True)

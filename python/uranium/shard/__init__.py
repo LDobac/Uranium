@@ -58,8 +58,11 @@ class FilterStreak:
         self.limit = limit
         self.kind: str | None = None
         self.held: list = []
+        self.stopped: str | None = None
 
     def hold(self, why: str, item) -> list:
+        if self.stopped is not None:
+            raise ShardError(self.stopped)
         kind = reason_kind(why)
         if kind != self.kind:
             out, self.held, self.kind = self.held, [], kind
@@ -67,11 +70,15 @@ class FilterStreak:
             out = []
         self.held.append(item)
         if len(self.held) >= self.limit:
-            raise ShardError(f"stopped: {len(self.held)} games in a row ended for the same reason ({why}); a host setup fault is likelier "
-                             f"than {len(self.held)} bad replays, so none of them is recorded. {RESUME_HINT}")
+            self.held = []
+            self.stopped = (f"stopped: {self.limit} games in a row ended for the same reason ({why}); a host setup fault is likelier "
+                            f"than {self.limit} bad replays, so none of them is recorded. {RESUME_HINT}")
+            raise ShardError(self.stopped)
         return out
 
     def release(self) -> list:
+        if self.stopped is not None:
+            return []
         out, self.held, self.kind = self.held, [], None
         return out
 

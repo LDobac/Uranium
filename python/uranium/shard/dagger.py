@@ -4,13 +4,16 @@ list: the model perspective (players[0]) of every Finished round game with a rep
       reasons per game shard_list.jsonl. The same round gives the same list.
 relabel: C++ T0 teacher relabel of the list -> relabel/ (resume per game). Only a replay's own fault (unreadable replay, player slots)
          ends a game filtered with its reason; a timeout or file error is tried three times, any other error (host setup) stops the step,
-         and so do 3 games in a row ended for the same reason, none of them recorded; fix the cause and run again to resume.
-build: replay build with the relabel teacher columns (index format 2, build --stop-on-error: the same rules) into <work>/r<R>_p<i>of<n>,
+         and so do 3 games in a row filtered for the same reason (in finish order with --jobs > 1), none of them recorded;
+         fix the cause and run again to resume.
+build: replay build with the relabel teacher columns (index format 2, build --stop-on-error: the same rules, and a desync stops it at
+       once, that row unrecorded) into <work>/r<R>_p<i>of<n>,
        published to shard/part_<i>; shard/parts.json holds n and the list sha256, every part of a round uses the same.
 Each step holds a shared drive lock (061-R5) on one host; when it is lost, relabel stops between games and build before publishing (exit 3).
 """
 
 import argparse
+import contextlib
 import hashlib
 import json
 import os
@@ -157,6 +160,16 @@ def host_ready() -> None:
                          "(tools/cpp/build.sh or build.ps1) and run the same command again (041-R22 ②)") from None
 
 
+@contextlib.contextmanager
+def games_stop():
+    try:
+        yield
+    except (ShardError, OSError, RuntimeError, ValueError, KeyError) as e:
+        if RESUME_HINT in str(e):
+            raise
+        raise ShardError(f"{type(e).__name__}: {e}; stopped. {RESUME_HINT}") from e
+
+
 def relabel_round(rd: Path, root: Path, work: Path, jobs: int, limit: int | None = None, guard=None) -> dict:
     from . import relabel
     from .build import PlayConfig
@@ -165,7 +178,8 @@ def relabel_round(rd: Path, root: Path, work: Path, jobs: int, limit: int | None
     stamp = {"round": str(rd.resolve()), "list_sha256": list_sha(rd), "step": "relabel"}
     w = local_dir(work, stamp, f"{rd.name}_relabel")
     rows = [relabel.Row.parse(x) for x in (rd / LIST).read_text(encoding="utf-8").splitlines() if x.strip()]
-    return relabel.run(rows, root, rd / RELABEL, w, PlayConfig.from_env(), jobs, limit, guard=guard)
+    with games_stop():
+        return relabel.run(rows, root, rd / RELABEL, w, PlayConfig.from_env(), jobs, limit, guard=guard)
 
 
 def relabel_left(rd: Path) -> list[str]:
@@ -225,7 +239,8 @@ def build_part(rd: Path, root: Path, work: Path, part: int, parts: int, check_ra
     if check_rate is not None:
         argv += ["--check-rate", repr(check_rate)]
     try:
-        return build.main(argv, guard=guard)
+        with games_stop():
+            return build.main(argv, guard=guard)
     except SystemExit as e:
         return e.code if isinstance(e.code, int) else 2
 
@@ -322,8 +337,6 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     except (ShardError, OSError, RuntimeError, ValueError, KeyError) as e:
         print(f"Error: {type(e).__name__}: {e}", file=sys.stderr)
-        if RESUME_HINT not in str(e):
-            print(f"Stopped. {RESUME_HINT}", file=sys.stderr)
         return 2
 
 
