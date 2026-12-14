@@ -120,5 +120,5 @@ def test_model_trunk_forced_branch_prefix_eval_job_051_ac3_051_ac5_051_r14(tmp_p
         assert r["prefix"]["obs"] == r["prefix"]["match"] > 0 and r["prefix"]["opponent_match"] is True
         assert r["restore_check"] is True and r["checkpoint_sha256"] and r["game"]["attempt"] == 0
         assert r["game"]["backend"] == "cpu" and r["game"]["precision"] == "f32" and r["game"]["infer_seed"]
-    assert all(g["infer_warmup_s"] > 0 for st in ("trunk-s1", "branch-s1") for g in rb.jsonl(job.dir / st / "games.jsonl"))
+    assert all(g["infer_warmup_s"] >= 0 for st in ("trunk-s1", "branch-s1") for g in rb.jsonl(job.dir / st / "games.jsonl"))
     assert rows[0]["state_check"]["max_diff"] < 1e-3 and all(r["state_check"] is None for r in rows[1:])

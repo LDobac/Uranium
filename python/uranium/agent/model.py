@@ -372,11 +372,13 @@ class ModelPolicy:
         start = time.perf_counter()
         cpu_rng = torch.get_rng_state()
         cuda_rng = torch.cuda.get_rng_state(self.device) if self.device.type == "cuda" else None
-        top = max(1, max_batch or self.fb.batch)
+        top = 1 if self.device.type == "cpu" else max(1, max_batch or self.fb.batch)
         sizes = [1]
         while sizes[-1] < top:
             sizes.append(sizes[-1] * 2)
         widths = sorted({entity_width(n, self.fb.n_cap) for n in range(1, self.fb.n_cap + 1)})
+        if self.device.type == "cpu":
+            widths = widths[:1]
         temps = tuple(temps) if self.graphed is not None else tuple(temps)[:1]
         failed = []
         for w in widths:
