@@ -881,7 +881,7 @@ def test_stage2_lr_schedule_new_warmup_and_decay_places_041_r3_k506_k507():
     lr, lo = 3e-4, 3e-6
 
     def sched(phase, start, scale=1.0, ds=-1, per_epoch=40):
-        t = SimpleNamespace(phase=phase, phase_start=start, per_epoch=per_epoch, epochs_cap=1, lr_scale=scale, step=start,
+        t = SimpleNamespace(phase=phase, phase_start=start, per_epoch=per_epoch, epochs_cap=1, lr_scale=scale, step=start, cell=None,
                             cfg=train.TrainCfg(warmup=4, decay_start=ds))
         t.decay = train.decay_len(t.cfg, per_epoch)
         t.decay_at = lambda: train2.Stage2Trainer.decay_at(t)
@@ -900,7 +900,7 @@ def test_stage2_lr_schedule_new_warmup_and_decay_places_041_r3_k506_k507():
     assert train2.Stage2Cfg().mix_lr_scale == 0.1
 
     def mix(start, epoch_start, n):
-        t = SimpleNamespace(phase="mix", phase_start=start, epoch_start=epoch_start, epoch_len=n, lr_scale=0.1, step=start,
+        t = SimpleNamespace(phase="mix", phase_start=start, epoch_start=epoch_start, epoch_len=n, lr_scale=0.1, step=start, cell=None,
                             cfg=train.TrainCfg(warmup=4, decay_start=-1))
         t.mix_lr = lambda: train2.Stage2Trainer.mix_lr(t)
 

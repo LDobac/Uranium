@@ -67,7 +67,7 @@ def _copy(tmp_path, edit=None):
     ("mix_t40", "seed = 1", "seed = 2", "outside the teacher_share axis"),
     ("race_uniform", "world = 1.0", "world = 0.5", "outside the race_share axis"),
     ("mix_t75", "teacher_share = 0.75", "teacher_share = 0.595", "no change"),
-    ("w050", '"botgen"]\nsubset', '"iron"]\nsubset', "sources"),
+    ("w050", 'sources = ["community"', 'sources = ["iron"', "sources"),
 ])
 def test_compare2_check_finds_bad_cell_041_r37(tmp_path, name, old, new, want):
     plan = _copy(tmp_path, (name, old, new))
@@ -88,7 +88,7 @@ def _plan_text(tmp_path, old, new):
 @pytest.mark.parametrize("old,new,want", [
     ('axis = "teacher_share"', 'axis = "base"', "only base cell"),
     ('kind = "bc"', 'kind = "mix"', "axis world cells are bc cells"),
-    ('mix_base = "mix_base"', 'mix_base = "mix_t40"', "must name the base cell"),
+    ('mix_base = "mix_base"', 'mix_base = "mix_t40"', "only base cell"),
     ('bc_base = "w100"', 'bc_base = "mix_base"', "must name a weight cell"),
     ('teacher_sources = ["botgen"]', 'teacher_sources = ["iron"]', "teacher_sources"),
     ('name = "w050"', 'name = "stage1"', "reserved"),
@@ -156,9 +156,9 @@ def test_compare2_table_winners_kept_and_combo_041_r37_k260_k263(tmp_path):
     res = _Fake(tmp_path, t)
     out = c2.build_table(plan, ROOT, res)
     assert [d["cell"] for d in out["due"]] == [c2.COMBO] and "train2 --init" in out["due"][0]["why"]
-    t[c2.COMBO] = _cell(2.39)
+    t[c2.COMBO] = {k: (v, v + 0.01 * Z[::-1]) for k, (v, _) in _cell(2.39).items()}
     out = c2.build_table(plan, ROOT, _Fake(tmp_path, t))
-    assert out["due"] == [] and out["groups"][c2.COMBO]["winner"] == c2.COMBO and out["groups"][c2.COMBO]["ties"] == ["race_natural"]
+    assert out["due"] == [] and out["groups"][c2.COMBO]["winner"] == c2.COMBO and out["groups"][c2.COMBO]["ties"] == ["mix_t40", "race_natural"]
     md = c2.markdown(out)
     assert "승자 combo" in md and "잡음 폭 안 동률" in md and "기본안(미확정)" in md
     dest.write_text(dest.read_text(encoding="utf-8").replace("world = 0.5", "world = 0.25"), encoding="utf-8")
