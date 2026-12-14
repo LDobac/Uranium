@@ -422,3 +422,14 @@ def test_points_refusals_051_r10(tmp_path, monkeypatch, brk, why):
     nxt = rb.trunk_plan(job)
     assert nxt == "trunk/s2" and len(job.info(nxt)["games"]) == 1
     assert job.info(nxt)["games"][0]["n"] not in {g["n"] for g in job.info(stage)["games"]}
+
+
+def test_opponent_select_order_ignored_051_ac5():
+    a = bytes([3, 5, 0, 2, 0, 9, 0])
+    b = bytes([3, 9, 0, 5, 0, 2, 0])
+    assert rb.select_set(0x09, a) == rb.select_set(0x09, b) and rb.select_set(0x0A, a) == rb.select_set(0x0A, b)
+    assert rb.select_set(0x63, bytes([2, 7, 0, 0, 0, 1, 0, 0, 0])) == bytes([2, 1, 0, 0, 0, 7, 0, 0, 0])
+    assert rb.select_set(0x14, a) == a and rb.select_set(0x09, bytes([2, 5, 0, 2, 0])) != rb.select_set(0x09, bytes([2, 5, 0, 3, 0]))
+    x = [(10, 9, rb.select_set(0x09, a)), (20, 20, b"\x01")]
+    y = [(10, 9, rb.select_set(0x09, b)), (24, 20, b"\x01")]
+    assert rb.first_diff(x, y) == 20

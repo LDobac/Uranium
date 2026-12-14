@@ -501,8 +501,19 @@ def replay_cmds(path: Path) -> dict:
         out[p.id] = {"race": p.race, "name": bytes(p.name).split(b"\0", 1)[0].decode("utf-8", "replace"), "cmds": []}
     for c in r.cmds():
         if c.player in out:
-            out[c.player]["cmds"].append((c.frame, c.op, bytes(c.data)))
+            out[c.player]["cmds"].append((c.frame, c.op, select_set(c.op, bytes(c.data))))
     return out
+
+
+def select_set(op: int, data: bytes) -> bytes:
+    from uranium.replay import cmd
+
+    if cmd.SELECT <= op <= cmd.SELECT_REMOVE or cmd.SELECT_121 <= op <= cmd.SELECT_REMOVE_121:
+        stride = 4 if op >= cmd.SELECT_121 else 2
+        n = data[0] if data else 0
+        tags = sorted(data[1 + stride * i:1 + stride * (i + 1)] for i in range(n))
+        return data[:1] + b"".join(tags) + data[1 + stride * n:]
+    return data
 
 
 def first_diff(a: list, b: list) -> int | None:
