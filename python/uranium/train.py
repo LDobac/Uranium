@@ -571,28 +571,40 @@ class Trainer:
                 ended = True
             else:
                 held = la
+        tally: dict = {}
+        rows, raw = self._prep(feed, c.rows, c.bc_label, la.rows if la is not None else None, tally)
+        return Ahead(held, ended, c, la, pos, rows, raw, tally)
+
+    def _prep(self, feed, main_rows: np.ndarray, bc_label: np.ndarray, la_rows: np.ndarray | None, tally: dict) -> tuple:
         r = self.reach
-        extra = la.rows[:, :r] if la is not None else np.zeros((c.rows.shape[0], r), tf.ROW)
-        rows = np.concatenate([c.rows, extra], 1)
+        extra = la_rows[:, :r] if la_rows is not None else np.zeros((main_rows.shape[0], r), tf.ROW)
+        rows = np.concatenate([main_rows, extra], 1)
         items = feed.items
-        ahead = held.rows if held is not None else c.rows
+        ahead = la_rows if la_rows is not None else main_rows
         nxt = wt.upcoming(items, self.lanes_of, ahead, 1)
-        if held is not None:
+        if la_rows is not None:
             lok = (ahead["flags"] & tf.ROW_VALID) != 0
             nxt = [items[int(i)] for i in np.unique(ahead["item"][lok])] + nxt
         self.cache.want(nxt)
         raw = wt.window_targets(self.cache, self.bins, items, rows, threads=self.cfg.label_threads)
         ok = (rows["flags"] & tf.ROW_VALID) != 0
-        keep = {items[int(i)].key for i in np.unique(rows["item"][ok])} | {it.key for it in nxt}
-        self.cache.keep(keep)
-        tally: dict = {}
-        tf.tally_rows(tally, feed, c.rows, c.bc_label, feed.sources)
-        return Ahead(held, ended, c, la, pos, rows, raw, tally)
+        self.cache.keep({items[int(i)].key for i in np.unique(rows["item"][ok])} | {it.key for it in nxt})
+        tf.tally_rows(tally, feed, main_rows, bc_label, feed.sources)
+        return rows, raw
 
     def _ahead_drop(self) -> None:
         f, self._ahead = getattr(self, "_ahead", None), None
         if f is not None:
-            futures.wait([f])
+            f.result()
+
+    def _ahead_check(self) -> None:
+        f = getattr(self, "_ahead", None)
+        if f is not None:
+            f.result()
+
+    def _build(self, main: Data, la: Data | None, rows: np.ndarray, raw: dict):
+        self._flipped_map(main, la, rows, raw)
+        return self._finish_window(make_window(main, la, raw, rows, self.reach, self.device), main, raw)
 
     def _ahead_window(self):
         f, self._ahead = self._ahead, None
@@ -605,9 +617,8 @@ class Trainer:
         self.pos_before = a.pos
         main = self._data(a.main)
         la = Data(a.la, self.device, prefix=self.reach) if a.la is not None else None
-        self._flipped_map(main, la, a.rows, a.raw)
         merge_tally(self.counters.setdefault("labels", {}), a.tally)
-        return self._finish_window(make_window(main, la, a.raw, a.rows, self.reach, self.device), main, a.raw)
+        return self._build(main, la, a.rows, a.raw)
 
     def _window(self):
         win = self._ahead_window()
@@ -617,23 +628,9 @@ class Trainer:
         if main is None:
             return None
         la = self._lookahead()
-        r = self.reach
-        extra = la.rows[:, :r] if la is not None else np.zeros((main.lanes, r), tf.ROW)
-        rows = np.concatenate([main.rows, extra], 1)
-        feed_items = self.feed.items
-        ahead = self.held.rows if self.held is not None else main.rows
-        nxt = wt.upcoming(feed_items, self.lanes_of, ahead, 1)
-        if self.held is not None:
-            lok = (ahead["flags"] & tf.ROW_VALID) != 0
-            nxt = [feed_items[int(i)] for i in np.unique(ahead["item"][lok])] + nxt
-        self.cache.want(nxt)
-        raw = wt.window_targets(self.cache, self.bins, feed_items, rows, threads=self.cfg.label_threads)
-        self._flipped_map(main, la, rows, raw)
-        ok = (rows["flags"] & tf.ROW_VALID) != 0
-        keep = {feed_items[int(i)].key for i in np.unique(rows["item"][ok])} | {it.key for it in nxt}
-        self.cache.keep(keep)
-        tf.tally_rows(self.counters.setdefault("labels", {}), self.feed, main.rows, main.bc_label, self.feed.sources)
-        return self._finish_window(make_window(main, la, raw, rows, r, self.device), main, raw)
+        la_rows = self.held.rows if la is not None else None
+        rows, raw = self._prep(self.feed, main.rows, main.bc_label, la_rows, self.counters.setdefault("labels", {}))
+        return self._build(main, la, rows, raw)
 
     def _finish_window(self, win, main: Data, raw: dict):
         return win
@@ -940,6 +937,7 @@ class Trainer:
         from safetensors.torch import save_file
 
         d = Path(d)
+        self._ahead_check()
         self.start()
         self.known_invalid.update(self.feed.known_invalid())
         g, h, n = self.state
@@ -1018,7 +1016,12 @@ class Trainer:
         self.diag_model = None
 
     def close(self) -> None:
-        self._ahead_drop()
+        try:
+            self._ahead_drop()
+        finally:
+            self._close()
+
+    def _close(self) -> None:
         if self._ahead_pool is not None:
             self._ahead_pool.shutdown()
             self._ahead_pool = None

@@ -1,4 +1,5 @@
 import json
+import sys
 import threading
 
 import pytest
@@ -14,6 +15,7 @@ pytestmark = pytest.mark.cpp
 torch = pytest.importorskip("torch")
 
 TIMES = ("data_s", "update_s")
+GATE_S = 60
 
 
 @pytest.fixture(scope="module")
@@ -122,7 +124,7 @@ def _gated_targets(monkeypatch) -> threading.Event:
 
     def gated(*a, **k):
         if threading.current_thread().name.startswith("train-ahead"):
-            gate.wait()
+            gate.wait(GATE_S)
         return real(*a, **k)
 
     monkeypatch.setattr(wt, "window_targets", gated)
@@ -174,10 +176,7 @@ def test_prefetch_save_waits_for_the_running_fetch_061_r7(data1, tmp_path, monke
     d = tmp_path / "ck"
     d.mkdir()
     try:
-        while True:
-            assert tr.train()
-            if tr._ahead is not None:
-                break
+        _until_ahead(tr)
         assert not tr._ahead.done()
         threading.Timer(0.5, gate.set).start()
         tr.save(d)
@@ -185,6 +184,105 @@ def test_prefetch_save_waits_for_the_running_fetch_061_r7(data1, tmp_path, monke
         meta = json.loads((d / train.STATE).read_text(encoding="utf-8"))
         assert meta["feed"]["pos"] == list(tr.pos_before)
         assert "URANIUM_TRAIN_PREFETCH=on" in meta["kernels"]
+    finally:
+        gate.set()
+        tr.close()
+
+
+def _until_ahead(tr, limit: int = 20) -> None:
+    for _ in range(limit):
+        assert tr.train()
+        if tr._ahead is not None:
+            return
+    pytest.fail(f"no prefetch started in {limit} updates")
+
+
+def test_prefetch_error_raised_at_save_and_close_032_r19(data1, tmp_path, monkeypatch):
+    from uranium import train
+    from uranium.shard import wmtargets as wt
+
+    real = wt.window_targets
+
+    def boom(*a, **k):
+        if threading.current_thread().name.startswith("train-ahead"):
+            raise RuntimeError("ahead boom")
+        return real(*a, **k)
+
+    monkeypatch.setattr(wt, "window_targets", boom)
+    _mode(monkeypatch, True)
+    tr = make1(data1)
+    closed = False
+    try:
+        _until_ahead(tr)
+        with pytest.raises(RuntimeError, match="ahead boom"):
+            tr.save(tmp_path)
+        assert not (tmp_path / train.STATE).exists()
+        with pytest.raises(RuntimeError, match="ahead boom"):
+            tr.close()
+        closed = True
+        assert tr._ahead is None and tr._ahead_pool is None and tr.feed is None
+    finally:
+        if not closed:
+            tr.close()
+
+
+def _torch_calls(seen: list):
+    def hook(frame, event, arg):
+        if event == "call":
+            name = frame.f_globals.get("__name__", "") or ""
+            if name == "torch" or name.startswith("torch."):
+                seen.append(f"{name}.{frame.f_code.co_name}")
+        elif event == "c_call":
+            own = getattr(arg, "__self__", None)
+            mod = getattr(arg, "__module__", None) or ""
+            if mod.startswith("torch") or isinstance(own, torch.Tensor) or (getattr(own, "__name__", "") or "").startswith("torch"):
+                seen.append(getattr(arg, "__qualname__", repr(arg)))
+
+    return hook
+
+
+def _in_thread(fn, hook):
+    out = []
+
+    def run():
+        sys.setprofile(hook)
+        try:
+            out.append(fn())
+        finally:
+            sys.setprofile(None)
+
+    t = threading.Thread(target=run, name="train-ahead-probe")
+    t.start()
+    t.join(GATE_S)
+    assert not t.is_alive()
+    return out
+
+
+def test_prefetch_thread_makes_no_torch_calls_032_r19(data1, monkeypatch):
+    from uranium import train
+
+    probe: list = []
+    _in_thread(lambda: torch.zeros(2).to(torch.float64), _torch_calls(probe))
+    assert probe
+    seen: list = []
+    runs = []
+    real = train.Trainer._ahead_rows
+
+    def watched(self, *a):
+        runs.append(1)
+        sys.setprofile(_torch_calls(seen))
+        try:
+            return real(self, *a)
+        finally:
+            sys.setprofile(None)
+
+    monkeypatch.setattr(train.Trainer, "_ahead_rows", watched)
+    _mode(monkeypatch, True)
+    tr = make1(data1)
+    try:
+        _to_end(tr, 5)
+        assert len(runs) >= 3
+        assert seen == []
     finally:
         tr.close()
 
