@@ -47,7 +47,7 @@ def s2cfg(**over):
     return train2.Stage2Cfg(**kw)
 
 
-def make(data, s2=None, sources=("test",), dagger=None, **over):
+def make(data, s2=None, sources=("test",), dagger=None, device="cpu", **over):
     from uranium import train, train2
     from uranium.model.world import WMConfig
 
@@ -56,7 +56,7 @@ def make(data, s2=None, sources=("test",), dagger=None, **over):
     kw.update(over)
     cfg = train.TrainCfg(**kw)
     items = ld.catalog([data])
-    return train2.Stage2Trainer(cfg, items, "cpu", s2 or s2cfg(), list(sources), dagger=dagger, net_sizes=TINY, wm_cfg=WMConfig(action=16, sample=16),
+    return train2.Stage2Trainer(cfg, items, device, s2 or s2cfg(), list(sources), dagger=dagger, net_sizes=TINY, wm_cfg=WMConfig(action=16, sample=16),
                                 belief_kw=BELIEF, feed_opt={"sources": SOURCES}, provisional=True)
 
 
@@ -514,21 +514,260 @@ def test_stage2_loss_segment_recompute_on_off_same_041_r1_041_r17(data):
     assert all(torch.allclose(ga[k], gb[k], rtol=1e-5, atol=1e-7) for k in ga)
 
 
-def test_stage2_ignores_stage1_graph_switches_041_r17(data, monkeypatch):
-    from uranium import train
+def _graph_run(data, monkeypatch, mode, updates, device="cpu", **over):
     from uranium.model import stage1
 
+    monkeypatch.setenv(stage1.TRAIN_GRAPH, mode)
+    tr = make(data, device=device, **over)
+    seen = []
+    step = tr.opt.step
+
+    def keep(*a, **k):
+        seen.append({n: p.grad.float().cpu().clone() for n, p in tr.model.named_parameters() if p.grad is not None})
+        return step(*a, **k)
+
+    tr.opt.step = keep
+    try:
+        while tr.step < updates:
+            assert tr.train()
+        return list(tr.counters["loss"]), seen, digest(tr), tr._recompute_meta(), {k: tr.last[k] for k in ("bc", "imagine", "critic")}
+    finally:
+        tr.close()
+
+
+def _same_grads(a: list, b: list) -> bool:
+    return len(a) == len(b) and all(x.keys() == y.keys() and all(torch.equal(x[k], y[k]) for k in x) for x, y in zip(a, b))
+
+
+def test_stage2_graph_switch_manual_matches_checkpoint_cpu_032_r19_041_r17(data, monkeypatch):
+    from uranium import train
+
+    off = _graph_run(data, monkeypatch, "off", 3)
+    man = _graph_run(data, monkeypatch, "manual", 3)
+    on = _graph_run(data, monkeypatch, "on", 3)
+    assert off[3] == "segment 16" and man[3] == on[3] == "segment 16 (manual, config 16)"
+    assert on[0] == man[0] and _same_grads(on[1], man[1]) and on[2] == man[2]
+    assert man[4]["bc"] > 0 and man[4]["imagine"] > 0 and man[4]["critic"] > 0
+    assert man[0][0] == off[0][0]
+    assert man[0][1:] == pytest.approx(off[0][1:], rel=1e-6)
+    assert len(man[1]) == len(off[1]) == 3
+    for a, b in zip(off[1], man[1]):
+        assert a.keys() == b.keys() and len(a) > 0
+        for k, v in a.items():
+            assert float((b[k] - v).abs().max()) <= 1e-6 * max(float(v.abs().max()), 1e-12), k
+    assert "URANIUM_TRAIN_GRAPH" not in train.CUDA_TRAIN_DEFAULTS
+
+
+def _segment_args(tr, win):
+    from uranium.model import stage1
+    from uranium.model.world import loss_counts
+
+    m = tr.model
+    seg, r = tr.cfg.segment, m.wm.cfg.reach()
+    x_target = stage1.ema_targets(m.wm, win, win.steps + r, seg)
+    counts = loss_counts(win.tgt, win.steps, m.wm.cfg)
+    bel_count = win.belief.mask[:, :win.steps].float().sum() * win.belief.idx.shape[-1]
+    drop = torch.rand(tr.cfg.lanes, tr.cfg.steps, generator=torch.Generator().manual_seed(1)) < 0.5
+    return seg, r, x_target, counts, bel_count, drop
+
+
+def test_stage2_segment_graph_inputs_same_as_window_cpu_032_r19(data):
+    from uranium.model import seggraph, stage1
+
+    tr = make(data)
+    try:
+        win = tr._window()
+        m = tr.model
+        seg, r, x_target, counts, bel_count, drop = _segment_args(tr, win)
+        g, h, n = tr._zero_state()
+        for s0 in range(0, win.steps, seg):
+            inp = seggraph.segment_inputs(win, x_target, counts, bel_count, drop, s0, seg, r)
+            static = seggraph._StaticWindow(win.lanes, seg, inp)
+            assert static.extra is not None and inp["extra"]["rows"].numel() % 16 == 0
+            out = []
+            for w, xt, dr, a in ((static, inp["x_target"], inp["drop"], 0), (win, x_target, drop, s0)):
+                m.zero_grad(set_to_none=True)
+                torch.manual_seed(3)
+                loss, parts, _, go, ho, no = stage1._segment(m, w, xt, counts, bel_count, dr, a, seg, tr.weights, g, h, n)
+                loss.backward()
+                out.append((loss.detach(), {k: v.clone() for k, v in parts.items()}, _grads(m), go.detach(), ho.detach(), no))
+            (la, pa, ga, gx, hx, nx), (lb, pb, gb, gy, hy, ny) = out
+            assert torch.equal(la, lb) and torch.equal(gx, gy) and torch.equal(hx, hy) and torch.equal(nx, ny)
+            assert pa.keys() == pb.keys() and {"bc", "imagine", "critic"} <= set(pa)
+            assert all(torch.equal(v, pb[k]) for k, v in pa.items())
+            assert ga.keys() == gb.keys() and all(torch.equal(v, gb[k]) for k, v in ga.items())
+            assert any(k.startswith("net.heads.") for k in ga) and any(k.startswith("net.imagine.") for k in ga)
+            g, h, n = gx, hx, nx
+        win.extra = lambda *a, **k: None
+        with pytest.raises(RuntimeError, match="fixed-shape"):
+            seggraph.segment_inputs(win, x_target, counts, bel_count, drop, 0, seg, r)
+    finally:
+        tr.close()
+
+
+@pytest.mark.parametrize("pad", [1, 64])
+def test_stage2_bc_padding_same_formula_032_r19(data, monkeypatch, pad):
+    from uranium.model import stage2
+
     out = {}
-    for mode in ("off", "on"):
-        monkeypatch.setenv(stage1.TRAIN_GRAPH, mode)
+    for p in (16, pad):
+        monkeypatch.setattr(stage2, "BC_PAD", p)
         tr = make(data)
         try:
-            assert tr.train() and tr.train()
-            out[mode] = (list(tr.counters["loss"]), digest(tr))
+            win = tr._window()
+            loss, parts = _window_loss(tr, win, tr.weights)
+            loss.backward()
+            caps = {int(v["rows"].numel()) for v in tr.last_sw.segs.values()}
+            out[p] = (float(loss.detach()), {k: float(parts[k]) for k in ("bc", "imagine", "critic")}, _grads(tr.model))
         finally:
             tr.close()
-    assert out["on"] == out["off"]
-    assert "URANIUM_TRAIN_GRAPH" not in train.CUDA_TRAIN_DEFAULTS
+        assert caps and all(c % p == 0 for c in caps)
+    a, b = out[16], out[pad]
+    assert b[0] == pytest.approx(a[0], rel=1e-6)
+    assert all(b[1][k] == pytest.approx(v, rel=1e-6) for k, v in a[1].items()) and a[1]["bc"] > 0
+    assert a[2].keys() == b[2].keys() and all(torch.allclose(b[2][k], v, rtol=1e-5, atol=1e-7) for k, v in a[2].items())
+
+
+@pytest.mark.parametrize("graph", ["off", "manual"])
+def test_stage2_window_without_bc_rows_leaves_bc_params_041_r1_032_r19(data, monkeypatch, graph):
+    from uranium.model import stage1, stage2
+
+    real = stage2.bc_rows
+
+    def empty(rows, w, valid):
+        return tuple(x[:0] for x in real(rows, w, valid))
+
+    monkeypatch.setattr(stage2, "bc_rows", empty)
+    monkeypatch.setenv(stage1.TRAIN_GRAPH, graph)
+    tr = make(data)
+    try:
+        bc = stage2.bc_params(tr.model)
+        before = [p.detach().clone() for p in bc]
+        enc = [p.detach().clone() for p in tr.model.net.encoder.parameters()]
+        assert tr.train() and tr.train()
+        assert tr.last_sw.bc_rows == 0 and tr.last["bc"] == 0.0 and tr.last["imagine"] == 0.0 and tr.last["critic"] is not None
+        assert bc and all(torch.equal(p, b) for p, b in zip(bc, before))
+        held = {id(k) for k in tr.opt.state}
+        assert not any(id(p) in held for p in bc)
+        assert any(not torch.equal(p, b) for p, b in zip(tr.model.net.encoder.parameters(), enc))
+    finally:
+        tr.close()
+
+
+@pytest.mark.parametrize("graph", ["off", "manual"])
+def test_stage2_resume_in_process_bit_equal_032_ac25_041_r40(data, tmp_path, monkeypatch, graph):
+    from uranium.model import stage1
+
+    monkeypatch.setenv(stage1.TRAIN_GRAPH, graph)
+    tr = make(data)
+    try:
+        assert not run_out(tr)
+        total = tr.step
+        want = (list(tr.counters["loss"]), digest(tr))
+    finally:
+        tr.close()
+    assert total >= 3
+    for n in (1, total - 1):
+        a = make(data)
+        try:
+            run_out(a, n)
+            d = tmp_path / f"{graph}{n}"
+            d.mkdir()
+            a.save(d)
+        finally:
+            a.close()
+        torch.manual_seed(123)
+        b = make(data)
+        try:
+            torch.rand(3)
+            b.load(d)
+            assert b.step == n
+            assert not run_out(b)
+            got = (list(b.counters["loss"]), digest(b))
+        finally:
+            b.close()
+        assert got == want, n
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("compiled", ["off", "default"])
+def test_stage2_graph_replay_equals_eager_manual_gpu_032_r19(data, monkeypatch, compiled):
+    if not torch.cuda.is_available() or torch.version.hip:
+        pytest.skip("CUDA training host check")
+    import importlib.util
+
+    if compiled != "off" and importlib.util.find_spec("triton") is None:
+        pytest.skip("torch.compile needs Triton")
+    from test_train_stage1 import _fresh_compile
+    from uranium import train
+
+    monkeypatch.setenv(train.PAD_ENTITIES, "64")
+    monkeypatch.setenv("URANIUM_TRAIN_COMPILE", compiled)
+    _fresh_compile(monkeypatch)
+    auto = torch.autocast
+
+    class NoCache(auto):
+        def __init__(self, *a, **k):
+            k["cache_enabled"] = False
+            super().__init__(*a, **k)
+
+    out = {}
+    for mode in ("manual", "on"):
+        monkeypatch.setattr(torch, "autocast", NoCache if mode == "manual" else auto)
+        out[mode] = _graph_run(data, monkeypatch, mode, 4, "cuda")
+    monkeypatch.setattr(torch, "autocast", auto)
+    ref, res = out["manual"], out["on"]
+    assert res[3] == "segment 16 (graph, config 16)" and ref[3] == "segment 16 (manual, config 16)"
+    assert res[0] == ref[0]
+    assert res[4]["bc"] > 0 and res[4]["imagine"] > 0 and res[4]["critic"] > 0
+    assert len(res[1]) == len(ref[1]) == 4
+    for a, b in zip(ref[1], res[1]):
+        assert a.keys() == b.keys() and any(k.startswith("net.heads.") for k in a)
+        for k, v in a.items():
+            assert float((b[k] - v).abs().max()) <= 1e-6 * max(float(v.abs().max()), 1e-12), k
+
+
+@pytest.mark.gpu
+def test_stage2_graph_captures_extra_loss_and_resumes_gpu_032_ac25_041_r40(data, tmp_path, monkeypatch):
+    if not torch.cuda.is_available() or torch.version.hip:
+        pytest.skip("CUDA training host check")
+    from uranium import train
+    from uranium.model import seggraph, stage1
+
+    monkeypatch.setenv(train.PAD_ENTITIES, "64")
+    monkeypatch.setenv(stage1.TRAIN_GRAPH, "on")
+
+    def finish(tr, n):
+        run_out(tr, n)
+        return list(tr.counters["loss"]), {k: v.float().cpu() for k, v in tr.model.state_dict().items()}
+
+    tr = make(data, device="cuda")
+    try:
+        want = finish(tr, 4)
+        graphs = seggraph._RUNNERS.get(tr.model)
+        assert graphs is not None and graphs.captures == 2 * len(graphs.entries) > 0
+        assert all("extra" in e.inputs() for e in graphs.entries.values())
+        assert {"bc", "imagine", "critic"} <= set(graphs.acc)
+    finally:
+        tr.close()
+    for n in (1, 2):
+        a = make(data, device="cuda")
+        try:
+            run_out(a, n)
+            d = tmp_path / f"ck{n}"
+            d.mkdir()
+            a.save(d)
+        finally:
+            a.close()
+        b = make(data, device="cuda")
+        try:
+            b.load(d)
+            got = finish(b, 4)
+        finally:
+            b.close()
+        assert got[0] == want[0], n
+        for k, v in want[1].items():
+            assert float((got[1][k] - v).abs().max()) <= 1e-6 * max(float(v.abs().max()), 1e-12), (n, k)
 
 
 def test_stage2_loss_segment_16_vs_32_same_deferred_boundary_048_r12(data):

@@ -1,4 +1,4 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import numpy as np
 import torch
@@ -12,6 +12,7 @@ HEAD_WEIGHTS = {"action": 1.0, "queued": 0.2, "selected": 1.0, "target_unit": 1.
 IMAGINE_WEIGHTS = {"type": 1.0, "loc": 1.0}
 CRITIC_WEIGHT = 0.5
 RESULT_VALUE = {0: 1.0, 1: -1.0, 2: 0.0}
+BC_PAD = 16
 
 
 @dataclass
@@ -36,6 +37,8 @@ class Stage2Window:
     critic_count: torch.Tensor
     priv_of: object
     weights: Stage2Weights
+    bc_rows: int = 0
+    segs: dict = field(default_factory=dict)
 
 
 def bc_rows(rows: np.ndarray, bc_weight: np.ndarray, valid: np.ndarray):
@@ -73,56 +76,93 @@ def make_stage2_window(labels: ActionBatch, rows: np.ndarray, valid: np.ndarray,
 
     return Stage2Window(lanes, steps, labels, T(row, torch.long), T(src, torch.long), T(w, torch.float32), col,
                         torch.tensor(float(w.sum()), device=device), T(y, torch.float32), T(cw, torch.float32),
-                        torch.tensor(float(cw.sum()), device=device), priv_of, weights)
+                        torch.tensor(float(cw.sum()), device=device), priv_of, weights, int(row.size))
 
 
 def enc_rows(enc: Encoded, rows) -> Encoded:
     return Encoded(enc.x[rows], enc.e[rows], enc.s8[rows], [s[rows] for s in enc.skips], enc.c[rows], enc.s_raw[rows])
 
 
-def segment_loss(sw: Stage2Window, model: Stage1, s0: int, s1: int, obs, enc, gr, u):
+def bc_cap(n: int) -> int:
+    return max(1, -(-n // BC_PAD)) * BC_PAD
+
+
+def _padded(t: torch.Tensor, cap: int) -> torch.Tensor:
+    return torch.cat([t, t.new_zeros(cap - t.shape[0])])
+
+
+def segment_inputs(sw: Stage2Window, s0: int, s1: int) -> dict:
+    got = sw.segs.get((s0, s1))
+    if got is not None:
+        return got
+    seg = s1 - s0
+    a, b = (int(x) for x in np.searchsorted(sw.bc_col, [s0, s1], "left"))
+    cap = bc_cap(b - a)
+    src = sw.bc_src[a:b]
+    rows = _padded((src // sw.steps) * seg + (src % sw.steps - s0), cap)
+    out = {"rows": rows, "w": _padded(sw.bc_w[a:b], cap), "labels": sw.labels.index(_padded(sw.bc_row[a:b], cap)), "bc_count": sw.bc_count,
+           "critic_y": sw.critic_y[:, s0:s1].reshape(-1), "critic_w": sw.critic_w[:, s0:s1].reshape(-1), "critic_count": sw.critic_count,
+           "priv": sw.priv_of(s0, s1), "weights": sw.weights}
+    sw.segs[(s0, s1)] = out
+    return out
+
+
+def segment_loss(model: Stage1, inp: dict, obs, enc, gr, u):
     net = model.net
-    lanes, seg = sw.lanes, s1 - s0
-    R = lanes * seg
-    gr_f = gr.reshape(R, -1)
-    sp = net.skip(gr_f, u.reshape(R, -1))
+    wt = inp["weights"]
+    rows = gr.shape[0] * gr.shape[1]
+    gr_f = gr.reshape(rows, -1)
+    sp = net.skip(gr_f, u.reshape(rows, -1))
     zero = sp.new_zeros((), dtype=torch.float32)
-    a, b = np.searchsorted(sw.bc_col, [s0, s1], "left")
-    heads = {h: zero for h in HEAD_NAMES}
-    im = {"type": zero, "loc": zero}
-    bc_total, im_total = zero, zero
-    if b > a:
-        src = sw.bc_src[a:b]
-        r = (src // sw.steps) * seg + (src % sw.steps - s0)
-        w = sw.bc_w[a:b]
-        lab = sw.labels.index(sw.bc_row[a:b])
-        e = enc_rows(enc, r)
-        o = obs.index(r)
-        logp = net.heads(sp[r], e, o, lab, 1.0, None)["logp"].float()
-        den = sw.bc_count.clamp_min(1.0)
-        for j, h in enumerate(HEAD_NAMES):
-            heads[h] = (-logp[:, j] * w).sum() / den
-            bc_total = bc_total + sw.weights.heads[h] * heads[h]
-        cell = coarse_label(lab, net.table, o.entity_cell, net.cfg.input.map_size, net.cfg.heads.imagine_grid, o.entity_mask)
-        ilp = net.imagine(gr_f[r], o.type_mask, {"action": lab.action, "loc": cell})["logp"].float()
-        im["type"] = (-ilp[:, 0] * w).sum() / den
-        im["loc"] = (-ilp[:, 1] * w).sum() / den
-        im_total = sw.weights.imagine["type"] * im["type"] + sw.weights.imagine["loc"] * im["loc"]
-    cy = sw.critic_y[:, s0:s1].reshape(R)
-    cw = sw.critic_w[:, s0:s1].reshape(R)
-    v = net.critic(sp, PrivBatch(sw.priv_of(s0, s1)))
-    critic = (((v.float() - cy) ** 2) * cw).sum() / sw.critic_count.clamp_min(1.0)
-    loss = bc_total + im_total + sw.weights.critic * critic
+    r, w, lab = inp["rows"], inp["w"], inp["labels"]
+    den = inp["bc_count"].clamp_min(1.0)
+    e = enc_rows(enc, r)
+    o = obs.index(r)
+    logp = net.heads(sp[r], e, o, lab, 1.0, None)["logp"].float()
+    heads = {}
+    bc_total = zero
+    for j, h in enumerate(HEAD_NAMES):
+        heads[h] = (-logp[:, j] * w).sum() / den
+        bc_total = bc_total + wt.heads[h] * heads[h]
+    cell = coarse_label(lab, net.table, o.entity_cell, net.cfg.input.map_size, net.cfg.heads.imagine_grid, o.entity_mask)
+    ilp = net.imagine(gr_f[r], o.type_mask, {"action": lab.action, "loc": cell})["logp"].float()
+    im = {"type": (-ilp[:, 0] * w).sum() / den, "loc": (-ilp[:, 1] * w).sum() / den}
+    im_total = wt.imagine["type"] * im["type"] + wt.imagine["loc"] * im["loc"]
+    v = net.critic(sp, PrivBatch(inp["priv"]))
+    critic = (((v.float() - inp["critic_y"]) ** 2) * inp["critic_w"]).sum() / inp["critic_count"].clamp_min(1.0)
+    loss = bc_total + im_total + wt.critic * critic
     parts = {"bc": bc_total.detach(), "imagine": im_total.detach(), "critic": critic.detach(), "imagine.type": im["type"].detach(),
              "imagine.loc": im["loc"].detach()}
     for h in HEAD_NAMES:
         parts[f"bc.{h}"] = heads[h].detach()
-    terms = {"bc": bc_total, "imagine": im_total, "critic": sw.weights.critic * critic}
+    terms = {"bc": bc_total, "imagine": im_total, "critic": wt.critic * critic}
     return loss, parts, terms
 
 
-def bind(sw: Stage2Window):
-    def extra(model, s0, s1, obs, enc, gr, u, wm_out=None):
-        return segment_loss(sw, model, s0, s1, obs, enc, gr, u)
+class StaticExtra:
+    def __init__(self, inp: dict):
+        self.inp = inp
 
-    return extra
+    def __call__(self, model, s0, s1, obs, enc, gr, u, wm_out=None):
+        return segment_loss(model, self.inp, obs, enc, gr, u)
+
+
+class SegmentExtra:
+    static = StaticExtra
+
+    def __init__(self, sw: Stage2Window):
+        self.sw = sw
+
+    def inputs(self, s0: int, s1: int) -> dict:
+        return segment_inputs(self.sw, s0, s1)
+
+    def __call__(self, model, s0, s1, obs, enc, gr, u, wm_out=None):
+        return segment_loss(model, self.inputs(s0, s1), obs, enc, gr, u)
+
+
+def bind(sw: Stage2Window) -> SegmentExtra:
+    return SegmentExtra(sw)
+
+
+def bc_params(model: Stage1) -> list:
+    return [p for p in (*model.net.heads.parameters(), *model.net.imagine.parameters()) if p.requires_grad]

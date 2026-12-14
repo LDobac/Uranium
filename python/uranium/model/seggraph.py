@@ -54,10 +54,17 @@ def segment_inputs(win, x_target, counts: dict, bel_count, drop, s0: int, seg: i
 
     s1 = s0 + seg
     b = win.belief
-    return {"obs": win.obs_of(s0, s1), "labels": win.labels_of(s0, s1), "first": win.first[:, s0:s1], "unknown": win.unknown[:, s0:s1],
-            "tgt": sub_target(win.tgt, s0, s1 + r), "acts": sub_acts(win.acts, s0, s1, r),
-            "belief": BeliefTarget(b.idx[:, s0:s1], b.frac[:, s0:s1], b.mask[:, s0:s1]), "x_target": x_target[:, s0:s1 + r],
-            "drop": drop[:, s0:s1], "counts": counts, "bel_count": bel_count}
+    out = {"obs": win.obs_of(s0, s1), "labels": win.labels_of(s0, s1), "first": win.first[:, s0:s1], "unknown": win.unknown[:, s0:s1],
+           "tgt": sub_target(win.tgt, s0, s1 + r), "acts": sub_acts(win.acts, s0, s1, r),
+           "belief": BeliefTarget(b.idx[:, s0:s1], b.frac[:, s0:s1], b.mask[:, s0:s1]), "x_target": x_target[:, s0:s1 + r],
+           "drop": drop[:, s0:s1], "counts": counts, "bel_count": bel_count}
+    if win.extra is not None:
+        static = getattr(win.extra, "static", None)
+        if static is None:
+            raise RuntimeError("the window's extra loss has no fixed-shape segment inputs (inputs, static): it cannot run in a segment graph (032-R19)")
+        out["extra"] = win.extra.inputs(s0, s1)
+        out["extra_static"] = static
+    return out
 
 
 class _StaticWindow:
@@ -65,7 +72,7 @@ class _StaticWindow:
         self.lanes, self.steps = lanes, seg
         self._obs, self._labels = inp["obs"], inp["labels"]
         self.first, self.unknown, self.tgt, self.acts, self.belief = inp["first"], inp["unknown"], inp["tgt"], inp["acts"], inp["belief"]
-        self.extra = None
+        self.extra = inp["extra_static"](inp["extra"]) if "extra" in inp else None
 
     def obs_of(self, a: int, b: int):
         return self._obs

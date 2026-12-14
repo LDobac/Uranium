@@ -11,7 +11,7 @@ from dataclasses import asdict, dataclass, field, fields, replace
 from pathlib import Path
 
 from uranium import maps, train
-from uranium.model.stage2 import CRITIC_WEIGHT, HEAD_WEIGHTS, IMAGINE_WEIGHTS, Stage2Weights, bind, make_stage2_window
+from uranium.model.stage2 import CRITIC_WEIGHT, HEAD_WEIGHTS, IMAGINE_WEIGHTS, Stage2Weights, bc_params, bind, make_stage2_window
 from uranium.shard import INDEX
 from uranium.shard import loader as ld
 from uranium.shard import trainfeed as tf
@@ -357,8 +357,6 @@ class PastTotal(RuntimeError):
 
 
 class Stage2Trainer(train.Trainer):
-    segment_graphs = False
-
     def __init__(self, cfg: train.TrainCfg, items: list, device, s2: Stage2Cfg, sources: list, dagger: dict | None = None, dagger_parts: dict | None = None, **kw):
         s2.check()
         dagger = dict(dagger or {})
@@ -403,6 +401,11 @@ class Stage2Trainer(train.Trainer):
         win.extra = bind(sw)
         self.last_sw = sw
         return win
+
+    def after_backward(self) -> None:
+        if self.last_sw is not None and self.last_sw.bc_rows == 0:
+            for p in bc_params(self.model):
+                p.grad = None
 
     def extra_log(self, vals: dict) -> dict:
         out = {k: vals.get(k) for k in ("bc", "imagine", "critic")}

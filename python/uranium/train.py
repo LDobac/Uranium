@@ -536,6 +536,9 @@ class Trainer:
     def extra_load(self, meta: dict) -> None:
         pass
 
+    def after_backward(self) -> None:
+        pass
+
     def _flipped_map(self, main: Data, la: Data | None, rows: np.ndarray, raw: dict) -> None:
         import torch
 
@@ -650,7 +653,8 @@ class Trainer:
                 loss.backward()
             else:
                 backward()
-            norm = float(torch.nn.utils.clip_grad_norm_(self.params, self.cfg.grad_clip))
+            self.after_backward()
+            norm =float(torch.nn.utils.clip_grad_norm_(self.params, self.cfg.grad_clip))
             skipped = skip_norm(norm)
             if skipped:
                 self.counters["skipped_norm"] = self.counters.get("skipped_norm", 0) + 1
