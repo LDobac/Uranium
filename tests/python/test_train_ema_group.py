@@ -70,7 +70,7 @@ def test_ema_group_targets_close_and_truncated_032_r19(data, monkeypatch):
             got[g] = _targets(tr, win, monkeypatch, g)
             assert {r for r, _ in widths} == {int(g)}
             assert spatial == full_spatial
-            assert sum(r * w for r, w in widths) <= sum(r * w for r, w in full)
+            assert sum(r * w for r, w in widths) < sum(r * w for r, w in full)
             assert max(w for _, w in widths) == max(w for _, w in full)
         for g, x in got.items():
             assert x.shape == base.shape
