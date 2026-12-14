@@ -6,7 +6,7 @@ import torch
 from uranium.model.batch import ActionBatch, PrivBatch
 from uranium.model.encoder import Encoded
 from uranium.model.heads import HEAD_NAMES, coarse_label
-from uranium.model.stage1 import Stage1
+from uranium.model.stage1 import Stage1, train_graph
 
 HEAD_WEIGHTS = {"action": 1.0, "queued": 0.2, "selected": 1.0, "target_unit": 1.0, "target_loc": 1.0}
 IMAGINE_WEIGHTS = {"type": 1.0, "loc": 1.0}
@@ -93,6 +93,10 @@ def bc_cap(n: int, rows: int) -> int:
     return -(-n // step) * step
 
 
+def pad_cap(n: int, rows: int) -> int:
+    return n if train_graph() == "off" else bc_cap(n, rows)
+
+
 def _padded(t: torch.Tensor, cap: int) -> torch.Tensor:
     return torch.cat([t, t[:1].expand(cap - t.shape[0])])
 
@@ -103,7 +107,7 @@ def segment_inputs(sw: Stage2Window, s0: int, s1: int) -> dict:
         return got
     seg = s1 - s0
     a, b = (int(x) for x in np.searchsorted(sw.bc_col, [s0, s1], "left"))
-    cap = bc_cap(b - a, sw.lanes * seg)
+    cap = pad_cap(b - a, sw.lanes * seg)
     src = sw.bc_src[a:b]
     w = sw.bc_w[a:b]
     rows = _padded((src // sw.steps) * seg + (src % sw.steps - s0), cap)

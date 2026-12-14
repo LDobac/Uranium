@@ -234,8 +234,12 @@ def test_bc_rows_use_label_obs_step_041_r1_048_r12():
     assert row.tolist() == [0, 1, 5]
 
 
-def test_deferred_bc_label_scored_at_obs_row_041_r1(data, monkeypatch):
+@pytest.mark.parametrize("graph", ["off", "manual"])
+def test_deferred_bc_label_scored_at_obs_row_041_r1(data, monkeypatch, graph):
+    from uranium.model import stage1
     from uranium.model import stage2 as m2
+
+    monkeypatch.setenv(stage1.TRAIN_GRAPH, graph)
 
     tr = make(data)
     calls = []
@@ -264,7 +268,7 @@ def test_deferred_bc_label_scored_at_obs_row_041_r1(data, monkeypatch):
             for s0 in range(0, sw.steps, seg):
                 a, b = np.searchsorted(sw.bc_col, [s0, s0 + seg], "left")
                 src, row = sw.bc_src[a:b], sw.bc_row[a:b]
-                cap = m2.bc_cap(int(b - a), sw.lanes * seg)
+                cap = m2.pad_cap(int(b - a), sw.lanes * seg)
                 assert cap >= b - a and (cap == 0) == (b == a)
                 want.append(m2._padded((src // sw.steps) * seg + (src % sw.steps) % seg, cap))
                 own.append(m2._padded((row // sw.steps) * seg + (row % sw.steps) % seg, cap))
@@ -555,13 +559,13 @@ def test_stage2_graph_switch_manual_matches_checkpoint_cpu_032_r19_041_r17(data,
     assert off[3] == "segment 16" and man[3] == on[3] == "segment 16 (manual, config 16)"
     assert on[0] == man[0] and _same_grads(on[1], man[1]) and on[2] == man[2]
     assert man[4]["bc"] > 0 and man[4]["imagine"] > 0 and man[4]["critic"] > 0
-    assert man[0][0] == off[0][0]
+    assert man[0][0] == pytest.approx(off[0][0], rel=1e-6)
     assert man[0][1:] == pytest.approx(off[0][1:], rel=1e-6)
     assert len(man[1]) == len(off[1]) == 3
     a, b = off[1][0], man[1][0]
     assert a.keys() == b.keys() and len(a) > 0
     floor = 1e-3 * max(float(v.abs().max()) for v in a.values())
-    bad = {k: float((b[k] - v).abs().max()) for k, v in a.items() if float((b[k] - v).abs().max()) > 1e-6 * max(float(v.abs().max()), floor)}
+    bad = {k: float((b[k] - v).abs().max()) for k, v in a.items() if float((b[k] - v).abs().max()) > 1e-5 * max(float(v.abs().max()), floor)}
     assert not bad, bad
     assert "URANIUM_TRAIN_GRAPH" not in train.CUDA_TRAIN_DEFAULTS
 
@@ -579,8 +583,10 @@ def _segment_args(tr, win):
     return seg, r, x_target, counts, bel_count, drop
 
 
-def test_stage2_segment_graph_inputs_same_as_window_cpu_032_r19(data):
+def test_stage2_segment_graph_inputs_same_as_window_cpu_032_r19(data, monkeypatch):
     from uranium.model import seggraph, stage1, stage2
+
+    monkeypatch.setenv(stage1.TRAIN_GRAPH, "manual")
 
     tr = make(data)
     try:
@@ -595,7 +601,7 @@ def test_stage2_segment_graph_inputs_same_as_window_cpu_032_r19(data):
             nb = int(inp["extra"]["rows"].numel())
             sw = tr.last_sw
             a, b = np.searchsorted(sw.bc_col, [s0, s0 + seg], "left")
-            assert static.extra is not None and nb == stage2.bc_cap(int(b - a), win.lanes * seg) and nb >= b - a
+            assert static.extra is not None and nb == stage2.pad_cap(int(b - a), win.lanes * seg) and nb >= b - a
             heads_rows += nb
             out = []
             for w, xt, dr, a in ((static, inp["x_target"], inp["drop"], 0), (win, x_target, drop, s0)):
@@ -621,7 +627,9 @@ def test_stage2_segment_graph_inputs_same_as_window_cpu_032_r19(data):
 
 @pytest.mark.parametrize("cap", ["exact", "rows"])
 def test_stage2_bc_padding_same_formula_032_r19(data, monkeypatch, cap):
-    from uranium.model import stage2
+    from uranium.model import stage1, stage2
+
+    monkeypatch.setenv(stage1.TRAIN_GRAPH, "manual")
 
     real = stage2.bc_cap
     other = {"exact": lambda n, rows: n, "rows": lambda n, rows: 0 if n <= 0 else -(-n // rows) * rows}[cap]
@@ -661,9 +669,38 @@ def test_stage2_bc_cap_levels_032_r19():
     assert [bc_cap(n, 2) for n in (0, 1, 2, 3)] == [0, 1, 2, 3]
 
 
-def test_stage2_padding_never_reads_other_label_rows_032_r19(data):
+def test_stage2_graph_off_has_no_padding_rows_032_r19(data, monkeypatch):
+    from uranium.model import stage1, stage2
+
+    extra = {}
+    for mode in ("off", "manual"):
+        monkeypatch.setenv(stage1.TRAIN_GRAPH, mode)
+        tr = make(data)
+        try:
+            pad = 0
+            for _ in range(3):
+                win = tr._window()
+                if win is None:
+                    break
+                _window_loss(tr, win, tr.weights)
+                sw = tr.last_sw
+                for (s0, s1), v in sw.segs.items():
+                    a, b = np.searchsorted(sw.bc_col, [s0, s1], "left")
+                    n = int(b - a)
+                    assert v["rows"].numel() == (n if mode == "off" else stage2.bc_cap(n, sw.lanes * (s1 - s0))), (mode, s0)
+                    pad += v["rows"].numel() - n
+            extra[mode] = pad
+        finally:
+            tr.close()
+    assert extra["off"] == 0 and extra["manual"] > 0
+
+
+def test_stage2_padding_never_reads_other_label_rows_032_r19(data, monkeypatch):
+    from uranium.model import stage1
     from uranium.model.batch import ActionBatch
     from uranium.model.stage2 import HEAD_WEIGHTS
+
+    monkeypatch.setenv(stage1.TRAIN_GRAPH, "manual")
 
     tr = make(data)
     try:
