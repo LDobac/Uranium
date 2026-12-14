@@ -20,6 +20,7 @@ from uranium.env import env_choice
 from uranium.model.batch import ObsBatch
 from uranium.model.config import UraniumNetConfig
 from uranium.model.core import State
+from uranium.model.layers import load_state, no_simnorm_norm
 from uranium.model.net import UraniumNet
 from uranium.step import STEP_FRAMES
 
@@ -288,7 +289,7 @@ class ModelPolicy:
         probe.close()
         self._check_dims(w.cfg)
         self.net = UraniumNet(w.cfg, table_columns()).to(self.device).eval()
-        self.net.load_state_dict(w.state)
+        load_state(self.net, w.state, w.dir / MODEL_FILE, CheckpointError)
         self.kernels = kernels.meta(self.net, self.device)
         self.cfg_dict = w.cfg.to_dict()
         self.checkpoint, self.version, self.sha256 = w.name, w.version, w.sha256
@@ -325,7 +326,8 @@ class ModelPolicy:
         have = {k: tuple(v.shape) for k, v in self.net.state_dict().items()}
         got = {k: tuple(v.shape) for k, v in w.state.items()}
         if have != got:
-            raise CheckpointError(f"{checkpoint}: parameter names or shapes differ from the served model (032-R16)")
+            why = no_simnorm_norm(have, got)
+            raise CheckpointError(f"{checkpoint}: {why or 'parameter names or shapes differ from the served model'} (032-R16)")
         with self.lock:
             self.pending = w
         return w.version
@@ -336,7 +338,7 @@ class ModelPolicy:
             w, self.pending = self.pending, None
         if w is None:
             return
-        self.net.load_state_dict(w.state)
+        load_state(self.net, w.state, w.dir / MODEL_FILE, CheckpointError)
         self.bank = self.net.refresh_state(self.bank)
         if self.graphed is not None:
             self.graphed.reset()

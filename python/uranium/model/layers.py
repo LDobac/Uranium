@@ -134,3 +134,20 @@ def entropy(logp):
 def simnorm(x, group: int):
     shape = x.shape
     return F.softmax(x.float().view(*shape[:-1], shape[-1] // group, group), -1).view(shape)
+
+
+def no_simnorm_norm(have, got) -> str | None:
+    old = sorted(k for k in set(have) - set(got) if ".x_norm." in k)
+    if not old:
+        return None
+    return f"weights have no LayerNorm ahead of SimNorm (missing {old[:3]}); checkpoints from before 032-R31 ⑤ (2026-12-14) do not load"
+
+
+def load_state(module, state, where, error=RuntimeError) -> None:
+    try:
+        module.load_state_dict(state)
+    except RuntimeError as e:
+        why = no_simnorm_norm(module.state_dict(), state)
+        if why is None:
+            raise
+        raise error(f"{where}: {why}: {e}") from None

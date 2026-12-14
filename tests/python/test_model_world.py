@@ -152,6 +152,53 @@ def test_old_checkpoint_without_simnorm_layernorm_refused_032_r31(tmp_path):
         train.load_model(net, tmp_path / "old.safetensors")
 
 
+def test_other_load_errors_keep_their_message_032_r31(tmp_path):
+    from safetensors.torch import save_file
+
+    from uranium import train
+
+    net, model = setup()
+    sd = {k: v.contiguous() for k, v in net.state_dict().items()}
+    k = next(k for k in sorted(sd) if k.endswith(".weight") and sd[k].dim() == 2)
+    sd[k] = torch.zeros(sd[k].shape[0] + 1, sd[k].shape[1])
+    save_file(sd, str(tmp_path / "bad.safetensors"))
+    with pytest.raises(RuntimeError, match="size mismatch") as e:
+        train.load_model(net, tmp_path / "bad.safetensors")
+    assert "LayerNorm" not in str(e.value)
+
+
+def test_head_layernorm_touches_only_latent_035_ac1():
+    net, model = setup()
+    rows = 4
+    g = torch.Generator().manual_seed(9)
+    gr = torch.randn(rows, net.cfg.state_width(), generator=g)
+    a = torch.randn(rows, model.cfg.action, generator=g)
+    b = torch.randn(rows, model.cfg.sample, generator=g)
+    for k, head in zip((1, 8, 32), model.heads_k):
+        with torch.no_grad():
+            before = model.heads(gr, a, b, k)
+            head.x_norm.weight.copy_(torch.rand(head.x_norm.weight.shape, generator=g) * 3)
+            head.x_norm.bias.copy_(torch.randn(head.x_norm.bias.shape, generator=g))
+            after = model.heads(gr, a, b, k)
+        assert not torch.allclose(after.x, before.x)
+        for name in ("self_logits", "priv_logits", "event", "outcome", "terminal", "mask"):
+            assert torch.equal(getattr(after, name), getattr(before, name)), name
+
+
+def test_ema_copy_has_layernorm_and_follows_updates_035_r2():
+    net, model = setup()
+    ema = model.ema.enc.x_norm
+    assert isinstance(ema, torch.nn.LayerNorm) and not ema.weight.requires_grad
+    torch.testing.assert_close(ema.weight, net.encoder.x_norm.weight.detach())
+    with torch.no_grad():
+        net.encoder.x_norm.weight.fill_(3.0)
+        net.encoder.x_norm.bias.fill_(-1.0)
+    w0, b0 = ema.weight.clone(), ema.bias.clone()
+    model.ema.update(net.encoder, 0.25)
+    torch.testing.assert_close(ema.weight, w0 + 0.25 * (3.0 - w0))
+    torch.testing.assert_close(ema.bias, b0 + 0.25 * (-1.0 - b0))
+
+
 def test_unknown_action_replaces_whole_input_035_ac1():
     net, model = setup()
     a = torch.randn(4, model.cfg.action)

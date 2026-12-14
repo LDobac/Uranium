@@ -26,12 +26,12 @@ def tiny(seed: int = 0, **over) -> UraniumNet:
     return mk.tiny_net(seed, SIDE, **over)
 
 
-def save_ckpt(d, net: UraniumNet, schema=(feat.SCHEMA_VERSION, feat.ACTION_SCHEMA_VERSION), manifest: bool = False):
+def save_ckpt(d, net: UraniumNet, schema=(feat.SCHEMA_VERSION, feat.ACTION_SCHEMA_VERSION), manifest: bool = False, drop: str | None = None):
     from safetensors.torch import save_file
 
     d.mkdir(parents=True, exist_ok=True)
     sd = net.state_dict()
-    save_file({f"net.{k}": sd[k].detach().cpu().contiguous() for k in sorted(sd)}, str(d / "model.safetensors"))
+    save_file({f"net.{k}": sd[k].detach().cpu().contiguous() for k in sorted(sd) if drop is None or drop not in k}, str(d / "model.safetensors"))
     meta = {"net_config": net.cfg.to_dict(), "feature_schema": schema[0], "action_schema": schema[1]}
     (d / "train_state.json").write_text(json.dumps(meta), encoding="utf-8")
     if manifest:
@@ -213,6 +213,16 @@ def test_weight_swap_refuses_other_shapes_032_r16(tmp_path):
     other = save_ckpt(tmp_path / "b", tiny(core={"hidden": 48}))
     with pytest.raises(CheckpointError, match="032-R16"):
         p.request_load(str(other))
+    assert p.pending is None
+
+
+def test_old_checkpoint_without_simnorm_layernorm_refused_032_r31(tmp_path):
+    old = save_ckpt(tmp_path / "old", tiny(), drop=".x_norm.")
+    with pytest.raises(CheckpointError, match="LayerNorm ahead of SimNorm"):
+        policy(old)
+    p = policy(save_ckpt(tmp_path / "new", tiny()))
+    with pytest.raises(CheckpointError, match="LayerNorm ahead of SimNorm"):
+        p.request_load(str(old))
     assert p.pending is None
 
 
