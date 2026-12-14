@@ -5,7 +5,8 @@
 
 ## 1. 고정 목록 (공용 `datasets/replays/build/hashes/`)
 
-- 2026-12-14 22:42~22:47 생성, bc250(1번), 코드 `area2-s2cells` 브랜치(목록 생성 코드는 이후 수정과 같은 결과), seed 20261214(반 바퀴 BC 표본만 기존 `half_round_seed.txt` 20261205).
+- 2026-12-14 22:42~22:47 생성, bc250(1번), 코드 `area2-s2cells` 브랜치, seed 20261214(반 바퀴 BC 표본만 기존 `half_round_seed.txt` 20261205).
+- 재현 확인 2026-12-15: master `4fe2aead` 코드로 bc250(1번)에서 같은 명령·seed로 다시 뽑은 다섯 파일 sha256이 아래 공용 사본과 모두 같음.
 - 출처: BC = community·personal·scr_ladder·stardata·botgen, 교사 = botgen(사용자 확인 2026-12-15 K554, 041-R37).
 
 | 파일 | 판(줄) | step | sha256 |

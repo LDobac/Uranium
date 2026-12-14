@@ -311,6 +311,12 @@ def test_compare2_mix_subset_sized_for_every_cell_041_r37(tmp_path):
         c2.draw_mix(human, teacher, [], ["botgen"], 6, 7)
 
 
+def test_compare2_subset_mix_refuses_steps_041_r37(tmp_path):
+    a = SimpleNamespace(cells=CELLS, kind="mix", seed=3, out=tmp_path / "m.txt", steps=100, cfg_root=ROOT, data_root=tmp_path,
+                        shard_root=None, folders=None, step_frames=0, force=False)
+    with pytest.raises(ValueError, match="sized by the mix cells"):
+        c2.subset_main(a)
+    assert not (tmp_path / "m.txt").exists()
 
 
 def _shared(tmp_path, folder):
