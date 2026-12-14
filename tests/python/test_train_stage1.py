@@ -1309,9 +1309,11 @@ def test_skip_with_nan_grads_graph_on_gpu_041_r3_041_ac13(data, monkeypatch):
         assert torch.isfinite(got).all() and float((got - v).abs().max()) <= 1e-6 * max(float(v.abs().max()), 1e-12), k
 
 
-def test_skip_diagnostic_saved_and_replays_window_041_r3_041_ac15_k544(data, tmp_path, monkeypatch):
+@pytest.mark.parametrize("prefetch", ["off", "on"])
+def test_skip_diagnostic_saved_and_replays_window_041_r3_041_ac15_k544(data, tmp_path, monkeypatch, prefetch):
     from uranium import train
 
+    monkeypatch.setenv(train.PREFETCH, prefetch)
     _force_skips(monkeypatch, (1, 2))
     ref = make(data)
     try:
