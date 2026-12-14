@@ -22,7 +22,9 @@ AXES = (BASE, "world", "teacher_share", "race_share", "round_share")
 AXIS_KEYS = {BASE: (), "world": ("stage2.world",), "teacher_share": ("stage2.teacher_share",), "race_share": ("stage2.race_share",),
              "round_share": ("stage2.round_share", "stage2.dagger_shards")}
 AXIS_KIND = {"world": "bc", "teacher_share": "mix", "race_share": "mix", "round_share": "round"}
-COMBO_AXES = ("world", "teacher_share", "race_share")
+COMBO_AXES = ("teacher_share", "race_share")
+MIX_KINDS = ("mix", "round")
+MIX_WAIT = "mix cells"
 NOT_JUDGED = ("train.grad_terms_every",)
 KEPT = ("explicit", "belief")
 SHOWN = ("explicit_all", "recon", "game_values", "event", "outcome")
@@ -31,8 +33,10 @@ COMBO = "combo"
 COMBO_CONFIG = "config.toml"
 SUBSETS = ("bc", "mix", "val")
 MIX_GROW = 1.05
+WAIT_WORLD = ("waits for the weight winner: after the weight cells, set common.mix_world and [stage2] world of every mix and round cell "
+              "to the [stage2] world of the weight winner, then train them (041-R37)")
 KEPT_RULE = ("world model (explicit label loss without the outcome term, K534) and belief NLL kept against the stage 1 end checkpoint: "
-             "paired game bootstrap 95% interval of cell - stage 1 not above 0 (better counts as kept, default proposal, unconfirmed; 041-R37)")
+             "paired game bootstrap 95% interval of cell - stage 1 not above 0 (better counts as kept; 041-R37, user confirmed 2026-12-15 K554)")
 WIN_RULE = ("per item the candidates are its cells (weight cells) or its cells + the ratio base cell; the winner is the lowest BC validation NLL "
             "value among the kept cells; BC differences to the winner with their paired game bootstrap interval beside (041-R37, K260, K529)")
 COMBO_RULE = ("winner values that differ from the ratio base cell merged into its config, one cell; candidates = combo + every mix cell, "
@@ -62,6 +66,7 @@ class Plan:
     bc_base: str
     mix_base: str
     cells: list = field(default_factory=list)
+    mix_world: float | None = None
 
     def by_name(self) -> dict:
         return {c.name: c for c in self.cells}
@@ -91,6 +96,8 @@ def load_plan(path: Path) -> Plan:
         raise ValueError(f"{path}: {STAGE1} and {COMBO} are reserved folder names")
     plan = Plan(int(c.pop("steps")), float(c.pop("warmup_share")), float(c.pop("lr")), list(c.pop("sources")), list(c.pop("teacher_sources")),
                 str(c.pop("bc_subset")), str(c.pop("mix_subset")), str(c.pop("val_list")), str(c.pop("bc_base")), str(c.pop("mix_base")), cells)
+    mw = c.pop("mix_world", None)
+    plan.mix_world = None if mw is None else float(mw)
     if c:
         raise ValueError(f"{path}: unknown keys {sorted(c)} in [common]")
     if not plan.val_list:
@@ -161,8 +168,10 @@ def check_cell_config(plan: Plan, cell: Cell, root: Path) -> list[str]:
         bad.append(f"[data] sources {data.sources} != common.sources {plan.sources}")
     if sorted(s2.teacher_sources) != sorted(plan.teacher_sources):
         bad.append(f"[stage2] teacher_sources {s2.teacher_sources} != common.teacher_sources {plan.teacher_sources}")
-    if cell.kind in ("mix", "round") and s2.teacher_share is None:
+    if cell.kind in MIX_KINDS and s2.teacher_share is None:
         bad.append("[stage2] teacher_share missing (041-R26)")
+    if cell.kind in MIX_KINDS and plan.mix_world is not None and s2.world != plan.mix_world:
+        bad.append(f"[stage2] world {s2.world} != common.mix_world {plan.mix_world}, the weight winner (041-R37)")
     if cell.kind == "round" and (s2.round_share is None or not s2.dagger_shards):
         bad.append("[stage2] round_share and dagger_shards needed by a round cell (041-R22 ④)")
     return bad
@@ -184,6 +193,8 @@ def check_plan(plan: Plan, root: Path) -> dict:
             if outside:
                 bad.append(f"changes outside the {c.axis} axis against {plan.ref_of(c)}: {outside} (one item per cell, 041-R37)")
         out[c.name] = {"problems": bad, "changes": {k: list(v) for k, v in diff.items()}}
+        if c.kind in MIX_KINDS and plan.mix_world is None:
+            out[c.name]["waiting"] = WAIT_WORLD
     return out
 
 
@@ -229,7 +240,7 @@ class Results:
         self.w = None
         self.expect: dict = {}
         self.cache: dict = {}
-        self.stage1_fp = None
+        self.stage1 = None
 
     def _open(self, name: str):
         from uranium.diag.gate import report as gr
@@ -242,19 +253,24 @@ class Results:
             self.layout = c1.gate_layout(meta)
         exp = self.expect.get(name)
         _gate_check(meta, path, self.data_tag, self.layout, exp is not None, None if exp is None else exp["update"])
-        ts = meta.get("train_stage") or {}
+        ts = meta.get("train_stage")
         if exp is None:
+            if ts is None or not ts.get("fingerprint"):
+                raise ValueError(f"{path}: the gate pass does not record the stage 1 checkpoint fingerprint (train_stage): run gate again with this code, "
+                                 "the cells check their start against it (041-R37)")
             if (ts.get("stage") or 1) != 1:
                 raise ValueError(f"{path}: {STAGE1} must be a pass over the stage 1 end checkpoint, not stage {ts.get('stage')} (041-R37)")
-            self.stage1_fp = ts.get("fingerprint")
+            self.stage1 = {"fingerprint": ts["fingerprint"], "step": c1.train_step_of(meta)}
         else:
             got = gate_digest(meta)
             if got != exp["digest"]:
                 bad = sorted(k for k in got if got[k] != exp["digest"][k])
                 raise ValueError(f"{path}: the checkpoint was trained with another {bad} than the cell config {exp['config']} now: train and measure the cell again")
-            start = (ts.get("init_from") or {}).get("fingerprint")
-            if self.stage1_fp is not None and start != self.stage1_fp:
-                raise ValueError(f"{path}: the cell started from another checkpoint than the {STAGE1} pass measures (041-R37: every cell from the stage 1 end)")
+            start = ts.get("init_from") or {}
+            have = {"fingerprint": start.get("fingerprint"), "step": None if start.get("step") is None else int(start["step"])}
+            if self.stage1 is not None and have != self.stage1:
+                raise ValueError(f"{path}: the cell started from {have}, the {STAGE1} pass measures {self.stage1} "
+                                 "(041-R37: every cell from the stage 1 end checkpoint)")
         if not meta.get("done"):
             return None
         run = gr.Run(path)
@@ -321,9 +337,31 @@ def combo_config(plan: Plan, changes: dict, cfg_root: Path) -> dict:
     return merged
 
 
+def _row_head(c: Cell, cfg_root: Path) -> dict:
+    cfg, _, _, _ = load_cell(cfg_root / c.config)
+    return {"cell": c.name, "kind": c.kind, "axis": c.axis, "config": c.config, "note": c.note, "lanes": cfg.lanes, "T": cfg.steps}
+
+
+def mix_wait(plan: Plan, world: dict | None, cfg_root: Path) -> str | None:
+    if plan.mix_world is None:
+        return WAIT_WORLD
+    win = (world or {}).get("winner")
+    if win is None:
+        raise ValueError(f"common.mix_world {plan.mix_world} set before the weight cells name a winner: leave it unset until they do (041-R37)")
+    w = effective(cfg_root / plan.by_name()[win].config)["stage2.world"]
+    if w != plan.mix_world:
+        raise ValueError(f"common.mix_world {plan.mix_world} is not the [stage2] world {w} of the weight winner {win} (041-R37)")
+    for c in plan.cells:
+        if c.kind in MIX_KINDS:
+            cw = effective(cfg_root / c.config)["stage2.world"]
+            if cw != plan.mix_world:
+                raise ValueError(f"{c.config}: [stage2] world {cw}, the weight winner {win} has {w}: set it, then train and measure the cell (041-R37)")
+    return None
+
+
 def _cell_row(plan: Plan, c: Cell, cfg_root: Path, res: Results, stage1: dict | None) -> dict:
     cfg, _, _, _ = load_cell(cfg_root / c.config)
-    row = {"cell": c.name, "kind": c.kind, "axis": c.axis, "config": c.config, "note": c.note, "lanes": cfg.lanes, "T": cfg.steps}
+    row = _row_head(c, cfg_root)
     log = res.root / c.name / TRAIN_LOG
     if log.exists():
         row["train"] = c1.log_stats(log, cfg.lanes, cfg.steps, cfg.warmup)
@@ -347,21 +385,29 @@ def build_table(plan: Plan, cfg_root: Path, res: Results) -> dict:
         cfg, _, _, _ = load_cell(cfg_root / c.config)
         res.expect[c.name] = {"update": cfg.total, "digest": cell_digest(cfg_root / c.config, c.kind), "config": c.config}
     stage1 = res.metrics(STAGE1)
-    rows = {c.name: _cell_row(plan, c, cfg_root, res, stage1) for c in cells}
+    rows = {c.name: _cell_row(plan, c, cfg_root, res, stage1) for c in cells if c.kind == "bc"}
+    groups = {}
+    world = [c.name for c in cells if c.axis == "world"]
+    if world:
+        groups["world"] = choose(world, rows, res)
+    wait = mix_wait(plan, groups.get("world"), cfg_root)
+    for c in cells:
+        if c.kind != "bc":
+            rows[c.name] = _cell_row(plan, c, cfg_root, res, stage1) if wait is None else {**_row_head(c, cfg_root), "kept": None, "waiting": wait}
     due = []
     if stage1 is None:
         due.append({"cell": STAGE1, "why": f"gate run --val-list <common.val_list> on the stage 1 end checkpoint into {STAGE1}/{GATE_END} (041-R37)"})
     for c in cells:
-        if res.metrics(c.name) is None:
+        if (c.kind == "bc" or wait is None) and res.metrics(c.name) is None:
             due.append({"cell": c.name, "why": f"train2 --init <stage 1 end> --cell {c.kind} --config {c.config}, then gate run --policy --val-list into {c.name}/{GATE_END}"})
-    groups = {}
-    for axis in ("world", "teacher_share", "race_share", "round_share"):
+    if wait is not None and any(c.kind != "bc" for c in cells):
+        due.append({"cell": MIX_WAIT, "why": wait})
+    for axis in ("teacher_share", "race_share", "round_share"):
         members = [c.name for c in cells if c.axis == axis]
         if not members:
             continue
-        if axis != "world":
-            members = [plan.mix_base] + members
-        groups[axis] = choose(members, rows, res)
+        members = [plan.mix_base] + members
+        groups[axis] = choose(members, rows, res) if wait is None else {"members": members, "pending": members, "winner": None, "waiting": True}
     combo = None
     if all(groups.get(a, {}).get("winner") is not None for a in COMBO_AXES if a in groups) and any(a in groups for a in COMBO_AXES):
         changes = combo_changes(plan, groups, cfg_root)
@@ -427,6 +473,9 @@ def markdown(t: dict) -> str:
     out = "\n".join(lines) + "\n"
     for axis, g in t["groups"].items():
         out += f"\n항목 {axis}: 후보 {', '.join(g['members'])}"
+        if g.get("waiting"):
+            out += " — 대기(가중 칸 승자 → common.mix_world·칸 설정 world 뒤 학습)\n"
+            continue
         if g.get("pending"):
             out += f" — 대기 {', '.join(g['pending'])}\n"
             continue
@@ -442,7 +491,7 @@ def markdown(t: dict) -> str:
             out += "\n조합 칸: 없음(기준과 다른 승자 항목이 하나 이하)\n"
         else:
             out += "\n조합 칸: " + ", ".join(f"{k} = {v['value']!r} ({v['from']})" for k, v in c["changes"].items()) + "\n"
-    out += ("\n- 유지 = 단계 ① 끝 대비 세계 모델(승패 뺀 명시 정답 손실)·belief NLL의 판 단위 짝 부트스트랩 95% 구간이 0보다 위가 아님(나음 포함, 기본안(미확정))\n"
+    out += ("\n- 유지 = 단계 ① 끝 대비 세계 모델(승패 뺀 명시 정답 손실)·belief NLL의 판 단위 짝 부트스트랩 95% 구간이 0보다 위가 아님(나음 포함, 사용자 확인 2026-12-15 K554)\n"
             "- 승자 = 유지 칸 중 BC 검증 NLL 값 최저, 승자 대비 차 구간이 0을 포함하면 잡음 폭 안 동률(041-R37, seed 재실행 없음 K529)\n")
     if t["due"]:
         out += "\n다음 칸:\n" + "".join(f"- {d['cell']}: {d['why']}\n" for d in t["due"])
@@ -516,8 +565,11 @@ def draw_mix(human: list, teacher: list, cells: list, teacher_sources: list, ste
         raise ValueError("no mix cells in the plan: nothing to size the human subset for (041-R37)")
     steps = max(1, min(have, math.ceil(bc_need(teacher, cells, teacher_sources, step_frames))))
     by_unit: dict = {}
+    game: dict = {}
     for it in human:
         by_unit.setdefault(split.unit_of(it.meta), []).append(it)
+        game[it.key[0]] = game.get(it.key[0], 0) + train2.bc_steps(it, step_frames)
+    half_game = max(game.values(), default=0) / 2
     while True:
         if steps >= have:
             pick, rep = sorted(units), {"steps": have, "units": len(units), "seed": seed, "sources": "all"}
@@ -527,11 +579,18 @@ def draw_mix(human: list, teacher: list, cells: list, teacher_sources: list, ste
         checks = {}
         for share, race, cseed in cells:
             _, info = train2.mix_items(items, teacher_sources, share, cseed, step_frames, race)
-            checks[f"{share}:{race}"] = {"share_got": info["share_got"], "short": info["short"], "fraction": info["fraction"]}
-        if not any(v["short"] for v in checks.values()) or steps >= have:
+            off_steps = info["human_kept_steps"] - info["teacher_steps"] * (1.0 - share) / share
+            checks[f"{share}:{race}"] = {"share": share, "share_got": info["share_got"], "short": info["short"], "fraction": info["fraction"],
+                                         "steps_off": round(off_steps), "rounding": round(half_game * len(info["strata"]))}
+        off = sorted(k for k, v in checks.items() if v["short"] or v["fraction"] >= 1.0 or abs(v["steps_off"]) > v["rounding"])
+        if not off:
             break
+        if steps >= have:
+            raise ValueError(f"every target map human game of the train share ({have} steps) still leaves mix cells {off} short of a race stratum, "
+                             "using the whole human subset or off their teacher share by more than game rounding (half the largest game per stratum): "
+                             f"{json.dumps({k: checks[k] for k in off}, default=str)} (041-R37, R34)")
         steps = min(have, math.ceil(steps * MIX_GROW))
-    return pick, {"human": rep, "human_steps_available": have, "cells": checks, "short_left": any(v["short"] for v in checks.values())}
+    return pick, {"human": rep, "human_steps_available": have, "cells": checks}
 
 
 def subset_main(a) -> int:
@@ -544,6 +603,8 @@ def subset_main(a) -> int:
     from uranium.storage.config import StorageConfig
 
     plan = load_plan(a.cells)
+    if a.kind == "mix" and a.steps:
+        raise ValueError("--steps: the mix subset is sized by the mix cells (041-R37), leave it out")
     root = a.data_root or StorageConfig.from_env().shared
     out = a.out if a.out.is_absolute() else root / a.out
     if out.exists() and not a.force:

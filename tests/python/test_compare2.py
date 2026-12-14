@@ -35,6 +35,7 @@ def test_compare2_cell_configs_041_r37_k549():
     out = c2.check_plan(plan, ROOT)
     assert {k: v["problems"] for k, v in out.items() if v["problems"]} == {}
     assert {k: set(v["changes"]) for k, v in out.items()} == EXPECTED_CHANGES
+    assert plan.mix_world is None and {k for k, v in out.items() if v.get("waiting")} == {c.name for c in plan.cells if c.kind == "mix"}
     assert out["w025"]["changes"]["stage2.world"] == [1.0, 0.25] and out["w050"]["changes"]["stage2.world"] == [1.0, 0.5]
     assert out["mix_t40"]["changes"]["stage2.teacher_share"] == [0.595, 0.4] and out["mix_t75"]["changes"]["stage2.teacher_share"] == [0.595, 0.75]
     assert out["race_uniform"]["changes"]["stage2.race_share"] == ["cp4", "uniform"]
@@ -127,12 +128,27 @@ def _cell(bc, explicit=1.0, belief=2.0):
     return _m(BC=bc, explicit=explicit, belief=belief, explicit_all=1.2, recon=0.3, game_values=0.7, event=0.1, outcome=0.2)
 
 
+def _mixed(tmp_path, world):
+    shutil.copytree(ROOT / "config" / "compare2", tmp_path / "config" / "compare2")
+    plan = c2.load_plan(tmp_path / c2.CELLS)
+    for c in plan.cells:
+        if c.kind == "mix":
+            p = tmp_path / c.config
+            p.write_text(p.read_text(encoding="utf-8").replace("world = 1.0", f"world = {world}"), encoding="utf-8")
+    p = tmp_path / c2.CELLS
+    p.write_text(p.read_text(encoding="utf-8").replace('mix_base = "mix_base"\n', f'mix_base = "mix_base"\nmix_world = {world}\n'), encoding="utf-8")
+    plan = c2.load_plan(p)
+    assert plan.mix_world == world
+    return plan
+
+
 def test_compare2_table_winners_kept_and_combo_041_r37_k260_k263(tmp_path):
     t = {c2.STAGE1: _b(**S1), "w025": _cell(3.0), "w050": _cell(2.9, belief=1.95), "w100": _cell(2.8, explicit=1.05),
          "mix_base": _cell(2.5), "mix_t40": _cell(2.4), "mix_t75": _cell(2.6), "race_natural": _cell(2.395), "race_uniform": _cell(2.7)}
-    plan = c2.load_plan(CELLS)
+    plan = _mixed(tmp_path, 0.5)
+    assert {k: v["problems"] for k, v in c2.check_plan(plan, tmp_path).items() if v["problems"] or v.get("waiting")} == {}
     res = _Fake(tmp_path, t)
-    out = c2.build_table(plan, ROOT, res)
+    out = c2.build_table(plan, tmp_path, res)
     rows = {r["cell"]: r for r in out["rows"]}
     assert rows["w100"]["kept"] is False and rows["w050"]["kept"] is True and rows["w050"]["vs_stage1"]["belief"]["verdict"] == c1.BETTER
     g = out["groups"]
@@ -142,42 +158,96 @@ def test_compare2_table_winners_kept_and_combo_041_r37_k260_k263(tmp_path):
     assert g["race_share"]["winner"] == "race_natural" and g["race_share"]["vs_winner"]["mix_base"]["verdict"] == c1.WORSE
     assert "round_share" not in g
     combo = out["combo"]
-    assert combo["run"] and combo["from"] == ["mix_t40", "race_natural", "w050"]
-    assert {k: v["value"] for k, v in combo["changes"].items()} == {"stage2.world": 0.5, "stage2.teacher_share": 0.4, "stage2.race_share": "natural"}
+    assert combo["run"] and combo["from"] == ["mix_t40", "race_natural"]
+    assert {k: v["value"] for k, v in combo["changes"].items()} == {"stage2.teacher_share": 0.4, "stage2.race_share": "natural"}
     assert [d["cell"] for d in out["due"]] == [c2.COMBO]
     j = tmp_path / "t.json"
     j.write_text(json.dumps(out, default=float), encoding="utf-8")
     dest = tmp_path / c2.COMBO / c2.COMBO_CONFIG
-    args = SimpleNamespace(cells=CELLS, cfg_root=ROOT, table=j, out=dest)
+    args = SimpleNamespace(cells=tmp_path / c2.CELLS, cfg_root=tmp_path, table=j, out=dest)
     assert c2.combine_main(args) == 0
     cfg = tomllib.loads(dest.read_text(encoding="utf-8"))
     assert cfg["stage2"]["world"] == 0.5 and cfg["stage2"]["teacher_share"] == 0.4 and cfg["stage2"]["race_share"] == "natural"
     assert cfg["data"]["subset"] == plan.mix_subset and cfg["train"]["total"] == 2442 and "#" not in dest.read_text(encoding="utf-8")
     res = _Fake(tmp_path, t)
-    out = c2.build_table(plan, ROOT, res)
+    out = c2.build_table(plan, tmp_path, res)
     assert [d["cell"] for d in out["due"]] == [c2.COMBO] and "train2 --init" in out["due"][0]["why"]
     t[c2.COMBO] = {k: (v, v + 0.01 * Z[::-1]) for k, (v, _) in _cell(2.39).items()}
-    out = c2.build_table(plan, ROOT, _Fake(tmp_path, t))
+    out = c2.build_table(plan, tmp_path, _Fake(tmp_path, t))
     assert out["due"] == [] and out["groups"][c2.COMBO]["winner"] == c2.COMBO and out["groups"][c2.COMBO]["ties"] == ["mix_t40", "race_natural"]
     md = c2.markdown(out)
-    assert "승자 combo" in md and "잡음 폭 안 동률" in md and "기본안(미확정)" in md
-    dest.write_text(dest.read_text(encoding="utf-8").replace("world = 0.5", "world = 0.25"), encoding="utf-8")
+    assert "승자 combo" in md and "잡음 폭 안 동률" in md and "K554" in md
+    dest.write_text(dest.read_text(encoding="utf-8").replace("teacher_share = 0.4", "teacher_share = 0.75"), encoding="utf-8")
     with pytest.raises(ValueError, match="not the combo"):
-        c2.build_table(plan, ROOT, _Fake(tmp_path, t))
+        c2.build_table(plan, tmp_path, _Fake(tmp_path, t))
+
+
+def test_compare2_mix_cells_wait_for_weight_winner_041_r37(tmp_path):
+    t = {c2.STAGE1: _b(**S1), "w025": _cell(3.0), "w050": _cell(2.9), "w100": _cell(2.8), "mix_base": _cell(2.5), "mix_t40": _cell(2.4)}
+    plan = c2.load_plan(CELLS)
+    out = c2.build_table(plan, ROOT, _Fake(tmp_path, t))
+    rows = {r["cell"]: r for r in out["rows"]}
+    assert out["groups"]["world"]["winner"] == "w100"
+    assert all(rows[c.name]["kept"] is None and "values" not in rows[c.name] and rows[c.name]["waiting"] == c2.WAIT_WORLD
+               for c in plan.cells if c.kind == "mix")
+    assert out["groups"]["teacher_share"]["waiting"] and out["groups"]["teacher_share"]["winner"] is None and out["combo"] is None
+    assert [d["cell"] for d in out["due"]] == [c2.MIX_WAIT] and "대기(가중 칸 승자" in c2.markdown(out)
+    early = _mixed(tmp_path / "a", 1.0)
+    with pytest.raises(ValueError, match="before the weight cells name a winner"):
+        c2.build_table(early, tmp_path / "a", _Fake(tmp_path, {"w025": _cell(3.0)}))
+    other = _mixed(tmp_path / "b", 0.5)
+    with pytest.raises(ValueError, match="not the \\[stage2\\] world 1.0 of the weight winner w100"):
+        c2.build_table(other, tmp_path / "b", _Fake(tmp_path, t))
+    p = tmp_path / "b" / other.by_name()["mix_t40"].config
+    p.write_text(p.read_text(encoding="utf-8").replace("world = 0.5", "world = 1.0"), encoding="utf-8")
+    bad = {k: v["problems"] for k, v in c2.check_plan(other, tmp_path / "b").items() if v["problems"]}
+    assert any("common.mix_world" in x for x in bad["mix_t40"])
+    with pytest.raises(ValueError, match="mix_t40.toml: \\[stage2\\] world 1.0"):
+        c2.build_table(other, tmp_path / "b", _Fake(tmp_path, {**t, "w050": _cell(2.7)}))
 
 
 def test_compare2_table_waits_and_no_combo_041_r37(tmp_path):
     plan = c2.load_plan(CELLS)
     t = {"w025": _cell(3.0)}
     out = c2.build_table(plan, ROOT, _Fake(tmp_path, t))
-    assert out["due"][0]["cell"] == c2.STAGE1 and {d["cell"] for d in out["due"][1:]} == set(EXPECTED_CHANGES) - {"w025"}
+    assert out["due"][0]["cell"] == c2.STAGE1 and [d["cell"] for d in out["due"][1:]] == ["w050", "w100", c2.MIX_WAIT]
     assert out["groups"]["world"]["pending"] == ["w025", "w050", "w100"] and out["combo"] is None
     t = {c2.STAGE1: _b(**S1), "w025": _cell(3.0), "w050": _cell(2.9), "w100": _cell(2.8), "mix_base": _cell(2.5), "mix_t40": _cell(2.6),
          "mix_t75": _cell(2.6), "race_natural": _cell(2.55), "race_uniform": _cell(2.7, explicit=1.1)}
-    out = c2.build_table(plan, ROOT, _Fake(tmp_path, t))
+    plan = _mixed(tmp_path, 1.0)
+    out = c2.build_table(plan, tmp_path, _Fake(tmp_path, t))
     assert out["groups"]["world"]["winner"] == "w100" and out["groups"]["teacher_share"]["winner"] == "mix_base"
     assert out["groups"]["race_share"]["dropped"] == ["race_uniform"] and out["combo"]["run"] is False and out["due"] == []
     assert out["combo"]["changes"] == {} and "조합 칸: 없음" in c2.markdown(out)
+
+
+def test_compare2_results_check_cells_start_at_stage1_end_041_r37(tmp_path, monkeypatch):
+    from dataclasses import asdict
+
+    plan = c2.load_plan(CELLS)
+    cfg_path = ROOT / plan.by_name()["mix_t40"].config
+    cfg, data, net, s2 = c2.load_cell(cfg_path)
+    tag = c1.GATE_VAL_LIST + "0" * 64
+    gate = {"cond": "truth", "policy": True, "lanes": 8, "steps": 256}
+    metas = {c2.STAGE1: {"data": tag, "cfg": gate, "train_step": 4000}}
+    monkeypatch.setattr(c1, "gate_meta", lambda path: metas.get(Path(path).parent.name))
+    with pytest.raises(ValueError, match="train_stage"):
+        c2.Results(tmp_path, 8, 0, tag).metrics(c2.STAGE1)
+    metas[c2.STAGE1]["train_stage"] = {"stage": None, "fingerprint": "f1"}
+    cell = {"data": tag, "cfg": gate, "train_step": 2442, "train_config": asdict(cfg), "train_net": net,
+            "train_stage": {"stage": 2, "cell": "mix", "stage2": json.loads(json.dumps(asdict(s2))), "sources": data.sources,
+                            "init_from": {"fingerprint": "f1", "step": 3000}}}
+    metas["mix_t40"] = cell
+    for start, ok in (({"fingerprint": "f1", "step": 3000}, False), ({"fingerprint": "f0", "step": 4000}, False), ({"fingerprint": "f1", "step": 4000}, True)):
+        cell["train_stage"]["init_from"] = start
+        res = c2.Results(tmp_path, 8, 0, tag)
+        res.expect["mix_t40"] = {"update": 2442, "digest": c2.gate_digest(cell), "config": str(cfg_path)}
+        assert res.metrics(c2.STAGE1) is None and res.stage1 == {"fingerprint": "f1", "step": 4000}
+        if ok:
+            assert res.metrics("mix_t40") is None
+        else:
+            with pytest.raises(ValueError, match="the cell started from"):
+                res.metrics("mix_t40")
 
 
 def test_compare2_gate_meta_checks_041_r37_k550(tmp_path):
@@ -224,7 +294,7 @@ def test_compare2_mix_subset_sized_for_every_cell_041_r37(tmp_path):
     human = [_fake(_hx(f"h{s}{r}{i}"), s, r, 100) for s in ("scr_ladder", "community") for r, n in (("T", 15), ("P", 50), ("Z", 35)) for i in range(n)]
     cells = sorted({(0.595, "cp4", 1), (0.4, "cp4", 1), (0.75, "cp4", 1), (0.595, "natural", 1), (0.595, "uniform", 1)})
     pick, rep = c2.draw_mix(human, teacher, cells, ["botgen"], 6, 7)
-    assert not rep["short_left"] and all(not v["short"] for v in rep["cells"].values())
+    assert all(not v["short"] and v["fraction"] < 1 and abs(v["steps_off"]) <= v["rounding"] for v in rep["cells"].values())
     need = c2.bc_need(teacher, cells, ["botgen"], 6)
     assert math.isclose(need, 3600 * 0.6 / 0.4) and rep["human"]["steps"] >= need
     assert rep["human"]["steps"] < rep["human_steps_available"]
@@ -235,8 +305,8 @@ def test_compare2_mix_subset_sized_for_every_cell_041_r37(tmp_path):
         _, info = train2.mix_items(kept + teacher, ["botgen"], share, seed, 6, race)
         assert info["short"] == {} and abs(info["share_got"] - share) < 0.05
     few = human[:20]
-    pick, rep = c2.draw_mix(few, teacher, cells, ["botgen"], 6, 7)
-    assert rep["short_left"] and sorted(pick) == sorted({it.meta["rep_sha256"] for it in few})
+    with pytest.raises(ValueError, match="every target map human game"):
+        c2.draw_mix(few, teacher, cells, ["botgen"], 6, 7)
     with pytest.raises(ValueError, match="no mix cells"):
         c2.draw_mix(human, teacher, [], ["botgen"], 6, 7)
 
@@ -266,8 +336,8 @@ def test_compare2_subset_main_kinds_041_r37_k550(tmp_path):
 
     folder = tmp_path / "f"
     for i in range(160):
-        src = ("community", "scr_ladder", "botgen", "iron")[i % 4]
-        fam = ("fighting_spirit", "other")[(i // 4) % 2]
+        src = ("community", "scr_ladder", "botgen", "iron", "community", "scr_ladder", "community", "scr_ladder")[i % 8]
+        fam = ("fighting_spirit", "other")[(i // 8) % 2]
         extra = {"teacher": "terran_react"} if src == "botgen" else {}
         _write_game(folder, i % 7, key=f"g{i}".encode(), src=src, map_family=fam, enemy_race="TPZ"[i % 3], **extra)
     root = _shared(tmp_path, folder)
@@ -293,6 +363,8 @@ def test_compare2_subset_main_kinds_041_r37_k550(tmp_path):
     b = sp.read_hash_list(root / "b.txt")
     assert len(b) >= 30 and all(share[h] == "train" and src[h] in ("community", "scr_ladder") for h in b)
     assert {fam[h] for h in b} == {"fighting_spirit", "other"}
+    with pytest.raises(ValueError, match="sized by the mix cells"):
+        run("mix", "m.txt", steps=n * 30)
     assert run("mix", "m.txt") == 0
     m = sp.read_hash_list(root / "m.txt")
     teacher = {h for h in share if share[h] == "train" and src[h] == "botgen"}
