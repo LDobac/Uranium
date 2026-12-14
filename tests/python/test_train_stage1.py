@@ -462,6 +462,9 @@ def test_adam_eps_default_and_fingerprint_041_r3():
     fps = {train.fingerprint(train.TrainCfg(adam_eps=e), {}, {}) for e in (1e-8, 1e-6, 1e-5)}
     assert len(fps) == 3 and train.fingerprint(c, {}, {}) in fps
     assert train.config_digest(asdict(c), {}) != train.config_digest({**asdict(c), "adam_eps": 1e-5}, {})
+    for bad in (0.0, -1e-8, float("nan")):
+        with pytest.raises(ValueError, match="adam_eps"):
+            train.Trainer(train.TrainCfg(adam_eps=bad), [], "cpu", provisional=True)
 
 
 def test_adam_eps_reaches_optimizer_and_resume_refuses_other_eps_041_r3_041_r40(data, tmp_path):

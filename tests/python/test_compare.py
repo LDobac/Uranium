@@ -604,7 +604,8 @@ def test_compare_plan_pins_validation_subset_k521(tmp_path):
         cmp.load_plan(tmp_path / "cells.toml")
 
 
-def test_compare_table_needs_the_plan_validation_subset_k521(tmp_path):
+def test_compare_table_needs_the_plan_validation_subset_k521_k541(tmp_path):
+    from uranium import train
     from uranium.diag.gate import measure as gm
     from uranium.diag.gate import round_eval
     from uranium.shard.hashlist import write_hash_list
@@ -619,9 +620,19 @@ def test_compare_table_needs_the_plan_validation_subset_k521(tmp_path):
                      encoding="utf-8")
     with pytest.raises(ValueError, match="not the validation subset"):
         cmp.main(["table", "--cells", str(CELLS), "--root", str(tmp_path / "res"), "--data-root", str(data), "--cfg-root", str(ROOT)])
-    state.write_text(json.dumps({"data": round_eval.list_tag(["a" * 64]), "cfg": {"cond": "truth", "latent": True}, "train_step": 2442, "done": False}),
-                     encoding="utf-8")
-    assert cmp.main(["table", "--cells", str(CELLS), "--root", str(tmp_path / "res"), "--data-root", str(data), "--cfg-root", str(ROOT)]) == 0
+    good = {"data": round_eval.list_tag(["a" * 64]), "cfg": {"cond": "truth", "latent": True}, "train_step": 2442, "done": False}
+    state.write_text(json.dumps(good), encoding="utf-8")
+    table = ["table", "--cells", str(CELLS), "--root", str(tmp_path / "res"), "--data-root", str(data), "--cfg-root", str(ROOT)]
+    with pytest.raises(ValueError, match="does not record"):
+        cmp.main(table)
+    cfg, _, net = train.load_config(ROOT / plan.by_name()[plan.base].config)
+    tc, tn = json.loads(json.dumps(asdict(cfg))), json.loads(json.dumps(net))
+    old = {k: v for k, v in tc.items() if k != "adam_eps"}
+    state.write_text(json.dumps({**good, "train_config": old, "train_net": tn}), encoding="utf-8")
+    with pytest.raises(ValueError, match="another config"):
+        cmp.main(table)
+    state.write_text(json.dumps({**good, "train_config": tc, "train_net": tn}), encoding="utf-8")
+    assert cmp.main(table) == 0
 
 
 def test_compare_quality_needs_same_start_points_259(monkeypatch, tmp_path):
@@ -713,7 +724,9 @@ def test_compare_combine_from_table_and_judge_combo_k503_k529(tmp_path):
     fake = _Fake(root, t)
     tab = cmp.build_table(plan, ROOT, fake)
     assert {d["cell"] for d in tab["due"]} >= {"combo"} and "combine" not in {d["cell"]: d for d in tab["due"]}["combo"]
-    assert fake.expect_digest == {cmp.COMBO: cmp.config_digest_of(out)} and cmp.COMBO in fake.expect
+    assert fake.expect_digest[cmp.COMBO] == cmp.config_digest_of(out) and cmp.COMBO in fake.expect
+    assert fake.expect_digest.keys() == {c.name for c in plan.cells} | {cmp.COMBO}
+    assert all(fake.expect_digest[c.name] == cmp.config_digest_of(ROOT / c.config) for c in plan.cells)
     t[(cmp.COMBO, cmp.GATE_END)] = _m(explicit=0.85, belief=2.005, latent=0.9)
     tab = cmp.build_table(plan, ROOT, _Fake(root, t))
     row = {r["cell"]: r for r in tab["rows"]}[cmp.COMBO]

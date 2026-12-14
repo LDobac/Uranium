@@ -335,6 +335,8 @@ class Trainer:
 
         if not 0.0 <= cfg.belief_mix <= 1.0:
             raise ValueError(f"[train] belief_mix = {cfg.belief_mix}: expected a share in [0, 1] (R5, 036 §4)")
+        if not cfg.adam_eps > 0:
+            raise ValueError(f"[train] adam_eps = {cfg.adam_eps}: expected > 0 (041-R3)")
         self.cfg = cfg
         self.items = items
         self.device = torch.device(device)

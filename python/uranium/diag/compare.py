@@ -442,9 +442,9 @@ def check_gate(meta: dict, where, kind: str, update: int | None = None, digest: 
 
         tc = meta.get("train_config")
         if tc is None:
-            raise ValueError(f"{where}: the gate pass does not record the checkpoint config: run gate again with this code (K503)")
+            raise ValueError(f"{where}: the gate pass does not record the checkpoint config: run gate again with this code (K503, K541)")
         if train.config_digest(tc, meta.get("train_net") or {}) != digest:
-            raise ValueError(f"{where}: the checkpoint was trained with another config than the combo config now (K503): train and measure the combo again")
+            raise ValueError(f"{where}: the checkpoint was trained with another config than the cell config now (K503; code before adam_eps 1e-8 also differs, K541): train and measure the cell again")
 
 
 def verdict(lo: float, hi: float, diff: float = 0.0, repro: float | None = None) -> str:
@@ -771,6 +771,7 @@ def build_table(plan: Plan, cfg_root: Path, res: Results, k480_changed: bool | N
     base_sizes = _cell_sizes(cfg_root / by[plan.base].config)
     for c in cells:
         res.expect[c.name] = _cell_sizes(cfg_root / c.config, plan)["expect"]
+        res.expect_digest[c.name] = config_digest_of(cfg_root / c.config)
     rows, due, adopted = [], [], []
     verdicts: dict = {}
 
