@@ -222,9 +222,9 @@ class Snapper:
 def state_bytes(parts: dict) -> bytes:
     out = bytearray(STATE_MAGIC + struct.pack("<II", STATE_VERSION, len(parts)))
     for name, v in parts.items():
-        a = np.ascontiguousarray(np.asarray(v, dtype="<f4"))
+        a = np.asarray(v, dtype="<f4")
         nb = name.encode("utf-8")
-        out += struct.pack("<I", len(nb)) + nb + struct.pack("<I", a.ndim) + struct.pack(f"<{a.ndim}I", *a.shape) + a.tobytes()
+        out += struct.pack("<I", len(nb)) + nb + struct.pack("<I", a.ndim) + struct.pack(f"<{a.ndim}I", *a.shape) + a.tobytes(order="C")
     return bytes(out)
 
 

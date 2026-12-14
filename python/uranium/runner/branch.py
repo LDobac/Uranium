@@ -215,9 +215,10 @@ def matchups(maps: list[str], checkpoint: str, opponent: str) -> list[dict]:
     return out
 
 
-def check_plan(text: str, purpose: str = "data") -> Plan:
+def check_plan(text: str, purpose: str = "data", unique: bool = True) -> Plan:
     plan = parse_plan(tomllib.loads(text))
-    errs = seeds.check_seeds(plan.all_seeds(), purpose, seeds.load_ranges(seeds.DEFAULT_TABLE)) if purpose == "data" else []
+    used = plan.all_seeds() if unique else sorted(set(plan.all_seeds()))
+    errs = seeds.check_seeds(used, purpose, seeds.load_ranges(seeds.DEFAULT_TABLE)) if purpose == "data" else []
     if errs:
         raise BranchError("plan seeds refused: " + "; ".join(errs) + " (050-R19)")
     return plan
@@ -263,10 +264,10 @@ def init(d: Path, checkpoint: str, opponent: str, per_cell: int, repeats: int, s
     return Job(Path(d), cfg)
 
 
-def write_stage(job: Job, stage: str, plan_d: dict, info: dict, extra: dict | None = None) -> Path:
+def write_stage(job: Job, stage: str, plan_d: dict, info: dict, extra: dict | None = None, unique: bool = True) -> Path:
     sd = job.dir / stage
     text = plan_text(plan_d)
-    check_plan(text)
+    check_plan(text, unique=unique)
     sd.mkdir(parents=True, exist_ok=True)
     for name, data in (extra or {}).items():
         write_durable(sd / name, data)
@@ -483,7 +484,7 @@ def branch_plan(job: Job, verify_first: int = 0) -> str:
     d = {"name": f"branch-{job.dir.name}-{stage.split('/')[1]}", "save_replay": True, "concede": True, "act_log": True,
          "max_frames": job.cfg["horizon"] + TAIL, "wall_timeout_s": WALL_S, "seeds": [ln["trunk"]["seed"] for ln in lines], "branches": LINES,
          "matchup": matchups([next(k for k, v in MAPS.items() if v == ln["trunk"]["map"]) for ln in lines], job.cfg["checkpoint"], job.cfg["opponent"])}
-    sd = write_stage(job, stage, d, {"kind": "branch", "games": len(lines), "dropped": dropped}, {LINES: dump_lines(lines)})
+    sd = write_stage(job, stage, d, {"kind": "branch", "games": len(lines), "dropped": dropped}, {LINES: dump_lines(lines)}, unique=False)
     plan = load_plan(sd / "plan.toml")
     BranchConfig.load(plan, sd / "plan.toml", sd, run.expand(plan, ""))
     log(f"[branch] {stage}: {len(lines)} branch games from {len(sel)} points, {len(dropped)} alternatives dropped")

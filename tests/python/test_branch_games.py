@@ -54,12 +54,13 @@ def test_act_log_round_trip_every_command_field_051_r2_051_ac1(tmp_path):
     f1, f2 = fk.frame(7, fk.rich_units()), fk.frame(13, fk.rich_units())
     lg.obs(f1, msgs[1], {"decision": {"action": 3, "units": [41], "rejected": False}, "forced": False})
     lg.obs(f2, msgs[0])
-    lines = (tmp_path / "a.jsonl").read_text(encoding="utf-8").splitlines()
+    lg.f.flush()
     with pytest.raises(br.BranchError, match="end line"):
         br.read_act_log(tmp_path / "a.jsonl")
     lg.end({"decisions": 1})
+    lines = (tmp_path / "a.jsonl").read_text(encoding="utf-8").splitlines()
     got, end = br.read_act_log(tmp_path / "a.jsonl")
-    assert len(lines) == 2 and end == {"obs": 2, "decisions": 1}
+    assert len(lines) == 3 and end == {"obs": 2, "decisions": 1}
     assert [g["frame"] for g in got] == [7, 13] and got[0]["digest"] == fnv_ref(f1) and got[1]["digest"] == fnv_ref(f2)
     assert br.digest(f1) == br.digest(f1) == fnv_ref(f1)
 
@@ -85,7 +86,7 @@ def test_snapshot_rules_window_first_and_after_051_r3_051_ac1_051_ac8():
     two = rule_set({"name": "p2", "from_frame": 150, "to_frame": 400, "any_open": ["Build_Bunker"]})
     s = br.Snapper(two)
     assert s.step(160, mask("Build_Bunker")) == ["p1", "p2"]
-    moved = rule_set({"name": "p2", "from_frame": 150, "to_frame": 400, "any_open": ["Build_Bunker"], "after_rule": "p1", "after_s": 30})
+    moved = rule_set({"name": "p2", "from_frame": 150, "to_frame": 1000, "any_open": ["Build_Bunker"], "after_rule": "p1", "after_s": 30})
     s = br.Snapper(moved)
     assert s.step(160, mask("Build_Bunker")) == ["p1"]
     assert s.step(160 + 30 * 24 - 6, mask("Build_Bunker")) == [] and s.step(160 + 720, mask()) == []
