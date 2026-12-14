@@ -260,8 +260,15 @@ def test_deferred_bc_label_scored_at_obs_row_041_r1(data, monkeypatch):
                 _window_loss(tr, win, tr.weights)
             seg = tr.cfg.segment
             got = torch.cat(calls)
-            want = (sw.bc_src // sw.steps) * seg + (sw.bc_src % sw.steps) % seg
-            own = (sw.bc_row // sw.steps) * seg + (sw.bc_row % sw.steps) % seg
+            want, own = [], []
+            for s0 in range(0, sw.steps, seg):
+                a, b = np.searchsorted(sw.bc_col, [s0, s0 + seg], "left")
+                src, row = sw.bc_src[a:b], sw.bc_row[a:b]
+                cap = m2.bc_cap(int(b - a))
+                assert cap % m2.BC_PAD == 0 and cap >= b - a
+                want.append(m2._padded((src // sw.steps) * seg + (src % sw.steps) % seg, cap))
+                own.append(m2._padded((row // sw.steps) * seg + (row % sw.steps) % seg, cap))
+            want, own = torch.cat(want), torch.cat(own)
             assert torch.equal(got, want) and not torch.equal(got, own)
             return
         pytest.fail("no deferred BC label in the first windows")
