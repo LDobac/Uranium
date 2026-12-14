@@ -412,6 +412,8 @@ URANIUM_BC_FEED_THREADS=2                # 공급 스레드 (이 호스트는 3�
 - 순서: `init --checkpoint <ckpt> [--sample]` → `trunk-plan` → `play --stage trunk/s1 --backend <b> --host <hostd>` → `points`(모자라면 `trunk-plan` → `play` 다시) → `branch-plan [--verify-first n]` → `play --stage branch/s1 ...` → `collect`(`points.jsonl`·`branches.jsonl`·`summary.md`). `status`는 단계별 끝난 판 수.
 - `--sample`: 줄기 n = 991·992 두 판, 반복 1([051-AC9](../spec/2026_11_12_12_39_051-branch-games.md)).
 - `play`: 이 장비 추론 서버(`--infer-listen` 127.0.0.1:7793, `--infer-control` 127.0.0.1:7794)를 띄우고 공용 드라이브 잠금 `branch-<job>-<단계>`(heartbeat)을 쥔 뒤 `run`으로 둠. 끊기면 같은 명령으로 남은 판만.
+- 기록: `acts/g<판>-a<시도>-p<players 인덱스>.jsonl`, `states/g<판>-a<시도>-o<관측>.state`(판·시도는 plan 판 번호·`games.jsonl` 시도).
+- C++ 라이브러리 ABI 3(`ur_fnv1a64` 추가): 이 커밋부터 모든 장비 `tools/cpp/build.sh`(Windows `build.ps1`) 다시 빌드, 옛 빌드는 로드 때 "ABI version 2, expected 3"로 거부.
 
 ### 분기 게임 줄기 판 build ([051-R13](../spec/2026_11_12_12_39_051-branch-games.md) ④)
 - 삭제된 `uranium-replay build <job>/<단계>/replays --src branch --out <shared>/eval/branch-<날짜>/shards/trunks --records <shared>/eval/branch-<날짜>/build/branch_build.jsonl --memory-log <job>/<단계>/acts --time-limit 11568`(재레이블 없음, 레이블은 리플레이 명령 그대로)
