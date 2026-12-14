@@ -35,7 +35,7 @@ WALL_S = 3_600
 MAP_KEYS = ("fighting_spirit", "circuit_breaker")
 STARTS = ("adjacent", "diagonal")
 DIAGONAL_SLOTS = {(0, 2), (1, 3)}
-OPPONENT = "ZZZKBot"
+OPPONENT = "zzzkbot"
 B1_RULES = [{"name": "b1-p1", "from_frame": 3240, "to_frame": 5760, "any_open": ["Build_Bunker"]},
             {"name": "b1-p2", "from_frame": 3960, "to_frame": 5760, "any_open": ["Build_Bunker"], "after_rule": "b1-p1", "after_s": 30}]
 B1_ALTS = [("none", []), ("force-Build_Bunker", [{"op": "force", "action": "Build_Bunker", "from_s": 0, "to_s": 0}]),
