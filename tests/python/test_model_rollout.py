@@ -1,6 +1,7 @@
 import torch
 
 import model_kit as kit
+from uranium.model import rollout
 from uranium.model.layers import simnorm
 from uranium.model.rollout import Imaginer, step_counts
 
@@ -84,7 +85,22 @@ def test_step_counts_follow_resets():
     assert game.tolist() == [[0, 0, 1, 1], [1, 1, 1, 2]]
 
 
-def test_imagined_read_query_input_gets_no_gradient_032_r32_032_ac22_6_k551():
+def _step_with_query_grad(core, x, g, n, wc_real, game, ek, ev, e_widx, e_ok, k, v, widx, gid, ok, pk, pv):
+    b, t, _ = x.shape
+    wc = n // core.every
+    age, vis = rollout._visible(core, wc, wc_real, game, widx, gid, ok)
+    lv = core.levels - 1
+    r = core.read_o(rollout.window_attend(core.read_q(g), k[:, :, lv], v[:, :, lv], pk[lv], pv[lv], age, vis, core.read_heads, (ek, ev, e_ok), wc - 1 - e_widx))
+    u = core.inp(torch.cat([x, r.to(x.dtype)], -1))
+    g = core.gru(u.reshape(b * t, -1), g.reshape(b * t, -1)).view(b, t, -1)
+    write = (n % core.every == core.every - 1)[..., None]
+    nk, nv = rollout._new_token(core, g, wc, wc_real, game, k, v, widx, gid, ok, pk, pv)
+    ek = torch.where(write, nk.to(ek.dtype), ek)
+    ev = torch.where(write, nv.to(ev.dtype), ev)
+    return torch.cat([g, r.to(g.dtype)], -1), g, ek, ev
+
+
+def test_imagined_read_query_input_gets_no_gradient_032_r32_032_ac22_6_k551(monkeypatch):
     net = net_for_rollout(4)
     net.train()
     b, t = 2, 9
@@ -94,11 +110,21 @@ def test_imagined_read_query_input_gets_no_gradient_032_r32_032_ac22_6_k551():
     dx = net.cfg.summary.x
     with torch.no_grad():
         outs, _, _, bank = net.core.seq_bank(simnorm(torch.randn(b, t, dx, generator=g), 8), s0, first)
-    gr = outs.clone().requires_grad_(True)
-    im = Imaginer(net.core, bank, gr, first, 2)
-    out = im.step(simnorm(torch.randn(b, t, dx, generator=g), 8))
+    xi = simnorm(torch.randn(b, t, dx, generator=g), 8)
     hid = net.core.hidden
-    out[..., hid:].square().sum().backward()
-    assert gr.grad is None or not gr.grad[..., :hid].any()
-    w = net.core.read_q.weight.grad
+
+    def run():
+        net.core.zero_grad()
+        gr = outs.clone().requires_grad_(True)
+        out = Imaginer(net.core, bank, gr, first, 2).step(xi)
+        out[..., hid:].square().sum().backward()
+        return out.detach(), gr.grad, net.core.read_q.weight.grad
+
+    out, g_grad, w = run()
+    assert g_grad is None or not g_grad[..., :hid].any()
     assert w is not None and w.abs().sum() > 0 and torch.isfinite(w).all()
+    monkeypatch.setattr(rollout, "_step", _step_with_query_grad)
+    ref, g_ref, w_ref = run()
+    assert g_ref is not None and g_ref[..., :hid].abs().sum() > 0
+    torch.testing.assert_close(out, ref, rtol=0, atol=0)
+    torch.testing.assert_close(w, w_ref, rtol=0, atol=0)

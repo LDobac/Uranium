@@ -204,14 +204,17 @@ def test_read_query_input_gets_no_gradient_032_r32_032_ac22_6_k551(monkeypatch):
     s = _filled(net, 2, 8)
     x = torch.randn(2, net.cfg.summary.x)
 
-    def run():
+    def run(gru_part=False):
         core.zero_grad()
         g0 = s.g.detach().clone().requires_grad_(True)
         out, _, _ = net.core_step(x, type(s)(g0, s.h, s.k, s.v, s.n))
-        out[:, core.hidden:].square().sum().backward()
-        return g0.grad, core.read_q.weight.grad.clone()
+        (out[:, :core.hidden] if gru_part else out[:, core.hidden:]).square().sum().backward()
+        return g0.grad, core.read_q.weight.grad
 
+    g_gru, _ = run(gru_part=True)
+    assert g_gru is not None and g_gru.abs().sum() > 0
     g_grad, q_grad = run()
+    q_grad = q_grad.clone()
     assert g_grad is None or not g_grad.any()
     assert q_grad.abs().sum() > 0 and torch.isfinite(q_grad).all()
     monkeypatch.setattr(type(core), "read", _read_with_query_grad)
