@@ -1176,6 +1176,99 @@ def test_nonfinite_lane_state_reset_and_logged_o1(data):
         tr.close()
 
 
+def _weights(tr) -> str:
+    return ckpt.digest({"model": tr.model.state_dict(), "opt": tr.opt.state_dict(), "ema": tr.model.wm.ema.enc.state_dict()})
+
+
+def test_skip_norm_rule_041_r3_041_ac13_k545():
+    from uranium import train
+
+    assert train.SKIP_NORM == 1e3
+    assert train.skip_norm(float("nan")) and train.skip_norm(float("inf")) and train.skip_norm(1000.001)
+    assert not train.skip_norm(1e3) and not train.skip_norm(0.5) and not train.skip_norm(0.0)
+
+
+@pytest.mark.parametrize("cause", ["over", "nonfinite"])
+def test_bad_grad_norm_skips_whole_update_041_r3_041_ac13_k545(data, monkeypatch, cause):
+    from uranium import train
+
+    ref = make(data)
+    try:
+        run(ref, 2)
+        want = (ref.pos_before, [t.clone() for t in ref.state], ref.last["lr"])
+    finally:
+        ref.close()
+    tr = make(data)
+    try:
+        run(tr, 1)
+        before = _weights(tr)
+        if cause == "over":
+            monkeypatch.setattr(train, "SKIP_NORM", 0.0)
+        else:
+            clip = torch.nn.utils.clip_grad_norm_
+            monkeypatch.setattr(torch.nn.utils, "clip_grad_norm_", lambda *a, **k: clip(*a, **k) * float("nan"))
+        assert tr.train()
+        last = tr.last
+        assert last["skipped"] and tr.step == 2 and _weights(tr) == before
+        assert math.isfinite(last["grad_norm"]) == (cause == "over")
+        assert tr.counters["skipped"] == 1 and tr.counters["skipped_norm"] == 1 and math.isfinite(tr.counters["loss"][-1])
+        assert tr.pos_before == want[0] and last["lr"] == want[2]
+        assert all(torch.equal(a, b) for a, b in zip(tr.state, want[1]))
+        monkeypatch.undo()
+        assert tr.train() and not tr.last["skipped"] and _weights(tr) != before
+        assert tr.counters["skipped"] == 1 and tr.counters["skipped_norm"] == 1
+    finally:
+        tr.close()
+
+
+@pytest.mark.parametrize("graph", ["off", "manual"])
+def test_resume_with_skipped_updates_bit_equal_041_r3_041_ac13_041_r40(data, tmp_path, monkeypatch, graph):
+    from uranium import train
+    from uranium.model import stage1
+
+    monkeypatch.setenv(stage1.TRAIN_GRAPH, graph)
+    plain = make(data)
+    try:
+        base = run(plain, 5)
+    finally:
+        plain.close()
+    cur = {}
+    lr_now, rule = train.Trainer.lr_now, train.skip_norm
+
+    def tracked(self):
+        cur["step"] = self.step
+        return lr_now(self)
+
+    monkeypatch.setattr(train.Trainer, "lr_now", tracked)
+    monkeypatch.setattr(train, "skip_norm", lambda norm: cur["step"] in (1, 3) or rule(norm))
+
+    def finish(tr):
+        return (*run(tr, 5), tr.counters["skipped"], tr.counters["skipped_norm"])
+
+    tr = make(data)
+    try:
+        want = finish(tr)
+    finally:
+        tr.close()
+    assert want[2:] == (2, 2) and want[0][:2] == base[0][:2] and want[1] != base[1]
+    for n in (1, 2, 4):
+        a = make(data)
+        try:
+            run(a, n)
+            d = tmp_path / f"ck{n}"
+            d.mkdir()
+            a.save(d)
+        finally:
+            a.close()
+        b = make(data)
+        try:
+            b.load(d)
+            got = finish(b)
+        finally:
+            b.close()
+        assert got == want, n
+
+
 def test_outcome_time_limit_and_branch_rows_k233_k452_k234(tmp_path):
     from uranium import wmlabel
 

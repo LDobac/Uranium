@@ -1,4 +1,5 @@
 import json
+import math
 
 import pytest
 
@@ -104,6 +105,29 @@ def test_trunk_frozen_heads_learn_041_r35_k279_k529(data, stage1):
             assert any(not torch.equal(a, b) for a, b in zip(heads0[k], m.parameters())), k
         assert not same(h[ic.BASE], h[ic.ROLLOUT])
         assert seen == set(ic.HEADS)
+    finally:
+        tr.close()
+
+
+def test_any_head_bad_norm_skips_update_041_r3_041_ac13_k545(data, stage1, monkeypatch):
+    from uranium import imagine_cmp as ic
+
+    tr = make(data)
+    try:
+        tr.init_weights(stage1)
+        assert tr.train() and not tr.last["skipped"]
+        snap = lambda: ckpt.digest({"model": tr.model.state_dict(), "opt": tr.opt.state_dict()})  # noqa: E731
+        before, step = snap(), tr.step
+        bad = next(iter(tr.heads[ic.ROLLOUT].parameters()))
+        clip = torch.nn.utils.clip_grad_norm_
+        monkeypatch.setattr(torch.nn.utils, "clip_grad_norm_", lambda ps, *a, **k: clip(ps, *a, **k) * (float("nan") if ps[0] is bad else 1.0))
+        assert tr.train()
+        norms = tr.last["grad_norm"]
+        assert tr.last["skipped"] and tr.step == step + 1 and set(norms) == set(ic.HEADS) and snap() == before
+        assert math.isnan(norms[ic.ROLLOUT]) and all(math.isfinite(v) for k, v in norms.items() if k != ic.ROLLOUT)
+        assert tr.counters["skipped"] == 1 and tr.counters["skipped_norm"] == 1
+        monkeypatch.undo()
+        assert tr.train() and not tr.last["skipped"] and snap() != before
     finally:
         tr.close()
 

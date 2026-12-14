@@ -80,6 +80,11 @@ FINGERPRINT_SKIP = ("total", "epochs", "checkpoint_every", "checkpoint_minutes",
 FINGERPRINT_IF_SET = ("belief_mix",)
 DECAY_SHARE = 0.05
 GRAD_RATIO = 10.0
+SKIP_NORM = 1e3
+
+
+def skip_norm(norm: float) -> bool:
+    return not math.isfinite(norm) or norm > SKIP_NORM
 
 
 def load_config(path: Path) -> tuple[TrainCfg, DataCfg, dict]:
@@ -379,7 +384,7 @@ class Trainer:
         self.state = self._zero_state()
         self.step = 0
         self.epoch = 0
-        self.counters: dict = {"loss": [], "skipped": 0, "lane_resets": 0, "grad_terms": [], "labels": {}}
+        self.counters: dict = {"loss": [], "skipped": 0, "skipped_norm": 0, "lane_resets": 0, "grad_terms": [], "labels": {}}
         self.lr_scale = 1.0
         self.epochs_cap = cfg.epochs
         self.phase = PHASE
@@ -638,6 +643,7 @@ class Trainer:
         finite = math.isfinite(float(loss.detach())) and all(math.isfinite(v) for v in vals.values())
         lr = self.lr_now()
         norm = float("nan")
+        skipped = not finite
         if finite:
             self.opt.zero_grad(set_to_none=True)
             if backward is None:
@@ -645,19 +651,19 @@ class Trainer:
             else:
                 backward()
             norm = float(torch.nn.utils.clip_grad_norm_(self.params, self.cfg.grad_clip))
-            if not math.isfinite(norm):
-                for p in self.params:
-                    if p.grad is not None:
-                        p.grad.zero_()
-            for grp in self.opt.param_groups:
-                grp["lr"] = lr
-            before = [p.detach().clone() for p in self.params] if check else None
-            self.opt.step()
-            if before is not None:
-                sizes = self._update_sizes(before, lr)
-                del before
-            m.wm.ema.update(m.net.encoder, m.wm.cfg.ema_tau)
-        else:
+            skipped = skip_norm(norm)
+            if skipped:
+                self.counters["skipped_norm"] = self.counters.get("skipped_norm", 0) + 1
+            else:
+                for grp in self.opt.param_groups:
+                    grp["lr"] = lr
+                before = [p.detach().clone() for p in self.params] if check else None
+                self.opt.step()
+                if before is not None:
+                    sizes = self._update_sizes(before, lr)
+                    del before
+                m.wm.ema.update(m.net.encoder, m.wm.cfg.ema_tau)
+        if skipped:
             self.counters["skipped"] += 1
         g2, h2, n2 = out.g.detach().float(), out.h.detach().float(), out.n.detach()
         bad = ~(torch.isfinite(g2).all(1) & torch.isfinite(h2).flatten(1).all(1))
@@ -676,7 +682,7 @@ class Trainer:
         t2 = time.perf_counter()
         self.counters["loss"].append(float(loss.detach()) if finite else None)
         self.last = {"update": self.step, "epoch": self.epoch, "loss": float(loss.detach()), "wm": vals.get("wm"), "belief": vals.get("belief"),
-                     "recon": vals.get("recon"), "lr": lr, "grad_norm": norm, "skipped": not finite, "data_s": t1 - t0, "update_s": t2 - t0}
+                     "recon": vals.get("recon"), "lr": lr, "grad_norm": norm, "skipped": skipped, "data_s": t1 - t0, "update_s": t2 - t0}
         self.last["lane_resets"] = resets
         if sn is not None:
             self.last["simnorm"] = simnorm_log(sn, simnorm_sites(m.wm))

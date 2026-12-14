@@ -312,22 +312,23 @@ class CompareTrainer(train.Trainer):
             losses = {k: float(v.detach()) for k, v in acc.items()}
             finite = all(math.isfinite(v) for v in losses.values())
             norms = {}
+            skipped = not finite
             if acc and finite:
                 self.opt.zero_grad(set_to_none=True)
                 sum(acc.values()).backward()
                 for name, head in self.heads.items():
                     norms[name] = float(torch.nn.utils.clip_grad_norm_(list(head.parameters()), self.cfg.grad_clip))
-                    if not math.isfinite(norms[name]):
-                        for p in head.parameters():
-                            if p.grad is not None:
-                                p.grad.zero_()
-                for grp in self.opt.param_groups:
-                    grp["lr"] = lr
-                self.opt.step()
-            elif not finite:
+                skipped = any(train.skip_norm(v) for v in norms.values())
+                if skipped:
+                    self.counters["skipped_norm"] = self.counters.get("skipped_norm", 0) + 1
+                else:
+                    for grp in self.opt.param_groups:
+                        grp["lr"] = lr
+                    self.opt.step()
+            if skipped:
                 self.counters["skipped"] += 1
             self.counters["loss"].append(sum(losses.values()) if finite and losses else None)
-            last.update({"lr": lr, "loss": losses, "grad_norm": norms, "skipped": not finite})
+            last.update({"lr": lr, "loss": losses, "grad_norm": norms, "skipped": skipped})
         g2, h2, n2 = out.g.detach().float(), out.h.detach().float(), out.n.detach()
         bad = ~(torch.isfinite(g2).all(1) & torch.isfinite(h2).flatten(1).all(1))
         resets = int(bad.sum())
