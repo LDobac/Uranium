@@ -1,6 +1,7 @@
 """Stage 1 world model + belief training (035, 036, 041-R2·R3·R40, 061)."""
 
 import argparse
+import concurrent.futures as futures
 import hashlib
 import json
 import math
@@ -8,6 +9,7 @@ import os
 import re
 import shutil
 import sys
+import threading
 import time
 import tomllib
 from dataclasses import asdict, dataclass, field, fields
@@ -37,6 +39,7 @@ ALLOC_CONF = "PYTORCH_CUDA_ALLOC_CONF"
 ALLOC_DEFAULT = "expandable_segments:True"
 FEED_HOST = "URANIUM_FEED_HOST"
 PAD_ENTITIES = "URANIUM_TRAIN_PAD_ENTITIES"
+PREFETCH = "URANIUM_TRAIN_PREFETCH"
 PAD_UNITS = ("off", "16", "32", "64", "128", "512")
 CUDA_TRAIN_DEFAULTS = {"URANIUM_TRAIN_COMPILE": "default", FEED_HOST: "on"}
 STAGE1_CUDA_DEFAULTS = {"URANIUM_TRAIN_GRAPH": "on", PAD_ENTITIES: "64"}
@@ -262,6 +265,32 @@ def saved_layout(meta: dict) -> tuple:
     return seg, pad
 
 
+def prefetch_on() -> bool:
+    return env_choice(PREFETCH, ("off", "on"), "off") == "on"
+
+
+@dataclass
+class Ahead:
+    held: object = None
+    ended: bool = False
+    main: object = None
+    la: object = None
+    pos: list | None = None
+    rows: np.ndarray | None = None
+    raw: dict | None = None
+    tally: dict | None = None
+
+
+def merge_tally(by_source: dict, add: dict) -> None:
+    for s, v in add.items():
+        t = by_source.setdefault(s, tf.label_tally())
+        for k, x in v.items():
+            if isinstance(x, dict):
+                tf.add_counts(t.setdefault(k, {}), x)
+            else:
+                t[k] = t.get(k, 0) + x
+
+
 def pad_entities(n: int) -> int:
     v = env_choice(PAD_ENTITIES, PAD_UNITS, "off")
     if v == "off":
@@ -414,6 +443,19 @@ class Trainer:
         self.feed_meta: tuple = (None, None)
         self.skip_streak = 0
         self.diag_swept = False
+        self._ahead = None
+        self._ahead_pool = None
+
+    @property
+    def feed(self):
+        f = getattr(self, "_ahead", None)
+        if f is not None and threading.current_thread() is not getattr(self, "_ahead_thread", None):
+            futures.wait([f])
+        return self._feed
+
+    @feed.setter
+    def feed(self, v) -> None:
+        self._feed = v
 
     def new_optimizer(self):
         import torch
@@ -437,6 +479,7 @@ class Trainer:
         return o
 
     def _open(self, state: dict | None) -> None:
+        self._ahead_drop()
         if self.feed is not None:
             self.known_invalid.update(self.feed.known_invalid())
             self.feed.close()
@@ -498,7 +541,71 @@ class Trainer:
         self.held = c
         return Data(c, self.device, prefix=self.reach)
 
+    def _ahead_start(self) -> None:
+        if not prefetch_on() or self._ahead is not None or (self.held is None and self.ended):
+            return
+        if self._ahead_pool is None:
+            self._ahead_pool = futures.ThreadPoolExecutor(1, thread_name_prefix="train-ahead")
+        self._ahead = self._ahead_pool.submit(self._ahead_rows, self._feed, self.held, self.ended)
+
+    def _ahead_rows(self, feed, held, ended: bool) -> Ahead:
+        self._ahead_thread = threading.current_thread()
+        if held is not None:
+            c, held = held, None
+        else:
+            c = feed.next()
+            if c is None:
+                return Ahead(held=None, ended=True)
+        pos = feed.position()
+        la = None
+        if not ended:
+            la = feed.next()
+            if la is None:
+                ended = True
+            else:
+                held = la
+        r = self.reach
+        extra = la.rows[:, :r] if la is not None else np.zeros((c.rows.shape[0], r), tf.ROW)
+        rows = np.concatenate([c.rows, extra], 1)
+        items = feed.items
+        ahead = held.rows if held is not None else c.rows
+        nxt = wt.upcoming(items, self.lanes_of, ahead, 1)
+        if held is not None:
+            lok = (ahead["flags"] & tf.ROW_VALID) != 0
+            nxt = [items[int(i)] for i in np.unique(ahead["item"][lok])] + nxt
+        self.cache.want(nxt)
+        raw = wt.window_targets(self.cache, self.bins, items, rows, threads=self.cfg.label_threads)
+        ok = (rows["flags"] & tf.ROW_VALID) != 0
+        keep = {items[int(i)].key for i in np.unique(rows["item"][ok])} | {it.key for it in nxt}
+        self.cache.keep(keep)
+        tally: dict = {}
+        tf.tally_rows(tally, feed, c.rows, c.bc_label, feed.sources)
+        return Ahead(held, ended, c, la, pos, rows, raw, tally)
+
+    def _ahead_drop(self) -> None:
+        f, self._ahead = getattr(self, "_ahead", None), None
+        if f is not None:
+            futures.wait([f])
+
+    def _ahead_window(self):
+        f, self._ahead = self._ahead, None
+        if f is None:
+            return None
+        a = f.result()
+        self.held, self.ended = a.held, a.ended
+        if a.main is None:
+            return None
+        self.pos_before = a.pos
+        main = self._data(a.main)
+        la = Data(a.la, self.device, prefix=self.reach) if a.la is not None else None
+        self._flipped_map(main, la, a.rows, a.raw)
+        merge_tally(self.counters.setdefault("labels", {}), a.tally)
+        return self._finish_window(make_window(main, la, a.raw, a.rows, self.reach, self.device), main, a.raw)
+
     def _window(self):
+        win = self._ahead_window()
+        if win is not None:
+            return win
         main = self._main()
         if main is None:
             return None
@@ -634,6 +741,7 @@ class Trainer:
         m = self.model
         m.train()
         drop = (torch.rand(self.cfg.lanes, self.cfg.steps, generator=self.drop_gen) < m.wm.cfg.detail_drop).to(self.device)
+        self._ahead_start()
         g, h, n = self.state
         st = State(g, h, h.new_empty(0), h.new_empty(0), n)
         every = self.cfg.grad_terms_every
@@ -903,6 +1011,10 @@ class Trainer:
         self.diag_model = None
 
     def close(self) -> None:
+        self._ahead_drop()
+        if self._ahead_pool is not None:
+            self._ahead_pool.shutdown()
+            self._ahead_pool = None
         if self.device.type == "cuda":
             import torch
 

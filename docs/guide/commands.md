@@ -137,6 +137,7 @@ cp -n <shared>/datasets/replays/build/maps/*.toml <URANIUM_MAPS_DIR>/     # Wind
 | `URANIUM_TRAIN_GRAPH_SEGMENT` | 그래프 `on`일 때 재계산 구간(`16`·`8`, 설정 `segment`가 상한). 같은 수식·같은 분포(드롭아웃·표본 섞기 무작위 실현값은 다름, 설정 바꿔 재개하면 비트 일치 아님)·설정 지문 제외([041-R17](../spec/2026_10_15_22_24_041-imitation-learning.md)). 설정 바꿔 재개는 거부(실행 구간·패딩 검사). 큰 인코더 칸(enc4x512·enc6x512)은 `16`에서 기준(카드 전체 15.1 GiB 이하, K514) 넘음 → 칸 설정 `segment = 8` | `16`(K520) | - |
 | `URANIUM_TRAIN_GRAPH_HOST_STATE` | 그래프 `on`일 때 구간 경계 상태를 앞·뒤 사이 pinned 호스트 메모리에 둠(같은 값, GPU 메모리 줄임). `off` = 장치 사본 | `on` | - |
 | `URANIUM_TRAIN_PAD_ENTITIES` | 1단계 학습 구간 개체 수를 단위로 올림(`off`·16·32·64·128·512, 마스크로 같은 수식). 그래프 모양 수 제한(64 → 8개, 32 → 14개) | 학습 `64`(`train` 진입점, 환경변수 없을 때, K520) | 학습 안 함 |
+| `URANIUM_TRAIN_PREFETCH` | 1단계·2단계 학습: 다음 창의 공급기 읽기·정답 계산(CPU 쪽)을 지금 update GPU 계산 동안 곁 스레드에서(창 내용·순서·체크포인트 비트 동일, 장치 복사·지도 요약은 다음 update 시작 때). 바퀴 끝·단계 전환은 기존 경로. `off` = 기준. 스위치 바꿔 재개 가능 | `off` | 학습 안 함 |
 | `URANIUM_RL_CHANNELS_LAST` | RL 학습기·KL 참조 모델만 channels-last + stem 채움(추론 서버 모델은 그대로) | `off` | `off` |
 | `URANIUM_ADAM`, `URANIUM_COMPILE_DYNAMIC`, `URANIUM_COMPILE_RNG` | 기본값 유지(`COMPILE_DYNAMIC=on`은 재컴파일 못 없앰) | - | - |
 
