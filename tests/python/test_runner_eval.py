@@ -317,7 +317,7 @@ def test_020_r15_warmup_batch_capped_when_hosts_unknown(tmp_path):
     d = model_job(tmp_path, "127.0.0.1:1")
     w = model_worker(tmp_path, d, FakeStarts())
     try:
-        assert w.warmup_batch("r/ckpt-1") == W.INFER_CAPACITY
+        assert w.warmup_batch("r/ckpt-1") == W.INFER_BATCH
     finally:
         w.close()
 

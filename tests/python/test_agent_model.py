@@ -422,6 +422,48 @@ def test_warmup_cpu_smallest_shape_first_game_unchanged_020_r15_k562(tmp_path):
         assert ma == mb and torch.equal(la, lb) and np.array_equal(pa, pb)
 
 
+def test_eval_server_batch_within_warmup_range_020_r15_k566(tmp_path, monkeypatch):
+    import argparse
+
+    from uranium.agent import cli
+    from uranium.runner import dagger
+    from uranium.runner import evalworker as W
+
+    class Started(Exception):
+        pass
+
+    cmds = []
+
+    def fake_server(cmd, log_path, abort=None):
+        cmds.append(cmd)
+        raise Started
+
+    monkeypatch.setattr(dagger, "InferServer", fake_server)
+    ck = save_ckpt(tmp_path / "c", tiny(5))
+    with pytest.raises(Started):
+        W.start_infer(str(ck), "127.0.0.1:0", "127.0.0.1:0", "cpu", 3, tmp_path / "log", warmup_batch=W.INFER_BATCH)
+    parser = argparse.ArgumentParser()
+    cli.build(parser)
+    a = parser.parse_args(cmds[0][4:])
+    assert a.batch == W.INFER_BATCH == 16 and a.warmup_batch == W.INFER_BATCH
+    p = policy(a.checkpoint, capacity=a.capacity, batch=a.batch)
+    rows = []
+    forward = p.forward
+
+    def record(obs, state, temp):
+        rows.append(obs.rows)
+        return forward(obs, state, temp)
+
+    monkeypatch.setattr(p, "forward", record)
+    gs = [game(i) for i in range(20)]
+    for g in gs:
+        p.start(g)
+    out = p.act(batch(gs, 0))
+    warm = {1 << k for k in range(a.warmup_batch.bit_length())}
+    assert all(m is not None for m in out) and sorted(rows) == [4, 16]
+    assert {1 << (r - 1).bit_length() for r in rows} <= warm
+
+
 @pytest.mark.gpu
 def test_device_matches_cpu_032_ac1_k29(tmp_path, monkeypatch):
     gpu_or_skip()

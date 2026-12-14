@@ -31,6 +31,7 @@ RECORD_NOT_WRITTEN = "record not written"
 STATUS_SUFFIX = ".eval"
 INFER_PORT = 7793
 INFER_CAPACITY = 16
+INFER_BATCH = 16
 PRECISION = {"cuda": "bf16", "rocm": "f32", "cpu": "f32"}
 MODELS_FAILED = "model load failed"
 AGENT_LOST = "inference server lost"
@@ -61,7 +62,7 @@ def start_infer(checkpoint: str, listen: str, public: str, backend: str, seed: i
     from uranium.runner.dagger import InferServer
 
     cmd = [sys.executable, "-m", "uranium", "agent", "--listen", listen, "--control", "127.0.0.1:0", "--checkpoint", checkpoint, "--backend", backend,
-           "--sample", "stochastic", "--require-route", "--capacity", str(INFER_CAPACITY), "--seed", str(seed),
+           "--sample", "stochastic", "--require-route", "--capacity", str(INFER_CAPACITY), "--batch", str(INFER_BATCH), "--seed", str(seed),
            "--warmup", "--warmup-batch", str(warmup_batch)]
     server = InferServer(cmd, log_path, abort=abort)
     try:
@@ -440,7 +441,7 @@ class EvalWorker:
                 slots += rn.host_slots(h, rn.capabilities(h.addr), None) or 0
             except (OSError, rn.RunError, EOFError, control.ControlError):
                 continue
-        return min(per_game * slots, INFER_CAPACITY) or INFER_CAPACITY
+        return min(per_game * slots, INFER_BATCH) or INFER_BATCH
 
     def pick_checkpoint(self, left: set) -> str | None:
         return next((c for c in self.checkpoints if any(c in self.stage_models(si) for si in left)), None)
