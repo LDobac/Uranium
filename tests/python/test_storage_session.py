@@ -360,3 +360,117 @@ def test_cache_checkpoint_outside_the_lineage_not_kept_after_restart_041_r14_061
     assert kept(c) == half_digests(12, 18)
     assert not (c.shared / "checkpoints" / "r" / "ckpt-6").exists()
     assert final_state(c)["digest"] == uninterrupted(20)
+
+
+def _async(monkeypatch, on: bool = True) -> None:
+    from uranium.storage import session as sm
+
+    monkeypatch.setenv(sm.ASYNC_PUSH, "on" if on else "off")
+
+
+def _push_threads(monkeypatch) -> list:
+    import threading
+
+    seen = []
+    orig = Run.push
+
+    def push(self, step, *a, **kw):
+        seen.append((step, threading.current_thread().name.startswith("ckpt-push")))
+        return orig(self, step, *a, **kw)
+
+    monkeypatch.setattr(Run, "push", push)
+    return seen
+
+
+@pytest.mark.parametrize("on", [False, True])
+def test_async_push_same_run_and_events_061_r4(tmp_path, monkeypatch, on):
+    _async(monkeypatch, on)
+    seen = _push_threads(monkeypatch)
+    c = cfg(tmp_path, "pc-a", keep_latest=1)
+    assert session(c).train(HalfTrainer()) == 0
+    assert status.is_done(c, "r") and peek_lock(c, "r") is None
+    st = final_state(c)
+    assert (st["step"], st["digest"]) == (20, uninterrupted(20))
+    assert kept(c) == half_digests(6, 12, 18)
+    ev = [(l["event"], l["step"]) for l in status.read_devices(c, "r")]
+    assert ev == [("start", 0)] + [("checkpoint", s) for s in (5, 6, 10, 12, 15, 18, 20)] + [("stop", 20)]
+    assert seen == [(s, on) for s in (5, 6, 10, 12, 15, 18, 20)]
+
+
+def test_async_push_trains_on_during_the_push_061_r4(tmp_path, monkeypatch):
+    import threading
+
+    _async(monkeypatch)
+    c = cfg(tmp_path, "pc-a")
+    t = FakeTrainer()
+    went_on = threading.Event()
+    inner = t.train
+
+    def train():
+        ok = inner()
+        if t.step == 7:
+            went_on.set()
+        return ok
+
+    t.train = train
+    orig = Run.push
+    waited = []
+
+    def push(self, step, *a, **kw):
+        if step == 5:
+            waited.append(went_on.wait(30))
+        return orig(self, step, *a, **kw)
+
+    monkeypatch.setattr(Run, "push", push)
+    assert session(c).train(t) == 0
+    assert waited == [True]
+    assert final_state(c)["digest"] == uninterrupted(20)
+    ev = [(l["event"], l["step"]) for l in status.read_devices(c, "r") if l["event"] == "checkpoint"]
+    assert ev == [("checkpoint", s) for s in (5, 10, 15, 20)]
+
+
+def test_async_push_error_raised_in_the_training_thread_061_r4(tmp_path, monkeypatch):
+    _async(monkeypatch)
+    c = cfg(tmp_path, "pc-a")
+    orig = Run.push
+
+    def push(self, step, *a, **kw):
+        if step == 10:
+            raise RuntimeError("push boom")
+        return orig(self, step, *a, **kw)
+
+    monkeypatch.setattr(Run, "push", push)
+    t = FakeTrainer()
+    s = session(c)
+    with pytest.raises(RuntimeError, match="push boom"):
+        s.train(t)
+    assert 10 < t.step <= 15 and s._pending is None and s._pool is None
+    assert latest(c) == 5
+
+
+def test_async_push_lock_lost_stops_without_release_061_r4_r11(tmp_path, monkeypatch):
+    from uranium.storage.run import LockLost
+
+    _async(monkeypatch)
+    c = cfg(tmp_path, "pc-a")
+    orig = Run.push
+
+    def push(self, step, *a, **kw):
+        if step == 10:
+            return LockLost(self.me)
+        return orig(self, step, *a, **kw)
+
+    monkeypatch.setattr(Run, "push", push)
+    t = FakeTrainer()
+    assert session(c).train(t) == 0
+    assert 10 < t.step <= 15 and latest(c) == 5
+    stops = [l for l in status.read_devices(c, "r") if l["event"] == "stop"]
+    assert stops[-1]["reason"] == "lock lost"
+
+
+def test_async_push_bad_value_refused(monkeypatch):
+    from uranium.storage import session as sm
+
+    monkeypatch.setenv(sm.ASYNC_PUSH, "yes")
+    with pytest.raises(ValueError):
+        sm.async_push_on()

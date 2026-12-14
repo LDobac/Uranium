@@ -139,6 +139,7 @@ cp -n <shared>/datasets/replays/build/maps/*.toml <URANIUM_MAPS_DIR>/     # Wind
 | `URANIUM_TRAIN_PAD_ENTITIES` | 1단계 학습 구간 개체 수를 단위로 올림(`off`·16·32·64·128·512, 마스크로 같은 수식). 그래프 모양 수 제한(64 → 8개, 32 → 14개) | 학습 `64`(`train` 진입점, 환경변수 없을 때, K520) | 학습 안 함 |
 | `URANIUM_TRAIN_PREFETCH` | 1단계·2단계 학습: 다음 창의 공급기 읽기·정답 계산(CPU 쪽)을 지금 update GPU 계산 동안 곁 스레드에서(창 내용·순서, 가중치·옵티마이저·위치 비트 동일(체크포인트 메타 known_invalid는 더 들어갈 수 있음), 장치 복사·지도 요약은 다음 update 시작 때). 바퀴 끝·단계 전환은 기존 경로. `off` = 기준. 스위치 바꿔 재개 가능 | `off` | 학습 안 함 |
 | `URANIUM_TRAIN_EMA_GROUP` | 1단계·2단계 학습·gate pass의 EMA 목표 인코더: 유닛 transformer·묶음 풀만 구간 행을 개체 수 순으로 `16`·`32`행씩 묶어 묶음 최대 개체 수까지 계산, 임베딩·지도 CNN·스칼라·요약은 구간 전체 한 번(패딩 개체 마스크, 같은 수식, 행 묶음이 달라 f32 반올림 차). 개체 수는 호스트 행 정보(동기화 없음). `off` = 기준. 스위치 바꿔 재개 가능 | `off` | `off` |
+| `URANIUM_TRAIN_ASYNC_PUSH` | 학습 세션(1단계·2단계·imagine 비교) 주기 체크포인트 push(공용 드라이브 쓰기·다시 읽기·rename·`LATEST`)를 곁 스레드에서, 학습은 계속(061-R4 ④). 저장·봉인은 학습 스레드. 다음 체크포인트·종료·양보·잠금 해제 전 앞 push 끝 대기, push 오류는 학습 스레드로. push 중 죽으면 061-R11-5 미push 복구. `off` = 기준 | `off` | 학습 안 함 |
 | `URANIUM_RL_CHANNELS_LAST` | RL 학습기·KL 참조 모델만 channels-last + stem 채움(추론 서버 모델은 그대로) | `off` | `off` |
 | `URANIUM_ADAM`, `URANIUM_COMPILE_DYNAMIC`, `URANIUM_COMPILE_RNG` | 기본값 유지(`COMPILE_DYNAMIC=on`은 재컴파일 못 없앰) | - | - |
 

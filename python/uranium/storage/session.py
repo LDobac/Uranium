@@ -1,7 +1,9 @@
+import concurrent.futures as futures
 import time
 from pathlib import Path
 from typing import Protocol
 
+from uranium.env import env_choice
 from uranium.storage import disk, status, stop
 from uranium.storage.config import StorageConfig, elog
 from uranium.storage.lock import NO_TAKE_OVER, LockBusy, Lost, TakeOver, Unreachable
@@ -12,6 +14,7 @@ EXIT_LOCK_BUSY = 75
 EXIT_YIELDED = 76
 STOP_NAME = "STOP"
 KEEP_RULE = "041-R14, plan common rule: keep half-epoch checkpoints"
+ASYNC_PUSH = "URANIUM_TRAIN_ASYNC_PUSH"
 
 
 class Trainer(Protocol):
@@ -22,6 +25,10 @@ class Trainer(Protocol):
     def train(self) -> bool: ...
 
     def save(self, d: Path) -> None: ...
+
+
+def async_push_on() -> bool:
+    return env_choice(ASYNC_PUSH, ("off", "on"), "off") == "on"
 
 
 def stop_path(cfg: StorageConfig, run_id: str) -> Path:
@@ -44,6 +51,9 @@ class TrainSession:
         self.run: Run | None = None
         self.sealed_at: int | None = None
         self.keeps: dict[int, str] = {}
+        self.async_push = async_push_on()
+        self._pool: futures.ThreadPoolExecutor | None = None
+        self._pending: tuple[int, futures.Future] | None = None
 
     def stop_file_seen(self) -> bool:
         return self.stop_file.exists()
@@ -121,7 +131,9 @@ class TrainSession:
                 self.log(f"half-epoch checkpoint {ckpt_name(step)} kept as {dst} ({KEEP_RULE})")
             del self.keeps[step]
 
-    def checkpoint(self, trainer: Trainer):
+    def checkpoint(self, trainer: Trainer, wait: bool = True):
+        if self._pending is not None:
+            raise RuntimeError("checkpoint before the previous push was settled (061-R4 ④)")
         r = self.run
         step = trainer.step
         name = self.keep_due(trainer)
@@ -129,13 +141,38 @@ class TrainSession:
             self.keeps[step] = name
         if self.sealed_at == step:
             self.log(f"{ckpt_name(step)} is already written: pushing it again instead of writing it twice")
-            out = r.push(step)
         else:
             d = r.stage_dir(step)
             trainer.save(d)
             r.seal(step)
             self.sealed_at = step
-            out = r.push(step)
+        if wait or not self.async_push:
+            return self.publish(step)
+        if self._pool is None:
+            self._pool = futures.ThreadPoolExecutor(1, thread_name_prefix="ckpt-push")
+        self._pending = (step, self._pool.submit(self.publish, step))
+        return None
+
+    def settle(self, block: bool = True) -> tuple | None:
+        p = self._pending
+        if p is None or (not block and not p[1].done()):
+            return None
+        self._pending = None
+        return p[0], p[1].result()
+
+    def shutdown(self) -> None:
+        try:
+            if self._pending is not None:
+                self._pending[1].exception()
+                self._pending = None
+        finally:
+            if self._pool is not None:
+                self._pool.shutdown()
+                self._pool = None
+
+    def publish(self, step: int):
+        r = self.run
+        out = r.push(step)
         self.log(f"checkpoint {ckpt_name(step)} {out}")
         if out == Pushed():
             self.flush_keeps()
@@ -149,6 +186,12 @@ class TrainSession:
         return out
 
     def train(self, trainer: Trainer) -> int:
+        try:
+            return self._train(trainer)
+        finally:
+            self.shutdown()
+
+    def _train(self, trainer: Trainer) -> int:
         if stop.stop_requested():
             self.log("Ctrl+C before start: not started")
             return 0
@@ -180,15 +223,34 @@ class TrainSession:
             if self.keeps:
                 self.flush_keeps()
         disk.warn_storage(self.tag, self.cfg)
+        if self.async_push:
+            self.log(f"checkpoint push on a side thread ({ASYNC_PUSH}=on, 061-R4 ④)")
         self.device({"event": "start", "step": trainer.step, **self.start_line})
         start_step = trainer.step
         last_ckpt = last_beat = self.clock()
         lock_lost = exhausted = yielded = yield_waiting = by_file = False
         saved_at: int | None = None
+
+        def landed(got) -> bool:
+            nonlocal saved_at
+            if got is None:
+                return False
+            step, out = got
+            if out == Pushed():
+                self.device({"event": "checkpoint", "step": step})
+                saved_at = step
+            elif isinstance(out, LockLost):
+                self.log(f"lock lost to {out.holder}: stopping without a push (061-R11-4)")
+                return True
+            return False
+
         while trainer.step < self.total and not stop.stop_requested() and not (by_file := self.stop_file_seen()):
             if not trainer.train():
                 exhausted = True
                 self.log(f"data exhausted after {trainer.step} updates")
+                break
+            if landed(self.settle(block=False)):
+                lock_lost = True
                 break
             if self.clock() - last_beat >= self.cfg.heartbeat_every:
                 last_beat = self.clock()
@@ -201,19 +263,21 @@ class TrainSession:
                     self.log(f"heartbeat: share unreachable ({hb.error}), continuing (061-R11-3)")
             due = self.keep_due(trainer) is not None
             if due or trainer.step % self.every == 0 or (self.every_secs > 0 and self.clock() - last_ckpt >= self.every_secs):
-                out = self.checkpoint(trainer)
+                if landed(self.settle()):
+                    lock_lost = True
+                    break
+                out = self.checkpoint(trainer, wait=False)
                 last_ckpt = self.clock()
-                if out == Pushed():
-                    self.device({"event": "checkpoint", "step": trainer.step})
-                    saved_at = trainer.step
-                elif isinstance(out, LockLost):
-                    self.log(f"lock lost to {out.holder}: stopping without a push (061-R11-4)")
+                if out is not None and landed((trainer.step, out)):
                     lock_lost = True
                     break
             req = yield_by_other(self.cfg, self.run_id)
             if req is None:
                 yield_waiting = False
                 continue
+            if landed(self.settle()):
+                lock_lost = True
+                break
             if saved_at == trainer.step:
                 self.log(f"yield requested by {req.host} (priority {req.priority}): checkpoint pushed, releasing (061-R14)")
                 yielded = True
@@ -233,6 +297,8 @@ class TrainSession:
                     lock_lost = True
                     break
                 self.log(f"yield: push {out}; keeping the lock and training on, yielding after the next pushed checkpoint (061-R14)")
+        if landed(self.settle()):
+            lock_lost = True
         if lock_lost:
             self.device({"event": "stop", "step": trainer.step, "reason": "lock lost"})
             return 0

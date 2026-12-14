@@ -1,5 +1,6 @@
 import json
 import os
+import threading
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
@@ -139,6 +140,7 @@ class Lease:
         self.cfg = cfg
         self.id = name
         self.me, self.previous = take_lock(cfg, name, take)
+        self._beat_lock = threading.Lock()
 
     def path(self) -> Path:
         return lock_path(self.cfg, self.id)
@@ -151,7 +153,8 @@ class Lease:
 
     def heartbeat(self) -> LockStatus:
         try:
-            return share_io.retry_denied(self._beat)
+            with self._beat_lock:
+                return share_io.retry_denied(self._beat)
         except PermissionError as e:
             return Unreachable(str(e))
 

@@ -38,6 +38,21 @@ def build(data: Path) -> train.Trainer:
                          feed_opt={"sources": SOURCES}, provisional=True)
 
 
+def hold(marks: Path, first: int) -> None:
+    from uranium.storage import manifest, run
+
+    real = manifest.Manifest.verify_on_server
+
+    def held(self, d):
+        step = run.parse_ckpt(Path(d).name.split(".tmp-")[0])
+        if first and step is not None and step >= first:
+            (marks / f"pushing-{step}").write_text("")
+            time.sleep(3600)
+        return real(self, d)
+
+    manifest.Manifest.verify_on_server = held
+
+
 def main() -> int:
     p = argparse.ArgumentParser()
     p.add_argument("--data", type=Path, required=True)
@@ -48,6 +63,8 @@ def main() -> int:
     p.add_argument("--every", type=int, default=1)
     p.add_argument("--tick", type=float, default=0.0)
     p.add_argument("--stop-file", type=Path)
+    p.add_argument("--hold-push-from", type=int, default=0)
+    p.add_argument("--marks", type=Path)
     a = p.parse_args()
     stop.install_stop_handler("stage1")
     cfg = StorageConfig(a.shared, a.cache, a.host, heartbeat_every=0.2)
@@ -60,6 +77,16 @@ def main() -> int:
             return inner()
 
         tr.train = slow
+    if a.marks:
+        hold(a.marks, a.hold_push_from)
+        counted = tr.train
+
+        def marked() -> bool:
+            ok = counted()
+            (a.marks / "step").write_text(str(tr.step))
+            return ok
+
+        tr.train = marked
     s = TrainSession(cfg, "r", a.total, a.every, 0, {"backend": "cpu", "precision": "f32"}, tag="stage1", stop_file=a.stop_file)
     try:
         return s.train(tr)

@@ -620,7 +620,7 @@ def test_bins_roundtrip_and_belief_reps_036_r6():
 PROC_TOTAL = 5
 
 
-def _spawn(tmp_path, data, tick, *extra):
+def _spawn(tmp_path, data, tick, *extra, env=None):
     import subprocess
     import sys
     from pathlib import Path
@@ -631,7 +631,7 @@ def _spawn(tmp_path, data, tick, *extra):
     script = Path(__file__).with_name("train_stage1_proc.py")
     cmd = [sys.executable, str(script), "--data", str(data), "--shared", str(c.shared), "--cache", str(c.cache), "--host", "pc-a",
            "--total", str(PROC_TOTAL), "--every", "1", "--tick", str(tick), *extra]
-    return subprocess.Popen(cmd, stderr=subprocess.DEVNULL)
+    return subprocess.Popen(cmd, stderr=subprocess.DEVNULL, env=env)
 
 
 def _proc_result(d, data):
@@ -674,6 +674,47 @@ def test_killed_training_resumes_bit_equal_k277_032_ac25_061_ac1(tmp_path, data)
     assert _proc_result(d, data) == want
     starts = [x["step"] for x in status.read_devices(c, "r") if x["event"] == "start"]
     assert starts == [0, before]
+
+
+def test_killed_during_async_push_resumes_bit_equal_061_r4_r11_ac2(tmp_path, data):
+    import os
+
+    from storage_fake_train import kill_tree
+    from test_ckpt_resume import _cfg, _final, _latest, _wait
+    from uranium.storage import status
+    from uranium.storage.manifest import verify_dir
+    from uranium.storage.session import ASYNC_PUSH
+
+    want = _proc_unbroken(data)
+    c = _cfg(tmp_path, "pc-a")
+    marks = tmp_path / "marks"
+    marks.mkdir()
+    env = {**os.environ, ASYNC_PUSH: "on"}
+
+    def step() -> int:
+        try:
+            return int((marks / "step").read_text())
+        except (OSError, ValueError):
+            return 0
+
+    p = _spawn(tmp_path, data, 0.0, "--hold-push-from", "2", "--marks", str(marks), env=env)
+    try:
+        _wait("the held push of ckpt 2", 300, lambda: (marks / "pushing-2").exists())
+        _wait("training past the held push", 300, lambda: step() >= 3)
+    finally:
+        kill_tree(p)
+    run_dir = c.shared / "checkpoints" / "r"
+    assert _latest(c) == 1 and not (run_dir / "ckpt-2").exists()
+    assert any(n.startswith("ckpt-2.tmp-") for n in os.listdir(run_dir))
+    verify_dir(run_dir / "ckpt-1")
+    assert not status.is_done(c, "r")
+    assert _spawn(tmp_path, data, 0.0, env=env).wait(timeout=600) == 0
+    assert status.is_done(c, "r")
+    st, d = _final(c)
+    assert st["step"] == PROC_TOTAL
+    assert _proc_result(d, data) == want
+    starts = [x["step"] for x in status.read_devices(c, "r") if x["event"] == "start"]
+    assert starts == [0, 2]
 
 
 def test_stop_file_checkpoints_releases_and_resumes_k453_041_r40(tmp_path, data):
