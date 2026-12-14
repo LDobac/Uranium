@@ -356,8 +356,15 @@ def make_window(main: Data, la: Data | None, raw: dict, rows: np.ndarray, reach:
             return la.obs(a - t, b - t)
         return main.obs(0, b - a)
 
+    def n_of(a, b):
+        if b <= t:
+            return main.rows["n_self"][:, a:b]
+        if la is not None:
+            return la.rows["n_self"][:, a - t:b - t]
+        return main.rows["n_self"][:, 0:b - a]
+
     unknown = T((flags[:, :t] & tf.ROW_ACTION_UNKNOWN) != 0)
-    return Window(main.lanes, t, obs_of, main.actions, T((flags & tf.ROW_START) != 0), unknown, tgt, acts, bel, main.bc_actions)
+    return Window(main.lanes, t, obs_of, main.actions, T((flags & tf.ROW_START) != 0), unknown, tgt, acts, bel, main.bc_actions, n_of=n_of)
 
 
 class Trainer:
