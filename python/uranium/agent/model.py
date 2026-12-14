@@ -348,7 +348,7 @@ class ModelPolicy:
         self.fb = FeatBatch(self.dims, batch, device=self.device, threads=feat_threads)
         on = env_choice(GRAPH_KEY, GRAPH_MODES, "on") == "on" if graph is None else graph
         mb = graph_max_batch if graph_max_batch is not None else int(os.environ.get(GRAPH_MAX_KEY, "") or 0)
-        share = env_choice(GRAPH_SHARE_KEY, GRAPH_MODES, "on") == "on"
+        share = env_choice(GRAPH_SHARE_KEY, GRAPH_MODES, "on" if torch.version.hip else "off") == "on"
         self.graphed = GraphedAct(self.net, self.device, precision, mb, share) if on and self.device.type == "cuda" else None
         self.pending: Weights | None = None
         self.lock = threading.Lock()
