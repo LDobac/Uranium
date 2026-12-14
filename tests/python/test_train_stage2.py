@@ -647,7 +647,11 @@ def test_stage2_bc_padding_same_formula_032_r19(data, monkeypatch, cap):
     a, b = out["default"], out[cap]
     assert b[0] == pytest.approx(a[0], rel=1e-6)
     assert all(b[1][k] == pytest.approx(v, rel=1e-6) for k, v in a[1].items()) and a[1]["bc"] > 0
-    assert a[2].keys() == b[2].keys() and all(torch.allclose(b[2][k], v, rtol=1e-5, atol=1e-7) for k, v in a[2].items())
+    assert a[2].keys() == b[2].keys()
+    floor = 1e-3 * max(float(v.abs().max()) for v in a[2].values())
+    bad = {k: (float((b[2][k] - v).abs().max()), float(v.abs().max())) for k, v in a[2].items()
+           if float((b[2][k] - v).abs().max()) > 1e-6 * max(float(v.abs().max()), floor)}
+    assert not bad, bad
 
 
 def test_stage2_bc_cap_levels_032_r19():
