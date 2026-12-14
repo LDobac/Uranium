@@ -33,6 +33,7 @@ DEFAULT_SAMPLE = "stochastic"
 GRAPH_MODES = ("off", "on")
 GRAPH_KEY = "URANIUM_INFER_GRAPH"
 GRAPH_MAX_KEY = "URANIUM_INFER_GRAPH_MAX_BATCH"
+GRAPH_SHARE_KEY = "URANIUM_INFER_GRAPH_SHARE"
 ENTITY_PAD = 64
 ACT_MS_WINDOW = 10_000
 STICKY_TEXT = ("illegal memory access", "Sticky error")
@@ -174,13 +175,32 @@ class Step:
     state: State
 
 
+def shared_view(store: dict, key, t: torch.Tensor) -> torch.Tensor:
+    k = (key, t.dtype)
+    buf = store.get(k)
+    if buf is None or buf.numel() < t.numel():
+        buf = store[k] = torch.empty(t.numel(), dtype=t.dtype, device=t.device)
+    return buf[:t.numel()].view(t.shape)
+
+
+def step_tensors(s: Step) -> list:
+    return list(s.chosen.values()) + [s.head_logp] + [getattr(s.state, f.name) for f in fields(State)]
+
+
+def step_of(keys: list, flat: list) -> Step:
+    n = len(keys)
+    return Step(dict(zip(keys, flat[:n])), flat[n], State(*flat[n + 1:]))
+
+
 class GraphedAct:
-    def __init__(self, net: UraniumNet, device: torch.device, precision: str, max_batch: int = 0):
-        self.net, self.device, self.precision, self.max_batch = net, device, precision, max_batch
+    def __init__(self, net: UraniumNet, device: torch.device, precision: str, max_batch: int = 0, share: bool = True):
+        self.net, self.device, self.precision, self.max_batch, self.share = net, device, precision, max_batch, share
         self.graphs: dict = {}
         self.pool = torch.cuda.graph_pool_handle()
         self.captures = 0
         self.eager_keys: dict = {}
+        self.inputs: dict = {}
+        self.outputs: dict = {}
 
     def eager(self, obs: ObsBatch, state: State, temp: float) -> Step:
         with autocast(self.device, self.precision):
@@ -193,17 +213,39 @@ class GraphedAct:
         self.graphs.clear()
         self.pool = torch.cuda.graph_pool_handle()
 
+    def _static(self, obs: ObsBatch, state: State) -> tuple:
+        if not self.share:
+            return (ObsBatch(**{f.name: getattr(obs, f.name).clone() for f in fields(ObsBatch)}),
+                    State(*(getattr(state, f.name).clone() for f in fields(State))))
+        o = ObsBatch(**{f.name: shared_view(self.inputs, ("obs", f.name), getattr(obs, f.name)) for f in fields(ObsBatch)})
+        s = State(*(shared_view(self.inputs, ("state", f.name), getattr(state, f.name)) for f in fields(State)))
+        obs_copy_(o, obs)
+        state_copy_(s, state)
+        return o, s
+
     def _capture(self, obs: ObsBatch, state: State, temp: float) -> dict:
-        g = {"obs": ObsBatch(**{f.name: getattr(obs, f.name).clone() for f in fields(ObsBatch)}),
-             "state": State(*(getattr(state, f.name).clone() for f in fields(State))), "graph": torch.cuda.CUDAGraph()}
+        g_obs, g_state = self._static(obs, state)
+        g = {"obs": g_obs, "state": g_state, "graph": torch.cuda.CUDAGraph()}
         side = torch.cuda.Stream(self.device)
         side.wait_stream(torch.cuda.current_stream(self.device))
         with torch.cuda.stream(side):
             for _ in range(2):
-                self.eager(g["obs"], g["state"], temp)
+                probe = self.eager(g["obs"], g["state"], temp)
         torch.cuda.current_stream(self.device).wait_stream(side)
+        if not self.share:
+            with torch.cuda.graph(g["graph"], pool=self.pool, capture_error_mode="thread_local"):
+                g["out"] = self.eager(g["obs"], g["state"], temp)
+            self.captures += 1
+            return g
+        keys = list(probe.chosen)
+        dst = [shared_view(self.outputs, i, t) for i, t in enumerate(step_tensors(probe))]
+        del probe
         with torch.cuda.graph(g["graph"], pool=self.pool, capture_error_mode="thread_local"):
-            g["out"] = self.eager(g["obs"], g["state"], temp)
+            out = self.eager(g["obs"], g["state"], temp)
+            for d, t in zip(dst, step_tensors(out), strict=True):
+                d.copy_(t)
+            del out
+        g["out"] = step_of(keys, dst)
         self.captures += 1
         return g
 
@@ -306,7 +348,8 @@ class ModelPolicy:
         self.fb = FeatBatch(self.dims, batch, device=self.device, threads=feat_threads)
         on = env_choice(GRAPH_KEY, GRAPH_MODES, "on") == "on" if graph is None else graph
         mb = graph_max_batch if graph_max_batch is not None else int(os.environ.get(GRAPH_MAX_KEY, "") or 0)
-        self.graphed = GraphedAct(self.net, self.device, precision, mb) if on and self.device.type == "cuda" else None
+        share = env_choice(GRAPH_SHARE_KEY, GRAPH_MODES, "on") == "on"
+        self.graphed = GraphedAct(self.net, self.device, precision, mb, share) if on and self.device.type == "cuda" else None
         self.pending: Weights | None = None
         self.lock = threading.Lock()
         self.swaps = 0
@@ -381,8 +424,8 @@ class ModelPolicy:
             widths = widths[:1]
         temps = tuple(temps) if self.graphed is not None else tuple(temps)[:1]
         failed = []
-        for w in widths:
-            for b in sizes:
+        for w in reversed(widths):
+            for b in reversed(sizes):
                 obs = self._dummy_obs(b, w)
                 for t in temps:
                     try:

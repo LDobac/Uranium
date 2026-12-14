@@ -11,8 +11,9 @@ import model_kit as mk
 from uranium import feat, proto
 from uranium import transport as tr
 from uranium.agent import server as sv
-from uranium.agent.model import ACT_MS_WINDOW, CheckpointError, ModelPolicy, WrongModel, autocast, read_weights
+from uranium.agent.model import ACT_MS_WINDOW, CheckpointError, ModelPolicy, WrongModel, autocast, read_weights, shared_view, step_tensors
 from uranium.agent.policies import PolicySpec, Router
+from uranium.model.batch import ObsBatch
 from uranium.model.core import State
 from uranium.model.net import UraniumNet
 from uranium.step import STEP_FRAMES
@@ -550,3 +551,73 @@ def test_graph_failure_falls_back_to_eager_for_that_key_032_r19(tmp_path, monkey
         torch.testing.assert_close(graph.last["head_logp"], eager.last["head_logp"], rtol=1e-5, atol=1e-5)
     assert set(graph.graphed.eager_keys) == {(0.0, 4, 64)} and graph.graphed.graphs == {} and graph.act_errors == 0
     assert graph.stats()["graph_eager"] == {"(0.0, 4, 64)": "RuntimeError: capture refused"}
+
+
+def test_shared_view_one_store_per_key_grows_032_r19_k563():
+    store = {}
+    a = shared_view(store, "x", torch.ones(2, 3))
+    b = shared_view(store, "x", torch.ones(1, 3))
+    assert a.shape == (2, 3) and a.is_contiguous() and b.data_ptr() == a.data_ptr() and len(store) == 1
+    c = shared_view(store, "x", torch.ones(4, 3))
+    assert c.data_ptr() != a.data_ptr() and store[("x", torch.float32)].numel() == 12 and len(store) == 1
+    shared_view(store, "x", torch.ones(2, dtype=torch.long))
+    assert len(store) == 2
+
+
+def test_graph_share_switch_from_env_032_r19_k563(tmp_path, monkeypatch):
+    ck = save_ckpt(tmp_path / "c", tiny())
+    monkeypatch.setenv("URANIUM_INFER_GRAPH_SHARE", "maybe")
+    with pytest.raises(ValueError, match="URANIUM_INFER_GRAPH_SHARE"):
+        policy(ck)
+
+
+def _rand_obs(p: ModelPolicy, b: int, w: int, gen: torch.Generator):
+    obs = p._dummy_obs(b, w)
+    for name in ("entity_cont", "entity_pos", "spatial", "scalar"):
+        t = getattr(obs, name)
+        t.copy_(torch.randn(t.shape, generator=gen))
+    n = torch.randint(1, w + 1, (b,), generator=gen)
+    obs.entity_mask.copy_(torch.arange(w)[None] < n[:, None])
+    return obs
+
+
+def _rand_state(p: ModelPolicy, b: int, gen: torch.Generator) -> State:
+    s = p.net.zero_state(b, p.device)
+    for name in ("g", "h", "k", "v"):
+        t = getattr(s, name)
+        t.copy_(torch.randn(t.shape, generator=gen))
+    s.n.copy_(torch.randint(0, 3, (b,), generator=gen))
+    return s
+
+
+@pytest.mark.gpu
+def test_graph_shared_buffers_same_bits_as_own_buffers_032_r19_k563(tmp_path, monkeypatch):
+    gpu_or_skip()
+    monkeypatch.setenv("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
+    det = torch.are_deterministic_algorithms_enabled()
+    torch.use_deterministic_algorithms(True, warn_only=True)
+    try:
+        _shared_vs_own(tmp_path, monkeypatch)
+    finally:
+        torch.use_deterministic_algorithms(det)
+
+
+def _shared_vs_own(tmp_path, monkeypatch):
+    ck = save_ckpt(tmp_path / "a", tiny(13))
+    shapes = [(4, 64, 0.0), (16, 192, 1.0), (1, 128, 0.0), (3, 64, 1.0), (16, 192, 0.0), (4, 64, 0.0), (2, 128, 1.0), (8, 192, 1.0)]
+    runs = {}
+    for share in ("off", "on"):
+        monkeypatch.setenv("URANIUM_INFER_GRAPH_SHARE", share)
+        p = ModelPolicy(str(ck), "cuda", "f32", sample="argmax", graph=True)
+        gen = torch.Generator().manual_seed(5)
+        torch.manual_seed(7)
+        outs = []
+        for b, w, t in shapes:
+            step = p.forward(_rand_obs(p, b, w, gen), _rand_state(p, b, gen), t)
+            outs.append([x.cpu().clone() for x in step_tensors(step)])
+        runs[share] = (outs, p.graphed)
+    for off, on in zip(runs["off"][0], runs["on"][0], strict=True):
+        assert all(torch.equal(a, b) for a, b in zip(off, on, strict=True))
+    g = runs["on"][1]
+    assert g.share and not runs["off"][1].share and g.captures == 7 and len(g.graphs) == 7
+    assert len(g.inputs) == len(fields(ObsBatch)) + len(fields(State)) and len(g.outputs) == len(outs[0])
