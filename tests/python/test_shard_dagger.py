@@ -1,16 +1,22 @@
 import hashlib
 import json
+import shutil
 from pathlib import Path
 
 import pytest
 
+from uranium import replay as rp
 from uranium import train2
+from uranium.fsutil import write_durable
 from uranium.replay import header as rheader
 from uranium.runner import dagger as D
-from uranium.shard import INDEX, ShardError
+from uranium.shard import INDEX, ShardError, TransientError
 from uranium.shard import build as B
 from uranium.shard import dagger as S
+from uranium.shard import relabel as R
 from uranium.shard import teacher as T
+from uranium.storage.config import StorageConfig
+from uranium.storage.lock import LockInfo, lock_path
 
 TEMPLATE = """name = "dagger-round"
 seed_base = 1
@@ -168,23 +174,309 @@ def test_041_r22_relabel_left_and_build_needs_full_relabel(tmp_path, monkeypatch
     S.part_dir(rd, 0).mkdir(parents=True)
     (S.part_dir(rd, 0) / INDEX).write_bytes(b"")
     assert S.build_part(rd, tmp_path / "share", tmp_path / "work", 0, 1) == 0
+    with pytest.raises(ShardError, match="same n and list"):
+        S.build_part(rd, tmp_path / "share", tmp_path / "work", 1, 2)
     with pytest.raises(ShardError, match="0 <= i < n"):
         S.build_part(rd, tmp_path / "share", tmp_path / "work", 2, 2)
 
 
-def test_041_r22_round_dagger_shards_entry_is_part_or_round_shard_folder(tmp_path):
-    one = tmp_path / "a" / "part_0"
+def publish_part(d: Path, i: int, n: int, list_sha: str, index: bytes = b"") -> None:
+    d.mkdir(parents=True, exist_ok=True)
+    (d / INDEX).write_bytes(index)
+    (d / "publish.json").write_text(json.dumps({"part": f"{i}/{n}", "manifest_sha256": list_sha}), encoding="utf-8")
+
+
+def test_041_r22_round_dagger_shards_entry_is_one_shard_or_all_listed_parts(tmp_path):
+    one = tmp_path / "a" / "shard"
     one.mkdir(parents=True)
     (one / INDEX).write_bytes(b"")
     assert train2.dagger_folders(one) == [one]
+    lone = tmp_path / "b" / "part_1"
+    publish_part(lone, 1, 2, "aa" * 32)
+    with pytest.raises(FileNotFoundError, match="part 1 of 2"):
+        train2.dagger_folders(lone)
     root = tmp_path / "r1" / "shard"
-    for i in (10, 2, 0):
-        (root / f"part_{i}").mkdir(parents=True)
-        (root / f"part_{i}" / INDEX).write_bytes(b"")
+    for i in (2, 0):
+        publish_part(root / f"part_{i}", i, 3, "aa" * 32)
     (root / "part_x").mkdir()
-    assert train2.dagger_folders(root) == [root / "part_0", root / "part_2", root / "part_10"]
-    (root / "part_11").mkdir()
     with pytest.raises(FileNotFoundError, match="neither"):
+        train2.dagger_folders(root)
+    (root / S.PARTS).write_text(json.dumps({"parts": 3, "list_sha256": "aa" * 32}), encoding="utf-8")
+    with pytest.raises(FileNotFoundError, match="part_1 not published"):
+        train2.dagger_folders(root)
+    publish_part(root / "part_1", 1, 2, "aa" * 32)
+    with pytest.raises(FileNotFoundError, match="part_1 published as part 1/2"):
+        train2.dagger_folders(root)
+    publish_part(root / "part_1", 1, 3, "bb" * 32)
+    with pytest.raises(FileNotFoundError, match="part_1 published as part 1/3 of list bbbb"):
+        train2.dagger_folders(root)
+    publish_part(root / "part_1", 1, 3, "aa" * 32, b"one")
+    assert train2.dagger_folders(root) == [root / "part_0", root / "part_1", root / "part_2"]
+    parts = train2.dagger_parts(["r1/shard"], tmp_path)
+    assert [(x["part"], x["of"]) for x in parts["r1/shard"]] == [("part_0", 3), ("part_1", 3), ("part_2", 3)]
+    assert parts["r1/shard"][1]["index_sha256"] == hashlib.sha256(b"one").hexdigest()
+    publish_part(root / "part_3", 3, 4, "aa" * 32)
+    with pytest.raises(FileNotFoundError, match="part_3 beyond 3 parts"):
         train2.dagger_folders(root)
     with pytest.raises(FileNotFoundError, match="neither"):
         train2.dagger_folders(tmp_path / "r1")
+
+
+def test_041_r22_round_fingerprint_and_resume_follow_dagger_parts():
+    info = {"round": 1, "dagger_shards": ["r1"], "round_share": 0.4}
+    a = {**info, "dagger_parts": {"r1": [{"part": "part_0", "of": 2, "index_sha256": "aa"}, {"part": "part_1", "of": 2, "index_sha256": "bb"}]}}
+    b = {**info, "dagger_parts": {"r1": [{"part": "part_0", "of": 2, "index_sha256": "aa"}, {"part": "part_1", "of": 2, "index_sha256": "cc"}]}}
+    c = {**info, "dagger_parts": {"r1": [{"part": "part_0", "of": 1, "index_sha256": "aa"}]}}
+    assert len({train2.round_fingerprint("x", d) for d in (info, a, b, c)}) == 4
+    tr = object.__new__(train2.Stage2Trainer)
+    tr.s2 = train2.Stage2Cfg(world=0.5, teacher_sources=["botgen"], teacher_share=0.5, round_share=0.4, dagger_shards=["r1"])
+    tr.dagger_parts = {"r1": a["dagger_parts"]["r1"]}
+    assert tr.with_parts(None) == a
+    assert tr.with_parts(a) == a
+    with pytest.raises(RuntimeError, match="changed since"):
+        tr.with_parts(b)
+    with pytest.raises(RuntimeError, match="changed since"):
+        tr.with_parts(info)
+
+
+def test_041_r22_dagger_build_parts_record_one_n_per_round(tmp_path, monkeypatch):
+    monkeypatch.setattr(T, "scan_bytes", fake_scan)
+    rd = round_dir(tmp_path, {1: "Finished", 5: "Finished"})
+    S.write_list(rd, tmp_path / "share")
+    want = {"parts": 2, "list_sha256": hashlib.sha256((rd / S.LIST).read_bytes()).hexdigest()}
+    assert S.parts_record(rd, 2) == want
+    assert json.loads((rd / S.SHARD / S.PARTS).read_text(encoding="utf-8")) == want
+    assert S.parts_record(rd, 2) == want
+    with pytest.raises(ShardError, match="same n and list"):
+        S.parts_record(rd, 3)
+
+
+def test_041_r22_local_work_folder_per_round_part_and_list(tmp_path):
+    a = {"round": "r1", "list_sha256": "aa", "step": "build", "part": "0/2"}
+    d = S.local_dir(tmp_path / "w", a, "r1_p0of2")
+    assert d == tmp_path / "w" / "r1_p0of2" and json.loads((d / S.STAMP).read_text(encoding="utf-8")) == a
+    (d / "build").mkdir()
+    assert S.local_dir(tmp_path / "w", a, "r1_p0of2") == d
+    with pytest.raises(ShardError, match="another round's or list's leftovers"):
+        S.local_dir(tmp_path / "w", {**a, "list_sha256": "bb"}, "r1_p0of2")
+    (tmp_path / "w" / "old").mkdir()
+    (tmp_path / "w" / "old" / "x").write_bytes(b"")
+    with pytest.raises(ShardError, match="without a round stamp"):
+        S.local_dir(tmp_path / "w", a, "old")
+
+
+def relabel_rows(tmp_path: Path, n: int) -> list:
+    rows = []
+    (tmp_path / "in").mkdir(parents=True, exist_ok=True)
+    for i in range(n):
+        data = f"game{i}".encode()
+        (tmp_path / "in" / f"g{i}.rep").write_bytes(data)
+        rows.append(R.Row("dagger", f"g{i}.rep", hashlib.sha256(data).hexdigest(), 0))
+    return rows
+
+
+def test_041_r22_relabel_game_errors_end_filtered_or_retried(tmp_path, monkeypatch):
+    rows = relabel_rows(tmp_path, 5)
+    calls: dict[str, int] = {}
+    script = {
+        rows[0].key: [rp.ReplayError("cut")],
+        rows[1].key: [ShardError("bad slot"), ShardError("bad slot")],
+        rows[2].key: [TransientError("replay session timed out")],
+        rows[3].key: [OSError("share gone")],
+        rows[4].key: [],
+    }
+
+    def fake(data, row, cfg, work, *a, **k):
+        n = calls[row.key] = calls.get(row.key, 0) + 1
+        errs = script[row.key]
+        if n <= len(errs):
+            raise errs[n - 1]
+        return {"status": "written", "blob": b"b" + data, "meta": {"rep_sha256": row.sha}}
+
+    monkeypatch.setattr(R, "relabel_game", fake)
+    r = R.run(rows, tmp_path / "in", tmp_path / "o", tmp_path / "w", None)
+    assert r["left"] == 0 and r["processed"] == {"filtered": 2, "written": 3}
+    done = {d["key"]: d for d in map(json.loads, (tmp_path / "o" / R.DONE).read_text(encoding="utf-8").splitlines())}
+    assert "unplayable replay" in done[rows[0].key]["why"] and calls[rows[0].key] == 1
+    assert done[rows[1].key]["why"] == "same error on two tries: ShardError: bad slot" and calls[rows[1].key] == 2
+    assert done[rows[2].key]["status"] == "written" and calls[rows[2].key] == 2
+    assert done[rows[3].key]["status"] == "written" and calls[rows[3].key] == 2
+
+    calls.clear()
+    script = {rows[0].key: [TransientError("t1"), TransientError("t2"), TransientError("t3"), TransientError("t4")]}
+    with pytest.raises(TransientError, match="t3"):
+        R.run(rows[:1], tmp_path / "in", tmp_path / "o2", tmp_path / "w2", None)
+    assert calls[rows[0].key] == R.ATTEMPTS and not (tmp_path / "o2" / R.DONE).exists()
+    calls.clear()
+    script = {rows[0].key: [ValueError("a"), ValueError("b"), ValueError("c")]}
+    with pytest.raises(ValueError, match="c"):
+        R.run(rows[:1], tmp_path / "in", tmp_path / "o3", tmp_path / "w3", None)
+
+
+def test_041_r22_build_row_errors_filtered_only_when_repeated():
+    def raising(*errs):
+        it = iter(errs)
+
+        def f():
+            e = next(it, None)
+            if e is None:
+                return {"status": "written"}
+            raise e
+
+        return f
+
+    assert B.tries(raising(ShardError("x")), 1) == {"status": "error", "why": "ShardError: x"}
+    assert B.tries(raising(TransientError("x")), 1) == {"status": "error", "why": "TransientError: x"}
+    assert B.tries(raising(rp.ReplayError("cut")), 1)["status"] == "filtered"
+    assert B.tries(raising(ShardError("x"), ShardError("x")), 3) == {"status": "filtered", "why": "same error on two tries: ShardError: x"}
+    assert B.tries(raising(ShardError("x"), ShardError("y"), ShardError("z")), 3) == {"status": "error", "why": "ShardError: z"}
+    assert B.tries(raising(TransientError("t"), TransientError("t")), 3) == {"status": "written"}
+    assert B.tries(raising(TransientError("t"), TransientError("t"), TransientError("t")), 3) == {"status": "error", "why": "TransientError: t"}
+    assert B.tries(raising(ValueError("v")), 3) == {"status": "written"}
+
+
+def lock_cfg(tmp_path: Path) -> StorageConfig:
+    return StorageConfig(tmp_path / "share", tmp_path / "cache", "hA", heartbeat_every=0.2, stale_after=30.0)
+
+
+def test_061_r5_dagger_relabel_stops_between_games_when_the_lock_is_taken(tmp_path, monkeypatch):
+    monkeypatch.setattr(T, "scan_bytes", fake_scan)
+    rd = round_dir(tmp_path, {1: "Finished", 2: "Finished", 5: "Finished"})
+    root = tmp_path / "share"
+    cfg = lock_cfg(tmp_path)
+    monkeypatch.setattr(StorageConfig, "from_env", staticmethod(lambda: cfg))
+    monkeypatch.setattr(B.PlayConfig, "from_env", staticmethod(lambda: None))
+    path = lock_path(cfg, "dagger-r1-relabel")
+    seen = []
+
+    def fake(data, row, c, work, *a, **k):
+        seen.append(row.key)
+        if len(seen) == 2:
+            write_durable(path, LockInfo("hB", 1, 1, 1).pretty())
+        return {"status": "written", "blob": b"b" + data, "meta": {"rep_sha256": row.sha}}
+
+    monkeypatch.setattr(R, "relabel_game", fake)
+    argv = ["--round", "1", "--dir", str(rd), "--root", str(root)]
+    assert S.main(["list", *argv]) == 0
+    assert S.main(["relabel", *argv, "--work", str(tmp_path / "w")]) == 3
+    done = (rd / S.RELABEL / R.DONE).read_text(encoding="utf-8").splitlines()
+    assert len(seen) == 2 and [json.loads(x)["key"] for x in done] == seen[:1]
+    assert LockInfo.parse(path.read_bytes()).host == "hB"
+    path.unlink()
+    assert S.main(["relabel", *argv, "--work", str(tmp_path / "w")]) == 0
+    assert seen[2:] == S.list_keys(rd)[1:] and S.relabel_left(rd) == []
+    assert (tmp_path / "w" / "r1_relabel" / S.STAMP).is_file()
+
+
+@pytest.mark.cpp
+def test_061_r5_build_stops_before_publish_and_resume_skips_filtered(tmp_path, monkeypatch):
+    root = tmp_path / "share"
+    rows = []
+    for i in range(3):
+        data = f"game {i}".encode()
+        (root / "r").mkdir(parents=True, exist_ok=True)
+        (root / "r" / f"g{i}.rep").write_bytes(data)
+        rows.append({"src": "dagger", "rel": f"r/g{i}.rep", "sha256": hashlib.sha256(data).hexdigest(), "player_id": 0, "time_limit": None,
+                     "teacher": "terran_tp", "plan": ""})
+    (root / "list.tsv").write_text("".join(T.manifest_line(x) for x in rows), encoding="utf-8")
+    relabel_out(tmp_path / "rl", [{"key": f"{x['sha256']}_0", "status": "filtered", "why": "same error on two tries: x"} for x in rows], {})
+    monkeypatch.setattr(B.PlayConfig, "from_env", staticmethod(lambda: None))
+    monkeypatch.setattr(R, "versions", lambda cfg: {})
+    calls = []
+
+    def guard_until(n):
+        def g():
+            calls.append(1)
+            return len(calls) < n
+
+        return g
+
+    argv = ["--manifest", str(root / "list.tsv"), "--root", str(root), "--out", str(tmp_path / "out"), "--work", str(tmp_path / "w"),
+            "--teacher", str(tmp_path / "rl"), "--publish", str(tmp_path / "pub"), "--filter-repeated"]
+    assert B.main(argv, guard=guard_until(2)) == 3
+    log = [json.loads(x) for x in (tmp_path / "w" / "build_log.jsonl").read_text(encoding="utf-8").splitlines()]
+    assert [(x["i"], x["status"]) for x in log] == [(0, "filtered")]
+    calls.clear()
+    assert B.main(argv, guard=guard_until(4)) == 3
+    log = [json.loads(x) for x in (tmp_path / "w" / "build_log.jsonl").read_text(encoding="utf-8").splitlines()]
+    assert [(x["i"], x["status"]) for x in log[1:]] == [(0, "skipped"), (1, "filtered"), (2, "filtered")]
+    assert len(calls) == 4 and not (tmp_path / "pub" / INDEX).exists()
+
+
+@pytest.mark.cpp
+@pytest.mark.host_env
+def test_041_r22_relabel_then_build_teacher_end_to_end_resume_048_r7(tmp_path, capsys):
+    from test_live_replay_align import live_game
+
+    from uranium import env as uenv
+    from uranium.hostd.config import Config, ConfigError
+    from uranium.shard import Reader, read_version
+
+    uenv.load()
+    try:
+        hcfg = Config.from_env(log=lambda *_: None)
+        pcfg = B.PlayConfig.from_env()
+    except (ConfigError, ShardError) as e:
+        pytest.skip(f"no game host environment: {e}")
+    hcfg.work_dir = tmp_path / "hostd"
+    hcfg.replay_dir = None
+    _, rep_bytes = live_game(tmp_path, hcfg)
+    root = tmp_path / "share"
+    (root / "r1").mkdir(parents=True)
+    (root / "r1" / "g1.rep").write_bytes(rep_bytes)
+    sha = hashlib.sha256(rep_bytes).hexdigest()
+    pids = sorted(p.id for p, _ in rp.parse(rep_bytes).active_players())
+    items = [{"src": "dagger", "rel": "r1/g1.rep", "sha256": sha, "player_id": pid, "time_limit": None, "teacher": "terran_tp", "plan": ""}
+             for pid in pids]
+    lst = root / "list.tsv"
+    lst.write_text("".join(T.manifest_line(x) for x in items), encoding="utf-8")
+    rows = [R.Row.parse(x) for x in lst.read_text(encoding="utf-8").splitlines()]
+    r = R.run(rows, root, tmp_path / "rl", tmp_path / "rw", pcfg)
+    assert r["left"] == 0 and r["processed"] == {"written": 2}
+    labels = B.TeacherLabels(tmp_path / "rl")
+
+    def build(name, extra=(), guard=None, teacher="rl"):
+        argv = ["--manifest", str(lst), "--root", str(root), "--out", str(tmp_path / name / "out"), "--work", str(tmp_path / name / "w"),
+                "--teacher", str(tmp_path / teacher), "--publish", str(tmp_path / name / "pub"), "--filter-repeated", "--check-rate", "0", *extra]
+        return B.main(argv, guard=guard)
+
+    calls = []
+
+    def lost_at_publish():
+        calls.append(1)
+        return len(calls) < 3
+
+    assert build("cut", ["--limit", "1"]) == 1
+    assert build("cut", guard=lost_at_publish) == 3 and len(calls) == 3 and not (tmp_path / "cut" / "pub" / INDEX).exists()
+    assert build("cut") == 0
+    assert build("whole") == 0
+    cut, whole = tmp_path / "cut" / "pub", tmp_path / "whole" / "pub"
+    names = sorted(p.name for p in whole.iterdir())
+    assert names == sorted(p.name for p in cut.iterdir())
+    assert all((cut / n).read_bytes() == (whole / n).read_bytes() for n in names)
+    assert read_version(whole) == 2
+    rd = Reader(whole)
+    assert len(rd.entries) == 2
+    for e in rd.entries:
+        meta = rd.meta(e)
+        lab = labels.label(sha, meta["perspective_player_id"])
+        assert e.teacher[1] > 0 and rd.teacher(e) == lab.blob and meta["teacher"] == "terran_tp"
+        assert meta["relabel"] == lab.info and set(lab.info) == {"teacher_sha256", "meta_sha256", "kept", "repeats_dropped"}
+
+    lab = labels.label(sha, pids[0])
+    other = B.TeacherLabel(lab.blob, {**lab.meta, "perspective_player_id": pids[1]}, lab.info)
+    with pytest.raises(ShardError, match="is not this perspective"):
+        B.build_perspective(rep_bytes, "dagger", pids[0], None, pcfg, tmp_path / "p", False, teacher="terran_tp", teacher_label=other)
+    with pytest.raises(ShardError, match="is not this perspective"):
+        B.build_perspective(rep_bytes, "dagger", pids[0], None, pcfg, tmp_path / "p", False, teacher="terran_react", teacher_label=lab)
+
+    shutil.copytree(tmp_path / "rl", tmp_path / "rl2")
+    tj = tmp_path / "rl2" / "games" / f"{sha}_{pids[1]}" / "teacher.json"
+    m = json.loads(tj.read_bytes())
+    m["versions"]["bridge"] = "other"
+    tj.write_bytes(json.dumps(m, sort_keys=True).encode() + b"\n")
+    capsys.readouterr()
+    with pytest.raises(SystemExit):
+        build("stale", teacher="rl2")
+    err = capsys.readouterr().err
+    assert "another bridge" in err and f"{sha}_{pids[1]} (bridge)" in err

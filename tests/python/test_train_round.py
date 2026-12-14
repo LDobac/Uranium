@@ -130,7 +130,7 @@ def test_round_data_whole_teacher_dagger_and_human_subsample_041_r22_r26(roundda
         tr.to_round(end)
         assert tr.phase == "round" and tr.phase_start == n0 and tr.epoch_start == n0 and tr.epochs_cap == 1 and tr.lr_scale == pytest.approx(0.1)
         assert len(tr.opt.state) == 0 and tr.keep_due() is None
-        assert tr.round == {"round": 1, "dagger_shards": ["r1"], "round_share": 0.75}
+        assert tr.round == {"round": 1, "dagger_shards": ["r1"], "round_share": 0.75, "dagger_parts": {"r1": None}}
         assert tr.fp == train2.round_fingerprint(tr.base_fp, tr.round) != tr.base_fp
         assert tr.round_from == {"dir": end.name, "step": n0, "fingerprint": mix_fp, "phase": "mix"}
         sf = tr.feed.step_frames

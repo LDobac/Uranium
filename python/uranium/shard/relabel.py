@@ -23,7 +23,7 @@ from uranium.replay import cmd as rcmd
 from uranium.replay import header as rheader
 from uranium.replay.select import MAX_SELECT, Tracker, own_of
 
-from . import TEACHER_REPEAT, ShardError
+from . import TEACHER_REPEAT, ShardError, TransientError
 from .build import PlayConfig, cmd_blob, file_tag, slot_of, tree_tag
 
 FORMAT = "relabel-v1"
@@ -407,7 +407,7 @@ def shadow_play(rep_file: Path, slot: int, enemy_slot: int, frames: int, work: P
             try:
                 while child.poll() is None and not result.exists():
                     if time.monotonic() - t_start > cfg.timeout_s:
-                        raise ShardError(f"replay session timed out after {cfg.timeout_s:.0f} s")
+                        raise TransientError(f"replay session timed out after {cfg.timeout_s:.0f} s")
                     time.sleep(0.02)
                 end = time.monotonic() + 10
                 while child.poll() is None and time.monotonic() < end:
@@ -422,7 +422,7 @@ def shadow_play(rep_file: Path, slot: int, enemy_slot: int, frames: int, work: P
                 child.wait()
                 th.join()
     if not result.exists():
-        raise ShardError(f"launcher exited {child.returncode} without result (log {work / 'launcher.log'})")
+        raise TransientError(f"launcher exited {child.returncode} without result (log {work / 'launcher.log'})")
     r = json.loads(result.read_text())
     r["wall_s"] = time.monotonic() - t_start
     if ended and ended[0].extra.get("start_error"):
@@ -430,7 +430,7 @@ def shadow_play(rep_file: Path, slot: int, enemy_slot: int, frames: int, work: P
     if not r["ok"]:
         raise ShardError(f"bridge: {r['error']}")
     if not ended or not ended[0].ended:
-        raise ShardError("agent session did not end with the game")
+        raise TransientError("agent session did not end with the game")
     return r
 
 
@@ -563,7 +563,37 @@ class Output:
                                      "why": res.get("why")}) + "\n")
 
 
-def run(rows: list[Row], root: Path, out: Path, work: Path, cfg: PlayConfig, jobs: int = 1, limit: int | None = None) -> dict:
+ATTEMPTS = 3
+GAME_ERRORS = (ShardError, ValueError, KeyError, IndexError, struct.error, cpp.NativeError)
+
+
+def relabel_tries(data: bytes, row: Row, cfg: PlayConfig, work: Path, attempts: int = ATTEMPTS) -> dict:
+    seen = None
+    for n in range(1, attempts + 1):
+        try:
+            return relabel_game(data, row, cfg, work)
+        except rp.ReplayError as e:
+            return {"status": "filtered", "why": f"unplayable replay (040-R30): {e}"}
+        except (TransientError, OSError) as e:
+            if n == attempts:
+                raise
+            log_line(f"[relabel] {row.key}: {type(e).__name__}: {e}; retry {n + 1} of {attempts}")
+        except GAME_ERRORS as e:
+            what = f"{type(e).__name__}: {e}"
+            if what == seen:
+                return {"status": "filtered", "why": f"same error on two tries: {what}"}
+            if n == attempts:
+                raise
+            seen = what
+            log_line(f"[relabel] {row.key}: {what}; retry {n + 1} of {attempts}")
+    raise ShardError(f"{row.key}: no relabel result")
+
+
+def log_line(msg: str) -> None:
+    print(msg, file=sys.stderr, flush=True)
+
+
+def run(rows: list[Row], root: Path, out: Path, work: Path, cfg: PlayConfig, jobs: int = 1, limit: int | None = None, guard=None) -> dict:
     out, work = out.resolve(), work.resolve()
     o = Output(out)
     done = o.done()
@@ -576,8 +606,19 @@ def run(rows: list[Row], root: Path, out: Path, work: Path, cfg: PlayConfig, job
     stop = threading.Event()
     it = iter(todo)
 
+    lost = threading.Event()
+
+    def owned() -> bool:
+        if guard is None or guard():
+            return True
+        lost.set()
+        stop.set()
+        return False
+
     def worker(i: int) -> None:
         while not stop.is_set():
+            if not owned():
+                return
             with lock:
                 row = next(it, None)
             if row is None:
@@ -585,7 +626,9 @@ def run(rows: list[Row], root: Path, out: Path, work: Path, cfg: PlayConfig, job
             data = (root / row.rel).read_bytes()
             if hashlib.sha256(data).hexdigest() != row.sha:
                 raise ShardError(f"{row.rel}: sha256 does not match the list")
-            res = relabel_game(data, row, cfg, work / f"w{i}")
+            res = relabel_tries(data, row, cfg, work / f"w{i}")
+            if not owned():
+                return
             o.write(row, res)
             o.log(row, res)
             with lock:
@@ -607,6 +650,8 @@ def run(rows: list[Row], root: Path, out: Path, work: Path, cfg: PlayConfig, job
         t.join()
     if errors:
         raise errors[0]
+    if lost.is_set():
+        return {"done_before": len(done), "processed": counts, "left": len([r for r in rows if r.key not in o.done()]), "lost": True}
     o.settle()
     return {"done_before": len(done), "processed": counts, "left": len([r for r in rows if r.key not in o.done()])}
 

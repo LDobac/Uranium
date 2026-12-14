@@ -15,11 +15,13 @@ from uranium.model.stage2 import CRITIC_WEIGHT, HEAD_WEIGHTS, IMAGINE_WEIGHTS, S
 from uranium.shard import INDEX
 from uranium.shard import loader as ld
 from uranium.shard import trainfeed as tf
+from uranium.shard.dagger import PARTS
 
 PHASE_ALL, PHASE_TARGET, PHASE_MIX, PHASE_ROUND = "all", "target", "mix", "round"
 PREVIOUS = {PHASE_TARGET: PHASE_ALL, PHASE_MIX: PHASE_TARGET}
 SAWTOOTH = (PHASE_MIX, PHASE_ROUND)
 ROUND_KEYS = ("round_share", "dagger_shards")
+ROUND_RECORD = ("round", "dagger_shards", "round_share", "dagger_parts")
 MAX_ROUNDS = 5
 STAGE = 2
 MIX_SALT = "teacher-mix"
@@ -161,13 +163,51 @@ def dagger_items(names: list, root: Path) -> dict:
     return out
 
 
+def published_part(d: Path) -> tuple[int, int, str] | None:
+    from uranium.shard.publish import PUBLISH_RECORD
+
+    p = d / PUBLISH_RECORD
+    if not p.is_file():
+        return None
+    rec = json.loads(p.read_text(encoding="utf-8"))
+    i, n = (int(x) for x in str(rec.get("part", "0/1")).split("/"))
+    return i, n, str(rec.get("manifest_sha256", ""))
+
+
 def dagger_folders(d: Path) -> list[Path]:
     if (d / INDEX).is_file():
+        got = published_part(d)
+        if got is not None and got[1] > 1:
+            raise FileNotFoundError(f"[stage2] dagger_shards folder {d} is part {got[0]} of {got[1]}: give the folder of all its parts (041-R22 ④)")
         return [d]
-    parts = sorted((p for p in d.iterdir() if p.is_dir() and re.fullmatch(r"part_[0-9]+", p.name)), key=lambda p: int(p.name[5:]))
-    if not parts or any(not (p / INDEX).is_file() for p in parts):
-        raise FileNotFoundError(f"[stage2] dagger_shards folder {d} is neither a shard folder nor a folder of published part_<i> shard folders (041-R22 ④)")
-    return parts
+    found = {int(p.name[5:]): p for p in d.iterdir() if p.is_dir() and re.fullmatch(r"part_[0-9]+", p.name)} if d.is_dir() else {}
+    if not (d / PARTS).is_file():
+        raise FileNotFoundError(f"[stage2] dagger_shards folder {d} is neither a shard folder nor a folder of published part_<i> shard folders "
+                                f"with {PARTS} (041-R22 ④)")
+    want = json.loads((d / PARTS).read_text(encoding="utf-8"))
+    n, list_sha = int(want["parts"]), str(want["list_sha256"])
+    bad = []
+    for i in range(n):
+        p = found.get(i)
+        got = published_part(p) if p is not None and (p / INDEX).is_file() else None
+        if got is None:
+            bad.append(f"part_{i} not published")
+        elif got[:2] != (i, n) or got[2] != list_sha:
+            bad.append(f"part_{i} published as part {got[0]}/{got[1]} of list {got[2][:12]}")
+    bad += [f"part_{i} beyond {n} parts" for i in sorted(found) if i >= n]
+    if bad:
+        raise FileNotFoundError(f"[stage2] dagger_shards folder {d}: {n} parts of list {list_sha[:12]} wanted, {'; '.join(bad)} (041-R22 ④)")
+    return [found[i] for i in range(n)]
+
+
+def dagger_parts(names: list, root: Path) -> dict:
+    out = {}
+    for n in names:
+        d = Path(n) if Path(n).is_absolute() else Path(root) / n
+        folders = dagger_folders(d)
+        out[n] = [{"part": p.name if p != d else ".", "of": len(folders), "index_sha256": hashlib.sha256((p / INDEX).read_bytes()).hexdigest()}
+                  for p in folders]
+    return out
 
 
 def stage1_mix(d: Path, meta: dict, cfg: train.TrainCfg) -> None:
@@ -282,7 +322,7 @@ def stage2_fingerprint(base: str, s2: Stage2Cfg, sources: list, cell: str | None
 
 
 def round_fingerprint(base: str, info: dict) -> str:
-    r = {k: info[k] for k in ("round", "dagger_shards", "round_share")}
+    r = {k: info.get(k) for k in ROUND_RECORD}
     return hashlib.sha256(json.dumps({"base": base, "round": r}, sort_keys=True).encode()).hexdigest()
 
 
@@ -319,7 +359,7 @@ class PastTotal(RuntimeError):
 class Stage2Trainer(train.Trainer):
     segment_graphs = False
 
-    def __init__(self, cfg: train.TrainCfg, items: list, device, s2: Stage2Cfg, sources: list, dagger: dict | None = None, **kw):
+    def __init__(self, cfg: train.TrainCfg, items: list, device, s2: Stage2Cfg, sources: list, dagger: dict | None = None, dagger_parts: dict | None = None, **kw):
         s2.check()
         dagger = dict(dagger or {})
         if sorted(dagger) != sorted(s2.dagger_shards):
@@ -342,6 +382,7 @@ class Stage2Trainer(train.Trainer):
         self.mix_from: dict | None = None
         self.mix: dict | None = None
         self.dagger = {k: list(v) for k, v in dagger.items()}
+        self.dagger_parts = {k: (dagger_parts or {}).get(k) for k in dagger}
         self.round: dict | None = None
         self.round_from: dict | None = None
         self.limit: int | None = None
@@ -390,7 +431,7 @@ class Stage2Trainer(train.Trainer):
         if self.phase == PHASE_ROUND:
             if phase != PHASE_ROUND:
                 raise RuntimeError(f"{d}: {phase} phase checkpoint in round {self.round['round']}'s run: give the round its own --run (041-R22 ④)")
-            want = {k: self.round[k] for k in ("round", "dagger_shards", "round_share")}
+            want = {k: self.round[k] for k in ROUND_RECORD}
             have = {k: (got or {}).get(k) for k in want}
             if have != want:
                 raise RuntimeError(f"{d}: round {have}, this config round {want}: resume refused (041-R40)")
@@ -453,6 +494,17 @@ class Stage2Trainer(train.Trainer):
         mix["dagger_games"] = {n: len(self.dagger[n]) for n in names}
         return items, mix
 
+    def with_parts(self, info: dict | None) -> dict:
+        if info is None:
+            self.s2.check_round()
+            info = self.s2.round_info()
+            return {**info, "dagger_parts": {n: self.dagger_parts.get(n) for n in info["dagger_shards"]}}
+        now = {n: self.dagger_parts.get(n) for n in info["dagger_shards"]}
+        if info.get("dagger_parts") != now:
+            raise RuntimeError(f"round {info.get('round')} checkpoint with DAgger shard parts {info.get('dagger_parts')}, now {now}: "
+                               "the DAgger shards changed since, resume refused (041-R22 ④, R40)")
+        return info
+
     def _enter(self, phase: str, info: dict | None = None) -> None:
         sf = int(self.feed_opt.get("step_frames", train.STEP_FRAMES))
         if phase == PHASE_ALL:
@@ -473,16 +525,14 @@ class Stage2Trainer(train.Trainer):
                      f"{self.mix['share_got']:.4f} instead of {self.s2.teacher_share} (041-R26 axis 3, R34)")
             self.lr_scale, self.epochs_cap = float(self.s2.mix_lr_scale), int(self.s2.mix_epochs)
         elif phase == PHASE_ROUND:
-            if info is None:
-                self.s2.check_round()
-                info = self.s2.round_info()
+            info = self.with_parts(info)
             items, self.mix = self.round_items(info)
             if self.mix["short"]:
                 from uranium.storage.config import elog
 
                 elog(f"[train2] warning: race pools short of the {self.s2.race_share} target (steps) {self.mix['short']}: the teacher + DAgger share "
                      f"comes out {self.mix['share_got']:.4f} instead of {info['round_share']} (041-R26 axis 2·3, R34)")
-            self.round = {k: info[k] for k in ("round", "dagger_shards", "round_share")}
+            self.round = {k: info[k] for k in ROUND_RECORD}
             self.fp = round_fingerprint(self.base_fp, self.round)
             self.lr_scale, self.epochs_cap = float(self.s2.mix_lr_scale), 1
         else:
@@ -534,8 +584,7 @@ class Stage2Trainer(train.Trainer):
         self.mix_from = None if src is None else {"dir": Path(src).name, "step": self.step, "fingerprint": self.fp}
 
     def to_round(self, src: Path | None = None) -> None:
-        self.s2.check_round()
-        info = self.s2.round_info()
+        info = self.with_parts(None)
         r = info["round"]
         if self.phase == PHASE_MIX:
             if r != 1:
@@ -547,8 +596,9 @@ class Stage2Trainer(train.Trainer):
             prev = self.round
             if not (self.ended and self.epoch + 1 >= self.epochs_cap):
                 raise RuntimeError(f"round {prev['round']} stopped at update {self.step} before its end: --round-from takes the previous round end (041-R22 ④)")
-            if prev["round"] != r - 1 or prev["dagger_shards"] != info["dagger_shards"][:-1]:
-                raise RuntimeError(f"round {prev['round']} checkpoint with DAgger shards {prev['dagger_shards']}: round {r} takes them plus "
+            if prev["round"] != r - 1 or prev["dagger_shards"] != info["dagger_shards"][:-1] or prev.get("dagger_parts") != {
+                    n: info["dagger_parts"][n] for n in prev["dagger_shards"]}:
+                raise RuntimeError(f"round {prev['round']} checkpoint with DAgger shards {prev['dagger_shards']} (parts {prev.get('dagger_parts')}): round {r} takes them unchanged plus "
                                    f"its own as [stage2] dagger_shards, now {info['dagger_shards']} (041-R22 ④)")
         else:
             raise RuntimeError(f"the checkpoint is in the {self.phase} phase: a round starts from the teacher mix or the previous round end (041-R22 ④)")
@@ -681,13 +731,14 @@ def main(argv: list[str] | None = None) -> int:
     elog(f"[train2] {len(items)} train-share games of sources {data.sources} from {data.root}{f' (subset {data.subset})' if data.subset else ''}")
     try:
         dagger = dagger_items(s2.dagger_shards, root)
-    except FileNotFoundError as e:
+        parts = dagger_parts(s2.dagger_shards, root)
+    except (FileNotFoundError, ValueError, KeyError) as e:
         elog(f"[train2] {e}")
         return 2
     if dagger:
         elog(f"[train2] DAgger train-share games {json.dumps({k: len(v) for k, v in dagger.items()})}")
     stop.install_stop_handler("train2")
-    tr = Stage2Trainer(cfg, items, torch.device(a.backend), s2, data.sources, dagger=dagger, net_sizes=net_sizes, bins=bins,
+    tr = Stage2Trainer(cfg, items, torch.device(a.backend), s2, data.sources, dagger=dagger, dagger_parts=parts, net_sizes=net_sizes, bins=bins,
                        pre_of=train.map_pre_of(), provisional=a.provisional, subset=train.subset_digest(units), cell=a.cell)
     try:
         if a.init is not None:

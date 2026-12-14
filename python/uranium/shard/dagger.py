@@ -2,12 +2,15 @@
 
 list: the model perspective (players[0]) of every Finished round game with a replay -> shard_list.tsv, teacher = enemy race (relabel.TEACHERS),
       reasons per game shard_list.jsonl. The same round gives the same list.
-relabel: C++ T0 teacher relabel of the list -> relabel/ (resume per game).
-build: replay build with the relabel teacher columns (index format 2) into a local folder, published to shard/part_<i>.
-Each step holds a shared drive lock (061-R5) on one host.
+relabel: C++ T0 teacher relabel of the list -> relabel/ (resume per game). A game that cannot be replayed, or fails twice with the
+         same error, ends filtered with its reason; a timeout or file error that lasts three tries stops the step.
+build: replay build with the relabel teacher columns (index format 2) into <work>/r<R>_p<i>of<n>, published to shard/part_<i>;
+       shard/parts.json holds n and the list sha256, every part of a round uses the same.
+Each step holds a shared drive lock (061-R5) on one host; when it is lost, relabel stops between games and build before publishing (exit 3).
 """
 
 import argparse
+import hashlib
 import json
 import sys
 from pathlib import Path
@@ -22,6 +25,8 @@ LIST = "shard_list.tsv"
 DECISIONS = "shard_list.jsonl"
 RELABEL = "relabel"
 SHARD = "shard"
+PARTS = "parts.json"
+STAMP = "dagger_round.json"
 RACE_NAMES = {rheader.RACE_ZERG: "Zerg", rheader.RACE_TERRAN: "Terran", rheader.RACE_PROTOSS: "Protoss", rheader.RACE_RANDOM: "Random"}
 
 
@@ -119,15 +124,35 @@ def list_keys(rd: Path) -> list[str]:
     return [f"{r.sha256.lower()}_{r.player_id}" for r in (Row.parse(x) for x in p.read_text(encoding="utf-8").splitlines() if x.strip())]
 
 
-def relabel_round(rd: Path, root: Path, work: Path, jobs: int, limit: int | None = None) -> dict:
-    from . import relabel
-    from .build import PlayConfig
-
+def list_sha(rd: Path) -> str:
     p = rd / LIST
     if not p.is_file():
         raise ShardError(f"{p} not found: run `list` first")
-    rows = [relabel.Row.parse(x) for x in p.read_text(encoding="utf-8").splitlines() if x.strip()]
-    return relabel.run(rows, root, rd / RELABEL, work, PlayConfig.from_env(), jobs, limit)
+    return hashlib.sha256(p.read_bytes()).hexdigest()
+
+
+def local_dir(work: Path, stamp: dict, name: str) -> Path:
+    d = work / name
+    s = d / STAMP
+    have = json.loads(s.read_text(encoding="utf-8")) if s.is_file() else None
+    if have is not None and have != stamp:
+        raise ShardError(f"{d} holds another round's or list's leftovers ({have}): give another --work or remove it")
+    if have is None and d.is_dir() and any(d.iterdir()):
+        raise ShardError(f"{d} holds leftovers without a round stamp: give another --work or remove it")
+    d.mkdir(parents=True, exist_ok=True)
+    if have is None:
+        write_durable(s, (json.dumps(stamp, sort_keys=True) + "\n").encode("utf-8"))
+    return d
+
+
+def relabel_round(rd: Path, root: Path, work: Path, jobs: int, limit: int | None = None, guard=None) -> dict:
+    from . import relabel
+    from .build import PlayConfig
+
+    stamp = {"round": str(rd.resolve()), "list_sha256": list_sha(rd), "step": "relabel"}
+    w = local_dir(work, stamp, f"{rd.name}_relabel")
+    rows = [relabel.Row.parse(x) for x in (rd / LIST).read_text(encoding="utf-8").splitlines() if x.strip()]
+    return relabel.run(rows, root, rd / RELABEL, w, PlayConfig.from_env(), jobs, limit, guard=guard)
 
 
 def relabel_left(rd: Path) -> list[str]:
@@ -144,11 +169,25 @@ def part_dir(rd: Path, part: int) -> Path:
     return rd / SHARD / f"part_{part}"
 
 
-def build_part(rd: Path, root: Path, work: Path, part: int, parts: int, check_rate: float | None = None) -> int:
+def parts_record(rd: Path, parts: int) -> dict:
+    want = {"parts": parts, "list_sha256": list_sha(rd)}
+    p = rd / SHARD / PARTS
+    if p.is_file():
+        have = json.loads(p.read_text(encoding="utf-8"))
+        if have != want:
+            raise ShardError(f"{p} says {have}, this build {want}: every part of a round uses the same n and list (041-R22 ④)")
+        return want
+    p.parent.mkdir(parents=True, exist_ok=True)
+    write_durable(p, (json.dumps(want, sort_keys=True) + "\n").encode("utf-8"))
+    return want
+
+
+def build_part(rd: Path, root: Path, work: Path, part: int, parts: int, check_rate: float | None = None, guard=None) -> int:
     from . import build
 
     if not 0 <= part < parts:
         raise ShardError("--part must be i/n with 0 <= i < n")
+    want = parts_record(rd, parts)
     pub = part_dir(rd, part)
     if (pub / INDEX).is_file():
         log(f"[dagger-shard] {pub} already published")
@@ -156,12 +195,14 @@ def build_part(rd: Path, root: Path, work: Path, part: int, parts: int, check_ra
     left = relabel_left(rd)
     if left:
         raise ShardError(f"{len(left)} list perspectives are not relabeled yet (first {left[0]}): run `relabel` first (041-R22 ②)")
-    argv = ["--manifest", str(rd / LIST), "--root", str(root), "--out", str(work / f"out_p{part}"), "--work", str(work / f"build_p{part}"),
-            "--part", f"{part}/{parts}", "--teacher", str(rd / RELABEL), "--publish", str(pub)]
+    stamp = {"round": str(rd.resolve()), "list_sha256": want["list_sha256"], "step": "build", "part": f"{part}/{parts}"}
+    w = local_dir(work, stamp, f"{rd.name}_p{part}of{parts}")
+    argv = ["--manifest", str(rd / LIST), "--root", str(root), "--out", str(w / "out"), "--work", str(w / "build"),
+            "--part", f"{part}/{parts}", "--teacher", str(rd / RELABEL), "--publish", str(pub), "--filter-repeated"]
     if check_rate is not None:
         argv += ["--check-rate", repr(check_rate)]
     try:
-        return build.main(argv)
+        return build.main(argv, guard=guard)
     except SystemExit as e:
         return e.code if isinstance(e.code, int) else 2
 
@@ -178,13 +219,16 @@ class Held:
     def __init__(self, cfg, name: str, take_over: bool):
         from uranium.runner import dagger as rounds
 
-        self.lost = False
         self.lease = rounds.acquire(cfg, name, take_over, wait=False) if cfg is not None else None
-        self.beat = rounds.Heartbeat(self.lease, cfg.heartbeat_every, self._lost) if self.lease is not None else None
+        self.fence = rounds.Fence(self.lease, cfg.stale_after) if self.lease is not None else None
+        self.beat = rounds.Heartbeat(self.lease, cfg.heartbeat_every, self.fence.mark_lost) if self.lease is not None else None
 
-    def _lost(self, holder=None) -> None:
-        self.lost = True
-        log(f"[dagger-shard] lock {self.lease.id} taken by {getattr(holder, 'host', '?')}: stop this step here (061-R5)")
+    @property
+    def lost(self) -> bool:
+        return self.fence is not None and self.fence.lost.is_set()
+
+    def guard(self) -> bool:
+        return self.fence is None or self.fence()
 
     def __enter__(self):
         return self
@@ -243,14 +287,14 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         if a.cmd == "relabel":
             with Held(lock_cfg, f"dagger-r{a.round}-relabel", a.take_over) as h:
-                r = relabel_round(rd, root, a.work.resolve(), a.jobs, a.limit)
+                r = relabel_round(rd, root, a.work.resolve(), a.jobs, a.limit, guard=h.guard)
                 print(json.dumps(r, ensure_ascii=False))
-                return 3 if h.lost else (0 if r["left"] == 0 else 1)
+                return 3 if h.lost or r.get("lost") else (0 if r["left"] == 0 else 1)
         part, parts = (int(x) for x in a.part.split("/"))
         with Held(lock_cfg, f"dagger-r{a.round}-shard-p{part}", a.take_over) as h:
-            rc = build_part(rd, root, a.work.resolve(), part, parts, a.check_rate)
+            rc = build_part(rd, root, a.work.resolve(), part, parts, a.check_rate, guard=h.guard)
             return 3 if h.lost else rc
-    except (ShardError, OSError, RuntimeError, ValueError, LockBusy) as e:
+    except (ShardError, OSError, RuntimeError, ValueError, KeyError, LockBusy) as e:
         print(f"Error: {e}", file=sys.stderr)
         return 2
 

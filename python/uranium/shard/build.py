@@ -25,7 +25,7 @@ from uranium.replay import cmd as rcmd
 from uranium.replay import header as rheader
 from uranium.replay.select import UNKNOWN_ACTION, Tracker, own_of
 
-from . import FORMAT_TAG, INDEX, INDEX_MAGIC, BundleFolder, PerspectiveData, ShardError
+from . import FORMAT_TAG, INDEX, INDEX_MAGIC, BundleFolder, PerspectiveData, ShardError, TransientError
 from . import automation
 from .loader import RECORD_DELAY_OF_PROTOCOL
 
@@ -137,7 +137,7 @@ def play(rep_file: Path, slot: int, enemy_slot: int, frames: int, work: Path, cf
         try:
             while child.poll() is None and not result.exists():
                 if time.monotonic() - t0 > cfg.timeout_s:
-                    raise ShardError(f"replay play timed out after {cfg.timeout_s:.0f} s")
+                    raise TransientError(f"replay play timed out after {cfg.timeout_s:.0f} s")
                 time.sleep(0.02)
             end = time.monotonic() + 10
             while child.poll() is None and time.monotonic() < end:
@@ -147,7 +147,7 @@ def play(rep_file: Path, slot: int, enemy_slot: int, frames: int, work: Path, cf
                 child.kill()
             child.wait()
     if not result.exists():
-        raise ShardError(f"launcher exited {child.returncode} without result (log {work / 'launcher.log'})")
+        raise TransientError(f"launcher exited {child.returncode} without result (log {work / 'launcher.log'})")
     r = json.loads(result.read_text())
     r["wall_s"] = time.monotonic() - t0
     if not r["ok"]:
@@ -388,6 +388,18 @@ class TeacherLabels:
         info = {"teacher_sha256": rec["teacher_sha256"], "meta_sha256": rec["meta_sha256"], "kept": meta["kept"],
                 "repeats_dropped": meta["repeats_dropped"]}
         return TeacherLabel(blob, meta, info)
+
+    def stale(self, keys, want: dict) -> list[str]:
+        out = []
+        for key in keys:
+            rec = self.done.get(key)
+            if rec is None or rec["status"] != "written":
+                continue
+            got = json.loads((self.folder / "games" / key / "teacher.json").read_bytes()).get("versions", {})
+            diff = sorted(k for k in set(want) | set(got) if want.get(k) != got.get(k))
+            if diff:
+                out.append(f"{key} ({', '.join(diff)})")
+        return out
 
 
 def build_perspective(rep_bytes: bytes, src: str, player_id: int, folder: BundleFolder, cfg: PlayConfig, work: Path,
@@ -738,6 +750,29 @@ def on_shared(p: Path) -> bool:
 
 
 PER_ROW_ERRORS = (ShardError, rp.ReplayError, OSError, ValueError, KeyError, IndexError, struct.error, cpp.NativeError)
+ATTEMPTS = 3
+
+
+def tries(fn, attempts: int = 1) -> dict:
+    seen = None
+    for n in range(1, attempts + 1):
+        try:
+            return fn()
+        except rp.ReplayError as e:
+            return {"status": "filtered", "why": f"unplayable replay (040-R30): {e}"}
+        except (TransientError, OSError) as e:
+            what = f"{type(e).__name__}: {e}"
+            if n == attempts:
+                return {"status": "error", "why": what}
+        except PER_ROW_ERRORS as e:
+            what = f"{type(e).__name__}: {e}"
+            if what == seen:
+                return {"status": "filtered", "why": f"same error on two tries: {what}"}
+            if n == attempts:
+                return {"status": "error", "why": what}
+            seen = what
+        print(f"[build] {what}; retry {n + 1} of {attempts}", file=sys.stderr, flush=True)
+    raise ShardError("no row result")
 
 
 def folder_stamps(out: Path, work: Path) -> tuple[bool, dict[Path, dict | None]]:
@@ -769,7 +804,7 @@ def lists_cutover(lists: dict, out: Path, work: Path) -> None:
         (d / automation.STAMP_NAME).write_text(json.dumps(lists, sort_keys=True) + "\n", encoding="utf-8", newline="\n")
 
 
-def main(argv: list[str] | None = None) -> int:
+def main(argv: list[str] | None = None, guard=None) -> int:
     from uranium import env
 
     from .publish import publish
@@ -793,6 +828,9 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--teacher", type=Path, default=None,
                    help="relabel output folder (games/<sha256>_<player>/teacher.zst, done.jsonl): rows with a teacher kind get its teacher "
                         "column (041-R22 ②, 048-R7, index format 2)")
+    p.add_argument("--filter-repeated", action="store_true",
+                   help=f"replay a failed row up to {ATTEMPTS} times: the same error twice ends the row filtered, a timeout or file error "
+                        "that lasts stays an error (041-R22 ②)")
     p.add_argument("--limit", type=int, default=None)
     a = p.parse_args(argv)
     part, parts = (int(x) for x in a.part.split("/"))
@@ -837,8 +875,21 @@ def main(argv: list[str] | None = None) -> int:
     skip = {} if a.retry_skipped else logged_final(log)
     errors: list[dict] = []
     picked = [i for i in range(len(rows)) if i % parts == part][:a.limit]
+    if teachers is not None:
+        from .relabel import versions
+
+        try:
+            stale = teachers.stale([f"{rows[i].sha256.lower()}_{rows[i].player_id}" for i in picked if rows[i].teacher], versions(cfg))
+        except (OSError, ValueError) as e:
+            p.error(f"{a.teacher}: teacher.json unreadable ({e})")
+        if stale:
+            p.error(f"{len(stale)} relabels were made with another bridge, C++ library or relabel source than this build "
+                    f"(first {stale[0]}): relabel again into an empty folder (041-R22 ②)")
     with BundleFolder(a.out) as folder:
         for i in picked:
+            if guard is not None and not guard():
+                print(json.dumps({"stopped": "lock lost (061-R5)", "at": i}), flush=True)
+                return 3
             row = rows[i]
             src, rel, sha_hex, pid = row.src, row.rel, row.sha256, row.player_id
             t0 = time.monotonic()
@@ -864,10 +915,11 @@ def main(argv: list[str] | None = None) -> int:
                         plan = {}
                         if row.plan:
                             plan = {"path": row.plan, "sha256": hashlib.sha256((root / row.plan).read_bytes()).hexdigest()}
-                        out = build_perspective(data, src, pid, folder, cfg, a.work / "p", check_selected(sha_hex, a.check_rate), row.time_limit,
-                                                row.recorded_winner_id, teacher=row.teacher, plan=plan, trunk=row.trunk,
-                                                bc_excluded=row.bc_excluded, branch_frame=row.branch_frame, record_delay=row.record_delay,
-                                                accounts=accounts, teacher_label=label)
+                        out = tries(lambda: build_perspective(
+                            data, src, pid, folder, cfg, a.work / "p", check_selected(sha_hex, a.check_rate), row.time_limit,
+                            row.recorded_winner_id, teacher=row.teacher, plan=plan, trunk=row.trunk, bc_excluded=row.bc_excluded,
+                            branch_frame=row.branch_frame, record_delay=row.record_delay, accounts=accounts, teacher_label=label),
+                            ATTEMPTS if a.filter_repeated else 1)
                 except rp.ReplayError as e:
                     out = {"status": "filtered", "why": f"unplayable replay (040-R30): {e}"}
                 except PER_ROW_ERRORS as e:
@@ -888,8 +940,11 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     record = {"manifest_sha256": hashlib.sha256(a.manifest.read_bytes()).hexdigest(), "part": a.part, "rows": len(picked),
               "excluded_errors": errors, "automation_lists": lists}
+    if guard is not None and not guard():
+        print(json.dumps({"publish": "stopped", "why": "lock lost (061-R5)"}), flush=True)
+        return 3
     try:
-        publish(a.out, a.publish, record=record, work=a.work / "publish_verify")
+        publish(a.out, a.publish, record=record, work=a.work / "publish_verify", guard=guard)
     except ShardError as e:
         print(str(e), file=sys.stderr)
         return 1

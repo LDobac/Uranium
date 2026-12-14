@@ -46,7 +46,7 @@ PUBLISH_RECORD = "publish.json"
 
 
 def publish(local: Path, shared: Path, remove_local: bool = True, record: dict | None = None,
-            work: Path | None = None) -> dict[str, str]:
+            work: Path | None = None, guard=None) -> dict[str, str]:
     files = bundle_files(local)
     verified = verified_files(local, files, 1, work)
     shared.mkdir(parents=True, exist_ok=True)
@@ -56,6 +56,8 @@ def publish(local: Path, shared: Path, remove_local: bool = True, record: dict |
     if record is not None:
         (local / PUBLISH_RECORD).write_text(json.dumps(record, ensure_ascii=False, sort_keys=True, indent=1) + "\n", encoding="utf-8")
         out[PUBLISH_RECORD] = publish_file(local / PUBLISH_RECORD, shared / PUBLISH_RECORD, sha256_file(local / PUBLISH_RECORD).sha256)
+    if guard is not None and not guard():
+        raise ShardError(f"{shared}: lock lost before the index was written; the folder stays unpublished (061-R5)")
     out[INDEX] = publish_file(local / INDEX, shared / INDEX, verified[INDEX].sha256)
     if remove_local:
         shutil.rmtree(local)

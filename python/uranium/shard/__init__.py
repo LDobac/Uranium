@@ -35,6 +35,10 @@ class ShardError(RuntimeError):
     pass
 
 
+class TransientError(ShardError):
+    pass
+
+
 def grid_step_of_frame(frame: int) -> int:
     return max(0, (frame - 1) // GRID_FRAMES)
 
