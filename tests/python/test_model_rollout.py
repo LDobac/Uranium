@@ -82,3 +82,23 @@ def test_step_counts_follow_resets():
     n, game = step_counts(n0, first, 4)
     assert n.tolist() == [[5, 6, 0, 1], [0, 1, 2, 0]]
     assert game.tolist() == [[0, 0, 1, 1], [1, 1, 1, 2]]
+
+
+def test_imagined_read_query_input_gets_no_gradient_032_r32_032_ac22_6_k551():
+    net = net_for_rollout(4)
+    net.train()
+    b, t = 2, 9
+    s0 = prime_state(net, b, 6, 2)
+    first = torch.zeros(b, t, dtype=torch.bool)
+    g = torch.Generator().manual_seed(3)
+    dx = net.cfg.summary.x
+    with torch.no_grad():
+        outs, _, _, bank = net.core.seq_bank(simnorm(torch.randn(b, t, dx, generator=g), 8), s0, first)
+    gr = outs.clone().requires_grad_(True)
+    im = Imaginer(net.core, bank, gr, first, 2)
+    out = im.step(simnorm(torch.randn(b, t, dx, generator=g), 8))
+    hid = net.core.hidden
+    out[..., hid:].square().sum().backward()
+    assert gr.grad is None or not gr.grad[..., :hid].any()
+    w = net.core.read_q.weight.grad
+    assert w is not None and w.abs().sum() > 0 and torch.isfinite(w).all()
