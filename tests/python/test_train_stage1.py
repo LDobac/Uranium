@@ -907,6 +907,41 @@ def test_simnorm_log_fields_and_training_bit_equal_035_r13(data, monkeypatch, gr
     json.dumps(a[4])
 
 
+@pytest.mark.gpu
+@pytest.mark.parametrize("graph,compiled", [("on", "default"), ("on", "off"), ("manual", "default")])
+def test_simnorm_log_training_unchanged_graph_compile_gpu_035_r13(data, monkeypatch, graph, compiled):
+    if not torch.cuda.is_available() or torch.version.hip:
+        pytest.skip("CUDA training host check")
+    import importlib.util
+
+    if compiled != "off" and importlib.util.find_spec("triton") is None:
+        pytest.skip("torch.compile needs Triton")
+    from uranium.model import stage1
+
+    monkeypatch.setenv(stage1.TRAIN_GRAPH, graph)
+    monkeypatch.setenv("URANIUM_TRAIN_COMPILE", compiled)
+    real = stage1.simnorm_parts
+    got = {}
+    for on in (True, False):
+        _fresh_compile(monkeypatch)
+        monkeypatch.setattr(stage1, "simnorm_parts", real if on else (lambda *a, **k: {}))
+        tr = make(data, "cuda", grad_terms_every=0)
+        try:
+            norms = []
+            while tr.step < 3:
+                assert tr.train()
+                norms.append(tr.last["grad_norm"])
+            got[on] = (list(tr.counters["loss"]), norms, {k: v.float().cpu() for k, v in tr.model.state_dict().items()}, dict(tr.last))
+        finally:
+            tr.close()
+    a, b = got[True], got[False]
+    assert a[0] == b[0] and a[1] == b[1]
+    for k, v in b[2].items():
+        assert float((a[2][k] - v).abs().max()) <= 1e-6 * max(float(v.abs().max()), 1e-12), k
+    assert list(a[3]["simnorm"]) == ["enc", "wm1", "wm8", "wm32"] and "simnorm" not in b[3]
+    assert all(v["max_p"] is not None and 0.0 <= v["sat"] <= 1.0 for v in a[3]["simnorm"].values())
+
+
 def test_grad_terms_use_run_segment_041_r17_035_r5(data, monkeypatch):
     from uranium.model import stage1
 
