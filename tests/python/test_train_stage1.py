@@ -1364,6 +1364,14 @@ def test_skip_diagnostic_saved_and_replays_window_041_r3_041_ac15_k544(data, tmp
     diag = tmp_path / "diag"
     tr = make(data)
     seen = {}
+    ahead_at_dump = []
+    dump = train.Trainer._dump
+
+    def watched(self, *a, **k):
+        ahead_at_dump.append(self._ahead is not None)
+        return dump(self, *a, **k)
+
+    monkeypatch.setattr(train.Trainer, "_dump", watched)
     try:
         tr.diag = diag
         while tr.step < 4:
@@ -1373,6 +1381,7 @@ def test_skip_diagnostic_saved_and_replays_window_041_r3_041_ac15_k544(data, tmp
     finally:
         tr.close()
     assert got == want
+    assert len(ahead_at_dump) == 2 and any(ahead_at_dump) == (prefetch == "on")
     assert sorted(p.name for p in diag.iterdir()) == ["skip-00000002", "skip-00000003"]
     assert [seen[u][4] for u in (1, 2, 3, 4)] == [None, "skip-00000002", "skip-00000003", None]
     metas = {u: json.loads((diag / f"skip-{u:08d}" / train.STATE).read_text(encoding="utf-8")) for u in (2, 3)}
