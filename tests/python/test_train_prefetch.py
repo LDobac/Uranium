@@ -174,12 +174,11 @@ def test_prefetch_save_waits_for_the_running_fetch_061_r7(data1, tmp_path, monke
     d = tmp_path / "ck"
     d.mkdir()
     try:
-        gate.set()
-        _to_end(tr, 1)
-        tr._ahead.result()
-        gate.clear()
-        _to_end(tr, 2)
-        assert tr._ahead is not None and not tr._ahead.done()
+        while True:
+            assert tr.train()
+            if tr._ahead is not None:
+                break
+        assert not tr._ahead.done()
         threading.Timer(0.5, gate.set).start()
         tr.save(d)
         assert tr._ahead.done()
