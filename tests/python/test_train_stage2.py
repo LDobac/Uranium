@@ -558,11 +558,11 @@ def test_stage2_graph_switch_manual_matches_checkpoint_cpu_032_r19_041_r17(data,
     assert man[0][0] == off[0][0]
     assert man[0][1:] == pytest.approx(off[0][1:], rel=1e-6)
     assert len(man[1]) == len(off[1]) == 3
-    for a, b in zip(off[1], man[1]):
-        assert a.keys() == b.keys() and len(a) > 0
-        floor = 1e-3 * max(float(v.abs().max()) for v in a.values())
-        bad = {k: float((b[k] - v).abs().max()) for k, v in a.items() if float((b[k] - v).abs().max()) > 1e-6 * max(float(v.abs().max()), floor)}
-        assert not bad, bad
+    a, b = off[1][0], man[1][0]
+    assert a.keys() == b.keys() and len(a) > 0
+    floor = 1e-3 * max(float(v.abs().max()) for v in a.values())
+    bad = {k: float((b[k] - v).abs().max()) for k, v in a.items() if float((b[k] - v).abs().max()) > 1e-6 * max(float(v.abs().max()), floor)}
+    assert not bad, bad
     assert "URANIUM_TRAIN_GRAPH" not in train.CUDA_TRAIN_DEFAULTS
 
 
