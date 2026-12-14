@@ -142,10 +142,15 @@ def test_compare_noise_is_paired_bootstrap_k321_k529():
 
 
 def test_compare_bootstrap_draws_whole_games_k529():
-    units = [{"rep": "g1", "persp": 0}, {"rep": "g1", "persp": 1}, {"rep": "g2", "persp": 0}, {"rep": "b", "persp": 0, "trunk": "g2"}, {"rep": "g3", "persp": 1}]
+    g1, g2, g3, br = ("A" * 64, "b" * 64, "c" * 64, "d" * 64)
+    units = [{"rep": g1, "persp": 0, "src": "ladder"}, {"rep": g1, "persp": 1, "src": "ladder"}, {"rep": g2, "persp": 0, "src": "bot"},
+             {"rep": br, "persp": 0, "src": "branch", "trunk": g2.upper()}, {"rep": g3, "persp": 1, "src": "bot", "trunk": g2}]
+    assert [cmp.game_of(u) for u in units] == [g1.lower(), g1.lower(), g2, g2, g3]
     w = cmp.game_weights(units, 50, 0)
     assert w.shape == (50, 5) and np.array_equal(w[:, 0], w[:, 1]) and np.array_equal(w[:, 2], w[:, 3])
     assert np.allclose(w[:, [0, 2, 4]].sum(1), 3) and not np.array_equal(w[:, 0], w[:, 4])
+    with pytest.raises(ValueError, match="trunk"):
+        cmp.game_of({"rep": br, "persp": 0, "src": "branch", "trunk": None})
     assert "game" in cmp.NOISE_RULE and "both perspectives" in cmp.NOISE_RULE
 
 
@@ -342,7 +347,7 @@ def _qb(v):
     return _b(**{f"q.{s}.{k}": v for s in cmp.Q_SETS for k in cmp.Q_MEASURES})
 
 
-def test_compare_table_flow_k203_k263_k495_k496_k497_k529_k532_k533(tmp_path):
+def test_compare_table_flow_k203_k263_k495_k496_k497_k529_k532_k533_k538(tmp_path):
     t = {}
     for kind in (cmp.GATE_END, cmp.GATE_MID):
         t[("base", kind)] = _b(explicit=1.00, explicit_all=1.20, belief=2.00, latent=0.5, game_values=0.7, event=0.1, outcome=0.2, recon=0.3)
@@ -391,12 +396,15 @@ def test_compare_table_flow_k203_k263_k495_k496_k497_k529_k532_k533(tmp_path):
     assert "| belief_s | within | within |" in md.split("belief 축 칸")[1] and "①-9 없음" in md and "재현 차 없음" in md and "K534" in md
     assert "seed 1" not in md.splitlines()[0] and "K529" in md and "K529" in tab["rule"]["noise"] and "K533" in tab["rule"]["noise"]
     t[("base", cmp.GATE_REPRO)] = _b(explicit=1.00, belief=2.00)
-    t[("base_rt", cmp.GATE_REPRO)] = _b(explicit=1.06, belief=2.00)
+    t[("base_rt", cmp.GATE_REPRO)] = _b(explicit=1.12, belief=2.00)
     tab4 = cmp.build_table(plan, ROOT, _Fake(tmp_path, t))
     r4 = {r["cell"]: r for r in tab4["rows"]}
-    assert math.isclose(tab4["repro"]["diff"]["explicit"], 0.06) and tab4["repro"]["diff"]["belief"] == 0.0
+    assert math.isclose(tab4["repro"]["diff"]["explicit"], 0.12) and tab4["repro"]["diff"]["belief"] == 0.0
     assert r4["enc4x512"]["end"]["explicit"]["verdict"] == cmp.WITHIN and r4["enc4x512"]["adopt"] is False
     assert not {"base_rt", "base"} & {d["cell"] for d in tab4["due"]} and "재현 차 없음" not in cmp.markdown(tab4)
+    assert r4["mix50"]["sample"]["explicit"]["repro"] is None and r4["mix50"]["sample"]["explicit"]["verdict"] == cmp.BETTER and r4["mix50"]["adopt"]
+    assert r4["mix50"]["end"]["explicit"]["repro"] == pytest.approx(0.12) and set(tab4["combo"]["cells"]) == {"belief_s", "mix50"}
+    assert math.isclose(tab4["combo"]["scores"]["mix50"], -0.1 / HALF) and math.isclose(tab4["combo"]["scores"]["belief_s"], 0.005 / 0.12 + 0.005 / HALF)
     del t[("base", cmp.GATE_REPRO)], t[("base_rt", cmp.GATE_REPRO)]
     t[("mix50", cmp.GATE_SAMPLE)] = _m(explicit=1.505, belief=2.005)
     tab3 = cmp.build_table(plan, ROOT, _Fake(tmp_path, t))
@@ -405,6 +413,12 @@ def test_compare_table_flow_k203_k263_k495_k496_k497_k529_k532_k533(tmp_path):
     tab5 = cmp.build_table(plan, ROOT, _Fake(tmp_path, t))
     assert {r["cell"]: r for r in tab5["rows"]}["mix50"]["truth_worse"] is True
     assert any(d["cell"] == "mix25" and "K532" in d["why"] for d in tab5["due"])
+    del t[("mix50", cmp.GATE_END)], t[("mix50", cmp.GATE_SAMPLE)]
+    t[("mix50", cmp.GATE_MID)] = _m(explicit=1.20, belief=2.20)
+    tab6 = cmp.build_table(plan, ROOT, _Fake(tmp_path, t))
+    r6 = {r["cell"]: r for r in tab6["rows"]}["mix50"]
+    assert r6["mid"]["stop"] and r6["truth_worse"] is True and r6["adopt"] is False
+    assert any(d["cell"] == "mix25" and "K532" in d["why"] for d in tab6["due"])
 
 
 def test_compare_belief_quality_decides_within_nll_k205_k206_k259_k529(tmp_path):

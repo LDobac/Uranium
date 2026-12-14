@@ -6,6 +6,7 @@ from test_train_stage1 import BELIEF, SOURCES, TINY
 from test_train_stage2 import _host_runs, data  # noqa: F401
 from uranium import ckpt
 from uranium.shard import loader as ld
+from uranium.shard import split
 
 pytestmark = pytest.mark.cpp
 
@@ -183,7 +184,7 @@ def test_train_and_eval_resume_same_041_r40_k529(data, stage1, tmp_path):
     e_got = _run(data, "eval", tmp_path / "e", (1, 3), None, d)
     assert e_got == e_want
     ev = e_want[2]
-    assert ev and set(ev) <= {str(it.meta.get("trunk") or it.key[0]) for it in ld.catalog([data])}
+    assert ev and set(ev) <= {split.unit_of(it.meta) for it in ld.catalog([data])}
     assert all(set(v) == set(ic.HEADS) for v in ev.values())
     assert all(sum(v[name]["real"][2] for v in ev.values()) > 0 for name in ic.HEADS)
     t = ic.nll_table({"counters": {"eval": ev}, "heads": {}, "step": 0}, 50, 0)

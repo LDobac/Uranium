@@ -459,7 +459,9 @@ def verdict(lo: float, hi: float, diff: float = 0.0, repro: float | None = None)
 
 
 def game_of(unit: dict) -> str:
-    return str(unit.get("trunk") or unit["rep"])
+    from uranium.shard import split
+
+    return split.unit_of({"src": unit.get("src", ""), "trunk": unit.get("trunk"), "rep_sha256": unit["rep"]})
 
 
 def game_weights(units: list, n: int, seed: int) -> np.ndarray:
@@ -669,7 +671,7 @@ def judge_cell(res: Results, plan: Plan, name: str, kind: str) -> dict | None:
     c = res.metrics(name, kind)
     if c is None or b is None:
         return None
-    return judge(c, b, MAIN + AUX, res.repro(plan))
+    return judge(c, b, MAIN + AUX, None if kind == GATE_SAMPLE else res.repro(plan))
 
 
 def judge_quality(res: Results, plan: Plan, name: str) -> dict | None:
@@ -813,7 +815,8 @@ def build_table(plan: Plan, cfg_root: Path, res: Results, k480_changed: bool | N
                 row["sample"] = j_s
             ok = mix_rule(j_end, j_s, x) if (j_end is not None and j_s is not None) else None
             vs = [j_end[k]["verdict"] for k in MAIN if k in j_end] if j_end is not None else []
-            row["truth_worse"] = True if WORSE in vs else None if len(vs) != len(MAIN) or "unknown" in vs else False
+            stopped = bool(row.get("mid", {}).get("stop"))
+            row["truth_worse"] = True if WORSE in vs or stopped else None if len(vs) != len(MAIN) or "unknown" in vs else False
         else:
             jq, qv = quality_of(c.name, belief)
             if belief:
@@ -930,7 +933,7 @@ def markdown(t: dict) -> str:
     rtxt = ", ".join(f"{k} {_fmt(v)}" for k, v in rp["diff"].items()) if rp.get("diff") is not None else "재현 차 없음(부트스트랩만)"
     out = ("\n".join(lines) + "\n- 칸 값 (차 / 문턱 판정, CI 구간). 문턱 = max(잡음 폭, 재현 차)(K533). 잡음 폭 = 기준 한 칸과 같은 검증 판의 판 단위 짝 "
            "부트스트랩 95% 구간 반폭(K529). 나쁨 = 구간이 0보다 위이고 차 > 재현 차, 나음 = 구간이 0보다 아래이고 차 < −재현 차\n"
-           f"- 재현 차(update {rp.get('update')}, 기준과 같은 설정·seed의 두 실행, K533): {rtxt}. 표본 조건·표본 품질은 재현 차를 재지 않아 부트스트랩만\n"
+           f"- 재현 차(update {rp.get('update')}, 기준과 같은 설정·seed의 두 실행, K533): {rtxt}. 표본 조건·표본 품질은 재현 차를 재지 않아 부트스트랩만(K538)\n"
            "- 명시 정답 손실: 판정은 승패 항 뺀 값, 승패 포함 값·승패 항은 나란히(K534)\n")
     if any(r["axis"] == "mix" and "sample" in r for r in t["rows"]):
         out += "\n| 표본 섞기 칸 | 표본 조건 명시 정답 손실 | 정답 조건 명시 정답 손실 | 정답 조건 belief NLL |\n|---|---|---|---|\n"
@@ -959,7 +962,7 @@ def markdown(t: dict) -> str:
         rest = ", ".join(f"{n} ({_fmt(c['scores'][n], 2)})" for n in c["dropped"])
         head = f"조합 칸(K503): {' + '.join(c['cells'])}" if c["run"] else "조합 칸(K503): 없음(승자 항목 하나)"
         out += (f"\n{head}\n- 항목별 최선: {best}" + (f"\n- 뺀 승자: {rest}" if rest else "")
-                + "\n- 최선 = Σ(차 ÷ 문턱(max(부트스트랩 구간 반폭, 재현 차))), seed 1 값 하나, 낮을수록 좋음, 같으면 앞 칸(K517 코디네이터 해석, K529, K533)\n"
+                + "\n- 최선 = Σ(차 ÷ 문턱(max(부트스트랩 구간 반폭, 재현 차))), seed 1 값 하나, 낮을수록 좋음, 같으면 앞 칸(K517 코디네이터 해석, K529, K533, 반폭은 기본안(미확정))\n"
                 + (f"- 대기: 남은 칸 {', '.join(c['waiting'])} 끝난 뒤 조합 칸\n" if c.get("waiting") else ""))
     return out
 

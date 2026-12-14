@@ -14,6 +14,7 @@ import numpy as np
 
 from uranium import train, train2
 from uranium.model.stage2 import IMAGINE_WEIGHTS, bc_rows
+from uranium.shard import split
 from uranium.shard import trainfeed as tf
 
 STAGE = "imagine-compare"
@@ -182,7 +183,7 @@ class CompareTrainer(train.Trainer):
         u = self.units.get(item)
         if u is None:
             it = self.feed.items[item]
-            u = self.units[item] = str(it.meta.get("trunk") or it.key[0])
+            u = self.units[item] = split.unit_of(it.meta)
         return u
 
     def _finish_window(self, win, main: train.Data, raw: dict):
@@ -445,7 +446,6 @@ def _bins(a, tag: str):
 
 def _items(a, data: train2.DataCfg2, root: Path, mode: str) -> tuple[list, frozenset[str] | None]:
     from uranium.shard import loader as ld
-    from uranium.shard import split
 
     if mode == "train":
         return train2.stage2_items(data, root)
