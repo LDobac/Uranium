@@ -17,6 +17,7 @@ from uranium.shard import wmtargets as wt
 
 VERSION = 7
 STATE = "gate.json"
+TRAIN_STAGE_KEYS = ("stage", "phase", "cell", "stage2", "sources", "init_from", "fingerprint")
 LANES = "lanes"
 ACC = "acc"
 PARTS = ("rows", "starts", "branch", "probe", "timeline")
@@ -1064,6 +1065,7 @@ class GatePass:
             fs["pos"] = list(self.pos_before)
         meta = {"version": VERSION, "checkpoint": str(self.loaded.path), "checkpoint_sha256": self.loaded.sha256, "train_step": self.loaded.meta.get("step"),
                 "train_config": self.loaded.meta.get("train"), "train_net": self.loaded.meta.get("net"), "data": self.data_tag,
+                "train_stage": {k: self.loaded.meta.get(k) for k in TRAIN_STAGE_KEYS},
                 "items": items_fingerprint(self.items), "n_units": self.n_units, "windows": self.windows, "parts": self.parts, "snap": self.snap, "done": self.done,
                 "ended": self.ended and self.held is None, "feed": fs, "cfg": asdict(self.cfg), "starts": len(self.starts), "starts_sha256": starts_hash(self.starts), "starts_data": self.starts_data, "probe": len(self.probe), "step_frames": self._step_frames(),
                 "device": str(self.device), "precision": "f32", "impl": self.impl, "distances": [int(k) for k in self.model.wm.cfg.distances], "units": self.units_info(), "unit_class": [[k[0], int(k[1]), v] for k, v in self.unit_class.items()],

@@ -1232,3 +1232,172 @@ def test_all_map_phase_refuses_decay_start_041_r3_k507(data):
         ok.check_schedule(0)
     finally:
         ok.close()
+
+
+def _stage1_ckpt(data, d):
+    from uranium import train
+    from uranium.model.world import WMConfig
+
+    cfg = train.TrainCfg(lanes=2, steps=32, segment=16, warmup=2, epochs=1, seed=5, game_workers=1, label_threads=1, grad_terms_every=0)
+    s1 = train.Trainer(cfg, ld.catalog([data]), "cpu", net_sizes=TINY, wm_cfg=WMConfig(action=16, sample=16), belief_kw=BELIEF,
+                       feed_opt={"sources": SOURCES}, provisional=True)
+    d.mkdir(parents=True)
+    try:
+        assert s1.train()
+        s1.save(d)
+    finally:
+        s1.close()
+    return d
+
+
+def make_cell(data, cell, s2=None, sources=("community", "botgen"), **over):
+    from uranium import train, train2
+    from uranium.model.world import WMConfig
+
+    torch.set_num_threads(1)
+    kw = dict(lanes=1, steps=32, segment=16, warmup=2, epochs=0, seed=5, game_workers=2, label_threads=2, grad_terms_every=0)
+    kw.update(over)
+    s2 = s2 or s2cfg(teacher_sources=["botgen"], teacher_share=0.5, mix_epochs=2)
+    return train2.Stage2Trainer(train.TrainCfg(**kw), ld.catalog([data]), "cpu", s2, list(sources), net_sizes=TINY,
+                                wm_cfg=WMConfig(action=16, sample=16), belief_kw=BELIEF, feed_opt={"sources": SOURCES}, provisional=True, cell=cell)
+
+
+def _cell_run(mixdata, s1, total, cut=None, tmp=None):
+    tr = make_cell(mixdata, "mix")
+    lrs = []
+    try:
+        tr.init_weights(s1)
+        tr.to_cell()
+        while tr.step < total:
+            assert tr.train()
+            lrs.append(tr.last["lr"])
+            if tr.step == cut:
+                d = tmp / f"cut{cut}"
+                d.mkdir(parents=True)
+                tr.save(d)
+                tr.close()
+                tr = make_cell(mixdata, "mix")
+                tr.init_weights(s1)
+                tr.to_cell()
+                tr.load(d)
+        return list(tr.counters["loss"]), digest(tr), lrs, tr.epoch
+    finally:
+        tr.close()
+
+
+def test_short_cell_mix_from_stage1_flat_lr_no_epoch_cap_041_r37_ac14(mixdata, tmp_path):
+    from uranium import train, train2
+
+    s1 = _stage1_ckpt(mixdata, tmp_path / "s1")
+    tr = make_cell(mixdata, "mix")
+    try:
+        with pytest.raises(RuntimeError, match="--init"):
+            tr.to_cell()
+        tr.init_weights(s1)
+        tr.to_cell()
+        assert tr.phase == "mix" and tr.lr_scale == 1.0 and tr.epochs_cap == 0 and tr.phase_start == 0
+        sf = 6
+        want, info = train2.mix_items(tr.all_items, ["botgen"], 0.5, tr.cfg.seed, sf)
+        assert {it.key for it in tr.items} == {it.key for it in want} and tr.mix["teacher_share"] == 0.5
+        assert {it.meta["src"] for it in tr.items} == {"botgen", "community"}
+        with pytest.raises(ValueError, match="041-R37"):
+            tr.check_schedule(0)
+        tr.check_schedule(tr.per_epoch + 3)
+        tr.cfg = dataclasses.replace(tr.cfg, epochs=2)
+        with pytest.raises(ValueError, match="epochs 2"):
+            tr.check_schedule(tr.per_epoch + 3)
+        tr.cfg = dataclasses.replace(tr.cfg, epochs=0)
+        assert tr.keep_due_at(tr.half_updates()) is None
+        with pytest.raises(RuntimeError, match="never goes on"):
+            tr.to_target()
+        n = tr.per_epoch + 3
+        while tr.step < n:
+            assert tr.train()
+        assert tr.epoch >= 1 and tr.last["cell"] == "mix" and "epoch_end" not in tr.last
+        assert {float(s["step"]) for s in tr.opt.state.values()} == {float(n - tr.counters["skipped"])}
+        d = tmp_path / "end"
+        d.mkdir()
+        tr.save(d)
+        meta = json.loads((d / train.STATE).read_text(encoding="utf-8"))
+        assert meta["cell"] == "mix" and meta["phase"] == "mix" and meta["lr_scale"] == 1.0 and meta["init_from"]["step"] == 1
+    finally:
+        tr.close()
+    for other in (make_mix(mixdata), make_cell(mixdata, "bc")):
+        try:
+            with pytest.raises(RuntimeError, match="resume refused"):
+                other.load(d)
+        finally:
+            other.close()
+    with pytest.raises(ValueError, match="short cell kind"):
+        make_cell(mixdata, "target")
+
+
+def test_short_cell_resume_same_as_uncut_041_r37_r40_ac14(mixdata, tmp_path):
+    s1 = _stage1_ckpt(mixdata, tmp_path / "s1")
+    probe = make_cell(mixdata, "mix")
+    try:
+        probe.init_weights(s1)
+        probe.to_cell()
+        total = probe.per_epoch + 2
+    finally:
+        probe.close()
+    loss, dig, lrs, epoch = _cell_run(mixdata, s1, total)
+    assert epoch >= 1 and len(lrs) == total
+    assert lrs[0] == pytest.approx(1.5e-4) and lrs[1:] == [pytest.approx(3e-4)] * (total - 1)
+    cut = _cell_run(mixdata, s1, total, cut=total - 3, tmp=tmp_path)
+    assert cut[0] == loss and cut[1] == dig and cut[2] == lrs
+
+
+def test_short_cell_bc_all_map_human_041_r37(mixdata, tmp_path):
+    s1 = _stage1_ckpt(mixdata, tmp_path / "s1")
+    tr = make_cell(mixdata, "bc")
+    try:
+        tr.init_weights(s1)
+        tr.to_cell()
+        assert tr.phase == "all" and tr.mix is None and {it.meta["src"] for it in tr.items} == {"community"} and len(tr.items) == 12
+        assert {it.meta["map_family"] for it in tr.items} > set(TARGET)
+        n = 2 * tr.per_epoch + 1
+        lrs = []
+        while tr.step < n:
+            assert tr.train()
+            lrs.append(tr.last["lr"])
+        assert tr.epoch >= 1 and lrs == [pytest.approx(1.5e-4)] + [pytest.approx(3e-4)] * (n - 1)
+    finally:
+        tr.close()
+
+
+def test_short_cell_round_needs_round_keys_041_r37(mixdata, tmp_path):
+    s1 = _stage1_ckpt(mixdata, tmp_path / "s1")
+    tr = make_cell(mixdata, "round")
+    try:
+        tr.init_weights(s1)
+        with pytest.raises(ValueError, match="dagger_shards"):
+            tr.to_cell()
+    finally:
+        tr.close()
+
+
+def test_train2_main_cell_flags_041_r37(tmp_path, monkeypatch, capsys):
+    from uranium import device as dv
+    from uranium import train, train2
+
+    p = tmp_path / "c.toml"
+    p.write_text('[data]\nsources = ["community", "botgen"]\n[stage2]\nworld = 0.25\nteacher_sources = ["botgen"]\nteacher_share = 0.5\n',
+                 encoding="utf-8")
+    monkeypatch.setenv("URANIUM_SHARED_DIR", str(tmp_path / "shared"))
+    monkeypatch.setenv("URANIUM_CACHE_DIR", str(tmp_path / "cache"))
+
+    def reached(*a, **kw):
+        raise _Reached
+
+    monkeypatch.setattr(train, "data_folders", reached)
+    monkeypatch.setattr(dv, "configure", lambda backend: None)
+    src = tmp_path / "s1"
+    argv = ["--config", str(p), "--backend", "cpu", "--provisional"]
+    with pytest.raises(SystemExit):
+        train2.main(["--run", "c", "--target-from", str(src), "--cell", "mix", *argv])
+    assert "--cell starts from a stage 1 checkpoint" in capsys.readouterr().err
+    assert train2.main(["--run", "c", "--init", str(src), "--cell", "round", *argv]) == 2
+    assert "dagger_shards" in capsys.readouterr().err
+    with pytest.raises(_Reached):
+        train2.main(["--run", "c", "--init", str(src), "--cell", "mix", *argv])

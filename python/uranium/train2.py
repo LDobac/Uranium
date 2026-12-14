@@ -24,6 +24,7 @@ MIX_SALT = "teacher-mix"
 MIX_WARMUP_SHARE = 0.05
 CP4_RACE_SHARE = {"T": 0.1495, "P": 0.4919, "Z": 0.3586}
 RACE_SHARES = ("cp4", "natural", "uniform")
+CELL_PHASE = {"bc": PHASE_ALL, "mix": PHASE_MIX, "round": PHASE_ROUND}
 
 
 @dataclass
@@ -260,9 +261,12 @@ def mix_items(items: list, teacher_sources: list, share: float, seed: int, step_
     return out, info
 
 
-def stage2_fingerprint(base: str, s2: Stage2Cfg, sources: list) -> str:
+def stage2_fingerprint(base: str, s2: Stage2Cfg, sources: list, cell: str | None = None) -> str:
     s = {k: v for k, v in asdict(s2).items() if k not in ROUND_KEYS}
-    blob = json.dumps({"base": base, "stage2": s, "sources": sorted(sources)}, sort_keys=True).encode()
+    d = {"base": base, "stage2": s, "sources": sorted(sources)}
+    if cell is not None:
+        d["cell"] = cell
+    blob = json.dumps(d, sort_keys=True).encode()
     return hashlib.sha256(blob).hexdigest()
 
 
@@ -310,6 +314,9 @@ class Stage2Trainer(train.Trainer):
         if sorted(dagger) != sorted(s2.dagger_shards):
             raise ValueError(f"DAgger items given for {sorted(dagger)}, [stage2] dagger_shards {s2.dagger_shards} (041-R22 ④)")
         opt = dict(kw.pop("feed_opt", None) or {})
+        cell = kw.pop("cell", None)
+        if cell is not None and cell not in CELL_PHASE:
+            raise ValueError(f"short cell kind {cell!r} not in {list(CELL_PHASE)} (041-R37)")
         opt["privileged"] = True
         human = human_items(items, s2.teacher_sources)
         if not human:
@@ -332,7 +339,8 @@ class Stage2Trainer(train.Trainer):
         self.last_sw = None
         self.weights.world = float(s2.world)
         self.s2w = Stage2Weights(dict(s2.heads), dict(s2.imagine), float(s2.critic))
-        self.base_fp = stage2_fingerprint(self.fp, s2, self.sources)
+        self.cell = cell
+        self.base_fp = stage2_fingerprint(self.fp, s2, self.sources, cell)
         self.fp = self.base_fp
 
     def _finish_window(self, win, main: train.Data, raw: dict):
@@ -347,12 +355,14 @@ class Stage2Trainer(train.Trainer):
     def extra_log(self, vals: dict) -> dict:
         out = {k: vals.get(k) for k in ("bc", "imagine", "critic")}
         out["phase"] = self.phase
-        if self.phase in SAWTOOTH:
+        if self.cell is not None:
+            out["cell"] = self.cell
+        elif self.phase in SAWTOOTH:
             out["epoch_end"] = self.epoch_start + self.epoch_len
         return out
 
     def extra_meta(self) -> dict:
-        return {"stage": STAGE, "phase": self.phase, "stage2": asdict(self.s2), "sources": self.sources, "init_from": self.init_from,
+        return {"stage": STAGE, "phase": self.phase, "cell": self.cell, "stage2": asdict(self.s2), "sources": self.sources, "init_from": self.init_from,
                 "lr_scale": self.lr_scale, "phase_start": self.phase_start, "epoch_start": self.epoch_start, "target_from": self.target_from, "mix_from": self.mix_from, "mix": self.mix,
                 "round": self.round, "round_from": self.round_from}
 
@@ -361,6 +371,10 @@ class Stage2Trainer(train.Trainer):
         if self.limit is not None and int(meta["step"]) > self.limit:
             raise PastTotal(f"{d}: update {meta['step']} is past --total {self.limit}: training to {self.limit} would mark the run done "
                             f"without an update; give a later --total or 0 (041-R40)")
+        if meta.get("stage") == STAGE and meta.get("cell") != self.cell:
+            have = f"short cell {meta.get('cell')}" if meta.get("cell") else "stage 2 phase"
+            want = f"short cell {self.cell} (--cell)" if self.cell else "stage 2 phase run"
+            raise RuntimeError(f"{d}: {have} checkpoint, this run is a {want}: resume refused, a cell never goes on to another phase (041-R37, R40)")
         phase, got = meta.get("phase"), meta.get("round")
         if self.phase == PHASE_ROUND:
             if phase != PHASE_ROUND:
@@ -395,6 +409,8 @@ class Stage2Trainer(train.Trainer):
         self.target_from = meta["target_from"]
         self.mix_from = meta.get("mix_from")
         self.round_from = meta.get("round_from")
+        if self.cell is not None:
+            self.epochs_cap = 0
 
     def init_weights(self, d: Path) -> None:
         d = Path(d)
@@ -465,7 +481,22 @@ class Stage2Trainer(train.Trainer):
         self.per_epoch = train.epoch_updates([it.steps(sf) for it in items], self.cfg.lanes, self.cfg.steps)
         self.decay = train.decay_len(self.cfg, self.per_epoch)
 
+    def to_cell(self) -> None:
+        if self.cell is None:
+            raise RuntimeError("not a short cell run: give --cell (041-R37)")
+        if self.init_from is None or self.step != 0:
+            raise RuntimeError("a short cell starts from a stage 1 checkpoint (--init) at update 0 (041-R37)")
+        phase = CELL_PHASE[self.cell]
+        if phase == PHASE_ROUND:
+            self.s2.check_round()
+        if phase != self.phase:
+            self._enter(phase)
+        self.lr_scale, self.epochs_cap = 1.0, 0
+        self.phase_start = 0
+
     def _to_phase(self, phase: str) -> None:
+        if self.cell is not None:
+            raise RuntimeError(f"short cell {self.cell} checkpoint: a cell never goes on to another phase (041-R37)")
         if phase != PHASE_ROUND and self.phase != PREVIOUS[phase]:
             raise RuntimeError(f"the checkpoint is in the {self.phase} phase: the {phase} phase starts from the {PREVIOUS[phase]} phase end (041-R33)")
         self.start()
@@ -516,7 +547,7 @@ class Stage2Trainer(train.Trainer):
 
     def _open(self, state: dict | None) -> None:
         super()._open(state)
-        if self.phase not in SAWTOOTH:
+        if self.phase not in SAWTOOTH or self.cell is not None:
             return
         if state is None:
             self.opt = self.new_optimizer()
@@ -541,9 +572,11 @@ class Stage2Trainer(train.Trainer):
         return c.min_lr + 0.5 * (c.lr - c.min_lr) * (1.0 + math.cos(math.pi * t))
 
     def keep_due_at(self, step: int) -> str | None:
-        return None if self.phase == PHASE_ROUND else super().keep_due_at(step)
+        return None if self.phase == PHASE_ROUND or self.cell is not None else super().keep_due_at(step)
 
     def lr_now(self) -> float:
+        if self.cell is not None:
+            return train.lr_at(self.cfg, self.step - self.phase_start, self.decay) * self.lr_scale
         if self.phase in SAWTOOTH:
             return self.mix_lr() * self.lr_scale
         d = self.decay_at()
@@ -557,6 +590,11 @@ class Stage2Trainer(train.Trainer):
                              f"decays by itself over its last {self.decay} updates, the teacher mix decays every epoch to its end (041-R3): set it to -1")
         if 0 < total <= s:
             raise ValueError(f"total {total} is an absolute update at or before the {self.phase} phase start {s}: set it past {s} or 0 (041-R4)")
+        if self.cell is not None:
+            if total <= 0:
+                raise ValueError(f"short cell {self.cell}: a cell ends at its update count, give [train] total or --total > 0 (041-R37)")
+            if self.cfg.epochs:
+                raise ValueError(f"[train] epochs {self.cfg.epochs}: a short cell runs to its update count over epochs, set it to 0 (041-R37)")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -571,6 +609,9 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--round-from", type=Path, default=None,
                    help="teacher mix epoch end or previous round end checkpoint folder (kept as is): this run trains DAgger round R = "
                         "len([stage2] dagger_shards) from it, one epoch, lr x mix_lr_scale (041-R22 ④)")
+    p.add_argument("--cell", choices=list(CELL_PHASE), default=None,
+                   help="short compare cell with --init: bc = all-map human BC, mix = teacher mix, round = DAgger round data, straight from the stage 1 "
+                        "checkpoint; lr warmup then flat, no phase scale, runs to total updates over epochs (041-R37)")
     p.add_argument("--backend", choices=["cuda", "cpu"], default="cuda")
     p.add_argument("--total", type=int, default=None, help="updates to train (default [train] total; 0 = until the epochs end)")
     p.add_argument("--bins", type=Path, default=None, help="bin table: the stage 1 checkpoint bins.json or a TOML (035 §2.1)")
@@ -583,6 +624,8 @@ def main(argv: list[str] | None = None) -> int:
     if sum(x is not None for x in starts.values()) != 1:
         p.error("give exactly one of --init (all-map phase start), --target-from (target map phase start), --mix-from (teacher mix start) "
                 "or --round-from (DAgger round start)")
+    if a.cell is not None and a.init is None:
+        p.error("--cell starts from a stage 1 checkpoint: give it with --init (041-R37)")
     if a.backend == "cuda":
         train.alloc_default()
         train.train_defaults()
@@ -616,7 +659,7 @@ def main(argv: list[str] | None = None) -> int:
         except ValueError as e:
             elog(f"[train2] {e}")
             return 2
-    if flag == "--round-from":
+    if flag == "--round-from" or a.cell == "round":
         try:
             s2.check_round()
         except ValueError as e:
@@ -634,10 +677,14 @@ def main(argv: list[str] | None = None) -> int:
         elog(f"[train2] DAgger train-share games {json.dumps({k: len(v) for k, v in dagger.items()})}")
     stop.install_stop_handler("train2")
     tr = Stage2Trainer(cfg, items, torch.device(a.backend), s2, data.sources, dagger=dagger, net_sizes=net_sizes, bins=bins,
-                       pre_of=train.map_pre_of(), provisional=a.provisional, subset=train.subset_digest(units))
+                       pre_of=train.map_pre_of(), provisional=a.provisional, subset=train.subset_digest(units), cell=a.cell)
     try:
         if a.init is not None:
             tr.init_weights(a.init)
+            if a.cell is not None:
+                tr.to_cell()
+                elog(f"[train2] short cell {a.cell}: {tr.phase} data, {len(tr.items)} games, {tr.per_epoch} updates per epoch"
+                     + (" " + json.dumps(tr.mix) if tr.mix else ""))
         else:
             tr.load(src)
             if flag == "--target-from":
@@ -670,7 +717,7 @@ def main(argv: list[str] | None = None) -> int:
     big = total if total > 0 else 1 << 62
     s = TrainSession(sc, a.run, big, cfg.checkpoint_every, cfg.checkpoint_minutes,
                      {"backend": a.backend, "precision": "bf16-mixed" if a.backend == "cuda" else "f32", "bins": tr.bins.source, "phase": tr.phase,
-                      "kernels": tr.kernels},
+                      "cell": tr.cell, "kernels": tr.kernels},
                      take=TakeOver.force() if a.take_over else NO_TAKE_OVER, tag="train2")
     tr.limit = total if total > 0 else None
     try:

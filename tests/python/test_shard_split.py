@@ -179,3 +179,56 @@ def test_select_split_k379_k382_040_r5(tmp_path):
     sp.write_hash_list(root / sp.HALF_ROUND_UNITS, [sp.unit_of(it.meta) for it in out[sp.TRAIN][:1]])
     with pytest.raises(ValueError, match="validation"):
         sp.select(items, sp.load_rules(root))
+
+
+def test_half_round_bc_sample_bc_sources_only_k550_041_r14_040_r5(tmp_path):
+    metas = [_meta(i, ("scr_ladder", "botgen", "iron", "stardata")[i % 4]) for i in range(4000)]
+    root = _root(tmp_path, [], [_h(f"p{i}") for i in range(150)])
+    rules = sp.load_rules(root)
+    bc = ("scr_ladder", "botgen", "stardata")
+    drawn, rec = sp.draw_half_round_bc(metas, rules, bc)
+    units = sp.units_by_share([m for m in metas if m["src"] in bc], rules)
+    assert len(drawn) == sp.half_round_size(len(units[sp.TEST])) == rec["units"] and set(drawn) <= units[sp.VAL]
+    assert rec["sources"] == sorted(bc) and rec["test_units"] == len(units[sp.TEST]) and rec["seed"] == 20261205
+    assert drawn == sp.draw_half_round_bc(metas[::-1], rules, reversed(bc))[0]
+    full = sp.draw_half_round(metas, rules)
+    iron = {sp.unit_of(m) for m in metas if m["src"] == "iron"}
+    assert len(full) > len(drawn) and not iron & set(drawn)
+    with pytest.raises(ValueError, match="--sources"):
+        sp.draw_half_round_bc(metas, rules, ())
+    items = [SimpleNamespace(meta=m) for m in metas]
+    sp.write_hash_list(root / sp.HALF_ROUND_UNITS, full)
+    assert sp.HALF_ROUND_BC not in sp.select(items, sp.load_rules(root))
+    sp.write_hash_list(root / sp.HALF_ROUND_BC_UNITS, drawn)
+    out = sp.select(items, sp.load_rules(root))
+    assert {sp.unit_of(it.meta) for it in out[sp.HALF_ROUND_BC]} == set(drawn) and all(it in out[sp.VAL] for it in out[sp.HALF_ROUND_BC])
+    assert {sp.unit_of(it.meta) for it in out[sp.HALF_ROUND]} == set(full)
+    sp.write_hash_list(root / sp.HALF_ROUND_BC_UNITS, [sp.unit_of(it.meta) for it in out[sp.TRAIN][:1]])
+    with pytest.raises(ValueError, match="validation"):
+        sp.select(items, sp.load_rules(root))
+
+
+@pytest.mark.cpp
+def test_half_round_bc_cli_draws_once_k550_040_r5(tmp_path):
+    import json
+
+    from shard_kit import perspective
+    from uranium import shard as sh
+
+    folder = tmp_path / "f"
+    with sh.BundleFolder(folder) as f:
+        for i in range(600):
+            f.append(perspective(bytes.fromhex(_h(f"g{i}")), src=("scr_ladder", "iron")[i % 2]))
+    root = _root(tmp_path)
+    with pytest.raises(SystemExit):
+        sp.main(["half-round", "--bc", "--root", str(root), str(folder)])
+    with pytest.raises(SystemExit):
+        sp.main(["half-round", "--sources", "scr_ladder", "--root", str(root), str(folder)])
+    assert sp.main(["half-round", "--bc", "--sources", "scr_ladder", "--root", str(root), str(folder)]) == 0
+    first = (root / sp.HALF_ROUND_BC_UNITS).read_bytes()
+    rec = json.loads((root / sp.HALF_ROUND_BC_UNITS).with_suffix(".json").read_text(encoding="utf-8"))
+    assert rec["sources"] == ["scr_ladder"] and rec["units"] == len(sp.read_hash_list(root / sp.HALF_ROUND_BC_UNITS))
+    assert not (root / sp.HALF_ROUND_UNITS).exists()
+    assert sp.main(["half-round", "--bc", "--sources", "scr_ladder", "--root", str(root), str(folder)]) == 1
+    assert (root / sp.HALF_ROUND_BC_UNITS).read_bytes() == first
+    assert sp.load_rules(root).half_round_bc == sp.read_hash_list(root / sp.HALF_ROUND_BC_UNITS)

@@ -70,6 +70,10 @@ def main(argv: list[str] | None = None) -> int:
         from uranium.diag import compare
 
         return compare.main(args[1:])
+    if args[:1] == ["compare2"]:
+        from uranium.diag import compare2
+
+        return compare2.main(args[1:])
     if args[:1] == ["calibrate"]:
         from uranium.runner import calibrate
 

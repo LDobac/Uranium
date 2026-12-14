@@ -1,0 +1,68 @@
+[common]
+steps = 10000000
+warmup_share = 0.05
+lr = 0.0003
+sources = ["community", "personal", "scr_ladder", "stardata", "botgen"]
+teacher_sources = ["botgen"]
+bc_subset = "datasets/replays/build/hashes/compare2_bc_subset.txt"
+mix_subset = "datasets/replays/build/hashes/compare2_mix_subset.txt"
+val_list = "datasets/replays/build/hashes/compare2_val_subset.txt"
+bc_base = "w100"
+mix_base = "mix_base"
+
+[[cell]]
+name = "w025"
+config = "config/compare2/w025.toml"
+kind = "bc"
+axis = "world"
+order = 1
+
+[[cell]]
+name = "w050"
+config = "config/compare2/w050.toml"
+kind = "bc"
+axis = "world"
+order = 2
+
+[[cell]]
+name = "w100"
+config = "config/compare2/w100.toml"
+kind = "bc"
+axis = "world"
+order = 3
+
+[[cell]]
+name = "mix_base"
+config = "config/compare2/mix_base.toml"
+kind = "mix"
+axis = "base"
+order = 4
+note = "teacher share 59.5%, CP4 race ratio: base of items 1 and 3 (041-R26)"
+
+[[cell]]
+name = "mix_t40"
+config = "config/compare2/mix_t40.toml"
+kind = "mix"
+axis = "teacher_share"
+order = 5
+
+[[cell]]
+name = "mix_t75"
+config = "config/compare2/mix_t75.toml"
+kind = "mix"
+axis = "teacher_share"
+order = 6
+
+[[cell]]
+name = "race_natural"
+config = "config/compare2/race_natural.toml"
+kind = "mix"
+axis = "race_share"
+order = 7
+
+[[cell]]
+name = "race_uniform"
+config = "config/compare2/race_uniform.toml"
+kind = "mix"
+axis = "race_share"
+order = 8

@@ -2,6 +2,7 @@
 
 import argparse
 import hashlib
+import json
 import os
 import sys
 from collections.abc import Iterable
@@ -15,6 +16,7 @@ TRAIN = "train"
 VAL = "val"
 TEST = "test"
 HALF_ROUND = "half_round"
+HALF_ROUND_BC = "half_round_bc"
 BUCKETS = 100
 TRAIN_END = 90
 VAL_END = 95
@@ -23,6 +25,7 @@ TEST_ONLY_PROBE_TRUNKS = HASHES / "test_only_probe_trunks.txt"
 TEST_ONLY_B1_TRUNKS = HASHES / "test_only_b1_trunks.txt"
 HALF_ROUND_SEED = HASHES / "half_round_seed.txt"
 HALF_ROUND_UNITS = HASHES / "half_round_units.txt"
+HALF_ROUND_BC_UNITS = HASHES / "half_round_bc_units.txt"
 
 
 def bucket(unit: str) -> int:
@@ -47,14 +50,16 @@ class SplitRules:
     test_only_trunks: frozenset[str] = frozenset()
     seed: int = 0
     half_round: frozenset[str] | None = None
+    half_round_bc: frozenset[str] | None = None
 
 
 def load_rules(shared_root: Path) -> SplitRules:
     root = Path(shared_root)
-    hr = root / HALF_ROUND_UNITS
+    hr, hb = root / HALF_ROUND_UNITS, root / HALF_ROUND_BC_UNITS
     return SplitRules(test_only_games=read_hash_list(root / TEST_ONLY_GAMES),
                       test_only_trunks=read_hash_list(root / TEST_ONLY_PROBE_TRUNKS) | read_hash_list(root / TEST_ONLY_B1_TRUNKS),
-                      seed=read_seed(root / HALF_ROUND_SEED), half_round=read_hash_list(hr) if hr.exists() else None)
+                      seed=read_seed(root / HALF_ROUND_SEED), half_round=read_hash_list(hr) if hr.exists() else None,
+                      half_round_bc=read_hash_list(hb) if hb.exists() else None)
 
 
 def is_branch(meta: dict) -> bool:
@@ -103,6 +108,16 @@ def draw_half_round(metas: Iterable[dict], rules: SplitRules) -> list[str]:
     return half_round_sample(units[VAL], n, rules.seed)
 
 
+def draw_half_round_bc(metas: Iterable[dict], rules: SplitRules, sources: Iterable[str]) -> tuple[list[str], dict]:
+    want = set(sources)
+    if not want:
+        raise ValueError("--sources: name the BC sources of stage 2 (041-R14, 040-R5)")
+    units = units_by_share((m for m in metas if str(m.get("src", "")) in want), rules)
+    n = len(units[TEST])
+    drawn = half_round_sample(units[VAL], n, rules.seed)
+    return drawn, {"sources": sorted(want), "seed": rules.seed, "test_units": n, "val_units": len(units[VAL]), "units": len(drawn)}
+
+
 def probe_trunks(metas: Iterable[dict], listed: frozenset[str]) -> tuple[frozenset[str], set[str]]:
     found, trunks = set(), set()
     for m in metas:
@@ -118,14 +133,19 @@ def select(items: list, rules: SplitRules) -> dict[str, list]:
     if rules.half_round is None:
         raise ValueError(f"no {HALF_ROUND_UNITS.name}: run split half-round once (040-R5)")
     out = {TRAIN: [], VAL: [], TEST: [], HALF_ROUND: []}
+    bc = rules.half_round_bc
+    if bc is not None:
+        out[HALF_ROUND_BC] = []
     for it in items:
         s = share(it.meta, rules)
         unit = unit_of(it.meta)
-        if unit in rules.half_round and s != VAL:
+        if (unit in rules.half_round or (bc is not None and unit in bc)) and s != VAL:
             raise ValueError(f"half-round unit {unit} is not in the validation share (040-R5)")
         out[s].append(it)
         if unit in rules.half_round:
             out[HALF_ROUND].append(it)
+        if bc is not None and unit in bc:
+            out[HALF_ROUND_BC].append(it)
     return out
 
 
@@ -156,11 +176,15 @@ def main(argv: list[str] | None = None) -> int:
     sub = p.add_subparsers(dest="cmd", required=True)
     t = sub.add_parser("test-trunks", help=f"write {TEST_ONLY_PROBE_TRUNKS} from the listed test-only games (040-R5)")
     t.add_argument("--allow-missing", action="store_true", help="write even if some listed games are not in the folders")
-    h = sub.add_parser("half-round", help=f"draw {HALF_ROUND_UNITS} once from every bundle folder (040-R5)")
+    h = sub.add_parser("half-round", help=f"draw {HALF_ROUND_UNITS} (or with --bc {HALF_ROUND_BC_UNITS}) once from every bundle folder (040-R5)")
+    h.add_argument("--bc", action="store_true", help=f"stage 2 BC half-round sample of the --sources games only: {HALF_ROUND_BC_UNITS} (041-R14)")
+    h.add_argument("--sources", nargs="*", default=[], help="with --bc: the BC sources of stage 2 ([data] sources)")
     for q in (t, h):
         q.add_argument("--root", type=Path, default=None, help="shared drive root (default URANIUM_SHARED_DIR)")
         q.add_argument("folders", nargs="+", type=Path, help="bundle folders")
     args = p.parse_args(argv)
+    if args.cmd == "half-round" and bool(args.sources) != args.bc:
+        p.error("--bc and --sources go together (040-R5)")
     root = _root(args.root)
     if args.cmd == "test-trunks":
         trunks, missing = probe_trunks(_metas(args.folders), read_hash_list(root / TEST_ONLY_GAMES))
@@ -170,11 +194,16 @@ def main(argv: list[str] | None = None) -> int:
         write_hash_list(root / TEST_ONLY_PROBE_TRUNKS, trunks)
         print(f"{len(trunks)} trunks, {len(missing)} listed games missing", flush=True)
         return 0
-    out = root / HALF_ROUND_UNITS
+    out = root / (HALF_ROUND_BC_UNITS if args.bc else HALF_ROUND_UNITS)
     if out.exists():
         print(f"{out} exists: drawn once (040-R5), delete it to draw again", file=sys.stderr)
         return 1
-    units = draw_half_round(_metas(args.folders), load_rules(root))
+    if args.bc:
+        units, rec = draw_half_round_bc(_metas(args.folders), load_rules(root), args.sources)
+        out.with_suffix(".json").write_text(json.dumps(rec, indent=1, sort_keys=True) + "\n", encoding="utf-8", newline="\n")
+        print(json.dumps(rec, sort_keys=True), flush=True)
+    else:
+        units = draw_half_round(_metas(args.folders), load_rules(root))
     write_hash_list(out, units)
     print(f"{len(units)} half-round units", flush=True)
     return 0

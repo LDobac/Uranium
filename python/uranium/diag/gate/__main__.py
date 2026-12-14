@@ -10,7 +10,7 @@ import numpy as np
 
 from uranium.diag.gate import stats as gs
 
-DATA = ("half_round", "test", "val", "train")
+DATA = ("half_round", "half_round_bc", "test", "val", "train")
 KEEP = ("all", "human", "bot", "public_bot")
 START_SET = {"human": "human", "public_bot": "public_bot"}
 
@@ -36,7 +36,10 @@ def _items(a):
     if a.list:
         keep = {x.strip() for x in Path(a.list).read_text(encoding="utf-8").splitlines() if x.strip()}
         return [it for it in items if it.key[0] in keep or split.unit_of(it.meta) in keep], f"list:{Path(a.list).name}"
-    return split.select(items, split.load_rules(root()))[a.data], a.data
+    out = split.select(items, split.load_rules(root()))
+    if a.data not in out:
+        raise ValueError(f"no {split.HALF_ROUND_BC_UNITS.name}: draw the stage 2 BC half-round sample once with split half-round --bc (040-R5, 041-R14)")
+    return out[a.data], a.data
 
 
 def _cfg_json(path):
