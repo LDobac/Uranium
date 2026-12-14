@@ -103,7 +103,7 @@ def test_ema_group_switch_on_resume_close_041_r40(data, tmp_path, monkeypatch):
     from uranium.model import stage1
 
     monkeypatch.setenv(stage1.EMA_GROUP, "off")
-    tr = make(data, lanes=4)
+    tr = make(data)
     try:
         while tr.step < 4:
             assert tr.train()
@@ -111,7 +111,7 @@ def test_ema_group_switch_on_resume_close_041_r40(data, tmp_path, monkeypatch):
     finally:
         tr.close()
     monkeypatch.setenv(stage1.EMA_GROUP, "16")
-    a = make(data, lanes=4)
+    a = make(data)
     try:
         while a.step < 2:
             assert a.train()
@@ -119,7 +119,7 @@ def test_ema_group_switch_on_resume_close_041_r40(data, tmp_path, monkeypatch):
     finally:
         a.close()
     monkeypatch.setenv(stage1.EMA_GROUP, "off")
-    b = make(data, lanes=4)
+    b = make(data)
     try:
         b.load(tmp_path)
         while b.step < 4:
