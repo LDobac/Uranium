@@ -1,0 +1,84 @@
+import json
+import os
+import socket
+
+import pytest
+
+from test_agent_model import save_ckpt, tiny
+from uranium.agent import branch as br
+from uranium.runner import branch as rb
+from uranium.runner import run
+from uranium.runner.plan import HostEntry
+
+HOSTD_KEY = "URANIUM_TEST_HOSTD"
+HOSTD = os.environ.get(HOSTD_KEY, "")
+
+pytestmark = [pytest.mark.cpp, pytest.mark.skipif(not HOSTD, reason=f"needs a hostd on this machine: set {HOSTD_KEY}=<addr> (051-AC3)")]
+
+OPPONENTS = ({"kind": "t0", "race": "zerg", "build": "zerg_rush"}, {"kind": "oss", "name": "zzzkbot", "race": "zerg"})
+
+
+def free_addr() -> str:
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return f"127.0.0.1:{s.getsockname()[1]}"
+
+
+def toml_side(d: dict) -> str:
+    return "{ " + ", ".join(f"{k} = {json.dumps(v)}" for k, v in d.items()) + " }"
+
+
+def run_once(plan_text: str, out, agent: dict) -> list[dict]:
+    out.mkdir(parents=True, exist_ok=True)
+    (out / "plan.toml").write_text(plan_text, encoding="utf-8")
+    assert run.run_plan(out / "plan.toml", out, [HostEntry(HOSTD)], agent, install_signals=False) == 0
+    return rb.jsonl(out / "games.jsonl")
+
+
+def compare_logs(out, a: int, b: int, players: list[int]) -> None:
+    for p in players:
+        la, ea = br.read_act_log(out / "acts" / br.act_log_name(a, 0, p))
+        lb, eb = br.read_act_log(out / "acts" / br.act_log_name(b, 0, p))
+        assert len(la) == len(lb) and ea["end_frame"] == eb["end_frame"]
+        assert [(x["frame"], x["digest"], x["act"]) for x in la] == [(y["frame"], y["digest"], y["act"]) for y in lb]
+    assert rb.replay_cmds(out / "replays" / f"g{a}.rep") == rb.replay_cmds(out / "replays" / f"g{b}.rep")
+
+
+def test_t0_same_seed_games_match_051_ac3_051_r2(tmp_path):
+    seed = rb.seed_of(rb.SAMPLE_FIRST + 9, rb.seeds.load_ranges(rb.seeds.DEFAULT_TABLE))
+    parts = ['name = "branch-ac3-t0"', "save_replay = true", "act_log = true", "max_frames = 4800", f"seeds = [{seed}, {seed}, {seed}, {seed}]"]
+    for opp in OPPONENTS:
+        parts += ["", "[[matchup]]", 'map = "fighting_spirit"', "games = 2", 'p0 = { kind = "t0", race = "terran" }', f"p1 = {toml_side(opp)}"]
+    out = tmp_path / "t0"
+    games = run_once("\n".join(parts) + "\n", out, {"listen": free_addr()})
+    assert [g["outcome"] for g in games] == ["Finished"] * 4
+    compare_logs(out, 1, 2, [0, 1])
+    compare_logs(out, 3, 4, [0])
+
+
+def test_model_trunk_forced_branch_prefix_051_ac3_051_ac5(tmp_path, monkeypatch):
+    monkeypatch.delenv("URANIUM_SHARED_DIR", raising=False)
+    ck = str(save_ckpt(tmp_path / "ck" / "ckpt-1", tiny(4)).resolve())
+    job = rb.init(tmp_path / "job", ck, "zzzkbot", 1, 1, True)
+    job.cfg.update(horizon=2400, rules=[{"name": "p1", "from_frame": 480, "to_frame": 1440},
+                                        {"name": "p2", "from_frame": 720, "to_frame": 1440, "after_rule": "p1", "after_s": 10}],
+                   alts=[{"name": "none", "rules": []}, {"name": "force-NoOp", "rules": [{"op": "force", "action": "NoOp", "from_s": 0, "to_s": 0}]}])
+    (job.dir / rb.JOB_FILE).write_text(json.dumps(job.cfg), encoding="utf-8")
+    server = rb.Server(ck, free_addr(), free_addr(), "cpu", 4, 7, tmp_path / "infer.log")
+    try:
+        agent = {"addr": server.addr, "control": server.control}
+        stage = rb.trunk_plan(job)
+        assert run.run_plan(job.dir / stage / "plan.toml", job.dir / stage, [HostEntry(HOSTD)], agent, install_signals=False) == 0
+        pts = rb.points(job)["points"]
+        assert len(pts) == 4 and all(p["valid"] for p in pts), [p.get("skip_reason") for p in pts]
+        bstage = rb.branch_plan(job, verify_first=1)
+        assert run.run_plan(job.dir / bstage / "plan.toml", job.dir / bstage, [HostEntry(HOSTD)], agent, install_signals=False) == 0
+    finally:
+        server.close()
+    res = rb.collect(job)
+    rows = rb.jsonl(job.dir / rb.BRANCHES)
+    assert res["games"] == 8 and res["valid"] == 8, [r["invalid"] for r in rows]
+    for r in rows:
+        assert r["prefix"]["obs"] == r["prefix"]["match"] > 0 and r["prefix"]["opponent_match"] is True
+        assert r["restore_check"] is True and r["checkpoint_sha256"] and r["game"]["attempt"] == 0
+    assert rows[0]["state_check"]["max_diff"] < 1e-3 and all(r["state_check"] is None for r in rows[1:])

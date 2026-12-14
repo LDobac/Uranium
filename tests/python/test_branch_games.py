@@ -5,6 +5,7 @@ import tomllib
 
 import numpy as np
 import pytest
+import torch
 
 import feat_kit as fk
 from test_agent_model import batch, game, policy, save_ckpt, tiny
@@ -175,14 +176,14 @@ def trunk(tmp_path, ck, steps: int, at: int):
     t = Feed(ck, cfg)
     outs = [t.step(k) for k in range(steps)]
     rec = t.end()
-    lines, end = br.read_act_log(tmp_path / "acts" / "g3-p1.jsonl")
+    lines, end = br.read_act_log(tmp_path / "acts" / "g3-a0-p1.jsonl")
     return outs, rec, lines, end
 
 
 def line_for(tmp_path, lines, at, alt, verify):
     s = lines[at]
     return {"game": 1, "line": {"point": "x#t", "alt": "a", "repeat": 1, "i_t": at, "f_t": s["frame"], "state_sha256": s["state_sha256"], "rules": alt},
-            "trunk_acts": str(tmp_path / "acts" / "g3-p1.jsonl"), "state": str(tmp_path / "states" / f"{s['state']}.state"), "horizon": 400,
+            "trunk_acts": str(tmp_path / "acts" / "g3-a0-p1.jsonl"), "state": str(tmp_path / "states" / f"{s['state']}.state"), "horizon": 400,
             "verify_state": verify, "acts": str(tmp_path / "bacts")}
 
 
@@ -207,7 +208,7 @@ def test_forced_prefix_then_restore_051_r5_r6_r2_051_ac1_051_ac4(tmp_path):
     assert brec["state_check"]["bit_equal"] and brec["restore_check"] is True
     assert brec["intervention"][0]["frame"] == lines[4]["frame"] and brec["intervention"][0]["applied"] == 1
     assert br.act_json(got[4])["cmds"] == []
-    blines, _ = br.read_act_log(tmp_path / "bacts" / "g1-p1.jsonl")
+    blines, _ = br.read_act_log(tmp_path / "bacts" / "g1-a0-p1.jsonl")
     assert all(x["forced"] for x in blines[:4]) and not any(x["forced"] for x in blines[4:])
     assert [x["digest"] for x in blines] == [x["digest"] for x in lines]
     assert blines[4]["decision"]["action"] == 0
@@ -275,7 +276,8 @@ def test_branch_plan_load_checks_020_r22(tmp_path):
         (tmp_path / "l.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
 
     def ln(seed, m="FightingSpirit", opp="oss:ZZZKBot"):
-        return {"trunk": {"seed": seed, "map": m, "opponent": opp, "acts": {"p0": "/x"}}, "rules": [], "state": "/s", "horizon": 1, "i_t": 0}
+        return {"trunk": {"seed": seed, "map": m, "opponent": opp, "acts": {"p0": "/x"}}, "rules": [], "state": "/s", "state_sha256": "0" * 64, "horizon": 1,
+                "i_t": 0}
 
     lines(ln(11))
     with pytest.raises(br.BranchError, match="1 lines for 2 games"):
@@ -288,7 +290,7 @@ def test_branch_plan_load_checks_020_r22(tmp_path):
     cfg = rb.BranchConfig.load(plan, tmp_path / "p.toml", tmp_path, jobs)
     d = json.loads(cfg.spec(jobs[1], 0))
     assert d["game"] == 2 and d["line"]["trunk"]["seed"] == 12 and d["verify_state"] is False and d["acts"].endswith("acts")
-    assert json.loads(cfg.spec(jobs[1], 1)) == {"game": 2, "acts": d["acts"]}
+    assert json.loads(cfg.spec(jobs[1], 1)) == {"game": 2, "attempt": 0, "acts": d["acts"]}
     with pytest.raises(PlanError, match="verify_state"):
         parse_plan(tomllib.loads(text.replace('branches = "l.jsonl"', "verify_state = true")))
 
@@ -346,7 +348,7 @@ def fake_trunk(job, stage, sha="c" * 64, break_game=None):
                         "model": {"scv_min_1m": 6, "scv_8m": 10}, "branch": None})
         lines = []
         for i, (fr, rules) in enumerate(((3300, ["b1-p1"]), (4100, ["b1-p2"]))):
-            sid = f"g{k}-o{i}"
+            sid = f"g{k}-a0-o{i}"
             sha_s = br.write_state(sd / "states" / f"{sid}.state", {"g": np.full(3, k, np.float32)})
             if break_game == (k, "state") and i == 1:
                 (sd / "states" / f"{sid}.state").write_bytes(b"x")
@@ -359,7 +361,7 @@ def fake_trunk(job, stage, sha="c" * 64, break_game=None):
         if break_game == (k, "acts"):
             end = None
         (sd / "acts").mkdir(parents=True, exist_ok=True)
-        (sd / "acts" / f"g{k}-p0.jsonl").write_text("".join(json.dumps(x) + "\n" for x in lines + ([end] if end else [])), encoding="utf-8")
+        (sd / "acts" / f"g{k}-a0-p0.jsonl").write_text("".join(json.dumps(x) + "\n" for x in lines + ([end] if end else [])), encoding="utf-8")
     (sd / "games.jsonl").write_text("".join(json.dumps(x) + "\n" for x in games), encoding="utf-8")
     (sd / "results.jsonl").write_text("".join(json.dumps(x) + "\n" for x in results), encoding="utf-8")
 
@@ -411,7 +413,7 @@ def test_points_refusals_051_r10(tmp_path, monkeypatch, brk, why):
     job, stage = fake_job(tmp_path)
     fake_trunk(job, stage, break_game=brk)
     if brk is None:
-        acts = job.dir / stage / "acts" / "g3-p0.jsonl"
+        acts = job.dir / stage / "acts" / "g3-a0-p0.jsonl"
         acts.write_text(acts.read_text(encoding="utf-8").replace("c" * 64, "d" * 64), encoding="utf-8")
     r = rb.points(job)
     bad = [p for p in r["points"] if not p["valid"]]
@@ -433,3 +435,38 @@ def test_opponent_select_order_ignored_051_ac5():
     x = [(10, 9, rb.select_set(0x09, a)), (20, 20, b"\x01")]
     y = [(10, 9, rb.select_set(0x09, b)), (24, 20, b"\x01")]
     assert rb.first_diff(x, y) == 20
+
+
+def capture(p) -> list:
+    seen = []
+    orig = p.forward
+
+    def fwd(obs, state, temp):
+        seen.append({k: getattr(obs, k).clone() for k in ("type_mask", "unit_cap", "loc_class_mask", "scalar", "entity_cat")})
+        return orig(obs, state, temp)
+
+    p.forward = fwd
+    return seen
+
+
+def test_restore_without_verify_and_narrow_only_051_r6_051_r7_051_ac1(tmp_path):
+    ck = save_ckpt(tmp_path / "c", tiny(4))
+    outs, _, lines, _ = trunk(tmp_path, ck, 8, 4)
+    chosen = lines[4]["decision"]["action"]
+    alt = [{"op": "force", "action": br.action_name(chosen), "from_s": 0, "to_s": 0}]
+    b, plain = Feed(ck, line_for(tmp_path, lines, 4, alt, False)), Feed(ck, None)
+    seen_b, seen_p = capture(b.p), capture(plain.p)
+    got = [b.step(k) for k in range(8)]
+    ref = [plain.step(k) for k in range(8)]
+    rec = b.end()["branch"]
+    assert rec["valid"] and rec["restored"] and rec["restore_check"] is True and rec["state_check"] is None
+    assert rec["prefix"] == {"obs": 4, "match": 4} and rec["intervention"][0]["applied"] == 1 and rec["intervention"][0]["frame"] == lines[4]["frame"]
+    assert got == outs == ref
+    assert len(seen_b) == 4 and len(seen_p) == 8
+    assert np.flatnonzero(seen_b[0]["type_mask"][0].numpy()).tolist() == [chosen] and seen_p[4]["type_mask"][0, chosen]
+    assert seen_p[4]["type_mask"][0].sum() > 1
+    for x, y in zip(seen_b, seen_p[4:]):
+        for k in ("unit_cap", "loc_class_mask", "scalar", "entity_cat"):
+            assert torch.equal(x[k], y[k]), k
+    for x, y in zip(seen_b[1:], seen_p[5:]):
+        assert torch.equal(x["type_mask"], y["type_mask"])
