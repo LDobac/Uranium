@@ -751,8 +751,9 @@ class Trainer:
             if d.exists():
                 shutil.rmtree(d)
             part.rename(d)
-        except OSError as e:
+        except Exception as e:
             elog(f"[train] WARNING: skipped update {point['step'] + 1}: diagnostic save to {d} failed ({e}); training goes on (041-R3)")
+            shutil.rmtree(part, ignore_errors=True)
             self.diag_model = None
             return None
         self.diag_model = d / MODEL
