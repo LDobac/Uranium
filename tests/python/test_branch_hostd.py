@@ -45,7 +45,7 @@ def compare_logs(out, a: int, b: int, players: list[int], replay: bool) -> None:
         assert rb.replay_cmds(out / "replays" / f"g{a}.rep") == rb.replay_cmds(out / "replays" / f"g{b}.rep")
 
 
-ZZZ_OURS = "ZZZKBot commands part at frames 3265-5331; our digests stay equal in 27 of 28 same-seed pairs (Linux host, 2026-12-15): AMB-051-10"
+ZZZ_OURS = "ZZZKBot commands part from frame 3265; our digests part in 15 of 140 same-seed pairs (Linux host, 2026-12-15): AMB-051-10"
 
 
 @pytest.mark.parametrize("opp, players, replay", [(OPPONENTS[0], [0, 1], True),
