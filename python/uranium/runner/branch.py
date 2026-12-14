@@ -254,6 +254,14 @@ class Job:
             return []
         return list(tomllib.loads(p.read_text(encoding="utf-8")).get("stages", []))
 
+    def relist(self, kind: str) -> list[str]:
+        listed = set(self.eval_stages())
+        late = [s for s in self.stages(kind) if f"{s}/plan.toml" not in listed]
+        for s in late:
+            self.add_eval_stage(s)
+            log(f"[branch] {s} added to {EVAL_FILE}: an interrupted run wrote the stage but not the job list")
+        return late
+
     def add_eval_stage(self, stage: str) -> None:
         st = self.eval_stages()
         entry = f"{stage}/plan.toml"
@@ -306,6 +314,9 @@ def write_stage(job: Job, stage: str, plan_d: dict, info: dict, extra: dict | No
 
 
 def trunk_plan(job: Job) -> str | None:
+    late = job.relist("trunk")
+    if late:
+        return late[-1]
     ranges = seeds.load_ranges(seeds.DEFAULT_TABLE)
     cfg = job.cfg
     used = {g["n"] for s in job.stages("trunk") for g in job.info(s)["games"]}
@@ -494,6 +505,10 @@ def alt_open(p: dict, rules: list) -> bool:
 
 
 def branch_plan(job: Job, verify_first: int = 0) -> str:
+    job.relist("trunk")
+    late = job.relist("branch")
+    if late:
+        return late[-1]
     if job.stages("branch"):
         raise BranchError(f"{job.dir}: branch stage already planned ({job.stages('branch')})")
     res = points(job, write=True)

@@ -524,3 +524,30 @@ def test_restore_without_verify_and_narrow_only_051_r6_051_r7_051_ac1(tmp_path):
             assert torch.equal(x[k], y[k]), k
     for x, y in zip(seen_b[1:], seen_p[5:]):
         assert torch.equal(x["type_mask"], y["type_mask"])
+
+
+def test_stage_left_out_of_job_list_added_on_rerun_051_r17_020_r15(tmp_path, monkeypatch):
+    monkeypatch.delenv("URANIUM_SHARED_DIR", raising=False)
+    real = rb.Job.add_eval_stage
+
+    def cut(self, stage):
+        raise OSError("interrupted")
+
+    job = rb.init(tmp_path / "job", CK, "ZZZKBot", 1, 2, False)
+    monkeypatch.setattr(rb.Job, "add_eval_stage", cut)
+    with pytest.raises(OSError):
+        rb.trunk_plan(job)
+    monkeypatch.setattr(rb.Job, "add_eval_stage", real)
+    assert job.stages("trunk") == ["trunk-s1"] and job.eval_stages() == []
+    assert rb.trunk_plan(job) == "trunk-s1" and job.eval_stages() == ["trunk-s1/plan.toml"]
+    ref = rb.init(tmp_path / "ref", CK, "ZZZKBot", 1, 2, False)
+    rb.trunk_plan(ref)
+    assert (job.dir / rb.EVAL_FILE).read_bytes() == (ref.dir / rb.EVAL_FILE).read_bytes()
+    fake_trunk(job, "trunk-s1")
+    monkeypatch.setattr(rb.Job, "add_eval_stage", cut)
+    with pytest.raises(OSError):
+        rb.branch_plan(job)
+    monkeypatch.setattr(rb.Job, "add_eval_stage", real)
+    assert rb.branch_plan(job) == "branch-s1" and job.eval_stages() == ["trunk-s1/plan.toml", "branch-s1/plan.toml"]
+    with pytest.raises(br.BranchError, match="already planned"):
+        rb.branch_plan(job)
