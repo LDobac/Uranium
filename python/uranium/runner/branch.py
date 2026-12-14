@@ -19,7 +19,7 @@ import tomllib
 from dataclasses import dataclass
 from pathlib import Path
 
-from uranium.agent.branch import BranchError, action_id, parse_alt, parse_rules, read_act_log
+from uranium.agent.branch import BranchError, act_log_name, action_id, parse_alt, parse_rules, read_act_log
 from uranium.fsutil import write_durable
 from uranium.replay import header as replay_header
 from uranium.runner import run, seeds
@@ -136,6 +136,8 @@ class BranchConfig:
                 want = (job.spec.seed, job.spec.map, side_id(job, 1))
                 if got != want:
                     raise BranchError(f"game {n}: branch line trunk (seed, map, opponent) {got} differs from the plan game {want} (020-R22 ③)")
+                if not all(isinstance(x, str) and x for x in (ln.get("state"), ln.get("state_sha256"), (t.get("acts") or {}).get("p0"))):
+                    raise BranchError(f"game {n}: branch line needs the trunk state, its sha256 and the trunk act log (051-R10)")
                 parse_alt(ln.get("rules", []))
         return cls(plan, Path(out), lines)
 
@@ -143,13 +145,13 @@ class BranchConfig:
         n = job.spec.game_id
         d: dict = {}
         if self.plan.act_log:
-            d.update(game=n, acts=str((self.out / "acts").resolve()))
+            d.update(game=n, attempt=job.attempt, acts=str((self.out / "acts").resolve()))
         if job.models[index] is not None:
             if self.plan.snapshots:
-                d.update(game=n, states=str((self.out / "states").resolve()), snapshots=self.plan.snapshots)
+                d.update(game=n, attempt=job.attempt, states=str((self.out / "states").resolve()), snapshots=self.plan.snapshots)
             if self.lines is not None:
                 ln = self.lines[n - 1]
-                d.update(game=n, line=ln, trunk_acts=str(resolve(ln["trunk"]["acts"]["p0"])), state=str(resolve(ln["state"])),
+                d.update(game=n, attempt=job.attempt, line=ln, trunk_acts=str(resolve(ln["trunk"]["acts"]["p0"])), state=str(resolve(ln["state"])),
                          horizon=int(ln["horizon"]), verify_state=bool(self.plan.verify_state or ln.get("verify_state", False)))
         return json.dumps(d, separators=(",", ":")) if d else ""
 
@@ -310,6 +312,10 @@ def trunk_plan(job: Job) -> str | None:
     return stage
 
 
+def acts_of(sd: Path, k: int, rec: dict, index: int) -> Path:
+    return sd / "acts" / act_log_name(k, int(rec["hostd_id"]) // run.ATTEMPT_STRIDE, index)
+
+
 def latest_games(sd: Path) -> dict[int, dict]:
     return {n: r for n, r in run.latest(run.read_records(sd / "games.jsonl")).items() if run.is_final(r)}
 
@@ -364,7 +370,7 @@ def trunk_points(job: Job, stage: str, ref: dict) -> list[dict]:
         k = info["games"].index(g) + 1
         rec = games.get(k)
         base = {"trunk": {"job": rel(job.dir), "stage": stage, "game": k, "n": n, "hostd_id": rec.get("hostd_id") if rec else None,
-                          "replay": rel(sd / "replays" / f"g{k}.rep"), "acts": {"p0": rel(sd / "acts" / f"g{k}-p0.jsonl"), "p1": None}},
+                          "replay": rel(sd / "replays" / f"g{k}.rep"), "acts": {"p0": rel(acts_of(sd, k, rec, 0)) if rec else None, "p1": None}},
                 "seed": g["seed"], "map": g["map"], "opponent": rec.get("opponent") if rec else None,
                 "condition": {"start": g["start"], "hit": g["hit"]}, "trunk_order": [int(stage.split("/s")[1]), k]}
 
@@ -383,8 +389,11 @@ def trunk_points(job: Job, stage: str, ref: dict) -> list[dict]:
             continue
         base["trunk"]["id"] = sha256_file(rep)
         row = rows.get((rec["hostd_id"], 0))
+        if row is not None and row.get("act_error"):
+            bad(f"model act error in the trunk: {row['act_error']}")
+            continue
         try:
-            lines, end = read_act_log(sd / "acts" / f"g{k}-p0.jsonl")
+            lines, end = read_act_log(acts_of(sd, k, rec, 0))
         except (OSError, BranchError, ValueError) as e:
             bad(f"act log: {e}")
             continue
@@ -563,7 +572,8 @@ def branch_rows(job: Job, stage: str, play: dict) -> list[dict]:
                       "host": rec.get("host") if rec else None, "infer_host": pinfo.get("host"), "backend": pinfo.get("backend"),
                       "precision": pinfo.get("precision"), "infer_seed": (rec or {}).get("infer_seed")},
              "valid": False, "invalid": None, "prefix": None, "restore_check": None, "state_check": None, "intervention": None, "samples": None,
-             "metrics": None, "dilution": None, "end": None, "labels": None, "ops": None, "own_horizon": None, "score": None}
+             "metrics": None, "dilution": None, "end": None, "labels": None, "ops": None, "own_horizon": None, "score": None,
+             "checkpoint_sha256": (row or {}).get("checkpoint_sha256"), "git": None}
         if rec is None or rec.get("outcome") != "Finished" or br is None:
             r["invalid"] = {"reason": "missing_input", "detail": f"game {rec.get('outcome') if rec else 'not played'}"
                             + ("" if br is not None or rec is None else ", no branch session result")}
@@ -574,6 +584,8 @@ def branch_rows(job: Job, stage: str, play: dict) -> list[dict]:
         e = r["end"]
         r["score"] = None if e is None else (1.0 if e["result"] == "win" else 0.0 if e["result"] == "loss" and e["before_horizon"] else 0.5)
         inv = br.get("invalid")
+        if inv is None and row.get("act_error"):
+            inv = {"reason": "missing_input", "detail": f"model act error: {row['act_error']}"}
         if inv is None and br.get("restore_check") is False:
             inv = {"reason": "state", "detail": "slot state read after restore differs from the state file (051-R4)"}
         prefix = {"obs": br["prefix"]["obs"], "match": br["prefix"]["match"], "opponent_match": None, "opponent_first_diff_frame": None}
@@ -581,7 +593,7 @@ def branch_rows(job: Job, stage: str, play: dict) -> list[dict]:
             try:
                 rep_t, rep_b = resolve(ln["trunk"]["replay"]), sd / "replays" / f"g{k}.rep"
                 if ln["trunk"]["acts"].get("p1"):
-                    op = opponent_prefix_acts(resolve(ln["trunk"]["acts"]["p1"]), sd / "acts" / f"g{k}-p1.jsonl", ln["f_t"])
+                    op = opponent_prefix_acts(resolve(ln["trunk"]["acts"]["p1"]), acts_of(sd, k, rec, 1), ln["f_t"])
                 else:
                     op = opponent_prefix_replay(rep_t, rep_b, ln["f_t"])
                 prefix.update(opponent_match=op["match"], opponent_first_diff_frame=op["first_diff_frame"], opponent_source=op["source"])
@@ -589,15 +601,17 @@ def branch_rows(job: Job, stage: str, play: dict) -> list[dict]:
                     inv = {"reason": "digest", "side": "opponent", "frame": op["first_diff_frame"]}
             except (OSError, BranchError, ValueError) as ex:
                 inv = {"reason": "missing_input", "detail": f"opponent prefix: {ex}"}
+        try:
+            _, end = read_act_log(acts_of(sd, k, rec, 0))
+            r["git"] = end.get("git")
+        except (OSError, BranchError, ValueError) as ex:
+            end = None
+            inv = inv or {"reason": "missing_input", "detail": f"branch act log: {ex}"}
         if inv is None:
             mism = {}
-            try:
-                _, end = read_act_log(sd / "acts" / f"g{k}-p0.jsonl")
-                for key, want in (("policy", ln.get("policy")), ("checkpoint_sha256", ln.get("checkpoint_sha256"))):
-                    if end.get(key) != want:
-                        mism[key] = {"branch": end.get(key), "trunk": want}
-            except (OSError, BranchError, ValueError) as ex:
-                inv = {"reason": "missing_input", "detail": f"branch act log: {ex}"}
+            for key, want in (("policy", ln.get("policy")), ("checkpoint_sha256", ln.get("checkpoint_sha256"))):
+                if end.get(key) != want:
+                    mism[key] = {"branch": end.get(key), "trunk": want}
             if rec.get("opponent") != ln.get("opponent_id"):
                 mism["opponent"] = {"branch": rec.get("opponent"), "trunk": ln.get("opponent_id")}
             if inv is None and mism:

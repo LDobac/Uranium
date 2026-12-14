@@ -3,6 +3,7 @@ import threading
 import time
 from collections import OrderedDict
 from dataclasses import dataclass
+from functools import cache
 from typing import Callable
 
 import numpy as np
@@ -199,6 +200,13 @@ class Unrouted(RuntimeError):
     rejected = True
 
 
+@cache
+def server_git() -> str | None:
+    from uranium.provenance import git_commit
+
+    return git_commit()
+
+
 class Router:
     def __init__(self, policies: dict, default: PolicySpec | None = None, require_route: bool = False, concede: ConcedeRule | None = None):
         self.policies = policies
@@ -216,6 +224,7 @@ class Router:
         self.ended: OrderedDict[int, list[dict]] = OrderedDict()
         self.routed: OrderedDict[int, int] = OrderedDict()
         self.logs: dict = {}
+        self.git = server_git()
 
     def route(self, game_id: int, index: int, spec: PolicySpec) -> None:
         with self.lock:
@@ -307,15 +316,14 @@ class Router:
         import json
         from pathlib import Path
 
-        from uranium.agent.branch import ActLog
+        from uranium.agent.branch import ActLog, act_log_name
 
         cfg = json.loads(spec.branch)
         if cfg.get("acts"):
-            self.logs[game.session] = ActLog(Path(cfg["acts"]) / f"g{cfg['game']}-p{game.player_index}.jsonl")
+            self.logs[game.session] = ActLog(Path(cfg["acts"]) / act_log_name(cfg["game"], cfg.get("attempt", 0), game.player_index))
 
     def _end_log(self, game: Game, result: Result, kind: str, out: dict) -> None:
         from uranium import feat
-        from uranium.provenance import git_commit
 
         lg = self.logs.pop(game.session, None)
         if lg is None:
@@ -325,7 +333,7 @@ class Router:
         policy = out.get("policy_version") if kind == "model" else f"t0:{out.get('t0_build', game.spec.build)}"
         lg.end({"decisions": out.get("decisions", lg.decisions) if kind == "model" else None, "end_frame": rec.get("end_frame"),
                 "reason": rec.get("reason"), "player": int(info["self_player"]), "players_index": game.player_index, "policy": policy,
-                "checkpoint_sha256": out.get("checkpoint_sha256"), "git": git_commit(), "feature_schema": feat.SCHEMA_VERSION,
+                "checkpoint_sha256": out.get("checkpoint_sha256"), "git": self.git, "feature_schema": feat.SCHEMA_VERSION,
                 "action_schema": feat.ACTION_SCHEMA_VERSION})
 
     def end(self, game: Game, result: Result) -> dict:

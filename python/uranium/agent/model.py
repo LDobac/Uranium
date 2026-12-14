@@ -393,12 +393,12 @@ class ModelPolicy:
         self.sessions[game.session] = Session(slot, fe, sampling, SAMPLES[sampling], [[0, self.version]], self.checkpoint, **extra)
 
     def _branch_session(self, spec, game: Game) -> dict:
-        from uranium.agent import branch as br
-        from uranium.measure.scout import ScoutTracker
-
         text = getattr(spec, "branch", "") if spec is not None else ""
         if not text:
             return {}
+        from uranium.agent import branch as br
+        from uranium.measure.scout import ScoutTracker
+
         cfg = json.loads(text)
         out = {"cfg": cfg, "scout": ScoutTracker.for_game(game.info)}
         if cfg.get("snapshots"):
@@ -587,7 +587,7 @@ class ModelPolicy:
         from uranium.agent import branch as br
 
         cfg = s.cfg
-        sid = f"g{cfg['game']}-o{i}"
+        sid = br.state_id(cfg["game"], cfg.get("attempt", 0), i)
         parts = self.slot_state(s.slot)
         sha = br.write_state(Path(cfg["states"]) / f"{sid}.state", parts)
         mask, scalar = host[gi]

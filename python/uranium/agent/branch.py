@@ -32,6 +32,14 @@ def digest(msg: bytes) -> str:
     return f"{int(cpp.load().ur_fnv1a64(cpp._ptr(a), a.size)):016x}"
 
 
+def act_log_name(game: int, attempt: int, index: int) -> str:
+    return f"g{game}-a{attempt}-p{index}.jsonl"
+
+
+def state_id(game: int, attempt: int, i: int) -> str:
+    return f"g{game}-a{attempt}-o{i}"
+
+
 def frame_of(msg: bytes) -> int:
     return int.from_bytes(msg[FRAME_AT:FRAME_AT + 4], "little")
 

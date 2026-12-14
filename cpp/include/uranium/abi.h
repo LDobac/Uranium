@@ -17,7 +17,7 @@
 extern "C" {
 #endif
 
-#define UR_ABI_VERSION 2u
+#define UR_ABI_VERSION 3u
 
 #define UR_ZSTD_ERR_ALLOC (-4294967296LL)
 

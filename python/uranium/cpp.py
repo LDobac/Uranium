@@ -13,7 +13,7 @@ REQUIRED_KEY = "URANIUM_CPP_REQUIRED"
 ZSTD_ERR_ALLOC = -(1 << 32)
 ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_LIB_DIR = ROOT / "build" / "cpp" / "lib"
-ABI_VERSION = 2
+ABI_VERSION = 3
 ZSTD_VERSION = 10507
 COMPILERS = {0: "unknown", 1: "msvc", 2: "gcc", 3: "clang"}
 

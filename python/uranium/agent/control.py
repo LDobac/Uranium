@@ -113,7 +113,10 @@ class Client:
         return json.loads(line)
 
     def route(self, game_id: int, index: int, spec: PolicySpec) -> None:
-        r = self.call({"op": "route", "game_id": game_id, "index": index, "spec": asdict(spec)})
+        d = asdict(spec)
+        if not d["branch"]:
+            del d["branch"]
+        r = self.call({"op": "route", "game_id": game_id, "index": index, "spec": d})
         if not r.get("ok"):
             raise RuntimeError(f"route ({game_id}, {index}) rejected: {r.get('error')}")
 
