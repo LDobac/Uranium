@@ -1274,6 +1274,41 @@ def test_resume_with_skipped_updates_bit_equal_041_r3_041_ac13_041_r40(data, tmp
         assert got == want, n
 
 
+@pytest.mark.gpu
+def test_skip_with_nan_grads_graph_on_gpu_041_r3_041_ac13(data, monkeypatch):
+    if not torch.cuda.is_available() or torch.version.hip:
+        pytest.skip("CUDA training host check")
+    from uranium.model import stage1
+
+    monkeypatch.setenv(stage1.TRAIN_GRAPH, "on")
+    _force_skips(monkeypatch, (1,))
+    clip = torch.nn.utils.clip_grad_norm_
+    out = {}
+    for poison in (False, True):
+        tr = make(data, "cuda", grad_terms_every=0)
+
+        def poisoned(ps, *a, **k):
+            n = clip(ps, *a, **k)
+            if poison and tr.step == 1:
+                torch._foreach_mul_([p.grad for p in ps if p.grad is not None], float("nan"))
+            return n
+
+        monkeypatch.setattr(torch.nn.utils, "clip_grad_norm_", poisoned)
+        try:
+            run(tr, 1)
+            before = _weights(tr)
+            assert tr.train() and tr.last["skipped"] and _weights(tr) == before
+            loss = run(tr, 4)[0]
+            assert not tr.last["skipped"] and tr.counters["skipped"] == 1
+            out[poison] = (loss, {k: v.float().cpu() for k, v in tr.model.state_dict().items()})
+        finally:
+            tr.close()
+    assert out[True][0] == out[False][0]
+    for k, v in out[False][1].items():
+        got = out[True][1][k]
+        assert torch.isfinite(got).all() and float((got - v).abs().max()) <= 1e-6 * max(float(v.abs().max()), 1e-12), k
+
+
 def test_skip_diagnostic_saved_and_replays_window_041_r3_041_ac15_k544(data, tmp_path, monkeypatch):
     from uranium import train
 
