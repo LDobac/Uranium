@@ -1018,4 +1018,4 @@
 - 06:10 — 결정(코디네이터 K566): 평가 작업자는 권한을 쥔 동안 체크포인트 하나만 추론 서버로 올림(호스트마다 서버 하나, 다음 체크포인트는 다음 권한) ([020-R15](spec/2026_10_15_22_24_020-env-orchestration.md) ②, [060-R5](spec/2026_10_15_22_24_060-infra.md))
 - 06:33 — 발견·결정: 스칼라 테크 완료 비트 21칸이 항상 1인 건 BWAPI `hasResearched` 정의(연구 불필요 테크는 종족 무관 1), 버그 아님·shard 재생성 불필요; 030 §4에 정의 명시(사용자 결정 K567) ([근거](report/investigation/2026_12_15_06_33_tech_done_bits.md))
 - 14:46 — 결정(사용자 확인): 단계 ① 짧은 비교 구조 칸에 인코더 부분별 LayerNorm 칸 enc_partnorm 추가(affine 없음, concat 입력 그대로, 기본 끔, [032-R31 ⑧](spec/2026_10_15_22_24_032-model-architecture.md)). 근거: 기준 칸 보이는 적 수 R² 묶음 풀 0.85, x 0.04 ([report](report/investigation/2026_12_15_14_46_encoder_part_info.md))
-- 19:17 — 결정(사용자): 학습 기본값 켬 — 체크포인트 push 곁 스레드(체크포인트당 64.5 s 절약)·단계 ② CUDA 그래프(패딩 64 함께, update 33.4 → 17.6 s), prefetch·EMA 묶음은 효과 잡음 수준이라 끔 유지 ([근거](report/bench/2026_12_15_19_17_train_defaults_on.md))
+- 19:17 — 결정(사용자): 학습 기본값 켬 — 체크포인트 push 곁 스레드(체크포인트당 64.5 s 절약)·단계 ② CUDA 그래프(update 33.4 → 17.6 s, 같이 켜는 패딩 64는 코디네이터 기본안(미확정), 최악 모양 메모리 미측정), prefetch·EMA 묶음은 효과 잡음 수준이라 끔 유지 ([근거](report/bench/2026_12_15_19_17_train_defaults_on.md))
