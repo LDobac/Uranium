@@ -21,12 +21,12 @@ EXPLICIT_TERMS = ("priv", "self", "event")
 WORSE, BETTER, WITHIN = "worse", "better", "within"
 TIE_KEEP, TIE_ADOPT = "keep_base", "adopt"
 REPRO = "repro"
-AXES = ("base", REPRO, "encoder", "belief_size", "belief_cond", "weight_belief", "weight_recon", "mix")
-STRUCTURE = ("encoder", "belief_size", "belief_cond")
+AXES = ("base", REPRO, "encoder", "encoder_norm", "belief_size", "belief_cond", "weight_belief", "weight_recon", "mix")
+STRUCTURE = ("encoder", "encoder_norm", "belief_size", "belief_cond")
 WEIGHTS = ("weight_belief", "weight_recon", "mix")
 WHEN = ("always", "if_adopted", "if_k480_changed", "if_truth_worse")
 KEEP_LATEST = 5
-AXIS_KEYS = {"base": (), REPRO: (), "encoder": ("net.entity.", "train.segment"), "belief_size": ("net.belief.size",), "belief_cond": ("net.belief.cond",),
+AXIS_KEYS = {"base": (), REPRO: (), "encoder": ("net.entity.", "train.segment"), "encoder_norm": ("net.summary.part_norm",), "belief_size": ("net.belief.size",), "belief_cond": ("net.belief.cond",),
              "weight_belief": ("train.belief",), "weight_recon": ("train.recon",), "mix": ("train.belief_mix",)}
 NOT_JUDGED = ("train.grad_terms_every",)
 BELIEF_AXES = ("belief_size", "belief_cond")
@@ -35,7 +35,7 @@ Q_MEASURES = ("calib", "crps", "brier")
 GATE_VAL_LIST = "val-list:"
 SHARES = ("train", "val")
 QUALITY_RULE = "6 measures each against the noise; better if none worse and one better, worse if none better and one worse, else within (K501, user 12-13)"
-X_RULE = "same-encoder cells: x (latent) loss worse than noise -> not adopted (K258, K502, user 12-13); x better alone does not adopt (K517, coordinator reading of K502); encoder cells: x loss left out"
+X_RULE = "same-encoder cells: x (latent) loss worse than noise -> not adopted (K258, K502, user 12-13); x better alone does not adopt (K517, coordinator reading of K502); encoder and encoder_norm cells (same_encoder = false): x loss left out"
 NOISE_RULE = ("one base cell, no seed reruns (K529, user 12-14). noise = paired game bootstrap 95% interval of cell - base on the same validation games "
               "(both perspectives and every start point of a game drawn together; K321 half-round way). threshold = max(noise width, reproduction "
               "difference) (K533, user 12-14): worse if the interval is above 0 and the difference above the reproduction difference, better if "

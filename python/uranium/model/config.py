@@ -62,6 +62,7 @@ class SummaryConfig:
     map: int = 512
     x: int = 1024
     simnorm: int = 8
+    part_norm: bool = False
 
 
 @dataclass
@@ -262,6 +263,13 @@ def size_mismatch(have: UraniumNetConfig, want: UraniumNetConfig, sizes: dict | 
             if a[k] != b[k] and (name not in NET_NOT_SIZE or name in given):
                 out.append(f"{name}: checkpoint {a[k]!r} != requested {b[k]!r}")
     return out
+
+
+def checkpoint_mismatch(meta: dict, want: UraniumNetConfig, sizes: dict | None = None) -> list[str]:
+    saved = meta.get("net_config")
+    if not isinstance(saved, dict):
+        return ["net_config missing from the checkpoint meta"]
+    return size_mismatch(UraniumNetConfig.from_dict(saved), want, sizes)
 
 
 def check_rl_table(table: dict) -> None:

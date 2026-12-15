@@ -95,3 +95,10 @@ config = "config/compare/w_recon1.toml"
 axis = "weight_recon"
 order = 13
 when = "if_k480_changed"
+
+[[cell]]
+name = "enc_partnorm"
+config = "config/compare/enc_partnorm.toml"
+axis = "encoder_norm"
+order = 14
+same_encoder = false

@@ -200,6 +200,7 @@ class CompareTrainer(train.Trainer):
         self.init_from = meta["init_from"]
 
     def _check_model(self, d: Path, meta: dict) -> None:
+        train2.check_net(d, meta, self)
         if meta.get("bins_sha256") != train.bins_digest(self.bins):
             raise RuntimeError(f"{d}: bin table differs (035 §2.1): give its bins.json to --bins")
         cur = json.loads(json.dumps(train.model_meta(self.model, self.belief_kw), sort_keys=True))

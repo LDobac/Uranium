@@ -339,10 +339,19 @@ def check_target_run(target_from: Path, run: str, flag: str = "--target-from") -
         raise ValueError(f"{flag} {target_from} is in run {run}: give the {phase} its own --run (041-R4, 041-R34, 041-R22 ④)")
 
 
+def check_net(d: Path, meta: dict, tr: train.Trainer) -> None:
+    from uranium.model.config import checkpoint_mismatch
+
+    bad = checkpoint_mismatch(meta, tr.model.net.cfg, tr.net_sizes)
+    if bad:
+        raise RuntimeError(f"{d}: model settings differ from the checkpoint ({'; '.join(bad)}): give the same [net] (032-R28 ③, 032-R31 ⑧)")
+
+
 def stage1_meta(d: Path, tr: train.Trainer) -> dict:
     meta = json.loads((d / train.STATE).read_text(encoding="utf-8"))
     if meta.get("stage", 1) != 1:
         raise RuntimeError(f"{d}: stage {meta.get('stage')} checkpoint, --init takes a stage 1 checkpoint (041-R33)")
+    check_net(d, meta, tr)
     if meta.get("bins_sha256") != train.bins_digest(tr.bins):
         raise RuntimeError(f"{d}: bin table differs from the stage 1 checkpoint (035 §2.1): give its bins.json to --bins")
     cur = json.loads(json.dumps(train.model_meta(tr.model, tr.belief_kw), sort_keys=True))

@@ -219,6 +219,7 @@ class Encoder(nn.Module):
         self.map = nn.Linear(c8 * side * side, s.map)
         self.x = nn.Linear(s.pool + s.neutral + 3 + s.map + cfg.scalar.hidden, s.x)
         self.x_norm = nn.LayerNorm(s.x)
+        self.part_norm = s.part_norm
         self.simnorm = s.simnorm
         inp = cfg.input
         self.s_raw_cols = (slice(0, 5), slice(inp.scalar - inp.actions - inp.observed_types, inp.scalar - inp.actions))
@@ -237,7 +238,10 @@ class Encoder(nn.Module):
         return e0 + self.entity.gather(g), s8, skips
 
     def summary(self, pooled, s8, c, dtype):
-        z = torch.cat([pooled, self.map(s8.flatten(1)), c.to(dtype)], 1)
+        parts = [pooled, self.map(s8.flatten(1)), c.to(dtype)]
+        if self.part_norm:
+            parts = [F.layer_norm(p, p.shape[-1:], eps=self.x_norm.eps) for p in parts]
+        z = torch.cat(parts, 1)
         return simnorm(self.x_norm(self.x(z)), self.simnorm)
 
     def forward(self, obs: ObsBatch) -> Encoded:

@@ -31,6 +31,7 @@ EXPECTED_CHANGES = {
     "w_recon1": {"train.recon"},
     "mix50": {"train.belief_mix"},
     "mix25": {"train.belief_mix"},
+    "enc_partnorm": {"net.summary.part_norm"},
 }
 
 
@@ -61,7 +62,8 @@ def test_compare_cell_configs_k203_k261_k323_k495_k497_k529_k531_k532_k533_k535(
     assert by["w_recon01"].when == by["w_recon1"].when == "if_k480_changed"
     assert by["belief_prepend"].tie == by["belief_s"].tie == cmp.TIE_ADOPT
     assert by["belief_cross5"].tie == by["belief_l"].tie == cmp.TIE_KEEP
-    assert not by["enc4x512"].same_encoder and not by["enc6x512"].same_encoder
+    assert not by["enc4x512"].same_encoder and not by["enc6x512"].same_encoder and not by["enc_partnorm"].same_encoder
+    assert out["enc_partnorm"]["changes"]["net.summary.part_norm"] == [False, True] and by["enc_partnorm"].axis == "encoder_norm"
     order = sorted(plan.cells, key=lambda c: c.order)
     assert [c.name for c in order[:2]] == ["base", "base_rt"] and [c.order for c in order] == list(range(1, len(order) + 1))
     for c in plan.cells:
