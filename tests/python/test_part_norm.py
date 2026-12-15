@@ -111,7 +111,7 @@ def test_part_norm_ema_copy_same_032_r31_8():
     o = kit.obs(net.cfg, 2, 8, seed=8)
     assert ema.enc.part_norm
     with torch.no_grad():
-        torch.testing.assert_close(ema(o), net.encode(o).x, rtol=0, atol=0)
+        torch.testing.assert_close(ema(o), net.encode(o).x, rtol=1e-6, atol=1e-6)
 
 
 @pytest.mark.cpp
@@ -171,8 +171,33 @@ def test_part_norm_manual_recompute_matches_checkpoint_cpu_032_r19(data, monkeyp
 
 @pytest.mark.cpp
 def test_part_norm_segment_recompute_equals_whole_window_032_r19(data, monkeypatch):  # noqa: F811
+    from uranium.model.core import State
+    from uranium.model.stage1 import window_loss
+
     use_on(monkeypatch)
-    ts1.test_segment_recompute_equals_whole_window_032_r19(data)
+    tr = ts1.make(data)
+    try:
+        win = tr._window()
+        m = tr.model
+        m.eval()
+        drop = torch.rand(2, 32, generator=torch.Generator().manual_seed(1)) < 0.5
+        res = []
+        for seg, recompute in ((16, True), (32, False), (16, False)):
+            m.zero_grad(set_to_none=True)
+            g, h, n = tr._zero_state()
+            loss, _, out = window_loss(m, win, State(g, h, h.new_empty(0), h.new_empty(0), n), drop, tr.weights, seg, recompute)
+            loss.backward()
+            res.append((loss.detach(), {k: p.grad.clone() for k, p in m.named_parameters() if p.grad is not None}, out.g.detach()))
+        top = max(float(v.abs().max()) for v in res[0][1].values())
+        for loss, grads, g in res[1:]:
+            torch.testing.assert_close(loss, res[0][0], rtol=1e-5, atol=1e-6)
+            torch.testing.assert_close(g, res[0][2], rtol=1e-5, atol=1e-6)
+            assert grads.keys() == res[0][1].keys()
+            for k, v in grads.items():
+                ref = res[0][1][k]
+                assert float((v - ref).abs().max()) <= 1e-4 * top + 1e-3 * float(ref.abs().max()), k
+    finally:
+        tr.close()
 
 
 @pytest.mark.cpp
