@@ -1120,9 +1120,10 @@ def test_train_speed_defaults_only_when_unset_on_cuda_k485(monkeypatch, tmp_path
     from uranium import train
 
     env = {}
-    assert train.train_defaults(env) == {"URANIUM_TRAIN_COMPILE": "default", "URANIUM_FEED_HOST": "on"} and env == train.CUDA_TRAIN_DEFAULTS
-    env = {"URANIUM_TRAIN_COMPILE": "off", "URANIUM_FEED_HOST": "off"}
-    assert train.train_defaults(env) == {"URANIUM_TRAIN_COMPILE": "off", "URANIUM_FEED_HOST": "off"}
+    assert train.train_defaults(env) == {"URANIUM_TRAIN_COMPILE": "default", "URANIUM_FEED_HOST": "on", "URANIUM_TRAIN_ASYNC_PUSH": "on"}
+    assert env == train.CUDA_TRAIN_DEFAULTS
+    env = {"URANIUM_TRAIN_COMPILE": "off", "URANIUM_FEED_HOST": "off", "URANIUM_TRAIN_ASYNC_PUSH": "off"}
+    assert train.train_defaults(env) == {"URANIUM_TRAIN_COMPILE": "off", "URANIUM_FEED_HOST": "off", "URANIUM_TRAIN_ASYNC_PUSH": "off"}
     missing = str(tmp_path / "none.toml")
     for k in (*train.CUDA_TRAIN_DEFAULTS, *train.STAGE1_CUDA_DEFAULTS, train.ALLOC_CONF):
         monkeypatch.setenv(k, "unset")
@@ -1134,6 +1135,7 @@ def test_train_speed_defaults_only_when_unset_on_cuda_k485(monkeypatch, tmp_path
     with pytest.raises(FileNotFoundError):
         train.main(["--run", "x", "--config", missing])
     assert os.environ["URANIUM_TRAIN_COMPILE"] == "default" and os.environ["URANIUM_FEED_HOST"] == "off"
+    assert os.environ["URANIUM_TRAIN_ASYNC_PUSH"] == "on"
 
 
 def test_stage1_graph_defaults_only_when_unset_on_cuda_k515(monkeypatch, tmp_path):

@@ -41,8 +41,9 @@ FEED_HOST = "URANIUM_FEED_HOST"
 PAD_ENTITIES = "URANIUM_TRAIN_PAD_ENTITIES"
 PREFETCH = "URANIUM_TRAIN_PREFETCH"
 PAD_UNITS = ("off", "16", "32", "64", "128", "512")
-CUDA_TRAIN_DEFAULTS = {"URANIUM_TRAIN_COMPILE": "default", FEED_HOST: "on"}
+CUDA_TRAIN_DEFAULTS = {"URANIUM_TRAIN_COMPILE": "default", FEED_HOST: "on", "URANIUM_TRAIN_ASYNC_PUSH": "on"}
 STAGE1_CUDA_DEFAULTS = {"URANIUM_TRAIN_GRAPH": "on", PAD_ENTITIES: "64"}
+STAGE2_CUDA_DEFAULTS = {"URANIUM_TRAIN_GRAPH": "on", PAD_ENTITIES: "64"}
 
 
 @dataclass
@@ -1136,6 +1137,11 @@ def train_defaults(environ=None) -> dict:
 def stage1_defaults(environ=None) -> dict:
     environ = os.environ if environ is None else environ
     return {k: environ.setdefault(k, v) for k, v in STAGE1_CUDA_DEFAULTS.items()}
+
+
+def stage2_defaults(environ=None) -> dict:
+    environ = os.environ if environ is None else environ
+    return {k: environ.setdefault(k, v) for k, v in STAGE2_CUDA_DEFAULTS.items()}
 
 
 def model_meta(model, belief_kw: dict | None = None) -> dict:

@@ -28,7 +28,7 @@ class Trainer(Protocol):
 
 
 def async_push_on() -> bool:
-    return env_choice(ASYNC_PUSH, ("off", "on"), "off") == "on"
+    return env_choice(ASYNC_PUSH, ("off", "on"), "on") == "on"
 
 
 def stop_path(cfg: StorageConfig, run_id: str) -> Path:

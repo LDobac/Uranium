@@ -476,6 +476,15 @@ def test_async_push_bad_value_refused(monkeypatch):
         sm.async_push_on()
 
 
+def test_async_push_default_on_061_r4(monkeypatch):
+    from uranium.storage import session as sm
+
+    monkeypatch.delenv(sm.ASYNC_PUSH, raising=False)
+    assert sm.async_push_on()
+    monkeypatch.setenv(sm.ASYNC_PUSH, "off")
+    assert not sm.async_push_on()
+
+
 def test_async_push_recorded_in_kernels_meta_061_r4(monkeypatch):
     from uranium import device as dv
     from uranium.storage import session as sm

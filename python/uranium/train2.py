@@ -702,6 +702,7 @@ def main(argv: list[str] | None = None) -> int:
     if a.backend == "cuda":
         train.alloc_default()
         train.train_defaults()
+        train.stage2_defaults()
     import torch
 
     from uranium.device import configure

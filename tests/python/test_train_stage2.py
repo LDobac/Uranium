@@ -570,6 +570,35 @@ def test_stage2_graph_switch_manual_matches_checkpoint_cpu_032_r19_041_r17(data,
     assert "URANIUM_TRAIN_GRAPH" not in train.CUDA_TRAIN_DEFAULTS
 
 
+def test_stage2_graph_defaults_only_when_unset_on_cuda_032_r19(monkeypatch, tmp_path):
+    import os
+
+    from uranium import train, train2
+    from uranium.model import stage1
+
+    env = {}
+    assert train.stage2_defaults(env) == {"URANIUM_TRAIN_GRAPH": "on", "URANIUM_TRAIN_PAD_ENTITIES": "64"} and env == train.STAGE2_CUDA_DEFAULTS
+    env = {"URANIUM_TRAIN_GRAPH": "off", "URANIUM_TRAIN_PAD_ENTITIES": "off"}
+    assert train.stage2_defaults(env) == {"URANIUM_TRAIN_GRAPH": "off", "URANIUM_TRAIN_PAD_ENTITIES": "off"}
+    missing = str(tmp_path / "none.toml")
+    args = ["--run", "x", "--config", missing, "--init", str(tmp_path / "s1")]
+    for k in (*train.CUDA_TRAIN_DEFAULTS, *train.STAGE2_CUDA_DEFAULTS, train.ALLOC_CONF):
+        monkeypatch.setenv(k, "unset")
+        monkeypatch.delenv(k)
+    with pytest.raises(FileNotFoundError):
+        train2.main([*args, "--backend", "cpu"])
+    assert not any(k in os.environ for k in (*train.CUDA_TRAIN_DEFAULTS, *train.STAGE2_CUDA_DEFAULTS))
+    with pytest.raises(FileNotFoundError):
+        train2.main(args)
+    assert os.environ[stage1.TRAIN_GRAPH] == "on" and os.environ[train.PAD_ENTITIES] == "64"
+    assert os.environ["URANIUM_TRAIN_ASYNC_PUSH"] == "on"
+    monkeypatch.setenv(stage1.TRAIN_GRAPH, "off")
+    monkeypatch.setenv(train.PAD_ENTITIES, "off")
+    with pytest.raises(FileNotFoundError):
+        train2.main(args)
+    assert os.environ[stage1.TRAIN_GRAPH] == "off" and os.environ[train.PAD_ENTITIES] == "off"
+
+
 def _segment_args(tr, win):
     from uranium.model import stage1
     from uranium.model.world import loss_counts
