@@ -1017,3 +1017,4 @@
 - 05:15 — 결정·발견: 추론 서버 메모리 상한 없음(사용자 확인), ROCm 그래프 기본 유지; 그래프 입출력 버퍼 공유(사용자 지시, 구현 방식 코디네이터, ROCm 기본 켬·CUDA는 GPU 시험 뒤)로 서버 warm-up 12.6 → 5.4 GiB(bc250, 지연 같음, 출력 비트 같음) ([infer_latency](report/bench/2026_12_12_02_52_infer_latency.md) 6·7절)
 - 06:10 — 결정(코디네이터 K566): 평가 작업자는 권한을 쥔 동안 체크포인트 하나만 추론 서버로 올림(호스트마다 서버 하나, 다음 체크포인트는 다음 권한) ([020-R15](spec/2026_10_15_22_24_020-env-orchestration.md) ②, [060-R5](spec/2026_10_15_22_24_060-infra.md))
 - 06:33 — 발견·결정: 스칼라 테크 완료 비트 21칸이 항상 1인 건 BWAPI `hasResearched` 정의(연구 불필요 테크는 종족 무관 1), 버그 아님·shard 재생성 불필요; 030 §4에 정의 명시(사용자 결정 K567) ([근거](report/investigation/2026_12_15_06_33_tech_done_bits.md))
+- 14:46 — 결정(사용자 확인): 단계 ① 짧은 비교 구조 칸에 인코더 부분별 LayerNorm 칸 enc_partnorm 추가(affine 없음, concat 입력 그대로, 기본 끔, [032-R31 ⑧](spec/2026_10_15_22_24_032-model-architecture.md)). 근거: 기준 칸 x에서 묶음 풀 개수 정보 0.85 → 0.04 ([report](report/investigation/2026_12_15_14_46_encoder_part_info.md))
