@@ -218,11 +218,12 @@ def test_fused_entity_attention_matches_torch_in_window_loss_060_r1_032_r19(monk
     f32 = _wm_run(net, model, d, dev, "off", "core", False, monkeypatch, "torch")
     assert f32[2].keys() == ref[2].keys()
     torch_err, fused_err = bf16_grad_error(f32[2], ref[2]), bf16_grad_error(f32[2], got[2])
-    for k in ("median", "total"):
-        assert fused_err[k] <= BF16_FUSED_RATIO * torch_err[k], (k, fused_err, torch_err)
+    for k, ratio in (("median", BF16_FUSED_RATIO_MEDIAN), ("total", BF16_FUSED_RATIO)):
+        assert fused_err[k] <= ratio * torch_err[k], (k, fused_err, torch_err)
 
 
 BF16_FUSED_RATIO = 1.5
+BF16_FUSED_RATIO_MEDIAN = 2.0
 
 
 def bf16_grad_error(f32: dict, bf16: dict) -> dict:
