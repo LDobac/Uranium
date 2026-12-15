@@ -74,7 +74,7 @@ s_t ─► 세계 모델·belief·상상 step 머리(035·036)
 - 묶음 풀: 아군·적·중립 묶음마다 학습 질문 벡터의 masked attention(대상은 `entity_mask` 안 그 묶음 토큰, 빈 묶음은 0) + 개수 항 `log(1 + 묶음 토큰 수)`. 아군·적 묶음 질문 4개, 아군·적 묶음 풀 출력 합 512(Checkpoint 4 승계). 중립 묶음 질문 2개, 출력 폭 128.
 - 지도 요약: `S8` 펼침(8192) → `Linear(8192→d_map)`. d_map 512.
 - 결합: `[묶음 풀, 지도 요약, c] → Linear(→1024) → LayerNorm → SimNorm` = x. SimNorm = 8칸 묶음마다 softmax. LayerNorm(1024, 학습 scale·bias, eps 1e-5) = TD-MPC2 `NormedLinear`와 같은 순서(사용자 확인 2026-12-14): 로짓이 커져 묶음이 one-hot으로 포화하는 것 방지. 파라미터 +2,048.
-- 부분별 정규화 설정 `summary.part_norm`(032-R31 ⑧, 기본 끔, 짧은 비교 구조 칸 전용): 켜면 `[LN(묶음 풀), LN(지도 요약), LN(c)] → Linear(→1024) → LayerNorm → SimNorm`, 부분 LN은 affine 없음(파라미터 0). 학습 뒤 지도 요약·`c` 몫이 커져 묶음 풀의 개수 정보가 x에서 거의 안 읽힘(cmp-base ckpt-1221 탐침: 보이는 적 수 R² 묶음 풀 0.85, x 0.04), 학습 안 한 가상 실험에서 부분별 LN으로 0.65(판 단위 분할), 근거 [조사](../report/investigation/2026_12_15_14_46_encoder_part_info.md).
+- 부분별 정규화 설정 `summary.part_norm`(032-R31 ⑧, 기본 끔, 짧은 비교 구조 칸 전용): 켜면 `[LN(묶음 풀), LN(지도 요약), LN(c)] → Linear(→1024) → LayerNorm → SimNorm`, 부분 LN은 affine 없음(파라미터 0). 학습 뒤 지도 요약·`c` 몫이 커져(기제 추정) 묶음 풀의 개수 정보가 x에서 거의 안 읽힘(cmp-base ckpt-1221 탐침: 보이는 적 수 R² 묶음 풀 0.85, x 0.04), 학습 안 한 가상 실험에서 부분별 LN으로 0.65(판 단위 분할), 근거 [조사](../report/investigation/2026_12_15_14_46_encoder_part_info.md).
 - x는 그 step 관측만의 함수. 코어 상태·느린 기억·이전 step 출력을 입력으로 받지 않음.
 - 스칼라 토큰(`ctx_token`) 없음.
 - 세계 모델 정답용 EMA 사본·정답 계산 dropout 끔·관측 요약 복원 손실은 035.
