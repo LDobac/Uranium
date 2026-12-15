@@ -655,25 +655,31 @@ def _proc_unbroken(data):
         tr.close()
 
 
-def test_killed_training_resumes_bit_equal_k277_032_ac25_061_ac1(tmp_path, data):
+@pytest.mark.parametrize("push", ["off", "on"])
+def test_killed_training_resumes_bit_equal_k277_032_ac25_061_ac1_r4(tmp_path, data, push):
+    import os
+
     from storage_fake_train import kill_tree
     from test_ckpt_resume import _cfg, _final, _latest, _wait
     from uranium.storage import status
+    from uranium.storage.session import ASYNC_PUSH
 
     want = _proc_unbroken(data)
     c = _cfg(tmp_path, "pc-a")
-    p = _spawn(tmp_path, data, 1.0)
+    env = {**os.environ, ASYNC_PUSH: push}
+    p = _spawn(tmp_path, data, 1.0, env=env)
     _wait("a pushed checkpoint", 300, lambda: _latest(c) >= 2)
     kill_tree(p)
     before = _latest(c)
     assert 2 <= before < PROC_TOTAL and not status.is_done(c, "r")
-    assert _spawn(tmp_path, data, 0.0).wait(timeout=600) == 0
+    assert _spawn(tmp_path, data, 0.0, env=env).wait(timeout=600) == 0
     assert status.is_done(c, "r")
     st, d = _final(c)
     assert st["step"] == PROC_TOTAL
     assert _proc_result(d, data) == want
     starts = [x["step"] for x in status.read_devices(c, "r") if x["event"] == "start"]
-    assert starts == [0, before]
+    assert starts[0] == 0 and len(starts) == 2
+    assert starts[1] == before if push == "off" else before <= starts[1] <= before + 1
 
 
 def test_killed_during_async_push_resumes_bit_equal_061_r4_r11_ac2(tmp_path, data):
