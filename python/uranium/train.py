@@ -73,6 +73,7 @@ class TrainCfg:
     keep_half: bool = True
     belief_mix: float = 0.0
     adam_eps: float = EPS
+    g_grad_cut: int = 0
 
 
 @dataclass
@@ -83,7 +84,7 @@ class DataCfg:
 
 
 FINGERPRINT_SKIP = ("total", "epochs", "checkpoint_every", "checkpoint_minutes", "label_threads", "game_workers", "decay_start", "decay_updates",
-                    "grad_terms_every", "keep_half")
+                    "grad_terms_every", "keep_half", "g_grad_cut")
 FINGERPRINT_IF_SET = ("belief_mix",)
 DECAY_SHARE = 0.05
 GRAD_RATIO = 10.0
@@ -384,6 +385,8 @@ class Trainer:
             raise ValueError(f"[train] belief_mix = {cfg.belief_mix}: expected a share in [0, 1] (R5, 036 §4)")
         if not cfg.adam_eps > 0:
             raise ValueError(f"[train] adam_eps = {cfg.adam_eps}: expected > 0 (041-R3)")
+        if cfg.g_grad_cut < 0 or cfg.g_grad_cut % cfg.segment:
+            raise ValueError(f"[train] g_grad_cut = {cfg.g_grad_cut}: expected 0 (off) or a multiple of segment {cfg.segment} (032-R5, 041-R2)")
         self.cfg = cfg
         self.items = items
         self.device = torch.device(device)
@@ -696,7 +699,7 @@ class Trainer:
                 if cuda:
                     torch.cuda.set_rng_state(dev_rng, self.device)
                 with torch.autocast(self.device.type, dtype=torch.bfloat16, enabled=cuda):
-                    res = window_loss(m, win, st, drop, self.weights, self._run_segment(), self.recompute, with_terms=True)
+                    res = window_loss(m, win, st, drop, self.weights, self._run_segment(), self.recompute, with_terms=True, cut=self.cfg.g_grad_cut)
                 total, terms = res[0], res[3]
                 del res
                 names = names or list(terms)
@@ -762,9 +765,9 @@ class Trainer:
         backward = None
         with amp:
             if self.recompute and train_graph() != "off":
-                loss, parts, out, backward = window_forward(m, win, st, drop, self.weights, self._run_segment())
+                loss, parts, out, backward = window_forward(m, win, st, drop, self.weights, self._run_segment(), self.cfg.g_grad_cut)
             else:
-                loss, parts, out = window_loss(m, win, st, drop, self.weights, self.cfg.segment, self.recompute)
+                loss, parts, out = window_loss(m, win, st, drop, self.weights, self.cfg.segment, self.recompute, cut=self.cfg.g_grad_cut)
         sn = parts.pop(SIMNORM, None)
         vals = {k: float(v) for k, v in parts.items()}
         finite = math.isfinite(float(loss.detach())) and all(math.isfinite(v) for v in vals.values())

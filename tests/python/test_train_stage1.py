@@ -2036,3 +2036,180 @@ def test_entity_padding_matches_unpadded_cpu_032_r19(data, monkeypatch, unit):
     floor = 1e-3 * max(float(v.abs().max()) for v in grads["off"].values())
     for k, v in grads["off"].items():
         assert float((grads[unit][k] - v).abs().max()) <= 1e-5 * max(float(v.abs().max()), floor), k
+
+
+def _cut_window(tr, win, seg, cut, recompute=None):
+    from uranium.model import stage1
+    from uranium.model.core import State
+
+    m = tr.model
+    m.zero_grad(set_to_none=True)
+    g, h, n = tr._zero_state()
+    st = State(g, h, h.new_empty(0), h.new_empty(0), n)
+    drop = torch.rand(2, 32, generator=torch.Generator().manual_seed(1)) < 0.5
+    torch.manual_seed(3)
+    if recompute is None:
+        loss, _, _, back = stage1.window_forward(m, win, st, drop, tr.weights, seg, cut)
+        back()
+    else:
+        loss, _, _ = stage1.window_loss(m, win, st, drop, tr.weights, seg, recompute, cut=cut)
+        loss.backward()
+    return float(loss), {k: p.grad.clone() for k, p in m.named_parameters() if p.grad is not None}
+
+
+def test_g_grad_cut_validation_and_fingerprint_032_r5_041_r2_041_r40():
+    from dataclasses import asdict
+    from pathlib import Path
+
+    from uranium import train
+
+    c, on = train.TrainCfg(), train.TrainCfg(g_grad_cut=16)
+    assert c.g_grad_cut == 0
+    assert train.fingerprint(on, {}, {}) == train.fingerprint(c, {}, {})
+    assert train.config_digest(asdict(on), {}) == train.config_digest(asdict(c), {})
+    for bad in (-16, 8, 24):
+        with pytest.raises(ValueError, match="g_grad_cut"):
+            train.Trainer(train.TrainCfg(g_grad_cut=bad), [], "cpu", provisional=True)
+    root = Path(__file__).resolve().parents[2]
+    assert train.load_config(root / "config" / "compare" / "belief_s.toml")[0].g_grad_cut == 16
+    assert train.load_config(root / "config" / "compare" / "base.toml")[0].g_grad_cut == 0
+
+
+@pytest.mark.parametrize("seg", [16, 8])
+def test_g_grad_cut_drops_only_g_grad_at_cut_boundary_032_r5_041_r2(data, monkeypatch, seg):
+    tr = make(data, grad_terms_every=0)
+    try:
+        win = tr._window()
+        tr.model.eval()
+        real = torch.autograd.backward
+        calls, res = {}, {}
+        for cut in (0, 16):
+            seen = calls[cut] = []
+
+            def spy(outs, grads, seen=seen):
+                seen.append([None if d is None else d.clone() for d in grads])
+                return real(outs, grads)
+
+            monkeypatch.setattr(torch.autograd, "backward", spy)
+            res[cut] = _cut_window(tr, win, seg, cut)
+            monkeypatch.setattr(torch.autograd, "backward", real)
+    finally:
+        tr.close()
+    starts = list(range(0, 32, seg))
+    assert len(calls[0]) == len(calls[16]) == len(starts)
+    for j, (a, b) in enumerate(zip(calls[0], calls[16])):
+        i = len(starts) - 1 - j
+        if i == len(starts) - 1:
+            assert len(a) == len(b) == 1
+            continue
+        nxt = starts[i + 1]
+        same = not any(s % 16 == 0 for s in starts[i + 2:])
+        assert len(a) == 3 and len(b) == (2 if nxt % 16 == 0 else 3)
+        if nxt % 16 == 0:
+            assert float(a[1].abs().max()) > 0
+        if same:
+            assert torch.equal(b[-1], a[-1])
+            if len(b) == 3:
+                assert torch.equal(b[1], a[1])
+    assert res[0][0] == res[16][0]
+    core = [k for k in res[0][1] if k.startswith("net.core.")]
+    assert core and any(not torch.equal(res[0][1][k], res[16][1][k]) for k in core)
+
+
+def test_g_grad_cut_same_in_manual_checkpoint_and_plain_backward_032_r5_041_r2_032_r19(data):
+    tr = make(data, grad_terms_every=0)
+    try:
+        win = tr._window()
+        tr.model.eval()
+        ref_loss, ref = _cut_window(tr, win, 16, 16, recompute=False)
+        _, off = _cut_window(tr, win, 16, 0, recompute=False)
+        out = {(seg, rc): _cut_window(tr, win, seg, 16, rc) for seg, rc in ((16, True), (8, True), (16, None), (8, None))}
+    finally:
+        tr.close()
+    assert any(not torch.allclose(off[k], v, rtol=1e-3, atol=1e-7) for k, v in ref.items() if k.startswith("net.core."))
+    for loss, got in out.values():
+        assert abs(loss - ref_loss) <= 1e-5 * abs(ref_loss)
+        assert got.keys() == ref.keys()
+        for k, v in ref.items():
+            torch.testing.assert_close(got[k], v, rtol=1e-4, atol=1e-6)
+
+
+@pytest.mark.parametrize("graph", ["off", "manual"])
+def test_g_grad_cut_off_same_on_differs_and_resumes_041_r2_041_r40(data, tmp_path, monkeypatch, graph):
+    import dataclasses
+
+    from uranium import train
+    from uranium.model import stage1
+
+    monkeypatch.setenv(stage1.TRAIN_GRAPH, graph)
+    out = {}
+    for cut in (0, 64, 16):
+        tr = make(data, grad_terms_every=0, g_grad_cut=cut)
+        try:
+            out[cut] = run(tr, 2)
+        finally:
+            tr.close()
+    assert out[64] == out[0]
+    assert out[16][0][0] == out[0][0][0] and out[16][1] != out[0][1]
+    a = make(data, grad_terms_every=0)
+    try:
+        run(a, 1)
+        a.save(tmp_path / "a")
+        a.cfg = dataclasses.replace(a.cfg, g_grad_cut=16)
+        want = run(a, 2)
+    finally:
+        a.close()
+    b = make(data, grad_terms_every=0, g_grad_cut=16)
+    try:
+        b.load(tmp_path / "a")
+        assert b.step == 1
+        assert run(b, 2) == want
+        b.save(tmp_path / "b")
+    finally:
+        b.close()
+    assert json.loads((tmp_path / "b" / train.STATE).read_text(encoding="utf-8"))["train"]["g_grad_cut"] == 16
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("gseg", ["16", "8"])
+def test_g_grad_cut_graph_replay_equals_manual_gpu_032_r5_041_r2(data, monkeypatch, gseg):
+    if not torch.cuda.is_available() or torch.version.hip:
+        pytest.skip("CUDA training host check")
+    from uranium.model import seggraph, stage1
+
+    monkeypatch.setenv("URANIUM_TRAIN_COMPILE", "off")
+    _fresh_compile(monkeypatch)
+    monkeypatch.setenv(stage1.TRAIN_GRAPH_SEGMENT, gseg)
+    auto = torch.autocast
+
+    class NoCache(auto):
+        def __init__(self, *a, **k):
+            k["cache_enabled"] = False
+            super().__init__(*a, **k)
+
+    out = {}
+    for mode in ("manual", "on"):
+        monkeypatch.setenv(stage1.TRAIN_GRAPH, mode)
+        monkeypatch.setattr(torch, "autocast", NoCache if mode == "manual" else auto)
+        tr = make(data, "cuda", grad_terms_every=0, segment=int(gseg) if mode == "manual" else 16, g_grad_cut=16)
+        tr.model.net.core.dense_writes = True
+        seen = []
+        step = tr.opt.step
+
+        def keep(*a, tr=tr, step=step, seen=seen, **k):
+            seen.append({n: p.grad.float().cpu().clone() for n, p in tr.model.named_parameters() if p.grad is not None})
+            return step(*a, **k)
+
+        tr.opt.step = keep
+        try:
+            out[mode] = (run(tr, 3)[0], seen, seggraph._RUNNERS.get(tr.model))
+        finally:
+            tr.close()
+    monkeypatch.setattr(torch, "autocast", auto)
+    (ref_loss, ref, _), (got_loss, got, graphs) = out["manual"], out["on"]
+    assert graphs is not None and graphs.captures > 0
+    assert got_loss == ref_loss and len(got) == len(ref) == 3
+    for a, b in zip(ref, got):
+        assert a.keys() == b.keys()
+        for k, v in a.items():
+            assert float((b[k] - v).abs().max()) <= 1e-6 * float(v.abs().max()), k

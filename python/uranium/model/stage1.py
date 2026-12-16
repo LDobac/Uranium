@@ -196,12 +196,22 @@ def part_terms(wm: WorldModel, terms: dict) -> dict:
     return {p: (sum(terms[k][p] for k in near) / len(near) + sum(terms[k][p] for k in far)) / groups for p in PARTS}
 
 
-def window_loss(model: Stage1, win: Window, state: State, drop, weights: LossWeights, seg: int = SEGMENT, recompute: bool = True,
-                with_terms: bool = False):
-    wm = model.wm
-    t = win.steps
+def _check_segment(model: Stage1, t: int, seg: int, cut: int) -> None:
     if t % seg or seg % model.net.core.every:
         raise ValueError(f"segment {seg} must divide T {t} and be a multiple of the memory write period {model.net.core.every} (041-R17)")
+    if cut < 0 or cut % seg:
+        raise ValueError(f"g gradient cut {cut} must be 0 (off) or a multiple of segment {seg} (032-R5, 041-R2)")
+
+
+def cut_at(s0: int, cut: int) -> bool:
+    return cut > 0 and s0 > 0 and s0 % cut == 0
+
+
+def window_loss(model: Stage1, win: Window, state: State, drop, weights: LossWeights, seg: int = SEGMENT, recompute: bool = True,
+                with_terms: bool = False, cut: int = 0):
+    wm = model.wm
+    t = win.steps
+    _check_segment(model, t, seg, cut)
     r = wm.cfg.reach()
     x_target = ema_targets(wm, win, t + r, seg)
     counts = loss_counts(win.tgt, t, wm.cfg)
@@ -210,6 +220,8 @@ def window_loss(model: Stage1, win: Window, state: State, drop, weights: LossWei
     total, parts, terms = None, {}, {}
     for s0 in range(0, t, seg):
         fn = partial(_segment, model, win, x_target, counts, bel_count, drop, s0, seg, weights, cache={})
+        if cut_at(s0, cut):
+            g = g.detach()
         loss, p, tm, g, h, n = checkpoint(fn, g, h, n, use_reentrant=False) if recompute else fn(g, h, n)
         total = loss if total is None else total + loss
         for k, v in p.items():
@@ -250,11 +262,10 @@ def _autocast(amp: list, cache: bool = True):
     return stack
 
 
-def window_forward(model: Stage1, win: Window, state: State, drop, weights: LossWeights, seg: int = SEGMENT):
+def window_forward(model: Stage1, win: Window, state: State, drop, weights: LossWeights, seg: int = SEGMENT, cut: int = 0):
     wm = model.wm
     t = win.steps
-    if t % seg or seg % model.net.core.every:
-        raise ValueError(f"segment {seg} must divide T {t} and be a multiple of the memory write period {model.net.core.every} (041-R17)")
+    _check_segment(model, t, seg, cut)
     r = wm.cfg.reach()
     x_target = ema_targets(wm, win, t + r, seg)
     counts = loss_counts(win.tgt, t, wm.cfg)
@@ -267,19 +278,19 @@ def window_forward(model: Stage1, win: Window, state: State, drop, weights: Loss
 
         graphs = runner(model, seg, weights, dev)
         if graphs.ready():
-            return graphs.forward(win, state, x_target, counts, bel_count, drop, amp)
-        total, parts, out, back = _manual_forward(model, win, state, drop, weights, seg, x_target, counts, bel_count, amp, False)
+            return graphs.forward(win, state, x_target, counts, bel_count, drop, amp, cut)
+        total, parts, out, back = _manual_forward(model, win, state, drop, weights, seg, x_target, counts, bel_count, amp, False, cut)
 
         def first_backward():
             back()
             graphs.learn_params(model.parameters(), win.extra.params(model) if hasattr(win.extra, "params") else ())
 
         return total, parts, out, first_backward
-    return _manual_forward(model, win, state, drop, weights, seg, x_target, counts, bel_count, amp)
+    return _manual_forward(model, win, state, drop, weights, seg, x_target, counts, bel_count, amp, cut=cut)
 
 
 def _manual_forward(model: Stage1, win: Window, state: State, drop, weights: LossWeights, seg: int, x_target, counts: dict, bel_count, amp: list,
-                    cache: bool = True):
+                    cache: bool = True, cut: int = 0):
     t = win.steps
     dev = state.g.device
     cuda = dev.type == "cuda"
@@ -296,10 +307,10 @@ def _manual_forward(model: Stage1, win: Window, state: State, drop, weights: Los
         for k, v in p.items():
             parts[k] = parts.get(k, 0.0) + v
     out = State(g, h, h.new_empty(0), h.new_empty(0), n)
-    return total, parts, out, partial(window_backward, fn, seg, weights, saved, amp, dev, cache)
+    return total, parts, out, partial(window_backward, fn, seg, weights, saved, amp, dev, cache, cut)
 
 
-def window_backward(fn, seg: int, weights: LossWeights, saved: list, amp: list, dev: torch.device, cache: bool = True) -> None:
+def window_backward(fn, seg: int, weights: LossWeights, saved: list, amp: list, dev: torch.device, cache: bool = True, cut: int = 0) -> None:
     cuda = dev.type == "cuda"
     dg = dh = None
     with torch.random.fork_rng(devices=[dev] if cuda else []):
@@ -319,4 +330,4 @@ def window_backward(fn, seg: int, weights: LossWeights, saved: list, amp: list, 
                     grads.append(d)
             if outs:
                 torch.autograd.backward(outs, grads)
-            dg, dh = (g.grad, h.grad) if i else (None, None)
+            dg, dh = (None if cut_at(s0, cut) else g.grad, h.grad) if i else (None, None)

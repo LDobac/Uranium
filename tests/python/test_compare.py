@@ -22,7 +22,7 @@ EXPECTED_CHANGES = {
     "base_rt": set(),
     "enc4x512": {"net.entity.d_model", "net.entity.heads", "net.entity.ffn", "train.segment"},
     "enc6x512": {"net.entity.d_model", "net.entity.heads", "net.entity.ffn", "net.entity.layers", "train.segment"},
-    "belief_s": {"net.belief.size"},
+    "belief_s": {"net.belief.size", "train.g_grad_cut"},
     "belief_l": {"net.belief.size"},
     "belief_prepend": {"net.belief.cond"},
     "belief_cross5": {"net.belief.cond"},
@@ -55,6 +55,7 @@ def test_compare_cell_configs_k203_k261_k323_k495_k497_k529_k531_k532_k533_k535(
     assert out["mix50"]["changes"]["train.belief_mix"] == [0.0, 0.5] and out["mix25"]["changes"]["train.belief_mix"] == [0.0, 0.25]
     assert out["enc6x512"]["changes"]["net.entity.layers"] == [4, 6] and out["enc4x512"]["changes"]["net.entity.d_model"] == [384, 512]
     assert out["enc4x512"]["changes"]["train.segment"] == out["enc6x512"]["changes"]["train.segment"] == [16, 8]
+    assert out["belief_s"]["changes"]["train.g_grad_cut"] == [0, 16] and all("train.g_grad_cut" not in v["changes"] for k, v in out.items() if k != "belief_s")
     assert out["belief_s"]["changes"]["net.belief.size"] == ["M", "S"] and out["belief_cross5"]["changes"]["net.belief.cond"] == ["cross", "cross5"]
     by = plan.by_name()
     assert by["enc6x512"].when == "if_adopted" and by["enc6x512"].after == "enc4x512"

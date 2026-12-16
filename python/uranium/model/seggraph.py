@@ -274,7 +274,7 @@ class SegmentGraphs:
         e.bwd = graph
         self.captures += 1
 
-    def forward(self, win, state: State, x_target, counts: dict, bel_count, drop, amp: list):
+    def forward(self, win, state: State, x_target, counts: dict, bel_count, drop, amp: list, cut: int = 0):
         t, seg = win.steps, self.seg
         r = self.model.wm.cfg.reach()
         dev = self.device
@@ -302,7 +302,7 @@ class SegmentGraphs:
         total = self.acc["loss"].clone()
         parts = {k: v.clone() for k, v in self.acc.items() if k != "loss"}
         out = State(st["g"].clone(), st["h"].clone(), st["h"].new_empty(0), st["h"].new_empty(0), st["n"].clone())
-        return total, parts, out, partial(self.backward, win, x_target, counts, bel_count, drop, saved, amp)
+        return total, parts, out, partial(self.backward, win, x_target, counts, bel_count, drop, saved, amp, cut)
 
     def _keep(self, i: int) -> tuple:
         st = self.state
@@ -315,7 +315,9 @@ class SegmentGraphs:
             t.copy_(st[k], non_blocking=True)
         return out
 
-    def backward(self, win, x_target, counts: dict, bel_count, drop, saved: list, amp: list) -> None:
+    def backward(self, win, x_target, counts: dict, bel_count, drop, saved: list, amp: list, cut: int = 0) -> None:
+        from uranium.model.stage1 import cut_at
+
         seg, dev = self.seg, self.device
         r = self.model.wm.cfg.reach()
         st = self.state
@@ -334,6 +336,9 @@ class SegmentGraphs:
                     self._capture_backward(e, amp)
                 torch.cuda.set_rng_state(rng, dev)
                 e.bwd.replay()
+                if cut_at(s0, cut):
+                    with torch.no_grad():
+                        st["dg"].zero_()
 
 
 def release(model) -> bool:
