@@ -1,7 +1,7 @@
 # belief_s 칸 update 440~445 기울기 폭발: 원인과 대책
 
 - 대상: 짧은 비교 칸 `belief_s`(run `cmp-belief_s`, [config](../../../config/compare/belief_s.toml)), 건너뛴 update 진단 폴더 440~445([041-R3](../../spec/2026_10_15_22_24_041-imitation-learning.md)), 체크포인트 `checkpoints/cmp-belief_s/ckpt-407`·`ckpt-445`(공용 드라이브)
-- 결론: bf16 문제 아님, GRU 이전 상태 경로(g_{t−1} → GRU → g_t)의 시간 역방향 증폭 [확인]. [기준 칸 사건](2026_12_15_02_49_cmpbase_grad_overflow.md)(읽기 질문 고리)과 다른 경로. 대책 A16: 16 step 구간 경계마다 g 기울기만 끊음([032-R5](../../spec/2026_10_15_22_24_032-model-architecture.md), 사용자 결정 2026-12-16), ckpt-445에서 이어 돌림
+- 결론: bf16 문제 아님, GRU 이전 상태 경로(g_{t−1} → GRU → g_t)의 시간 역방향 증폭 [확인]. [기준 칸 사건](2026_12_15_02_49_cmpbase_grad_overflow.md)(읽기 질문 고리)과 다른 경로. 대책(이하 A16): 창 안 16 step 구간 경계마다 g 기울기만 끊음([032-R5](../../spec/2026_10_15_22_24_032-model-architecture.md), 사용자 결정 2026-12-16), ckpt-445에서 이어 돌림
 
 ## 1. 배경·예상
 - 증상: update 440~445 자르기 전 노름 9.9e3 ~ 7.9e13(유한) → 6번 연속 건너뜀, 손실 정상(2.79~2.86). 건너뛰면 가중치가 그대로라 계속 터짐
@@ -47,8 +47,9 @@
 | 내용 | 출처 |
 |---|---|
 | A16 채택, 터진 칸(지금 `belief_s`)에만, 느린 기억 기울기는 창 끝까지 유지 | 사용자 결정 2026-12-16 |
-| `belief_s`는 ckpt-445에서 이어 돌림(R1, 남은 1,997 update, 17.0 s/update 기준 약 9.4 h). 445 가중치·AdamW = 439 뒤와 같음(건너뛴 update는 불변) | 사용자 결정 2026-12-16 |
-| 설정 `[train] g_grad_cut`(0 끔, 16), 설정 지문 제외(바꿔도 재개), 짧은 비교 축 판정 제외 | 코디네이터 기본안(미확정), [032-R5](../../spec/2026_10_15_22_24_032-model-architecture.md)·[041-R2](../../spec/2026_10_15_22_24_041-imitation-learning.md) |
+| `belief_s`는 ckpt-445에서 이어 돌림(남은 1,997 update, 17.0 s/update 기준 약 9.4 h). 445 가중치·AdamW = 439 뒤와 같음(건너뛴 update는 불변) | 사용자 결정 2026-12-16 |
+| 설정 이력: update 1~445 끔, 446부터 16. 체크포인트 메타 `train`에는 지금 값만 남고 켠 시점은 없음(지문 제외) → 이 리포트가 이력 기록 | 운영 사실 |
+| 기본 끔, 설정 `[train] g_grad_cut`(0 끔, 16), 설정 지문 제외(바꿔도 재개), 짧은 비교 축 판정 제외 | 코디네이터 기본안(미확정), [032-R5](../../spec/2026_10_15_22_24_032-model-architecture.md)·[041-R2](../../spec/2026_10_15_22_24_041-imitation-learning.md) |
 
 ## 7. 구현 확인 (CPU)
 | 항목 | 결과 |
@@ -64,4 +65,5 @@
 - 기본안(미확정): 판정 표·결과 보고에서 `belief_s` 줄에 "A16 섞임(update 446부터)" 표기, 위치는 이 리포트와 [041-R2](../../spec/2026_10_15_22_24_041-imitation-learning.md)
 
 ## 9. 근거 위치
-- 재생 스크립트·로그: 조사 PC `local/work/area2/beliefs_skip/`, `local/work/area2/gtrunc/`(git 제외), 두 CPU 호스트의 `local/work/` 아래 작업 폴더(`res.json`)
+- 공용 드라이브 `<shared>/scratch/area2_belief_s_grad/`: `asus/`·`1660ti/`(`investigation/` = 조사 재생 로그·`out_<tag>/res.json`, `gtrunc/` = 구현 확인 재생·비트 비교·pytest 로그), `pc/`(조사·구현 작업 기록, 분석 스크립트)
+- 진단 폴더: `<shared>/scratch/area2_belief_s_diag/skip-00000440`~`445`

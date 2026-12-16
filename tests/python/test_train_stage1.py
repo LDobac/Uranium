@@ -2076,7 +2076,7 @@ def test_g_grad_cut_validation_and_fingerprint_032_r5_041_r2_041_r40():
 
 
 @pytest.mark.parametrize("seg", [16, 8])
-def test_g_grad_cut_drops_only_g_grad_at_cut_boundary_032_r5_041_r2(data, monkeypatch, seg):
+def test_g_grad_cut_drops_only_g_grad_at_cut_boundary_032_r5_032_ac22_041_r2(data, monkeypatch, seg):
     tr = make(data, grad_terms_every=0)
     try:
         win = tr._window()
@@ -2116,7 +2116,7 @@ def test_g_grad_cut_drops_only_g_grad_at_cut_boundary_032_r5_041_r2(data, monkey
     assert core and any(not torch.equal(res[0][1][k], res[16][1][k]) for k in core)
 
 
-def test_g_grad_cut_same_in_manual_checkpoint_and_plain_backward_032_r5_041_r2_032_r19(data):
+def test_g_grad_cut_same_in_manual_checkpoint_and_plain_backward_032_r5_032_ac22_041_r2(data):
     tr = make(data, grad_terms_every=0)
     try:
         win = tr._window()
@@ -2135,7 +2135,7 @@ def test_g_grad_cut_same_in_manual_checkpoint_and_plain_backward_032_r5_041_r2_0
 
 
 @pytest.mark.parametrize("graph", ["off", "manual"])
-def test_g_grad_cut_off_same_on_differs_and_resumes_041_r2_041_r40(data, tmp_path, monkeypatch, graph):
+def test_g_grad_cut_off_same_on_differs_and_resumes_032_ac22_041_r2_041_r40(data, tmp_path, monkeypatch, graph):
     import dataclasses
 
     from uranium import train
@@ -2174,7 +2174,7 @@ def test_g_grad_cut_off_same_on_differs_and_resumes_041_r2_041_r40(data, tmp_pat
 
 @pytest.mark.gpu
 @pytest.mark.parametrize("gseg", ["16", "8"])
-def test_g_grad_cut_graph_replay_equals_manual_gpu_032_r5_041_r2(data, monkeypatch, gseg):
+def test_g_grad_cut_graph_replay_equals_manual_gpu_032_r5_032_ac22_041_r2(data, monkeypatch, gseg):
     if not torch.cuda.is_available() or torch.version.hip:
         pytest.skip("CUDA training host check")
     from uranium.model import seggraph, stage1
@@ -2190,10 +2190,10 @@ def test_g_grad_cut_graph_replay_equals_manual_gpu_032_r5_041_r2(data, monkeypat
             super().__init__(*a, **k)
 
     out = {}
-    for mode in ("manual", "on"):
+    for mode, cut in (("manual", 16), ("on", 16), ("on", 0)):
         monkeypatch.setenv(stage1.TRAIN_GRAPH, mode)
         monkeypatch.setattr(torch, "autocast", NoCache if mode == "manual" else auto)
-        tr = make(data, "cuda", grad_terms_every=0, segment=int(gseg) if mode == "manual" else 16, g_grad_cut=16)
+        tr = make(data, "cuda", grad_terms_every=0, segment=int(gseg) if mode == "manual" else 16, g_grad_cut=cut)
         tr.model.net.core.dense_writes = True
         seen = []
         step = tr.opt.step
@@ -2204,14 +2204,38 @@ def test_g_grad_cut_graph_replay_equals_manual_gpu_032_r5_041_r2(data, monkeypat
 
         tr.opt.step = keep
         try:
-            out[mode] = (run(tr, 3)[0], seen, seggraph._RUNNERS.get(tr.model))
+            out[mode, cut] = (run(tr, 3)[0], seen, seggraph._RUNNERS.get(tr.model))
         finally:
             tr.close()
     monkeypatch.setattr(torch, "autocast", auto)
-    (ref_loss, ref, _), (got_loss, got, graphs) = out["manual"], out["on"]
+    (ref_loss, ref, _), (got_loss, got, graphs), (_, uncut, _) = out["manual", 16], out["on", 16], out["on", 0]
     assert graphs is not None and graphs.captures > 0
     assert got_loss == ref_loss and len(got) == len(ref) == 3
     for a, b in zip(ref, got):
         assert a.keys() == b.keys()
         for k, v in a.items():
             assert float((b[k] - v).abs().max()) <= 1e-6 * float(v.abs().max()), k
+    core = [k for k in ref[0] if k.startswith("net.core.")]
+    assert core and any(float((uncut[0][k] - ref[0][k]).abs().max()) > 1e-4 * float(ref[0][k].abs().max()) for k in core)
+
+
+@pytest.mark.parametrize("graph", ["off", "manual"])
+def test_g_grad_cut_reaches_grad_terms_032_ac22_041_r2_035_r5(data, monkeypatch, graph):
+    from uranium.model import stage1
+    from uranium.model.core import State
+
+    monkeypatch.setenv(stage1.TRAIN_GRAPH, graph)
+    out = {}
+    for cut in (0, 64, 16):
+        tr = make(data, g_grad_cut=cut)
+        try:
+            win = tr._window()
+            g, h, n = tr.state
+            drop = torch.rand(2, 32, generator=torch.Generator().manual_seed(1)) < 0.5
+            torch.manual_seed(3)
+            out[cut] = tr._grad_terms(win, State(g, h, h.new_empty(0), h.new_empty(0), n), drop)
+        finally:
+            tr.close()
+    assert out[64] == out[0]
+    assert out[16][1] == out[0][1]
+    assert out[16][0].keys() == out[0][0].keys() and out[16][0] != out[0][0]
