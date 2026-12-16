@@ -2154,6 +2154,7 @@ def test_g_grad_cut_off_same_on_differs_and_resumes_041_r2_041_r40(data, tmp_pat
     a = make(data, grad_terms_every=0)
     try:
         run(a, 1)
+        (tmp_path / "a").mkdir()
         a.save(tmp_path / "a")
         a.cfg = dataclasses.replace(a.cfg, g_grad_cut=16)
         want = run(a, 2)
@@ -2164,6 +2165,7 @@ def test_g_grad_cut_off_same_on_differs_and_resumes_041_r2_041_r40(data, tmp_pat
         b.load(tmp_path / "a")
         assert b.step == 1
         assert run(b, 2) == want
+        (tmp_path / "b").mkdir()
         b.save(tmp_path / "b")
     finally:
         b.close()
