@@ -803,8 +803,10 @@ def test_compare_combo_on_control_cell_k503_k585(tmp_path):
     root.mkdir()
     (root / "table.json").write_text(json.dumps(tab, default=float), encoding="utf-8")
     out = root / cmp.COMBO / cmp.COMBO_CONFIG
-    assert cmp.main(["combine", "--base", str(ROOT / "config/compare/base_corenorm.toml"), "--table", str(root / "table.json"), "--cfg-root", str(ROOT),
-                     "--out", str(out)]) == 0
+    with pytest.raises(SystemExit, match="built on"):
+        cmp.main(["combine", "--base", str(ROOT / "config/compare/base.toml"), "--table", str(root / "table.json"), "--cfg-root", str(ROOT), "--out", str(out)])
+    assert not out.exists()
+    assert cmp.main(["combine", "--table", str(root / "table.json"), "--cfg-root", str(ROOT), "--out", str(out)]) == 0
     c, _, net = train.load_config(out)
     assert (c.segment, c.belief_mix, c.g_grad_cut, c.mem_grad_clip, c.grad_terms_every, c.seed) == (8, 0.5, 16, 0.001, 0, 1)
     assert net["core"] == {"gru_norm": True, "gru_form": "dreamer", "inp_norm": True} and net["entity"]["d_model"] == 512
@@ -815,6 +817,21 @@ def test_compare_combo_on_control_cell_k503_k585(tmp_path):
     assert row["ref"] == "base_corenorm" and row["adopt"] is True and tab["due"] == [] and row["end"]["explicit"]["diff"] == pytest.approx(-0.10)
     md = cmp.markdown(tab)
     assert "| base_corenorm | control |" in md and "대조 기준(K585)" in md and "(대 base_corenorm)" in md
+
+
+def test_compare_dropped_cell_blocks_nothing_k586(tmp_path):
+    plan = cmp.load_plan(CELLS)
+    assert plan.by_name()["w_belief2"].when == cmp.DROPPED and plan.by_name()["w_belief2"].note == "K586"
+    plan.cells = [c for c in plan.cells if c.name in {"base", "enc4x512", "belief_s", "w_belief2"}]
+    good = _m(explicit=0.95, belief=2.005, latent=0.505)
+    t = {("base", cmp.GATE_END): _b(explicit=1.00, belief=2.00, latent=0.50), ("enc4x512", cmp.GATE_END): good, ("belief_s", cmp.GATE_END): good,
+         ("base", "quality"): _qb(0.10), ("belief_s", "quality"): _q(0.095)}
+    tab = cmp.build_table(plan, ROOT, _Fake(tmp_path, t))
+    assert tab["combo"]["cells"] == ["enc4x512", "belief_s"] and tab["combo"]["waiting"] == [] and [d["cell"] for d in tab["due"]] == ["combo"]
+    t[("w_belief2", cmp.GATE_END)] = _m(explicit=0.90, belief=1.90, latent=0.40)
+    tab = cmp.build_table(plan, ROOT, _Fake(tmp_path, t))
+    assert "w_belief2" not in tab["adopted"] and "w_belief2" not in tab["combo"]["cells"] and [d["cell"] for d in tab["due"]] == ["combo"]
+    assert "| w_belief2 | weight_belief |" in cmp.markdown(tab) and "뺌(K586)" in cmp.markdown(tab)
 
 
 def _one_axis_table(tmp_path):

@@ -70,6 +70,8 @@ name = "w_belief2"
 config = "config/compare/w_belief2.toml"
 axis = "weight_belief"
 order = 9
+when = "dropped"
+note = "K586"
 
 [[cell]]
 name = "mix50"
