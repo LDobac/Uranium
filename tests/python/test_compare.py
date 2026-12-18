@@ -108,6 +108,7 @@ def _copy_cells(tmp_path, edit=None):
     ("w_belief2", "grad_terms_every = 0", "grad_terms_every = 500", "grad_terms_every"),
     ("mix50", "belief_mix = 0.5", "belief_mix = 0.0", "no change from base_corenorm"),
     ("mix50", "inp_norm = true", "inp_norm = false", "core norm keys"),
+    ("mix50", "mem_grad_clip = 0.001", "mem_grad_clip = 0.002", "train.mem_grad_clip"),
 ])
 def test_compare_check_finds_bad_cell(tmp_path, name, old, new, want):
     plan = _copy_cells(tmp_path, (name, old, new))
@@ -241,7 +242,7 @@ def test_compare_control_cell_ref_k585_k587(tmp_path):
     assert "end" not in rows["mix50"] and rows["mix50"]["adopt"] is None and rows["mix50"]["ref"] == "base_corenorm"
     assert rows["belief_cross5"]["adopt"] is False and rows["belief_cross5"]["ref"] == "base"
     due = {d["cell"]: d["why"] for d in tab["due"]}
-    assert due["base_corenorm"] == "planned" and "K587" in due["belief_prepend"]
+    assert "K585" in due["base_corenorm"] and "K587" in due["belief_prepend"]
     t[("base_corenorm", cmp.GATE_END)], t[("base_corenorm", cmp.GATE_SAMPLE)] = t[("base", cmp.GATE_END)], t[("base", cmp.GATE_SAMPLE)]
     t[("base", cmp.GATE_END)] = _b(explicit=0.50, belief=1.00, latent=0.25)
     rows = {r["cell"]: r for r in cmp.build_table(plan, ROOT, _Fake(tmp_path, t))["rows"]}
@@ -784,6 +785,36 @@ def test_compare_combine_from_table_and_judge_combo_k503_k529(tmp_path):
         cmp.build_table(plan, ROOT, _Fake(root, t))
     with pytest.raises(ValueError, match="no combo"):
         cmp.table_combo(_one_axis_table(tmp_path), ROOT)
+
+
+def test_compare_combo_on_control_cell_k503_k585(tmp_path):
+    from uranium import train
+
+    plan = cmp.load_plan(CELLS)
+    plan.cells = [c for c in plan.cells if c.name in {"base", "base_corenorm", "enc4x512", "mix50"}]
+    b = _b(explicit=1.00, belief=2.00, latent=0.50)
+    t = {("base", cmp.GATE_END): _b(explicit=1.02, belief=2.00, latent=0.50), ("base_corenorm", cmp.GATE_END): b, ("base_corenorm", cmp.GATE_SAMPLE): _b(explicit=1.50),
+         ("enc4x512", cmp.GATE_END): _m(explicit=0.95, belief=2.005, latent=0.505),
+         ("mix50", cmp.GATE_END): _m(explicit=1.00, belief=2.005, latent=0.505), ("mix50", cmp.GATE_SAMPLE): _m(explicit=1.40)}
+    root = tmp_path / "R"
+    tab = cmp.build_table(plan, ROOT, _Fake(root, t))
+    assert tab["combo"]["cells"] == ["enc4x512", "mix50"] and tab["combo"]["waiting"] == []
+    assert [d["cell"] for d in tab["due"]] == ["combo"] and tab["due"][0]["combine"]["base"] == "config/compare/base_corenorm.toml"
+    root.mkdir()
+    (root / "table.json").write_text(json.dumps(tab, default=float), encoding="utf-8")
+    out = root / cmp.COMBO / cmp.COMBO_CONFIG
+    assert cmp.main(["combine", "--base", str(ROOT / "config/compare/base_corenorm.toml"), "--table", str(root / "table.json"), "--cfg-root", str(ROOT),
+                     "--out", str(out)]) == 0
+    c, _, net = train.load_config(out)
+    assert (c.segment, c.belief_mix, c.g_grad_cut, c.mem_grad_clip, c.grad_terms_every, c.seed) == (8, 0.5, 16, 0.001, 0, 1)
+    assert net["core"] == {"gru_norm": True, "gru_form": "dreamer", "inp_norm": True} and net["entity"]["d_model"] == 512
+    t[(cmp.COMBO, cmp.GATE_END)] = _m(explicit=0.90, belief=2.005, latent=0.9)
+    t[(cmp.COMBO, cmp.GATE_SAMPLE)] = _m(explicit=1.40)
+    tab = cmp.build_table(plan, ROOT, _Fake(root, t))
+    row = {r["cell"]: r for r in tab["rows"]}[cmp.COMBO]
+    assert row["ref"] == "base_corenorm" and row["adopt"] is True and tab["due"] == [] and row["end"]["explicit"]["diff"] == pytest.approx(-0.10)
+    md = cmp.markdown(tab)
+    assert "| base_corenorm | control |" in md and "대조 기준(K585)" in md and "(대 base_corenorm)" in md
 
 
 def _one_axis_table(tmp_path):

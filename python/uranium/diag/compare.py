@@ -30,7 +30,8 @@ KEEP_LATEST = 5
 AXIS_KEYS = {"base": (), REPRO: (), CONTROL: (), "encoder": ("net.entity.", "train.segment"), "encoder_norm": ("net.summary.part_norm",), "belief_size": ("net.belief.size",), "belief_cond": ("net.belief.cond",),
              "weight_belief": ("train.belief",), "weight_recon": ("train.recon",), "mix": ("train.belief_mix",)}
 CORE_NORM = ("net.core.gru_norm", "net.core.gru_form", "net.core.inp_norm")
-NOT_JUDGED = ("train.grad_terms_every", "train.g_grad_cut", "train.mem_grad_clip", *CORE_NORM)
+REF_MATCH = ("train.g_grad_cut", "train.mem_grad_clip")
+NOT_JUDGED = ("train.grad_terms_every", *REF_MATCH, *CORE_NORM)
 BELIEF_AXES = ("belief_size", "belief_cond")
 Q_SETS = ("human", "public_bot")
 Q_MEASURES = ("calib", "crps", "brier")
@@ -83,6 +84,9 @@ class Plan:
     def by_name(self) -> dict:
         return {c.name: c for c in self.cells}
 
+    def control(self) -> str | None:
+        return next((c.name for c in self.cells if c.axis == CONTROL), None)
+
     def ref_of(self, name: str) -> str:
         c = self.by_name().get(name)
         return c.ref if c is not None and c.ref else self.base
@@ -120,6 +124,8 @@ def load_plan(path: Path) -> Plan:
     if bases != [plan.base]:
         raise ValueError(f"{path}: base cells {bases}: exactly one, common.base {plan.base!r} (no base seed 2, K529)")
     controls = {x.name for x in cells if x.axis == CONTROL}
+    if len(controls) > 1:
+        raise ValueError(f"{path}: control cells {sorted(controls)}: at most one (K585)")
     for x in cells:
         if x.ref and (x.ref not in controls or x.axis in ("base", REPRO, CONTROL)):
             raise ValueError(f"{path}: cell {x.name}: ref {x.ref!r} must name a control cell, and base, repro and control cells have no ref (K585)")
@@ -231,7 +237,7 @@ def check_plan(plan: Plan, root: Path) -> dict:
             if outside:
                 bad.append(f"changes outside the {c.axis} axis: {outside} (one axis per cell, K203; encoder cells may change train.segment, K324; "
                            "every cell keeps the base seed, K529)")
-            norm = sorted(k for k in diff if k in CORE_NORM)
+            norm = sorted(k for k in diff if k in CORE_NORM or (c.ref and k in REF_MATCH))
             if norm:
                 bad.append(f"core norm keys {norm} differ from {ref}: a cell keeps the core norm of the cell it is judged against (K585)")
             if cur.get("train.grad_terms_every"):
@@ -302,19 +308,19 @@ def dump_toml(d: dict) -> str:
     return "\n".join(lines) + "\n"
 
 
-def combine(base: Path, cells: list[Path], out: Path) -> dict:
-    merged, took = merge_configs(base, cells)
+def combine(base: Path, cells: list[Path], out: Path, refs: list[Path] | None = None, skip: tuple = ()) -> dict:
+    merged, took = merge_configs(base, cells, refs, skip)
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(dump_toml(_unflat(merged)), encoding="utf-8", newline="\n")
     return took
 
 
-def merge_configs(base: Path, cells: list[Path]) -> tuple[dict, dict]:
+def merge_configs(base: Path, cells: list[Path], refs: list[Path] | None = None, skip: tuple = ()) -> tuple[dict, dict]:
     merged = _flat(_read_toml(base))
     took: dict = {}
-    for c in cells:
-        for k, (old, new) in config_diff(base, c).items():
-            if k == "train.seed":
+    for i, c in enumerate(cells):
+        for k, (old, new) in config_diff(refs[i] if refs else base, c).items():
+            if k == "train.seed" or k in skip:
                 continue
             if k in took and took[k][1] != new:
                 raise ValueError(f"{k}: {took[k][0]} sets {took[k][1]!r}, {c} sets {new!r}")
@@ -870,10 +876,12 @@ def build_table(plan: Plan, cfg_root: Path, res: Results, k480_changed: bool | N
         if c.axis == REPRO:
             due.append({"cell": c.name, "why": f"reproduction and resume run: {plan.base} config and seed, cut after the first checkpoint, "
                                               f"on to update {plan.repro_update}, gate run --latent into {GATE_REPRO} (K533, K530)"})
+        elif c.axis == CONTROL:
+            due.append({"cell": c.name, "why": "control cell: launched on coordinator order, before the cells judged against it and the combo (K585)"})
         elif c.when == "always":
             due.append({"cell": c.name, "why": "planned"})
         elif c.when == "if_adopted" and verdicts.get(c.after, {}).get("adopt"):
-            due.append({"cell": c.name, "why": f"{c.after} better than base (K495)"})
+            due.append({"cell": c.name, "why": f"{c.after} better than its baseline (K495)"})
         elif c.when == "if_truth_worse" and verdicts.get(c.after, {}).get("truth_worse"):
             due.append({"cell": c.name, "why": f"{c.after} makes a truth-condition main metric worse (K532)"})
         elif c.when == "if_rejected" and verdicts.get(c.after, {}).get("adopt") is False:
@@ -885,19 +893,19 @@ def build_table(plan: Plan, cfg_root: Path, res: Results, k480_changed: bool | N
     combo = combo_cells(adopted)
     if combo is not None and combo["run"]:
         parts = [by[n] for n in combo["cells"]]
-        refs = sorted({p.ref for p in parts if p.ref})
-        if len(refs) > 1:
-            raise ValueError(f"combo of {combo['cells']}: winners judged against different control cells {refs} (K585)")
+        cbase = plan.control() or plan.base
+        crefs = [cfg_root / by[plan.ref_of(p.name)].config for p in parts]
+        cskip = NOT_JUDGED if plan.control() else ()
         path = res.root / COMBO / COMBO_CONFIG
-        want, _ = merge_configs(cfg_root / by[plan.base].config, [cfg_root / p.config for p in parts])
-        undecided = {r["cell"] for r in rows if r["axis"] not in ("base", REPRO) and r["cell"] in ran and r.get("adopt") is None}
+        want, _ = merge_configs(cfg_root / by[cbase].config, [cfg_root / p.config for p in parts], crefs, cskip)
+        undecided = {r["cell"] for r in rows if r["axis"] not in ("base", REPRO, CONTROL) and r["cell"] in ran and r.get("adopt") is None}
         combo["waiting"] = sorted({d["cell"] for d in due} | undecided)
         mark = len(due)
         if path.exists():
             if _flat(_read_toml(path)) != want:
                 raise ValueError(f"{path}: not the combo of the current winners {combo['cells']} (compare combine --table again)")
             cc = Cell(COMBO, str(path.resolve()), COMBO, max(c.order for c in cells) + 1, same_encoder=all(p.same_encoder for p in parts), note="+".join(combo["cells"]),
-                      ref=refs[0] if refs else "")
+                      ref=plan.control() or "")
             res.expect[COMBO] = _cell_sizes(path, plan)["expect"]
             res.expect_digest[COMBO] = config_digest_of(path)
             row = cell_row(cc, any(p.axis in BELIEF_AXES for p in parts))
@@ -908,7 +916,7 @@ def build_table(plan: Plan, cfg_root: Path, res: Results, k480_changed: bool | N
                 due.append({"cell": COMBO, "why": f"combo of {combo['cells']} (K503)"})
         else:
             due.append({"cell": COMBO, "why": f"combo of {combo['cells']}: write its config with compare combine --table (K503)",
-                        "combine": {"base": by[plan.base].config, "cells": [p.config for p in parts], "out": str(path)}})
+                        "combine": {"base": by[cbase].config, "cells": [p.config for p in parts], "out": str(path)}})
         if combo["waiting"]:
             del due[mark:]
     return {"rows": rows, "due": due, "adopted": [r["cell"] for r in adopted], "combo": combo,
@@ -918,8 +926,8 @@ def build_table(plan: Plan, cfg_root: Path, res: Results, k480_changed: bool | N
                      "belief_quality": "belief axes: belief NLL within noise -> sample quality (①-9, m 32, human and public bot, |calib|, CRPS, Brier) decides (K205, K259, 036 §2)", "quality_merge": QUALITY_RULE,
                      "mix": "sample-condition explicit loss better than noise and truth-condition main metrics not worse (K260, K496)",
                      "mix25": "runs only when mix50 makes a truth-condition main metric worse (K532, user 12-14)",
-                     "ref": "a cell with ref is judged against that control cell (base config and seed with core norm on, K585), a combo against the control cell of its winners; else against base",
-                     "combo": COMBO_RULE, "mid_stop": "at the mid checkpoint both main metrics worse than the threshold against base at the same update (K497, K529, K533)",
+                     "ref": "a cell with ref is judged against that control cell (base config and seed with core norm on, K585); with a control cell the combo is the control config plus the winners' axis changes (each against its own baseline) and is judged against the control cell (K585); reproduction noise still from base and base_rt",
+                     "combo": COMBO_RULE, "mid_stop": "at the mid checkpoint both main metrics worse than the threshold against the baseline (base or the ref control cell) at the same update (K497, K529, K533)",
                      "boot": f"{res.n_boot} paired game bootstrap 95% (K262, K529)"}}
 
 
@@ -947,16 +955,16 @@ def markdown(t: dict) -> str:
     lines = ["| " + " | ".join(head) + " |", "|" + "---|" * len(head)]
     for r in t["rows"]:
         tr = r.get("train", {})
-        if r["axis"] in ("base", REPRO):
-            e = r.get(GATE_END if r["axis"] == "base" else GATE_REPRO, {})
+        if r["axis"] in ("base", REPRO, CONTROL):
+            e = r.get(GATE_REPRO if r["axis"] == REPRO else GATE_END, {})
             vals = [_fmt(e.get(k)) for k in TABLE_KEYS]
             mid = ""
-            adopt = "기준" if r["axis"] == "base" else "재현(K533)"
+            adopt = {"base": "기준", REPRO: "재현(K533)", CONTROL: "대조 기준(K585)"}[r["axis"]]
         else:
             j = r.get("end")
             vals = [_cellv(j, k) for k in TABLE_KEYS]
             mid = "" if "mid" not in r else ("멈춤" if r["mid"]["stop"] else "계속")
-            adopt = {True: "채택", False: "기각", None: "대기"}[r.get("adopt")]
+            adopt = {True: "채택", False: "기각", None: "대기"}[r.get("adopt")] + (f"(대 {r['ref']})" if r.get("ref") not in (None, "base") else "")
         lines.append("| " + " | ".join([r["cell"], r["axis"], *vals, _fmt(tr.get("ms_per_step"), 3), _fmt(tr.get("max_alloc_gib"), 2),
                                           f"{r['lanes']}·{r['T']}·{r['segment']}", mid, adopt]) + " |")
     rp = t.get("repro") or {}
@@ -1110,9 +1118,18 @@ def table_combo(path: Path, cfg_root: Path) -> list[Path]:
     return [cfg_root / conf[n] for n in c["cells"]]
 
 
+def table_refs(path: Path, cfg_root: Path) -> tuple[list[Path] | None, tuple]:
+    t = json.loads(Path(path).read_text(encoding="utf-8"))
+    rows = {r["cell"]: r for r in t["rows"]}
+    if not any(r["axis"] == CONTROL for r in rows.values()):
+        return None, ()
+    return [cfg_root / rows[rows[n].get("ref", n)]["config"] for n in t["combo"]["cells"]], NOT_JUDGED
+
+
 def combine_main(a) -> int:
     cells = table_combo(a.table, a.cfg_root) if a.table else a.cells
-    took = combine(a.base, cells, a.out)
+    refs, skip = table_refs(a.table, a.cfg_root) if a.table else (None, ())
+    took = combine(a.base, cells, a.out, refs, skip)
     print(json.dumps({"out": str(a.out), "cells": [str(c) for c in cells], "changes": took}, indent=1))
     return 0
 
