@@ -32,20 +32,43 @@ class ResMlp(nn.Module):
         return x + self.l2(F.relu(self.l1(F.relu(x))))
 
 
+GRU_SPLIT = "split"
+GRU_X = "x"
+GRU_DREAMER = "dreamer"
+GRU_FORMS = (GRU_SPLIT, GRU_X, GRU_DREAMER)
+
+
 class GruCell(nn.Module):
-    def __init__(self, d_in: int, d: int, norm: bool = False):
+    def __init__(self, d_in: int, d: int, norm: bool = False, form: str = GRU_SPLIT):
         super().__init__()
-        self.x = nn.Linear(d_in, 3 * d)
-        self.h = nn.Linear(d, 3 * d)
-        if norm:
+        if form not in GRU_FORMS:
+            raise ValueError(f"GRU form {form!r}: expected one of {list(GRU_FORMS)} (032-R37)")
+        self.form = form if norm else ""
+        if self.form == GRU_DREAMER:
+            self.xh = nn.Linear(d + d_in, 3 * d, bias=False)
+            self.ln = nn.LayerNorm(3 * d, eps=1e-3)
+        else:
+            self.x = nn.Linear(d_in, 3 * d)
+            self.h = nn.Linear(d, 3 * d)
+        if self.form in (GRU_SPLIT, GRU_X):
             self.ln_x = nn.LayerNorm(3 * d)
+        if self.form == GRU_SPLIT:
             self.ln_h = nn.LayerNorm(3 * d)
         self.norm = norm
 
     def forward(self, x, h):
-        if self.norm:
+        if self.form == GRU_DREAMER:
+            reset, cand, update = self.ln(self.xh(torch.cat([h.to(x.dtype), x], -1))).chunk(3, -1)
+            reset = torch.sigmoid(reset)
+            cand = torch.tanh(reset * cand)
+            update = torch.sigmoid(update - 1.0)
+            return (update * cand + (1.0 - update) * h).to(h.dtype)
+        if self.form == GRU_SPLIT:
             gx = self.ln_x(self.x(x)).chunk(3, -1)
             gh = self.ln_h(self.h(h)).chunk(3, -1)
+        elif self.form == GRU_X:
+            gx = self.ln_x(self.x(x)).chunk(3, -1)
+            gh = self.h(h).chunk(3, -1)
         else:
             gx = self.x(x).chunk(3, -1)
             gh = self.h(h).chunk(3, -1)

@@ -70,6 +70,7 @@ class CoreConfig:
     hidden: int = 4096
     input: int = 1024
     gru_norm: bool = False
+    gru_form: str = "split"
     inp_norm: bool = False
 
 
@@ -132,6 +133,7 @@ NET_CHOICES = {
     "belief.size": tuple(BELIEF_SIZES),
     "belief.tokens": (TOKENS_GROUP, TOKENS_VALUE),
     "belief.cond": (COND_CROSS, COND_PREPEND, COND_CROSS5),
+    "core.gru_form": ("split", "x", "dreamer"),
 }
 
 
@@ -190,6 +192,8 @@ class UraniumNetConfig:
             sec, k = name.split(".")
             if getattr(getattr(self, sec), k) not in allowed:
                 raise ValueError(f"[net] {name} = {getattr(getattr(self, sec), k)!r}: expected one of {list(allowed)} (032-R28 ②)")
+        if self.core.gru_form != "split" and not self.core.gru_norm:
+            raise ValueError(f"[net] core.gru_form = {self.core.gru_form!r}: needs core.gru_norm = true (032-R37)")
         if self.belief.cond == COND_CROSS5 and self.core.hidden != (COND_PIECES - 1) * self.memory.d_model:
             raise ValueError(f"[net] belief.cond = {COND_CROSS5!r}: needs core.hidden = {COND_PIECES - 1} x memory.d_model (g {COND_PIECES - 1} pieces + r, 036 §2)")
         return self

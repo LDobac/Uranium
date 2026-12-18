@@ -1031,3 +1031,4 @@
 ## 2026-12-19
 - 01:47 — 결정(사용자 12-19): 코어 정규화·느린 기억 기울기 자르기(c 1e-3) spec 개정 확정, master 반영 뒤 `belief_l_corenorm` 짧은 학습(update 0~700), 통과(건너뛰기 0·노름 1e3 미만·손실 나쁘지 않음)하면 남은 칸에 켬 ([032-R37·R5](spec/2026_10_15_22_24_032-model-architecture.md))
 - 04:04 — 결과: `belief_l_corenorm` 짧은 학습 통과 못 함 — update 1~184 정상(손실 원래보다 낮음), 185~190 연속 건너뜀(노름 5.3e3~2.8e4, 경계 자르기로 못 막음, 순전파 손실도 붕괴), 감시로 멈춤, 남은 칸에 안 켬 ([리포트](report/investigation/2026_12_18_23_30_belief_lp_grad_explosion.md) 6.1절)
+- 04:4x — 발견: N0 정규화 폭발은 16 step 구간 안 증폭(경계 g·h 모두 끊어도 6924), LN GRU 야코비안 2~3.6·z ≈ 0.5로 포화 없음 → 결정(코디네이터, K588 범위): GRU 형태 `core.gru_form` N1(DreamerV3)·N2(x 쪽만) 200 update 선별 뒤 고른 것으로 0~700 ([032-R37](spec/2026_10_15_22_24_032-model-architecture.md), [리포트](report/investigation/2026_12_18_23_30_belief_lp_grad_explosion.md) 6.1절)

@@ -7,7 +7,7 @@ import model_kit as kit
 import test_model_core as tmc
 import test_model_rollout as tmr
 from uranium.model.config import UraniumNetConfig, checkpoint_mismatch, net_sizes_from_table
-from uranium.model.layers import GruCell
+from uranium.model.layers import GRU_DREAMER, GRU_FORMS, GRU_X, GruCell
 from uranium.model.net import param_counts
 from uranium.model.stage1 import MemClip
 
@@ -192,3 +192,107 @@ def test_core_norm_other_setting_is_a_checkpoint_mismatch_032_r37_032_r28_3(key)
     for have, want in ((off, on), (on, off)):
         bad = checkpoint_mismatch({"net_config": have.to_dict()}, want)
         assert len(bad) == 1 and bad[0].startswith(f"core.{key}:")
+
+
+def ref_form(cell, x, h):
+    if cell.form == GRU_DREAMER:
+        p = F.linear(torch.cat([h, x], -1), cell.xh.weight)
+        reset, cand, update = F.layer_norm(p, (p.shape[-1],), cell.ln.weight, cell.ln.bias, 1e-3).chunk(3, -1)
+        reset = torch.sigmoid(reset)
+        cand = torch.tanh(reset * cand)
+        update = torch.sigmoid(update - 1.0)
+        return update * cand + (1.0 - update) * h
+    gx, gh = F.linear(x, cell.x.weight, cell.x.bias), F.linear(h, cell.h.weight, cell.h.bias)
+    gx = F.layer_norm(gx, (gx.shape[-1],), cell.ln_x.weight, cell.ln_x.bias, 1e-5)
+    if cell.form != GRU_X:
+        gh = F.layer_norm(gh, (gh.shape[-1],), cell.ln_h.weight, cell.ln_h.bias, 1e-5)
+    xr, xz, xc = gx.chunk(3, -1)
+    hr, hz, hc = gh.chunk(3, -1)
+    r = torch.sigmoid(xr + hr)
+    z = torch.sigmoid(xz + hz)
+    return z * h + (1.0 - z) * torch.tanh(xc + r * hc)
+
+
+FORM_PARAMS = {
+    "split": ["x.weight", "x.bias", "h.weight", "h.bias", "ln_x.weight", "ln_x.bias", "ln_h.weight", "ln_h.bias"],
+    "x": ["x.weight", "x.bias", "h.weight", "h.bias", "ln_x.weight", "ln_x.bias"],
+    "dreamer": ["xh.weight", "ln.weight", "ln.bias"],
+}
+
+
+def test_gru_form_key_strict_and_needs_norm_032_r37_032_r28():
+    assert UraniumNetConfig().core.gru_form == "split"
+    for form in GRU_FORMS:
+        t = {"core": {"gru_norm": True, "gru_form": form}}
+        assert net_sizes_from_table(t) == t
+    for bad in ("lstm", 1, True):
+        with pytest.raises(ValueError, match="032-R28"):
+            net_sizes_from_table({"core": {"gru_norm": True, "gru_form": bad}})
+    for form in ("x", "dreamer"):
+        with pytest.raises(ValueError, match="032-R37"):
+            kit.tiny_net(3, core={"gru_form": form})
+    old = kit.tiny_net(3, **ON).cfg.to_dict()
+    del old["core"]["gru_form"]
+    assert UraniumNetConfig.from_dict(old).core.gru_form == "split"
+
+
+@pytest.mark.parametrize("form", GRU_FORMS)
+def test_gru_form_parameters_and_reference_032_r37_032_ac26_2(form):
+    off = kit.tiny_net(3)
+    on = kit.tiny_net(3, core={"gru_norm": True, "gru_form": form})
+    cell = on.core.gru
+    assert cell.form == form and [n for n, _ in cell.named_parameters()] == FORM_PARAMS[form]
+    hid, inp = on.cfg.core.hidden, on.cfg.core.input
+    extra = {"split": 4 * 3 * hid, "x": 2 * 3 * hid, "dreamer": 0}[form]
+    assert sum(p.numel() for p in on.parameters()) - sum(p.numel() for p in off.parameters()) == extra
+    assert param_counts(on)["gru"] - param_counts(off)["gru"] == extra
+    if form == "dreamer":
+        assert cell.ln.eps == 1e-3 and torch.equal(cell.ln.weight, torch.ones_like(cell.ln.weight)) and torch.equal(cell.ln.bias, torch.zeros_like(cell.ln.bias))
+    with torch.no_grad():
+        for n, p in cell.named_parameters():
+            if n.startswith("ln"):
+                p.add_(torch.randn_like(p) * 0.3)
+    torch.manual_seed(7)
+    x = torch.randn(4, inp)
+    h = torch.randn(4, hid)
+    with torch.no_grad():
+        torch.testing.assert_close(cell(x, h), ref_form(cell, x, h), rtol=0, atol=0)
+        assert torch.isfinite(cell(x * 100.0, h * 100.0)).all()
+
+
+@pytest.mark.parametrize("form", ["x", "dreamer"])
+def test_gru_form_gradcheck_032_r37_032_ac26_3(form):
+    torch.manual_seed(8)
+    cell = GruCell(5, 4, True, form).double()
+    with torch.no_grad():
+        for p in cell.parameters():
+            p.add_(torch.randn_like(p) * 0.2)
+    names = [n for n, _ in cell.named_parameters()]
+    params = [p.detach().clone().requires_grad_() for p in cell.parameters()]
+    x = torch.randn(3, 5, dtype=torch.double, requires_grad=True)
+    h = torch.randn(3, 4, dtype=torch.double, requires_grad=True)
+
+    def f(x, h, *ps):
+        return functional_call(cell, dict(zip(names, ps)), (x, h))
+
+    assert torch.autograd.gradcheck(f, (x, h, *params))
+
+
+@pytest.mark.parametrize("form", ["x", "dreamer"])
+def test_gru_form_step_seq_imagined_rollout_032_ac22_1_035_ac4_032_r37(monkeypatch, form):
+    on_tiny(monkeypatch, gru_norm=True, gru_form=form, inp_norm=True)
+    net, _ = tmc.setup()
+    assert net.core.gru.form == form
+    tmc.test_core_step_equals_seq_with_fifo_reset_and_segments_032_ac22_1()
+    tmc.test_imagined_step_with_real_x_equals_real_step_032_ac22_5()
+    tmr.test_rollout_memory_writes_match_step_reference_035_ac4()
+
+
+def test_gru_form_other_setting_is_a_checkpoint_mismatch_032_r37_032_r28_3():
+    cfgs = {f: kit.tiny_net(3, core={"gru_norm": True, "gru_form": f}).cfg for f in GRU_FORMS}
+    for a in GRU_FORMS:
+        for b in GRU_FORMS:
+            bad = checkpoint_mismatch({"net_config": cfgs[a].to_dict()}, cfgs[b])
+            assert (bad == []) == (a == b)
+            if a != b:
+                assert len(bad) == 1 and bad[0].startswith("core.gru_form:")

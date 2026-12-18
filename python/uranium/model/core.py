@@ -83,7 +83,7 @@ class Core(nn.Module):
         if c.inp_norm:
             self.inp_ln = nn.LayerNorm(c.input)
         self.inp_norm = c.inp_norm
-        self.gru = GruCell(c.input, c.hidden, c.gru_norm)
+        self.gru = GruCell(c.input, c.hidden, c.gru_norm, c.gru_form)
         self.write = nn.Linear(c.hidden, d)
         self.pos = nn.Parameter(torch.randn(m.tokens, d) * 0.02)
         self.layers = nn.ModuleList(MemLayer(d, m.heads, m.ffn) for _ in range(m.layers))

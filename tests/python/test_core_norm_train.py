@@ -17,14 +17,16 @@ TINY_CLIP = 1e-12
 HUGE_CLIP = 1e30
 
 
-def norm_sizes(base: dict) -> dict:
+def norm_sizes(base: dict, form: str = "split") -> dict:
     out = {k: dict(v) for k, v in base.items()}
     out.setdefault("core", {}).update(ON["core"])
+    if form != "split":
+        out["core"]["gru_form"] = form
     return out
 
 
-def use_norm(monkeypatch) -> None:
-    monkeypatch.setattr(ts1, "TINY", norm_sizes(ts1.TINY))
+def use_norm(monkeypatch, form: str = "split") -> None:
+    monkeypatch.setattr(ts1, "TINY", norm_sizes(ts1.TINY, form))
 
 
 def lane_norms(d) -> torch.Tensor:
@@ -275,14 +277,32 @@ def test_core_norm_resume_refuses_other_setting_041_r40_032_r37(data, tmp_path, 
             tr.close()
 
 
+@pytest.mark.parametrize("form", ["x", "dreamer"])
+def test_gru_form_trains_and_resumes_bit_equal_032_ac25_032_r37(data, tmp_path, monkeypatch, form):  # noqa: F811
+    from uranium import train
+
+    use_norm(monkeypatch, form)
+    tr = ts1.make(data)
+    try:
+        assert tr.model.net.core.gru.form == form
+        run(tr, 1)
+        (tmp_path / "meta").mkdir()
+        tr.save(tmp_path / "meta")
+    finally:
+        tr.close()
+    meta = json.loads((tmp_path / "meta" / train.STATE).read_text(encoding="utf-8"))
+    assert meta["net_config"]["core"]["gru_form"] == form
+    ts1.test_resume_in_process_is_bit_equal_032_ac25_035_ac9_041_r40(data, tmp_path, monkeypatch, "off")
+
+
 @pytest.mark.gpu
-@pytest.mark.parametrize("gseg", ["8"])
-def test_mem_grad_clip_graph_replay_equals_manual_gpu_032_ac22_8_032_r37(data, monkeypatch, gseg):  # noqa: F811
+@pytest.mark.parametrize("gseg,form", [("8", "split"), ("8", "x"), ("8", "dreamer")])
+def test_mem_grad_clip_graph_replay_equals_manual_gpu_032_ac22_8_032_r37(data, monkeypatch, gseg, form):  # noqa: F811
     if not torch.cuda.is_available() or torch.version.hip:
         pytest.skip("CUDA training host check")
     from uranium.model import seggraph, stage1
 
-    use_norm(monkeypatch)
+    use_norm(monkeypatch, form)
     monkeypatch.setenv("URANIUM_TRAIN_COMPILE", "off")
     ts1._fresh_compile(monkeypatch)
     monkeypatch.setenv(stage1.TRAIN_GRAPH_SEGMENT, gseg)

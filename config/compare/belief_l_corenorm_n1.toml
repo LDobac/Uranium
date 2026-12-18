@@ -1,0 +1,26 @@
+[train]
+lanes = 4
+steps = 1024
+segment = 16
+lr = 0.0003
+warmup = 122
+total = 700
+seed = 1
+checkpoint_every = 25
+checkpoint_minutes = 0.0
+belief = 1.0
+recon = 0.5
+grad_terms_every = 0
+g_grad_cut = 16
+mem_grad_clip = 0.001
+
+[data]
+subset = "datasets/replays/build/hashes/compare_subset.txt"
+
+[net.belief]
+size = "L"
+
+[net.core]
+gru_norm = true
+gru_form = "dreamer"
+inp_norm = true
