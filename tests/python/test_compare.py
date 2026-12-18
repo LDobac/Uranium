@@ -832,6 +832,13 @@ def test_compare_dropped_cell_blocks_nothing_k586(tmp_path):
     tab = cmp.build_table(plan, ROOT, _Fake(tmp_path, t))
     assert "w_belief2" not in tab["adopted"] and "w_belief2" not in tab["combo"]["cells"] and [d["cell"] for d in tab["due"]] == ["combo"]
     assert "| w_belief2 | weight_belief |" in cmp.markdown(tab) and "뺌(K586)" in cmp.markdown(tab)
+    text = CELLS.read_text(encoding="utf-8")
+    (tmp_path / "ctl.toml").write_text(text.replace('axis = "control"\n', 'axis = "control"\nwhen = "dropped"\n'), encoding="utf-8")
+    with pytest.raises(ValueError, match="cannot be dropped"):
+        cmp.load_plan(tmp_path / "ctl.toml")
+    (tmp_path / "after.toml").write_text(text.replace('after = "mix50"', 'after = "w_belief2"'), encoding="utf-8")
+    with pytest.raises(ValueError, match="dropped cell"):
+        cmp.load_plan(tmp_path / "after.toml")
 
 
 def _one_axis_table(tmp_path):

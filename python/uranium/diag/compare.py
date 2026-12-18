@@ -96,6 +96,10 @@ class Plan:
         return next((c.name for c in self.cells if c.axis == REPRO), None)
 
 
+def by_name_when(cells: list, name: str) -> str:
+    return next((x.when for x in cells if x.name == name), "")
+
+
 def load_plan(path: Path) -> Plan:
     with open(path, "rb") as f:
         t = tomllib.load(f)
@@ -124,6 +128,11 @@ def load_plan(path: Path) -> Plan:
     bases = [x.name for x in cells if x.axis == "base"]
     if bases != [plan.base]:
         raise ValueError(f"{path}: base cells {bases}: exactly one, common.base {plan.base!r} (no base seed 2, K529)")
+    for x in cells:
+        if x.when == DROPPED and x.axis in ("base", REPRO, CONTROL):
+            raise ValueError(f"{path}: cell {x.name}: a {x.axis} cell cannot be dropped (K586)")
+        if x.after and by_name_when(cells, x.after) == DROPPED:
+            raise ValueError(f"{path}: cell {x.name}: after {x.after!r} is a dropped cell (K586)")
     controls = {x.name for x in cells if x.axis == CONTROL}
     if len(controls) > 1:
         raise ValueError(f"{path}: control cells {sorted(controls)}: at most one (K585)")
@@ -966,7 +975,7 @@ def markdown(t: dict) -> str:
             j = r.get("end")
             vals = [_cellv(j, k) for k in TABLE_KEYS]
             mid = "" if "mid" not in r else ("멈춤" if r["mid"]["stop"] else "계속")
-            adopt = (f"뺌({r['note']})" if r.get("when") == DROPPED else {True: "채택", False: "기각", None: "대기"}[r.get("adopt")]) + (f"(대 {r['ref']})" if r.get("ref") not in (None, base) else "")
+            adopt = ((f"뺌({r['note']})" if r.get("note") else "뺌") if r.get("when") == DROPPED else {True: "채택", False: "기각", None: "대기"}[r.get("adopt")]) + (f"(대 {r['ref']})" if r.get("ref") not in (None, base) else "")
         lines.append("| " + " | ".join([r["cell"], r["axis"], *vals, _fmt(tr.get("ms_per_step"), 3), _fmt(tr.get("max_alloc_gib"), 2),
                                           f"{r['lanes']}·{r['T']}·{r['segment']}", mid, adopt]) + " |")
     rp = t.get("repro") or {}
