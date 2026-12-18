@@ -21,14 +21,16 @@ EXPLICIT_TERMS = ("priv", "self", "event")
 WORSE, BETTER, WITHIN = "worse", "better", "within"
 TIE_KEEP, TIE_ADOPT = "keep_base", "adopt"
 REPRO = "repro"
-AXES = ("base", REPRO, "encoder", "encoder_norm", "belief_size", "belief_cond", "weight_belief", "weight_recon", "mix")
+CONTROL = "control"
+AXES = ("base", REPRO, CONTROL, "encoder", "encoder_norm", "belief_size", "belief_cond", "weight_belief", "weight_recon", "mix")
 STRUCTURE = ("encoder", "encoder_norm", "belief_size", "belief_cond")
 WEIGHTS = ("weight_belief", "weight_recon", "mix")
-WHEN = ("always", "if_adopted", "if_k480_changed", "if_truth_worse")
+WHEN = ("always", "if_adopted", "if_k480_changed", "if_truth_worse", "if_rejected")
 KEEP_LATEST = 5
-AXIS_KEYS = {"base": (), REPRO: (), "encoder": ("net.entity.", "train.segment"), "encoder_norm": ("net.summary.part_norm",), "belief_size": ("net.belief.size",), "belief_cond": ("net.belief.cond",),
+AXIS_KEYS = {"base": (), REPRO: (), CONTROL: (), "encoder": ("net.entity.", "train.segment"), "encoder_norm": ("net.summary.part_norm",), "belief_size": ("net.belief.size",), "belief_cond": ("net.belief.cond",),
              "weight_belief": ("train.belief",), "weight_recon": ("train.recon",), "mix": ("train.belief_mix",)}
-NOT_JUDGED = ("train.grad_terms_every", "train.g_grad_cut", "train.mem_grad_clip")
+CORE_NORM = ("net.core.gru_norm", "net.core.gru_form", "net.core.inp_norm")
+NOT_JUDGED = ("train.grad_terms_every", "train.g_grad_cut", "train.mem_grad_clip", *CORE_NORM)
 BELIEF_AXES = ("belief_size", "belief_cond")
 Q_SETS = ("human", "public_bot")
 Q_MEASURES = ("calib", "crps", "brier")
@@ -64,6 +66,7 @@ class Cell:
     tie: str = TIE_KEEP
     same_encoder: bool = True
     note: str = ""
+    ref: str = ""
 
 
 @dataclass
@@ -79,6 +82,10 @@ class Plan:
 
     def by_name(self) -> dict:
         return {c.name: c for c in self.cells}
+
+    def ref_of(self, name: str) -> str:
+        c = self.by_name().get(name)
+        return c.ref if c is not None and c.ref else self.base
 
     def repro(self) -> str | None:
         return next((c.name for c in self.cells if c.axis == REPRO), None)
@@ -102,7 +109,7 @@ def load_plan(path: Path) -> Plan:
             raise ValueError(f"{path}: cell {x.name}: when {x.when!r} not in {list(WHEN)}")
         if x.tie not in (TIE_KEEP, TIE_ADOPT):
             raise ValueError(f"{path}: cell {x.name}: tie {x.tie!r}")
-        if x.when in ("if_adopted", "if_truth_worse") and x.after not in names:
+        if x.when in ("if_adopted", "if_truth_worse", "if_rejected") and x.after not in names:
             raise ValueError(f"{path}: cell {x.name}: after {x.after!r} is not a cell")
     if not c.get("val_list"):
         raise ValueError(f"{path}: common.val_list missing: the fixed validation subset every cell is measured on (K521)")
@@ -112,6 +119,10 @@ def load_plan(path: Path) -> Plan:
     bases = [x.name for x in cells if x.axis == "base"]
     if bases != [plan.base]:
         raise ValueError(f"{path}: base cells {bases}: exactly one, common.base {plan.base!r} (no base seed 2, K529)")
+    controls = {x.name for x in cells if x.axis == CONTROL}
+    for x in cells:
+        if x.ref and (x.ref not in controls or x.axis in ("base", REPRO, CONTROL)):
+            raise ValueError(f"{path}: cell {x.name}: ref {x.ref!r} must name a control cell, and base, repro and control cells have no ref (K585)")
     rt = [x.name for x in cells if x.axis == REPRO]
     if len(rt) > 1:
         raise ValueError(f"{path}: reproduction cells {rt}: at most one (K533)")
@@ -194,25 +205,35 @@ def on_axis(axis: str, key: str) -> bool:
 
 def check_plan(plan: Plan, root: Path) -> dict:
     out = {}
-    base = effective(root / plan.by_name()[plan.base].config)
+    by = plan.by_name()
     for c in plan.cells:
+        ref = plan.ref_of(c.name)
+        base = effective(root / by[ref].config)
         bad = check_cell_config(plan, c, root)
         cur = effective(root / c.config)
         diff = {k: (base.get(k), cur.get(k)) for k in sorted(set(base) | set(cur)) if base.get(k) != cur.get(k)}
         judged = {k: v for k, v in diff.items() if k not in NOT_JUDGED}
         if c.axis == REPRO:
             if diff:
-                bad.append(f"changes from {plan.base}: {sorted(diff)} (the reproduction run keeps the base config and seed, K533)")
+                bad.append(f"changes from {ref}: {sorted(diff)} (the reproduction run keeps the base config and seed, K533)")
             every = int(cur["train.checkpoint_every"])
             if every <= 0 or plan.repro_update % every or plan.repro_update < 2 * every:
                 bad.append(f"repro_update {plan.repro_update} is not a checkpoint after the cut one (checkpoint_every {every}, K533)")
+        elif c.axis == CONTROL:
+            if not diff:
+                bad.append(f"no change from {ref}")
+            if judged:
+                bad.append(f"control cell changes judged keys {sorted(judged)}: only {list(NOT_JUDGED)} (K585)")
         elif c.axis != "base":
             if not judged:
-                bad.append(f"no change from {plan.base}")
+                bad.append(f"no change from {ref}")
             outside = sorted(k for k in judged if not on_axis(c.axis, k))
             if outside:
                 bad.append(f"changes outside the {c.axis} axis: {outside} (one axis per cell, K203; encoder cells may change train.segment, K324; "
                            "every cell keeps the base seed, K529)")
+            norm = sorted(k for k in diff if k in CORE_NORM)
+            if norm:
+                bad.append(f"core norm keys {norm} differ from {ref}: a cell keeps the core norm of the cell it is judged against (K585)")
             if cur.get("train.grad_terms_every"):
                 bad.append("grad_terms_every set: the remaining cells run without the per-term gradient check (K535)")
         out[c.name] = {"problems": bad, "changes": {k: list(v) for k, v in diff.items()}}
@@ -666,16 +687,16 @@ def config_digest_of(path: Path) -> str:
     return train.config_digest(asdict(cfg), net)
 
 
-def judge_cell(res: Results, plan: Plan, name: str, kind: str) -> dict | None:
-    b = res.metrics(plan.base, kind)
+def judge_cell(res: Results, plan: Plan, name: str, kind: str, ref: str = "") -> dict | None:
+    b = res.metrics(ref or plan.ref_of(name), kind)
     c = res.metrics(name, kind)
     if c is None or b is None:
         return None
     return judge(c, b, MAIN + AUX, None if kind == GATE_SAMPLE else res.repro(plan))
 
 
-def judge_quality(res: Results, plan: Plan, name: str) -> dict | None:
-    b = res.quality(plan.base)
+def judge_quality(res: Results, plan: Plan, name: str, ref: str = "") -> dict | None:
+    b = res.quality(ref or plan.ref_of(name))
     c = res.quality(name)
     if c is None or b is None:
         return None
@@ -775,24 +796,24 @@ def build_table(plan: Plan, cfg_root: Path, res: Results, k480_changed: bool | N
     rows, due, adopted = [], [], []
     verdicts: dict = {}
 
-    def quality_of(name: str, belief: bool) -> tuple[dict | None, str | None]:
+    def quality_of(name: str, belief: bool, ref: str) -> tuple[dict | None, str | None]:
         if not belief:
             return None, None
-        jq = judge_quality(res, plan, name)
+        jq = judge_quality(res, plan, name, ref)
         return jq, quality_verdict(jq)
 
     def cell_row(c: Cell, belief: bool) -> dict:
         sizes = _cell_sizes(cfg_root / c.config)
         row = {"cell": c.name, "axis": c.axis, "config": c.config, "when": c.when, "after": c.after, "tie": c.tie, "same_encoder": c.same_encoder,
-               "lanes": sizes["lanes"], "T": sizes["T"], "segment": sizes["segment"], "note": c.note, **extra.get(c.name, {})}
+               "lanes": sizes["lanes"], "T": sizes["T"], "segment": sizes["segment"], "note": c.note, "ref": c.ref or plan.base, **extra.get(c.name, {})}
         log = res.root / c.name / TRAIN_LOG
         if log.exists():
             row["train"] = log_stats(log, sizes["lanes"], sizes["T"], sizes["warmup"])
         if c.axis in ("encoder", COMBO) and (sizes["segment"], sizes["lanes"], sizes["T"]) != (base_sizes["segment"], base_sizes["lanes"], base_sizes["T"]):
             row["unroll_change"] = {"segment": [base_sizes["segment"], sizes["segment"]], "lanes": [base_sizes["lanes"], sizes["lanes"]],
                                     "T": [base_sizes["T"], sizes["T"]]}
-        if c.axis in ("base", REPRO):
-            for kind in (GATE_END, GATE_MID, GATE_SAMPLE, GATE_REPRO) if c.axis == "base" else (GATE_REPRO,):
+        if c.axis in ("base", REPRO, CONTROL):
+            for kind in {"base": (GATE_END, GATE_MID, GATE_SAMPLE, GATE_REPRO), REPRO: (GATE_REPRO,), CONTROL: (GATE_END, GATE_MID, GATE_SAMPLE)}[c.axis]:
                 m = res.metrics(c.name, kind)
                 if m is not None:
                     row[kind] = {k: v[0] for k, v in m.items()}
@@ -802,8 +823,9 @@ def build_table(plan: Plan, cfg_root: Path, res: Results, k480_changed: bool | N
             return row
         x = c.same_encoder
         mix = c.axis == "mix"
-        j_end = judge_cell(res, plan, c.name, GATE_END)
-        j_mid = judge_cell(res, plan, c.name, GATE_MID)
+        ref = c.ref or plan.base
+        j_end = judge_cell(res, plan, c.name, GATE_END, ref)
+        j_mid = judge_cell(res, plan, c.name, GATE_MID, ref)
         if j_mid is not None:
             row["mid"] = {"judge": j_mid, "stop": mid_stop(j_mid)}
         if j_end is not None:
@@ -811,7 +833,7 @@ def build_table(plan: Plan, cfg_root: Path, res: Results, k480_changed: bool | N
                 j_end.pop("latent", None)
             row["end"] = j_end
         if mix:
-            j_s = judge_cell(res, plan, c.name, GATE_SAMPLE)
+            j_s = judge_cell(res, plan, c.name, GATE_SAMPLE, ref)
             if j_s is not None:
                 row["sample"] = j_s
             ok = mix_rule(j_end, j_s, x) if (j_end is not None and j_s is not None) else None
@@ -819,7 +841,7 @@ def build_table(plan: Plan, cfg_root: Path, res: Results, k480_changed: bool | N
             stopped = bool(row.get("mid", {}).get("stop"))
             row["truth_worse"] = True if WORSE in vs or stopped else None if len(vs) != len(MAIN) or "unknown" in vs else False
         else:
-            jq, qv = quality_of(c.name, belief)
+            jq, qv = quality_of(c.name, belief, ref)
             if belief:
                 row["quality"] = {"judge": jq, "verdict": qv}
             ok = adopt_rule(j_end, c.tie, MAIN, qv, x) if j_end is not None else None
@@ -831,7 +853,7 @@ def build_table(plan: Plan, cfg_root: Path, res: Results, k480_changed: bool | N
     for c in cells:
         row = cell_row(c, c.axis in BELIEF_AXES)
         rows.append(row)
-        if c.axis in ("base", REPRO):
+        if c.axis in ("base", REPRO, CONTROL):
             continue
         if row["adopt"]:
             adopted.append(row)
@@ -854,6 +876,8 @@ def build_table(plan: Plan, cfg_root: Path, res: Results, k480_changed: bool | N
             due.append({"cell": c.name, "why": f"{c.after} better than base (K495)"})
         elif c.when == "if_truth_worse" and verdicts.get(c.after, {}).get("truth_worse"):
             due.append({"cell": c.name, "why": f"{c.after} makes a truth-condition main metric worse (K532)"})
+        elif c.when == "if_rejected" and verdicts.get(c.after, {}).get("adopt") is False:
+            due.append({"cell": c.name, "why": f"{c.after} not adopted (K587)"})
         elif c.when == "if_k480_changed" and k480_changed:
             due.append({"cell": c.name, "why": "K480 re-decision changed the term scaling (K495)"})
     if k480_changed:
@@ -861,6 +885,9 @@ def build_table(plan: Plan, cfg_root: Path, res: Results, k480_changed: bool | N
     combo = combo_cells(adopted)
     if combo is not None and combo["run"]:
         parts = [by[n] for n in combo["cells"]]
+        refs = sorted({p.ref for p in parts if p.ref})
+        if len(refs) > 1:
+            raise ValueError(f"combo of {combo['cells']}: winners judged against different control cells {refs} (K585)")
         path = res.root / COMBO / COMBO_CONFIG
         want, _ = merge_configs(cfg_root / by[plan.base].config, [cfg_root / p.config for p in parts])
         undecided = {r["cell"] for r in rows if r["axis"] not in ("base", REPRO) and r["cell"] in ran and r.get("adopt") is None}
@@ -869,7 +896,8 @@ def build_table(plan: Plan, cfg_root: Path, res: Results, k480_changed: bool | N
         if path.exists():
             if _flat(_read_toml(path)) != want:
                 raise ValueError(f"{path}: not the combo of the current winners {combo['cells']} (compare combine --table again)")
-            cc = Cell(COMBO, str(path.resolve()), COMBO, max(c.order for c in cells) + 1, same_encoder=all(p.same_encoder for p in parts), note="+".join(combo["cells"]))
+            cc = Cell(COMBO, str(path.resolve()), COMBO, max(c.order for c in cells) + 1, same_encoder=all(p.same_encoder for p in parts), note="+".join(combo["cells"]),
+                      ref=refs[0] if refs else "")
             res.expect[COMBO] = _cell_sizes(path, plan)["expect"]
             res.expect_digest[COMBO] = config_digest_of(path)
             row = cell_row(cc, any(p.axis in BELIEF_AXES for p in parts))
@@ -890,6 +918,7 @@ def build_table(plan: Plan, cfg_root: Path, res: Results, k480_changed: bool | N
                      "belief_quality": "belief axes: belief NLL within noise -> sample quality (①-9, m 32, human and public bot, |calib|, CRPS, Brier) decides (K205, K259, 036 §2)", "quality_merge": QUALITY_RULE,
                      "mix": "sample-condition explicit loss better than noise and truth-condition main metrics not worse (K260, K496)",
                      "mix25": "runs only when mix50 makes a truth-condition main metric worse (K532, user 12-14)",
+                     "ref": "a cell with ref is judged against that control cell (base config and seed with core norm on, K585), a combo against the control cell of its winners; else against base",
                      "combo": COMBO_RULE, "mid_stop": "at the mid checkpoint both main metrics worse than the threshold against base at the same update (K497, K529, K533)",
                      "boot": f"{res.n_boot} paired game bootstrap 95% (K262, K529)"}}
 
@@ -1112,7 +1141,7 @@ def main(argv: list[str] | None = None) -> int:
     s.set_defaults(fn=subset_main)
 
     s = sub.add_parser("mid", help="mid-run stop at the 5M step checkpoint (K497)")
-    s.add_argument("--base", type=Path, required=True, help="gate pass of the base cell at the same update (one base cell, K529)")
+    s.add_argument("--base", type=Path, required=True, help="gate pass of the cell's baseline at the same update: common.base, or its ref control cell (one base cell, K529; K585)")
     s.add_argument("--cell", type=Path, required=True)
     s.add_argument("--update", type=int, help="checkpoint update both passes must have measured (default: only the same update)")
     s.add_argument("--cells", type=Path, default=CELLS, help="its common.val_list: the validation subset all passes must use (K521)")

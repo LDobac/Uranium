@@ -46,6 +46,9 @@ config = "config/compare/belief_prepend.toml"
 axis = "belief_cond"
 order = 6
 tie = "adopt"
+when = "if_rejected"
+after = "belief_cross5"
+ref = "base_corenorm"
 
 [[cell]]
 name = "belief_cross5"
@@ -73,12 +76,14 @@ name = "mix50"
 config = "config/compare/mix50.toml"
 axis = "mix"
 order = 10
+ref = "base_corenorm"
 
 [[cell]]
 name = "mix25"
 config = "config/compare/mix25.toml"
 axis = "mix"
 order = 11
+ref = "base_corenorm"
 when = "if_truth_worse"
 after = "mix50"
 
@@ -102,3 +107,9 @@ config = "config/compare/enc_partnorm.toml"
 axis = "encoder_norm"
 order = 14
 same_encoder = false
+
+[[cell]]
+name = "base_corenorm"
+config = "config/compare/base_corenorm.toml"
+axis = "control"
+order = 15

@@ -32,10 +32,12 @@ EXPECTED_CHANGES = {
     "mix50": {"train.belief_mix"},
     "mix25": {"train.belief_mix"},
     "enc_partnorm": {"net.summary.part_norm"},
+    "base_corenorm": {"train.g_grad_cut", "train.mem_grad_clip", "net.core.gru_norm", "net.core.gru_form", "net.core.inp_norm"},
 }
+CONTROL_REF = {"mix50", "mix25", "belief_prepend"}
 
 
-def test_compare_cell_configs_k203_k261_k323_k495_k497_k529_k531_k532_k533_k535():
+def test_compare_cell_configs_k203_k261_k323_k495_k497_k529_k531_k532_k533_k535_k585_032_r37():
     from uranium import train
     from uranium.kernels.attention import HEAD_DIM
     from uranium.model.config import InputDims, new_net_config
@@ -47,7 +49,11 @@ def test_compare_cell_configs_k203_k261_k323_k495_k497_k529_k531_k532_k533_k535(
     assert {k: v["problems"] for k, v in out.items() if v["problems"]} == {}
     grad = "train.grad_terms_every"
     assert {k: set(v["changes"]) - {grad} for k, v in out.items()} == EXPECTED_CHANGES
-    assert all(out[c.name]["changes"][grad] == [500, 0] for c in plan.cells if c.axis not in ("base", cmp.REPRO))
+    assert all(out[c.name]["changes"][grad] == [500, 0] for c in plan.cells if c.axis not in ("base", cmp.REPRO) and not c.ref)
+    assert {c.name for c in plan.cells if c.ref == "base_corenorm"} == CONTROL_REF and plan.by_name()["base_corenorm"].axis == cmp.CONTROL
+    assert plan.by_name()["belief_prepend"].when == "if_rejected" and plan.by_name()["belief_prepend"].after == "belief_cross5"
+    ctl = out["base_corenorm"]["changes"]
+    assert ctl["train.mem_grad_clip"] == [0.0, 0.001] and ctl["net.core.gru_form"] == ["split", "dreamer"] and ctl["net.core.gru_norm"] == ctl["net.core.inp_norm"] == [False, True]
     assert out["base"]["changes"] == out["base_rt"]["changes"] == {} and "w_belief05" not in out and plan.repro() == "base_rt"
     assert plan.repro_update == 814 and plan.by_name()["base_rt"].config == plan.by_name()["base"].config
     assert out["w_belief2"]["changes"]["train.belief"] == [1.0, 2.0]
@@ -55,7 +61,7 @@ def test_compare_cell_configs_k203_k261_k323_k495_k497_k529_k531_k532_k533_k535(
     assert out["mix50"]["changes"]["train.belief_mix"] == [0.0, 0.5] and out["mix25"]["changes"]["train.belief_mix"] == [0.0, 0.25]
     assert out["enc6x512"]["changes"]["net.entity.layers"] == [4, 6] and out["enc4x512"]["changes"]["net.entity.d_model"] == [384, 512]
     assert out["enc4x512"]["changes"]["train.segment"] == out["enc6x512"]["changes"]["train.segment"] == [16, 8]
-    assert out["belief_s"]["changes"]["train.g_grad_cut"] == [0, 16] and all("train.g_grad_cut" not in v["changes"] for k, v in out.items() if k != "belief_s")
+    assert out["belief_s"]["changes"]["train.g_grad_cut"] == [0, 16] and all("train.g_grad_cut" not in v["changes"] for k, v in out.items() if k not in ("belief_s", "base_corenorm"))
     assert out["belief_s"]["changes"]["net.belief.size"] == ["M", "S"] and out["belief_cross5"]["changes"]["net.belief.cond"] == ["cross", "cross5"]
     by = plan.by_name()
     assert by["enc6x512"].when == "if_adopted" and by["enc6x512"].after == "enc4x512"
@@ -100,6 +106,8 @@ def _copy_cells(tmp_path, edit=None):
     ("belief_l", 'size = "L"', 'size = "M"', "no change"),
     ("belief_s", "lr = 0.0003", "lr = 0.0001", "lr"),
     ("w_belief2", "grad_terms_every = 0", "grad_terms_every = 500", "grad_terms_every"),
+    ("mix50", "belief_mix = 0.5", "belief_mix = 0.0", "no change from base_corenorm"),
+    ("mix50", "inp_norm = true", "inp_norm = false", "core norm keys"),
 ])
 def test_compare_check_finds_bad_cell(tmp_path, name, old, new, want):
     plan = _copy_cells(tmp_path, (name, old, new))
@@ -207,6 +215,38 @@ def test_compare_repro_cell_keeps_base_config_k533(tmp_path):
     p.write_text(text + '\n[[cell]]\nname = "base_rt2"\nconfig = "config/compare/base.toml"\naxis = "repro"\norder = 99\n', encoding="utf-8")
     with pytest.raises(ValueError, match="at most one"):
         cmp.load_plan(p)
+
+
+def test_compare_control_cell_ref_k585_k587(tmp_path):
+    out = cmp.check_plan(_copy_cells(tmp_path / "c", ("base_corenorm", "belief = 1.0", "belief = 2.0")), tmp_path / "c")
+    assert any("control cell changes judged keys" in x for x in out["base_corenorm"]["problems"])
+    out = cmp.check_plan(_copy_cells(tmp_path / "e", ("enc4x512", "grad_terms_every = 0", "grad_terms_every = 0\n\n[net.core]\ngru_norm = true")), tmp_path / "e")
+    assert [k for k, v in out.items() if v["problems"]] == ["enc4x512"] and "core norm keys" in out["enc4x512"]["problems"][0]
+    text = CELLS.read_text(encoding="utf-8")
+    old = 'order = 10\nref = "base_corenorm"'
+    assert old in text
+    (tmp_path / "bad_ref.toml").write_text(text.replace(old, 'order = 10\nref = "base"'), encoding="utf-8")
+    with pytest.raises(ValueError, match="control cell"):
+        cmp.load_plan(tmp_path / "bad_ref.toml")
+    (tmp_path / "ctl_ref.toml").write_text(text.replace('axis = "control"\n', 'axis = "control"\nref = "base_corenorm"\n'), encoding="utf-8")
+    with pytest.raises(ValueError, match="no ref"):
+        cmp.load_plan(tmp_path / "ctl_ref.toml")
+    plan = cmp.load_plan(CELLS)
+    assert plan.ref_of("mix50") == "base_corenorm" and plan.ref_of("belief_cross5") == "base" and plan.ref_of("combo") == "base"
+    t = {("base", cmp.GATE_END): _b(explicit=1.00, belief=2.00, latent=0.50), ("base", cmp.GATE_SAMPLE): _b(explicit=1.50),
+         ("mix50", cmp.GATE_END): _m(explicit=1.00, belief=2.005, latent=0.505), ("mix50", cmp.GATE_SAMPLE): _m(explicit=1.40),
+         ("belief_cross5", cmp.GATE_END): _m(explicit=1.00, belief=2.20, latent=0.505)}
+    tab = cmp.build_table(plan, ROOT, _Fake(tmp_path, t))
+    rows = {r["cell"]: r for r in tab["rows"]}
+    assert "end" not in rows["mix50"] and rows["mix50"]["adopt"] is None and rows["mix50"]["ref"] == "base_corenorm"
+    assert rows["belief_cross5"]["adopt"] is False and rows["belief_cross5"]["ref"] == "base"
+    due = {d["cell"]: d["why"] for d in tab["due"]}
+    assert due["base_corenorm"] == "planned" and "K587" in due["belief_prepend"]
+    t[("base_corenorm", cmp.GATE_END)], t[("base_corenorm", cmp.GATE_SAMPLE)] = t[("base", cmp.GATE_END)], t[("base", cmp.GATE_SAMPLE)]
+    t[("base", cmp.GATE_END)] = _b(explicit=0.50, belief=1.00, latent=0.25)
+    rows = {r["cell"]: r for r in cmp.build_table(plan, ROOT, _Fake(tmp_path, t))["rows"]}
+    assert rows["mix50"]["adopt"] is True and rows["mix50"]["end"]["explicit"]["verdict"] == cmp.WITHIN
+    assert "adopt" not in rows["base_corenorm"] and rows["base_corenorm"][cmp.GATE_END]["explicit"] == 1.00
 
 
 def test_compare_mix_and_mid_stop_k496_k497_k529():
@@ -355,6 +395,8 @@ def test_compare_table_flow_k203_k263_k495_k496_k497_k529_k532_k533_k538(tmp_pat
     for kind in (cmp.GATE_END, cmp.GATE_MID):
         t[("base", kind)] = _b(explicit=1.00, explicit_all=1.20, belief=2.00, latent=0.5, game_values=0.7, event=0.1, outcome=0.2, recon=0.3)
     t[("base", cmp.GATE_SAMPLE)] = _b(explicit=1.50, belief=2.00)
+    for kind in (cmp.GATE_END, cmp.GATE_MID, cmp.GATE_SAMPLE):
+        t[("base_corenorm", kind)] = t[("base", kind)]
     t[("enc4x512", cmp.GATE_END)] = _m(explicit=0.95, explicit_all=1.15, belief=2.005, latent=0.9, game_values=0.6, event=0.1, outcome=0.2, recon=0.3)
     t[("belief_s", cmp.GATE_END)] = _m(explicit=1.005, belief=2.005, latent=0.505)
     t[("belief_l", cmp.GATE_END)] = _m(explicit=0.90, belief=2.20)
@@ -376,7 +418,8 @@ def test_compare_table_flow_k203_k263_k495_k496_k497_k529_k532_k533_k538(tmp_pat
     assert rows["w_belief2"]["mid"]["stop"] and rows["w_belief2"]["adopt"] is False
     assert rows["mix50"]["adopt"] and rows["mix50"]["truth_worse"] is False and "adopt" not in rows["base_rt"]
     assert tab["adopted"] == ["enc4x512", "belief_s", "mix50"] and tab["combo"]["cells"] == ["enc4x512", "belief_s", "mix50"] and tab["combo"]["run"]
-    assert "combo" not in {d["cell"] for d in tab["due"]} and "belief_prepend" in tab["combo"]["waiting"]
+    assert "combo" not in {d["cell"] for d in tab["due"]} and "belief_cross5" in tab["combo"]["waiting"] and "belief_prepend" not in tab["combo"]["waiting"]
+    assert rows["mix50"]["ref"] == "base_corenorm" and rows["enc4x512"]["ref"] == "base" and cmp.GATE_END in rows["base_corenorm"] and "adopt" not in rows["base_corenorm"]
     assert not any("_s2" in c for c in tab["combo"]["waiting"]) and not any("_s2" in d["cell"] or "derive" in d for d in tab["due"])
     assert rows["belief_l"]["quality"]["judge"] is None
     assert cmp.GATE_END in rows["base"] and rows["base"]["quality"]["q.human.crps"] == 0.10
@@ -386,7 +429,7 @@ def test_compare_table_flow_k203_k263_k495_k496_k497_k529_k532_k533_k538(tmp_pat
     assert fake.expect["base"] == {cmp.GATE_MID: 1221, cmp.GATE_END: 2442, cmp.GATE_SAMPLE: 2442, cmp.GATE_REPRO: 814}
     assert set(fake.expect) == {c.name for c in plan.cells}
     due = {d["cell"] for d in tab["due"]}
-    assert {"base_rt", "base", "enc6x512", "w_recon01", "w_recon1", "belief_prepend", "belief_cross5", "base_new"} <= due
+    assert {"base_rt", "base", "enc6x512", "w_recon01", "w_recon1", "belief_cross5", "base_new"} <= due and not due & {"belief_prepend", "base_corenorm"}
     assert not due & {"enc4x512", "w_belief2", "belief_l", "belief_s", "mix50", "mix25", "w_belief05"}
     assert [d["cell"] for d in tab["due"]][:2] == ["base", "base_rt"] and all("K533" in d["why"] for d in tab["due"][:2])
     assert any("K498" in d["why"] and "seed 1 only" in d["why"] for d in tab["due"])
@@ -794,7 +837,7 @@ def test_compare_combo_gate_needs_combo_config_k503(tmp_path):
 
 
 def test_compare_mix_cell_x_veto_in_table_k502_k529(tmp_path):
-    t = {("base", cmp.GATE_END): _b(explicit=1.00, belief=2.00, latent=0.50), ("base", cmp.GATE_SAMPLE): _b(explicit=1.50),
+    t = {("base_corenorm", cmp.GATE_END): _b(explicit=1.00, belief=2.00, latent=0.50), ("base_corenorm", cmp.GATE_SAMPLE): _b(explicit=1.50),
          ("mix50", cmp.GATE_END): _m(explicit=1.00, belief=2.005, latent=0.60), ("mix50", cmp.GATE_SAMPLE): _m(explicit=1.40)}
     row = {r["cell"]: r for r in cmp.build_table(cmp.load_plan(CELLS), ROOT, _Fake(tmp_path, t))["rows"]}["mix50"]
     assert row["sample"]["explicit"]["verdict"] == cmp.BETTER and row["end"]["latent"]["verdict"] == cmp.WORSE and row["adopt"] is False
