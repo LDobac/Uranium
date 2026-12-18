@@ -80,7 +80,10 @@ class Core(nn.Module):
         c, m = cfg.core, cfg.memory
         d = m.d_model
         self.inp = nn.Linear(cfg.summary.x + d, c.input)
-        self.gru = GruCell(c.input, c.hidden)
+        if c.inp_norm:
+            self.inp_ln = nn.LayerNorm(c.input)
+        self.inp_norm = c.inp_norm
+        self.gru = GruCell(c.input, c.hidden, c.gru_norm)
         self.write = nn.Linear(c.hidden, d)
         self.pos = nn.Parameter(torch.randn(m.tokens, d) * 0.02)
         self.layers = nn.ModuleList(MemLayer(d, m.heads, m.ffn) for _ in range(m.layers))
@@ -94,6 +97,10 @@ class Core(nn.Module):
         self.read_heads = m.read_heads
         self.dense_writes = False
         self._pos_cache = None
+
+    def gru_input(self, xr):
+        u = self.inp(xr)
+        return self.inp_ln(u) if self.inp_norm else u
 
     def zero_state(self, b: int, device, dtype=torch.float32) -> State:
         z = torch.zeros
@@ -243,7 +250,7 @@ class Core(nn.Module):
         e_age = (wc - 1 - ext.slot) % self.tokens
         lv = self.levels - 1
         r = self.read(g, base.k, base.v, pk, pv, wc, ok, (ext.k[:, lv], ext.v[:, lv], ext.ok), e_age)
-        u = self.inp(torch.cat([x, r.to(x.dtype)], 1))
+        u = self.gru_input(torch.cat([x, r.to(x.dtype)], 1))
         g = self.gru(u, g)
         slot = wc % self.tokens
         w_ok = valid & alive[:, None] & (slots[None] != slot[:, None])

@@ -33,14 +33,22 @@ class ResMlp(nn.Module):
 
 
 class GruCell(nn.Module):
-    def __init__(self, d_in: int, d: int):
+    def __init__(self, d_in: int, d: int, norm: bool = False):
         super().__init__()
         self.x = nn.Linear(d_in, 3 * d)
         self.h = nn.Linear(d, 3 * d)
+        if norm:
+            self.ln_x = nn.LayerNorm(3 * d)
+            self.ln_h = nn.LayerNorm(3 * d)
+        self.norm = norm
 
     def forward(self, x, h):
-        gx = self.x(x).chunk(3, -1)
-        gh = self.h(h).chunk(3, -1)
+        if self.norm:
+            gx = self.ln_x(self.x(x)).chunk(3, -1)
+            gh = self.ln_h(self.h(h)).chunk(3, -1)
+        else:
+            gx = self.x(x).chunk(3, -1)
+            gh = self.h(h).chunk(3, -1)
         r = torch.sigmoid(gx[0] + gh[0])
         z = torch.sigmoid(gx[1] + gh[1])
         cand = torch.tanh(gx[2] + r * gh[2])

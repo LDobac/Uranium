@@ -28,7 +28,7 @@ WHEN = ("always", "if_adopted", "if_k480_changed", "if_truth_worse")
 KEEP_LATEST = 5
 AXIS_KEYS = {"base": (), REPRO: (), "encoder": ("net.entity.", "train.segment"), "encoder_norm": ("net.summary.part_norm",), "belief_size": ("net.belief.size",), "belief_cond": ("net.belief.cond",),
              "weight_belief": ("train.belief",), "weight_recon": ("train.recon",), "mix": ("train.belief_mix",)}
-NOT_JUDGED = ("train.grad_terms_every", "train.g_grad_cut")
+NOT_JUDGED = ("train.grad_terms_every", "train.g_grad_cut", "train.mem_grad_clip")
 BELIEF_AXES = ("belief_size", "belief_cond")
 Q_SETS = ("human", "public_bot")
 Q_MEASURES = ("calib", "crps", "brier")

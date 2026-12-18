@@ -69,6 +69,8 @@ class SummaryConfig:
 class CoreConfig:
     hidden: int = 4096
     input: int = 1024
+    gru_norm: bool = False
+    inp_norm: bool = False
 
 
 @dataclass

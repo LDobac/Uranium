@@ -132,7 +132,7 @@ def _step(core: Core, x, g, n, wc_real, game, ek, ev, e_widx, e_ok, k, v, widx, 
     age, vis = _visible(core, wc, wc_real, game, widx, gid, ok)
     lv = core.levels - 1
     r = core.read_o(window_attend(core.read_q(g.detach()), k[:, :, lv], v[:, :, lv], pk[lv], pv[lv], age, vis, core.read_heads, (ek, ev, e_ok), wc - 1 - e_widx))
-    u = core.inp(torch.cat([x, r.to(x.dtype)], -1))
+    u = core.gru_input(torch.cat([x, r.to(x.dtype)], -1))
     g = core.gru(u.reshape(b * t, -1), g.reshape(b * t, -1)).view(b, t, -1)
     write = (n % core.every == core.every - 1)[..., None]
     nk, nv = _new_token(core, g, wc, wc_real, game, k, v, widx, gid, ok, pk, pv)

@@ -114,10 +114,11 @@ def param_counts(net: UraniumNet) -> dict:
         return sum(p.numel() for p in m.parameters())
 
     core = net.core
-    mem = n(core) - n(core.inp) - n(core.gru)
+    core_in = n(core.inp) + (n(core.inp_ln) if core.inp_norm else 0)
+    mem = n(core) - core_in - n(core.gru)
     return {
         "encoder": n(net.encoder),
-        "core_in": n(core.inp),
+        "core_in": core_in,
         "gru": n(core.gru),
         "slow_memory": mem,
         "policy_heads": n(net.heads) + n(net.core_skip),

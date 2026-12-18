@@ -1023,3 +1023,10 @@
 ## 2026-12-16
 - 20:24 — 발견: `belief_s` 칸 update 440~445 기울기 폭발(f32도 같음)은 GRU 이전 상태 경로 증폭, 기준 칸 340~353 사건과 다른 경로 ([리포트](report/investigation/2026_12_16_20_24_belief_s_grad_explosion.md))
 - 20:24 — 결정(사용자 12-16): 대책 A16 — 터진 칸(`belief_s`)만 16 step 구간 경계마다 g 기울기 끊음, ckpt-445에서 재개; 설정 이름·지문 제외·칸 판정 표기(A16 섞임)는 코디네이터 기본안(미확정) ([032-R5](spec/2026_10_15_22_24_032-model-architecture.md), [리포트](report/investigation/2026_12_16_20_24_belief_s_grad_explosion.md) 6·8절)
+
+## 2026-12-18
+- 23:30 — 발견: `belief_l`·`belief_prepend` 기울기 폭발은 GRU 상태가 포화 고정점에서 풀릴 때 역전파 증폭, 16 step g 끊기는 느린 기억 기울기 고리로 못 막음 ([리포트](report/investigation/2026_12_18_23_30_belief_lp_grad_explosion.md))
+- 23:30 — 결정(사용자 12-18): 근본 대책 코어 정규화(GRU 게이트·u LayerNorm) + 비상 장치 느린 기억 기울기 레인별 자르기, spec 개정안·브랜치 `core-norm` 사용자 확인 대기, 짧은 학습은 학습 호스트 허락 뒤 ([032-R37·R5](spec/2026_10_15_22_24_032-model-architecture.md))
+
+## 2026-12-19
+- 01:47 — 결정(사용자 12-19): 코어 정규화·느린 기억 기울기 자르기(c 1e-3) spec 개정 확정, master 반영 뒤 `belief_l_corenorm` 짧은 학습(update 0~700) ([032-R37·R5](spec/2026_10_15_22_24_032-model-architecture.md))

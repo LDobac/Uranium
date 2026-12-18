@@ -74,6 +74,7 @@ class TrainCfg:
     belief_mix: float = 0.0
     adam_eps: float = EPS
     g_grad_cut: int = 0
+    mem_grad_clip: float = 0.0
 
 
 @dataclass
@@ -84,7 +85,7 @@ class DataCfg:
 
 
 FINGERPRINT_SKIP = ("total", "epochs", "checkpoint_every", "checkpoint_minutes", "label_threads", "game_workers", "decay_start", "decay_updates",
-                    "grad_terms_every", "keep_half", "g_grad_cut")
+                    "grad_terms_every", "keep_half", "g_grad_cut", "mem_grad_clip")
 FINGERPRINT_IF_SET = ("belief_mix",)
 DECAY_SHARE = 0.05
 GRAD_RATIO = 10.0
@@ -387,6 +388,8 @@ class Trainer:
             raise ValueError(f"[train] adam_eps = {cfg.adam_eps}: expected > 0 (041-R3)")
         if cfg.g_grad_cut < 0 or cfg.g_grad_cut % cfg.segment:
             raise ValueError(f"[train] g_grad_cut = {cfg.g_grad_cut}: expected 0 (off) or a multiple of segment {cfg.segment} (032-R5, 041-R2)")
+        if not (math.isfinite(cfg.mem_grad_clip) and cfg.mem_grad_clip >= 0) or (cfg.mem_grad_clip > 0 and cfg.g_grad_cut == 0):
+            raise ValueError(f"[train] mem_grad_clip = {cfg.mem_grad_clip}: expected 0 (off) or > 0 with g_grad_cut on (032-R5)")
         self.cfg = cfg
         self.items = items
         self.device = torch.device(device)
@@ -699,7 +702,8 @@ class Trainer:
                 if cuda:
                     torch.cuda.set_rng_state(dev_rng, self.device)
                 with torch.autocast(self.device.type, dtype=torch.bfloat16, enabled=cuda):
-                    res = window_loss(m, win, st, drop, self.weights, self._run_segment(), self.recompute, with_terms=True, cut=self.cfg.g_grad_cut)
+                    res = window_loss(m, win, st, drop, self.weights, self._run_segment(), self.recompute, with_terms=True, cut=self.cfg.g_grad_cut,
+                                      clip=self._mem_clip())
                 total, terms = res[0], res[3]
                 del res
                 names = names or list(terms)
@@ -763,11 +767,12 @@ class Trainer:
         sizes = None
         amp = torch.autocast(self.device.type, dtype=torch.bfloat16, enabled=self.device.type == "cuda")
         backward = None
+        clip = self._mem_clip()
         with amp:
             if self.recompute and train_graph() != "off":
-                loss, parts, out, backward = window_forward(m, win, st, drop, self.weights, self._run_segment(), self.cfg.g_grad_cut)
+                loss, parts, out, backward = window_forward(m, win, st, drop, self.weights, self._run_segment(), self.cfg.g_grad_cut, clip)
             else:
-                loss, parts, out = window_loss(m, win, st, drop, self.weights, self.cfg.segment, self.recompute, cut=self.cfg.g_grad_cut)
+                loss, parts, out = window_loss(m, win, st, drop, self.weights, self.cfg.segment, self.recompute, cut=self.cfg.g_grad_cut, clip=clip)
         sn = parts.pop(SIMNORM, None)
         vals = {k: float(v) for k, v in parts.items()}
         finite = math.isfinite(float(loss.detach())) and all(math.isfinite(v) for v in vals.values())
@@ -817,6 +822,8 @@ class Trainer:
         self.last = {"update": self.step, "epoch": self.epoch, "loss": float(loss.detach()), "wm": vals.get("wm"), "belief": vals.get("belief"),
                      "recon": vals.get("recon"), "lr": lr, "grad_norm": norm, "skipped": skipped, "data_s": t1 - t0, "update_s": t2 - t0}
         self.last["lane_resets"] = resets
+        if clip is not None:
+            self.last["mem_clip"] = clip.stats()
         if sn is not None:
             self.last["simnorm"] = simnorm_log(sn, simnorm_sites(m.wm))
         self.last.update(self.extra_log(vals))
@@ -956,6 +963,11 @@ class Trainer:
         (d / STATE).write_text(json.dumps(meta, sort_keys=True), encoding="utf-8")
         if self.on_save is not None:
             self.on_save(self)
+
+    def _mem_clip(self):
+        from uranium.model.stage1 import MemClip
+
+        return MemClip(self.cfg.mem_grad_clip) if self.cfg.mem_grad_clip > 0 else None
 
     def _run_segment(self) -> int:
         from uranium.model.stage1 import train_graph, train_segment
