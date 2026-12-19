@@ -1017,14 +1017,24 @@
 - 05:15 — 결정·발견: 추론 서버 메모리 상한 없음(사용자 확인), ROCm 그래프 기본 유지; 그래프 입출력 버퍼 공유(사용자 지시, 구현 방식 코디네이터, ROCm 기본 켬·CUDA는 GPU 시험 뒤)로 서버 warm-up 12.6 → 5.4 GiB(bc250, 지연 같음, 출력 비트 같음) ([infer_latency](report/bench/2026_12_12_02_52_infer_latency.md) 6·7절)
 - 06:10 — 결정(코디네이터 K566): 평가 작업자는 권한을 쥔 동안 체크포인트 하나만 추론 서버로 올림(호스트마다 서버 하나, 다음 체크포인트는 다음 권한) ([020-R15](spec/2026_10_15_22_24_020-env-orchestration.md) ②, [060-R5](spec/2026_10_15_22_24_060-infra.md))
 - 06:33 — 발견·결정: 스칼라 테크 완료 비트 21칸이 항상 1인 건 BWAPI `hasResearched` 정의(연구 불필요 테크는 종족 무관 1), 버그 아님·shard 재생성 불필요; 030 §4에 정의 명시(사용자 결정 K567) ([근거](report/investigation/2026_12_15_06_33_tech_done_bits.md))
+- 13:32 — 짧은 비교 기준 칸 base 끝(2,442 update, update 340~353 기울기 비유한으로 멈춘 뒤 기억 읽기 질의 detach 코드로 ckpt-353에서 이어감, 354 뒤 건너뜀 0) ([근거](report/experiment/2026_12_14_02_16_stage1_short_compare.md))
 - 14:46 — 결정(사용자 확인): 단계 ① 짧은 비교 구조 칸에 인코더 부분별 LayerNorm 칸 enc_partnorm 추가(affine 없음, concat 입력 그대로, 기본 끔, [032-R31 ⑧](spec/2026_10_15_22_24_032-model-architecture.md)). 근거: 기준 칸 보이는 적 수 R² 묶음 풀 0.85, x 0.04 ([report](report/investigation/2026_12_15_14_46_encoder_part_info.md))
 - 19:17 — 결정(사용자): 학습 기본값 켬 — 체크포인트 push 곁 스레드(체크포인트당 64.5 s 절약)·단계 ② CUDA 그래프(update 33.4 → 17.6 s, 같이 켜는 패딩 64는 코디네이터 기본안(미확정), 최악 모양 메모리 미측정), prefetch·EMA 묶음은 효과 잡음 수준이라 끔 유지 ([근거](report/bench/2026_12_15_19_17_train_defaults_on.md))
 
 ## 2026-12-16
+- 10:17 — 짧은 비교 enc4x512 끝(학습 손실 base와 비슷), belief_s 시작 ([근거](report/experiment/2026_12_14_02_16_stage1_short_compare.md))
+- 11:50 — 짧은 비교 재현·재개 시험(base_rt) 사용자 판단 문제없음, 재현 차(ckpt-814 두 gate) 그대로 칸 문턱에 씀 ([근거](report/experiment/2026_12_14_02_16_stage1_short_compare.md))
 - 20:24 — 발견: `belief_s` 칸 update 440~445 기울기 폭발(f32도 같음)은 GRU 이전 상태 경로 증폭, 기준 칸 340~353 사건과 다른 경로 ([리포트](report/investigation/2026_12_16_20_24_belief_s_grad_explosion.md))
 - 20:24 — 결정(사용자 12-16): 대책 A16 — 터진 칸(`belief_s`)만 16 step 구간 경계마다 g 기울기 끊음, ckpt-445에서 재개; 설정 이름·지문 제외·칸 판정 표기(A16 섞임)는 코디네이터 기본안(미확정) ([032-R5](spec/2026_10_15_22_24_032-model-architecture.md), [리포트](report/investigation/2026_12_16_20_24_belief_s_grad_explosion.md) 6·8절)
 
+## 2026-12-17
+- 03:15 — 짧은 비교 enc4x512 판정 기각(belief NLL·복원 나쁨, 명시 정답 같음) ([근거](report/experiment/2026_12_14_02_16_stage1_short_compare.md))
+- 08:49 — 짧은 비교 belief_s 재개(기억 상태 기울기 자르기 16, ckpt-445), enc_partnorm 학습 끝 ([근거](report/experiment/2026_12_14_02_16_stage1_short_compare.md))
+- 16:01 — 짧은 비교 enc_partnorm 판정 기각(명시 정답·belief NLL·게임 값 나쁨, 복원·사건 나음) ([근거](report/experiment/2026_12_14_02_16_stage1_short_compare.md))
+
 ## 2026-12-18
+- 01:55 — 짧은 비교 belief_l·belief_prepend 기울기 폭발로 멈춤(기울기 자르기 재개도 실패), belief_cross5 자르기 재개로 진행 ([근거](report/experiment/2026_12_14_02_16_stage1_short_compare.md))
+- 12:27 — 짧은 비교 belief_s 판정 기각(명시 정답 나쁨, belief NLL 같음) ([근거](report/experiment/2026_12_14_02_16_stage1_short_compare.md))
 - 23:30 — 발견: `belief_l`·`belief_prepend` 기울기 폭발은 GRU 상태가 포화 고정점에서 풀릴 때 역전파 증폭, 16 step g 끊기는 느린 기억 기울기 고리로 못 막음 ([리포트](report/investigation/2026_12_18_23_30_belief_lp_grad_explosion.md))
 - 23:30 — 결정(사용자 12-18): 근본 대책 코어 정규화(GRU 게이트·u LayerNorm) + 비상 장치 느린 기억 기울기 레인별 자르기, spec 개정안·브랜치 `core-norm` 사용자 확인 대기, 짧은 학습은 학습 호스트 허락 뒤 ([032-R37·R5](spec/2026_10_15_22_24_032-model-architecture.md))
 
@@ -1036,3 +1046,4 @@
 - 09:04 — 결과: N1 짧은 학습 0~700 통과(건너뛰기 0, 노름 최대 59.4, 손실 0~299 원래보다 낮음) → 결정(코디네이터, K588·K585~K587): 대조 칸 `base_corenorm`·`mix50`·조건부 `mix25`·`belief_prepend`에 켜고 대조 칸을 새 기준선으로, `w_belief2` 뺌 ([032-R37](spec/2026_10_15_22_24_032-model-architecture.md) ⑥, [리포트](report/investigation/2026_12_18_23_30_belief_lp_grad_explosion.md) 6.3절)
 - 11:21 — 결정(사용자 12-19, K590): 표본 섞기 칸 판정 = 표본 − 정답 조건 명시 정답 손실 차가 대조 칸보다 잡음 폭 넘게 작음 + 정답 조건 나빠짐 ≤ 표본 조건 개선의 절반, mix25는 절반 허용 넘을 때, 짧은 칸은 하한 ([032-R37](spec/2026_10_15_22_24_032-model-architecture.md) ⑥, [실행 표](report/plan/2026_12_13_02_20_stage1_short_compare_run.md))
 - 11:29 — 확정(코디네이터, K590·K532): 표본 조건 개선 없으면 절반 허용 0 → 정답 조건이 나빠지면 mix25 ([032-R37 ⑥](spec/2026_10_15_22_24_032-model-architecture.md))
+- 14:1x — 짧은 비교 belief_cross5 판정 기각(x 손실 나쁨, belief NLL 나음, 명시 정답 같음) ([근거](report/experiment/2026_12_14_02_16_stage1_short_compare.md))
