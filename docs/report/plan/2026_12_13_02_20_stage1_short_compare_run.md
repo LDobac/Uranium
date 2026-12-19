@@ -1,6 +1,6 @@
 # 단계 ① 짧은 비교 실행 표
 
-- 상태: 준비(실행 전). 칸 목록·조건은 확정 결정 그대로([032-R2](../../spec/2026_10_15_22_24_032-model-architecture.md), [035 §4·§6.5](../../spec/2026_12_11_16_23_035-world-model.md), [036 §2·§4](../../spec/2026_12_11_16_23_036-belief.md), [041](../../spec/2026_10_15_22_24_041-imitation-learning.md), 사용자 확인 2026-12-13). 2026-12-14: seed 재실행 없음·잡음 폭 = 판 단위 짝 부트스트랩 구간(K529), 재개 시험 보고만(K530), 가중 0.5 칸 뺌(K531), mix25 조건(K532), 재현 run·문턱 max(잡음 폭, 재현 차)(K533), 명시 정답 손실 승패 항 뺌(K534)(사용자 확인 2026-12-14), 남은 칸 기울기 점검 끔(K535, 코디네이터). 옛 base_s1은 멈춤(run `cmp-base_s1` 체크포인트·로그는 eps 1e-5 비교 자료로 그대로 보관), 기준 칸은 이름 base·run id `cmp-base`로 고른 eps·clip 다시(K536, 값은 시험 뒤). 지표 식은 [관문 지표 정의서](2026_12_05_01_44_gate_metrics.md) ①-7·①-8·①-10.
+- 상태: 실행 중(2026-12-14~, 진행·판정 [실험 리포트](../experiment/2026_12_14_02_16_stage1_short_compare.md)). 칸 목록·조건은 확정 결정 그대로([032-R2](../../spec/2026_10_15_22_24_032-model-architecture.md), [035 §4·§6.5](../../spec/2026_12_11_16_23_035-world-model.md), [036 §2·§4](../../spec/2026_12_11_16_23_036-belief.md), [041](../../spec/2026_10_15_22_24_041-imitation-learning.md), 사용자 확인 2026-12-13). 2026-12-14: seed 재실행 없음·잡음 폭 = 판 단위 짝 부트스트랩 구간(K529), 재개 시험 보고만(K530), 가중 0.5 칸 뺌(K531), mix25 조건(K532), 재현 run·문턱 max(잡음 폭, 재현 차)(K533), 명시 정답 손실 승패 항 뺌(K534)(사용자 확인 2026-12-14), 남은 칸 기울기 점검 끔(K535, 코디네이터). 옛 base_s1은 멈춤(run `cmp-base_s1` 체크포인트·로그는 eps 1e-5 비교 자료로 그대로 보관), 기준 칸은 이름 base·run id `cmp-base`로 고른 eps·clip 다시(K536, 값은 시험 뒤). 지표 식은 [관문 지표 정의서](2026_12_05_01_44_gate_metrics.md) ①-7·①-8·①-10. 2026-12-18~19: 코어 정규화 대조 칸 base_corenorm 추가, w_belief2 뺌, belief_l 판정 불가, belief_prepend 조건부 재실행(2절, [032-R37](../../spec/2026_10_15_22_24_032-model-architecture.md) ⑥).
 - 기계용 표: `config/compare/cells.toml`, 칸 설정: `config/compare/<칸>.toml`. 도구: `python -m uranium compare`(`python/uranium/diag/compare.py`).
 - 이 PC 학습은 구간 전체 CUDA 그래프 작업 반영 뒤 시작.
 
@@ -26,21 +26,22 @@
 | 2 | base_rt | 재현·재개 run: 기준 설정·같은 seed, 407 체크포인트 뒤 강제 종료 → 이어서 814 update까지(5절). 814 검증 값 차 = 재현 차(K533) | 늘. 기준 칸 다음 첫 run | — |
 | 3 | enc4x512 | 유닛 인코더 4층×512(16 head·head 폭 32·ffn 2048) | 늘(인코더 칸 순서는 별도 확인 중) | 기준 유지 |
 | 4 | belief_s | belief S(d 512, 2블록) | 늘 | 싼 쪽(S) 채택 |
-| 5 | belief_l | belief L(d 1024, 4블록) | 늘 | 기준 유지 |
-| 6 | belief_prepend | belief 조건 앞에 붙이기 | 늘 | 작은 쪽(앞에 붙이기) 채택 |
+| 5 | belief_l | belief L(d 1024, 4블록) | 판정 불가·재시도 없음(update 300부터 기울기 폭발로 394에서 멈춤, 사용자 결정 2026-12-18, [032-R37](../../spec/2026_10_15_22_24_032-model-architecture.md) ⑥) | — |
+| 6 | belief_prepend | belief 조건 앞에 붙이기 | belief_cross5가 채택되지 않을 때만 코어 정규화를 켜고 처음부터 다시(옛 run은 317에서 멈춤, 사용자 결정 2026-12-18, [032-R37](../../spec/2026_10_15_22_24_032-model-architecture.md) ⑥). belief_cross5 기각(2026-12-19) → 재실행, run id `cmp-belief_prepend_n1`, 설정 `config/compare/belief_prepend.toml`, 기준선 base_corenorm | 작은 쪽(앞에 붙이기) 채택 |
 | 7 | belief_cross5 | belief 조건 `[g, r]` 5조각 교차(g 1024×4 + r) | 늘 | 1조각 유지 |
 | 8 | enc6x512 | 유닛 인코더 6층×512 | enc4x512가 채택일 때만 | 기준 유지 |
-| 9 | w_belief2 | belief/세계 모델 가중 2(가중 0.5 칸은 뺌, 사용자 확인 2026-12-14) | 늘 | 기준 유지 |
-| 10 | mix50 | 표본 섞기 50% | 늘(구현됨, 속도 6절 1번) | 기준 유지 |
+| 9 | w_belief2 | belief/세계 모델 가중 2(가중 0.5 칸은 뺌, 사용자 확인 2026-12-14) | 뺌(사용자 결정 2026-12-18, [032-R37](../../spec/2026_10_15_22_24_032-model-architecture.md) ⑥) → 안 돌림 | — |
+| 10 | mix50 | 표본 섞기 50%, 코어 정규화 켬, 기준선 base_corenorm | 늘(구현됨, 속도 6절 1번), base_corenorm 다음 ([032-R37](../../spec/2026_10_15_22_24_032-model-architecture.md) ⑥) | 기준 유지 |
 | 11 | mix25 | 표본 섞기 25% | mix50이 정답 조건 주 지표(명시 정답 손실·belief NLL)를 절반 허용(아래 4절 판정 규칙) 넘게 나쁘게 할 때만(K590, 옛 K532) | 기준 유지 |
 | 12 | w_recon01 | 복원 가중 0.1 | 첫 비교 학습 뒤 기울기 크기 조정 재판단(K480)에서 방식을 바꿀 때만. 2026-12-14 재판단 = 방식 유지(K528) → 안 돌림 | 기준 유지 |
 | 13 | w_recon1 | 복원 가중 1 | 12와 같음 | 기준 유지 |
 | 14 | enc_partnorm | 인코더 부분별 LayerNorm(`[net.summary] part_norm = true`, affine 없음, [032-R31 ⑧](../../spec/2026_10_15_22_24_032-model-architecture.md), 근거 [조사](../investigation/2026_12_15_14_46_encoder_part_info.md)). 새 축 encoder_norm, x 손실은 판정에서 뺌(인코더 칸과 같음) | 늘(사용자 결정 2026-12-15, 순서·축·x 손실 처리는 코디네이터 기본값) | 기준 유지 |
+| 15 | base_corenorm | 대조 칸: base 설정·같은 seed + 코어 정규화(N1 `core.gru_form` dreamer·`gru_norm`·`inp_norm`)·`g_grad_cut` 16·`mem_grad_clip` 0.001. 정규화를 켠 칸(mix50·mix25·belief_prepend)의 판정 기준선 | 늘([032-R37](../../spec/2026_10_15_22_24_032-model-architecture.md) ⑥, 띄우는 때는 코디네이터 지시) | — |
 | — | base_new | 새 조정 방식의 기준 한 칸(seed 1) | 12와 같음(K498, seed 2 없음 K529) → 안 돌림 | — |
 | — | combo | 축마다 채택 승자 중 최선 하나씩 묶은 한 칸(`compare combine --table`, 6절 8번) | 채택 승자가 있는 축이 둘 이상일 때 | 기준 유지 |
 
 - 칸 수: 기준 1 + 재현 run 1(814 update) + 구조 5~6 + 가중 2~3(가중 0.5 칸 K531, 복원 가중 2칸 K528로 안 돌림) + 조합 0~1 = 칸 8~11 + 재현 run(12-14 앞 판 9~12칸, 옛 11~21칸: 기준 seed 2·채택 칸 seed 재실행·기준 재실행 뺌, 사용자 확인 2026-12-14), 칸당 약 18.6시간(최적화 전 어림, 계획 ②.5), 재현 run 약 6.2시간 [계산: 18.6 × 814 ÷ 2,442] → 합 약 155~211시간 [계산]. 2026-12-13 실측(1차 최적화 전 코드, 옛 base_s1 첫 30 update): update 중앙값 60.4초 → 칸당 약 41시간 [계산]. 1차 최적화 뒤(master bb84bc55 기점 코드, 같은 조건): 27.9초 → 칸당 약 18.9시간, 표본 섞기 칸 약 26.0시간 [계산, 2,442 update]. 그래프 켬 기본(구간 16·패딩 64, update 약 15.3초 [확인, [train_cuda_graph](../bench/2026_12_13_19_05_train_cuda_graph.md) 3.5절]) → 칸당 약 10.4시간 [계산], 큰 인코더 칸(구간 8·패딩 64)은 update 약 20.0~24.4초 → 약 13.6~16.6시간 [계산, 같은 리포트 3.5절]. 기울기 항 점검 update 657.6초(구간 16 실측) [확인]는 기준 칸·재현 run에만(남은 칸 끔, K535).
-- 다음에 돌릴 칸은 `compare table`의 "다음 칸"이 조건으로 계산.
+- 다음에 돌릴 칸은 `compare table`의 "다음 칸"이 조건으로 계산. 2026-12-19 기준 남은 순서: base_corenorm → mix50 → belief_prepend(`cmp-belief_prepend_n1`), mix25는 조건부.
 
 ## 3. 칸 하나 실행 절차
 
