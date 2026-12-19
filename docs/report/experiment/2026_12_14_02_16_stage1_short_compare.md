@@ -32,18 +32,18 @@
 | 12-14 07:43 | base_s1 처음부터 다시(531b8d69). 프로세스 핸들 수 390~490 유지 [확인], update 중앙값 16.25 s |
 | 12-14 09:45 | ckpt-407: 재계산 구간 16(그래프)·패딩 64 메타 [확인] |
 | 12-14 10:13 | 항별 기울기 점검 update 500(아래 표) |
-| 12-14 11:xx | 사용자 결정(K528): 기울기 크기 조정 방식 지금대로(belief/세계 모델 1·복원 0.5), 기준 칸 재실행 없음, 복원 가중 0.1·1 칸 뺌. 판정 표 `--k480 same` |
+| 12-14 11:xx | 사용자 결정([실행 표](../plan/2026_12_13_02_20_stage1_short_compare_run.md) 2절 12번): 기울기 크기 조정 방식 지금대로(belief/세계 모델 1·복원 0.5), 기준 칸 재실행 없음, 복원 가중 0.1·1 칸 뺌. 판정 표 `--k480 same` |
 | 12-14 13:09 | base_s1 update 1084에서 멈춤(인코더 정체, 아래 인코더 정체 확인 시험 절) |
 | 12-14 20:21 | 기준 칸 base 시작(Adam eps 1e-8·전역 자르기 1.0, 기울기 노름 비유한·1e3 넘음이면 그 update 건너뜀) |
-| 12-14 22:06 | base update 340~350 11번 연속 건너뜀(기울기 노름 NaN, 손실 유한) → ckpt-353에서 멈춤. 원인: 기억 읽기 질의 경로의 lane 하나 기울기가 step당 약 1.45배씩 지수로 커져 overflow [확인]. 대책: 읽기 질의 입력 detach(master e6b93d6c) |
+| 12-14 22:06 | base update 340~353 14번 연속 건너뜀(기울기 노름 NaN, 손실 유한; 조사 시점 340~350 11번) → ckpt-353에서 멈춤. 원인·대책(읽기 질의 입력 detach, master e6b93d6c): [조사](../investigation/2026_12_15_02_49_cmpbase_grad_overflow.md) |
 | 12-15 02:56 | base를 ckpt-353에서 detach 코드(e73e3767)로 이어 돌림(사용자 결정: 처음부터 아님). 창 354 비유한 기울기 0 [확인] |
 | 12-15 13:32 | base 끝(2,442 update) |
-| 12-15 13:36 | 재현·재개 칸 base_rt 시작: ckpt-353이 지워져 base의 ckpt-407 사본에서 시작, update 450에서 강제 종료 → 재시작 → 814 |
+| 12-15 13:36 | 재현·재개 칸 base_rt 시작: base ckpt-407 사본에서 시작(실행 표 5절 "1~814"와 다름: base 1~353이 옛 코드 b6dbadf3이라 처음부터 같은 실행 불가, ckpt-353은 지워짐 → 코디네이터 결정; 407 지점 GPU 비결정성 바닥은 못 잼), update 450에서 강제 종료 → 재시작 → 814 |
 | 12-15 19:01 | enc4x512 시작(master 3cf1d53a) |
 | 12-15 23:43 | 재현 gate 두 번 끝(base·base_rt ckpt-814) |
 | 12-16 10:17 | enc4x512 끝. 10:21 belief_s 시작(master adc900d9, 비동기 push 기본 켬) |
 | 12-16 11:35 | 기준 칸 gate_mid·gate_end와 enc4x512 gate 시작(Linux ROCm 호스트 두 대, master adc900d9 코드). 재현 gate만 e73e3767 코드 |
-| 12-16 12:29 | belief_s update 440~445 6번 연속 건너뜀(노름 9.9e3~7.9e13, 손실 유한) → 5연속 규칙으로 ckpt-445에서 멈춤. lane 0 경로 분해(ckpt-445 창 446): 비유한 없음, 기억 상태 기울기 최대 1.4e5(GRU 이전 상태 경로) [확인]. 원인 분석은 별도 |
+| 12-16 12:29 | belief_s update 440~445 6번 연속 건너뜀(노름 9.9e3~7.9e13, 손실 유한) → 5연속 규칙으로 ckpt-445에서 멈춤. 원인: [조사](../investigation/2026_12_16_20_24_belief_s_grad_explosion.md) |
 | 12-16 13:03 | enc_partnorm 시작(master 3f2fe120) |
 | 12-16 15:44 | 사용자 PC 사용으로 enc_partnorm STOP(ckpt-540). 23:56 같은 run 재개(master e704ebc1) |
 | 12-17 03:15 | 기준 칸 gate_end 끝 → enc4x512 판정(아래 판정 절) |
@@ -54,13 +54,13 @@
 | 12-17 16:55 | 사용자 PC 사용으로 belief_s STOP(ckpt-2208). 재개 대기 |
 | 12-18 00:09 | belief_s 같은 run 재개(ckpt-2208) → 01:20 끝(2,442, 재개 뒤 건너뜀 0) |
 | 12-18 01:55 | belief_l 시작 → update 300 노름 1.1e13, 301부터 NaN 연속 → 03:58 ckpt-388 멈춤. `g_grad_cut` 16으로 재개해도 389~394 전부 건너뜀 → ckpt-394 멈춤 |
-| 12-18 04:26 | belief_prepend 시작 → 301~306 연속 건너뜀 → ckpt-306. `g_grad_cut` 16 재개 뒤 307~310·312~317 건너뜀 → ckpt-317 멈춤 |
+| 12-18 04:26 | belief_prepend 시작 → 301~306 연속 건너뜀 → ckpt-306. `g_grad_cut` 16 재개 뒤 307~310·312~317 건너뜀 → ckpt-317 멈춤. 두 칸 원인: [조사](../investigation/2026_12_18_23_30_belief_lp_grad_explosion.md) |
 | 12-18 06:26 | belief_cross5 시작 → 566~571 연속 건너뜀 → ckpt-571에서 `g_grad_cut` 16 재개(09:25), 재개 뒤 건너뜀 0 |
 | 12-18 12:27 | belief_s end 검증 끝 → 판정 기각(아래) |
-| 12-18 15:xx | 사용자 결정: belief_l 판정 불가·재시도 없음, belief_prepend는 원인 수정 뒤 처음부터(belief_cross5 미채택 때만), w_belief2 뺌, 사슬은 belief_cross5에서 끝, 다음 대조 칸은 기울기 폭발 원인 확인 뒤 |
+| 12-18 16:01 | 사용자 결정([032-R37](../../spec/2026_10_15_22_24_032-model-architecture.md) ⑥): belief_l 판정 불가·재시도 없음, belief_prepend는 원인 수정 뒤 처음부터(belief_cross5 미채택 때만), w_belief2 뺌, 사슬은 belief_cross5에서 끝, 다음 대조 칸은 기울기 폭발 원인 확인 뒤 |
 | 12-18 16:52 | belief_cross5 중간 멈춤 판정(update 1221): 계속(아래). 사용자 PC 사용으로 STOP → 16:54 ckpt-2164 멈춤 |
 | 12-19 01:16 | belief_cross5 같은 run 재개(ckpt-2164) → 02:42 끝(2,442, 571 재개 뒤 건너뜀 0) |
-| 12-19 09:12 | 대조 칸 base_corenorm 시작(코어 정규화 N1, `g_grad_cut` 16, master 416d224d) |
+| 12-19 09:12 | 대조 칸 base_corenorm 시작(코어 정규화 N1 = DreamerV3식 GRU, `g_grad_cut` 16, `mem_grad_clip` 0.001, master 416d224d; [032-R37](../../spec/2026_10_15_22_24_032-model-architecture.md), [조사](../investigation/2026_12_18_23_30_belief_lp_grad_explosion.md) 6.3절) |
 | 12-19 14:07 | belief_cross5 end 검증 끝 → 판정 기각(아래) |
 
 ### 항별 줄기 기울기 L2 (첫 점검 비교)
@@ -82,7 +82,7 @@
 
 - 시간에 따라 줄지 않음, 최대 항이 belief → outcome으로 바뀜 [확인].
 - 원인(사용자 결정 때 해석, 따로 확인 안 함): belief는 잘 배워 손실·기울기가 줄었음(손실 1.78 → 0.10), recon은 two-hot 손실 하한에 가까워 기울기가 거의 0, outcome은 승패 결과 자체의 잡음이라 크게 남음.
-- 결정(K528): 그대로 유지. 이후 점검(update 1000·1500·2000)은 표만 기록.
+- 결정([실행 표](../plan/2026_12_13_02_20_stage1_short_compare_run.md) 2절 12번): 그대로 유지. 이후 점검(update 1000·1500·2000)은 표만 기록.
 
 ## 칸 학습 결과
 | 칸 | 코드 | update | 건너뜀 | 기울기 노름 중앙·최대 | update 중앙 | 최근 100 update 손실(wm) | 최대 할당 GiB |
@@ -95,7 +95,7 @@
 | belief_l | e704ebc1 | 394에서 멈춤 | 300~394 전부 | — | — | — | — |
 | belief_prepend | e704ebc1 | 317에서 멈춤 | 301~310·312~317 | — | — | — | — |
 
-- enc4x512 학습 손실(200 update 평균)은 base와 비슷: update 2201~2442 2.173 대 2.176 [확인]. 판정은 gate 뒤.
+- enc4x512 학습 손실(242 update 평균)은 base와 비슷: update 2201~2442 2.173 대 2.176 [확인]. 판정은 gate 뒤.
 
 ## 판정 (검증 부분집합 gate, 문턱 = max(잡음 폭, 재현 차))
 | 칸 | 명시 정답(승패 뺌) | belief NLL | 복원 | 게임 값·사건·승패 | 판정 |
@@ -108,21 +108,21 @@
 
 - 중간(1221) enc_partnorm: 명시 정답 +0.026 나쁨(구간 +0.021~+0.031), belief NLL −1.19 나음(구간 −1.43~−0.95) → 멈추지 않음 [확인].
 - 중간(1221) belief_s: 명시 정답 −0.044 나음(구간 −0.050~−0.038), belief NLL −2.00 나음(구간 −2.27~−1.64) → 멈추지 않음 [확인]. 주의: update 1~445는 자르기 없음, 446부터 `g_grad_cut` 16 → 기준 칸과 학습 설정 다름
-- belief_s 끝: 중간에 나았던 두 항이 끝에서 명시 정답 나쁨·belief NLL 같음으로 바뀜. 표본 품질 종합 같음. 출처 `R/table_belief_s_1218`.
+- belief_s 끝: 중간에 나았던 두 항이 끝에서 명시 정답 나쁨·belief NLL 같음으로 바뀜. 표본 품질 종합 같음. 출처 `<R>/table_belief_s_1218.md`.
 - 중간(1221) belief_cross5: 명시 정답 +0.031 나쁨(구간 +0.027~+0.035), belief NLL −4.02 나음(구간 −4.46~−3.55) → 멈추지 않음 [확인]. update 572부터 `g_grad_cut` 16
-- belief_cross5 끝: 같은 인코더 칸의 x 손실(잠재) 조건에 걸려 기각. 표본 품질 종합 같음. 재현 차는 update 814에서 잰 값이라는 한계. 출처 `R/table_cross5_1219`.
-- 출처: `compare table`·`compare mid`(master e704ebc1, Linux CPU 호스트).
+- belief_cross5 끝: 같은 인코더 칸의 x 손실(잠재) 조건에 걸려 기각. 표본 품질 종합 같음. 재현 차는 update 814에서 잰 값이라는 한계. 출처 `<R>/table_cross5_1219.md`.
+- 출처: `compare table`·`compare mid`(모든 표 master e704ebc1, Linux CPU 호스트). `<R>` = 학습 호스트 `local/work/area2/compare_run/R/`, gate 결과 사본은 공용 드라이브 `scratch/area2_cmp_R/<칸>/`.
 
-## 재현·재개 시험 (base_rt, K530·K533)
+## 재현·재개 시험 (base_rt, 실행 표 5절)
 - 시작점: base ckpt-407 사본(sha 일치) → 공용 cmp-base_rt. 407 지점 차는 같은 파일이라 0. update 450에서 학습 프로세스 강제 종료 → 같은 명령으로 재시작 → ckpt-407에서 이어 814까지.
 - 학습 손실 차(408~814, base와 같은 update): 평균 0.157·최대 2.05(wm 0.155·belief 0.0034·recon 0.010), 강제 종료 전 408~450 평균 0.027, 부호 평균 +0.002. 814 가중치 상대 L2 0.127 [확인].
 - 재현 차(ckpt-814 두 개, 검증 부분집합 gate): explicit_all 0.2859·belief 0.2833·recon 0.0090·explicit 0.0143·game_values 0.0126·event 0.0018·outcome 0.2716·latent 0.0016 [확인]. 승패 항이 explicit_all 차의 거의 전부.
 - **사용자 판단(12-16): 재개 시험 문제없음. 재현 차는 위 값 그대로 비교 칸 문턱에 씀.**
 
-## 인코더 정체 확인 시험 (K536·K537)
+## 인코더 정체 확인 시험 (결정: [timeline](../../timeline.md) 12-14 15:25·18:24)
 - 배경: base_s1 인코더 update÷lr 0.35 → 0.0020 → 0.00053(update 1·500·1000), 기울기 노름 폭주(544 2.3e14, 645 4.2e16, 831 inf). 원인 조사(인코더 SimNorm 포화, Adam eps 1e-5보다 작은 인코더 √v̂) 뒤 base_s1을 update 1084에서 멈춤(체크포인트 407·814·1084 보관).
 - 시험: base_s1과 같은 설정·seed·데이터, 300 update, Adam eps 1e-8(설정 키 `adam_eps`, 브랜치 area2-adam-eps d2205e56) × 전역 자르기 1(가)·10(나).
-- 검증: 검증 부분집합 앞 300창(Linux ROCm 호스트, 정답 조건, 세 체크포인트 같은 창·같은 관점). base_s1은 300 체크포인트가 없어 407과 비교(base가 107 update 더 학습한 쪽).
+- 검증: 검증 부분집합 앞 300창(Linux ROCm 호스트, 정답 조건, 세 체크포인트 같은 창·같은 관점). base_s1은 300 체크포인트가 없어 407과 비교(base_s1 407이 107 update 더 학습한 쪽).
 
 | 항목 | base_s1 | (가) eps 1e-8·자르기 1 | (나) eps 1e-8·자르기 10 |
 |---|---|---|---|

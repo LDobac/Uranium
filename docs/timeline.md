@@ -1008,6 +1008,7 @@
 - 18:24 — 결정(사용자 확인): Adam eps 1e-8·전역 자르기 1.0(300 update 시험: 승패 뺀 명시 정답 손실 1.162→0.998, 비유한 0; 자르기 10은 비유한 4번), 이후 모든 비교 칸 같은 값 (K541, [근거](spec/2026_10_15_22_24_041-imitation-learning.md) 041-R3)
 - 18:40 — 결정(사용자 확인): 학습 로그 update마다 SimNorm 포화 값(인코더 x·세계 모델 머리 잠재의 묶음 최대 확률·엔트로피·0.99 넘는 비율·로짓 표준편차), 학습 수치 불변 (K542, [근거](spec/2026_12_11_16_23_035-world-model.md) 035-R13)
 - 19:16 — 결정: 자르기 전 기울기 노름 비유한·1e3 초과면 update 통째로 건너뛰기(사용자 확인, K545), 건너뛴 update마다 그 창 직전 재개 지점 진단 저장·학습 수치 불변(사용자 결정, K544) ([근거](spec/2026_10_15_22_24_041-imitation-learning.md) 041-R3)
+- 20:21 — 짧은 비교 기준 칸 base 시작(Adam eps 1e-8·전역 자르기 1.0, 비유한·1e3 초과 update 건너뜀) ([근거](report/experiment/2026_12_14_02_16_stage1_short_compare.md))
 - 22:47 — 단계 ② 짧은 칸 고정 목록 4개 생성(seed 20261214): 가중 칸 사람 BC 2,288판·검증 986판·비율 칸 13,912판·반 바퀴 BC 표본 231판, sha256 ([근거](report/plan/2026_12_15_03_01_stage2_short_cells_run.md) 1절)
 
 ## 2026-12-15
@@ -1019,11 +1020,13 @@
 - 06:33 — 발견·결정: 스칼라 테크 완료 비트 21칸이 항상 1인 건 BWAPI `hasResearched` 정의(연구 불필요 테크는 종족 무관 1), 버그 아님·shard 재생성 불필요; 030 §4에 정의 명시(사용자 결정 K567) ([근거](report/investigation/2026_12_15_06_33_tech_done_bits.md))
 - 13:32 — 짧은 비교 기준 칸 base 끝(2,442 update, update 340~353 기울기 비유한으로 멈춘 뒤 기억 읽기 질의 detach 코드로 ckpt-353에서 이어감, 354 뒤 건너뜀 0) ([근거](report/experiment/2026_12_14_02_16_stage1_short_compare.md))
 - 14:46 — 결정(사용자 확인): 단계 ① 짧은 비교 구조 칸에 인코더 부분별 LayerNorm 칸 enc_partnorm 추가(affine 없음, concat 입력 그대로, 기본 끔, [032-R31 ⑧](spec/2026_10_15_22_24_032-model-architecture.md)). 근거: 기준 칸 보이는 적 수 R² 묶음 풀 0.85, x 0.04 ([report](report/investigation/2026_12_15_14_46_encoder_part_info.md))
+- 19:01 — 짧은 비교 enc4x512 시작 ([근거](report/experiment/2026_12_14_02_16_stage1_short_compare.md))
 - 19:17 — 결정(사용자): 학습 기본값 켬 — 체크포인트 push 곁 스레드(체크포인트당 64.5 s 절약)·단계 ② CUDA 그래프(update 33.4 → 17.6 s, 같이 켜는 패딩 64는 코디네이터 기본안(미확정), 최악 모양 메모리 미측정), prefetch·EMA 묶음은 효과 잡음 수준이라 끔 유지 ([근거](report/bench/2026_12_15_19_17_train_defaults_on.md))
 
 ## 2026-12-16
 - 10:17 — 짧은 비교 enc4x512 끝(학습 손실 base와 비슷), belief_s 시작 ([근거](report/experiment/2026_12_14_02_16_stage1_short_compare.md))
 - 11:50 — 짧은 비교 재현·재개 시험(base_rt) 사용자 판단 문제없음, 재현 차(ckpt-814 두 gate) 그대로 칸 문턱에 씀 ([근거](report/experiment/2026_12_14_02_16_stage1_short_compare.md))
+- 13:03 — 짧은 비교 enc_partnorm 시작 ([근거](report/experiment/2026_12_14_02_16_stage1_short_compare.md))
 - 20:24 — 발견: `belief_s` 칸 update 440~445 기울기 폭발(f32도 같음)은 GRU 이전 상태 경로 증폭, 기준 칸 340~353 사건과 다른 경로 ([리포트](report/investigation/2026_12_16_20_24_belief_s_grad_explosion.md))
 - 20:24 — 결정(사용자 12-16): 대책 A16 — 터진 칸(`belief_s`)만 16 step 구간 경계마다 g 기울기 끊음, ckpt-445에서 재개; 설정 이름·지문 제외·칸 판정 표기(A16 섞임)는 코디네이터 기본안(미확정) ([032-R5](spec/2026_10_15_22_24_032-model-architecture.md), [리포트](report/investigation/2026_12_16_20_24_belief_s_grad_explosion.md) 6·8절)
 
@@ -1033,17 +1036,20 @@
 - 16:01 — 짧은 비교 enc_partnorm 판정 기각(명시 정답·belief NLL·게임 값 나쁨, 복원·사건 나음) ([근거](report/experiment/2026_12_14_02_16_stage1_short_compare.md))
 
 ## 2026-12-18
-- 01:55 — 짧은 비교 belief_l·belief_prepend 기울기 폭발로 멈춤(기울기 자르기 재개도 실패), belief_cross5 자르기 재개로 진행 ([근거](report/experiment/2026_12_14_02_16_stage1_short_compare.md))
+- 09:25 — 짧은 비교 belief_l·belief_prepend 기울기 폭발로 멈춤(기울기 자르기 재개도 실패), belief_cross5 자르기 재개로 진행 ([근거](report/experiment/2026_12_14_02_16_stage1_short_compare.md))
 - 12:27 — 짧은 비교 belief_s 판정 기각(명시 정답 나쁨, belief NLL 같음) ([근거](report/experiment/2026_12_14_02_16_stage1_short_compare.md))
+- 16:01 — 결정(사용자 12-18): 짧은 비교 belief_l 판정 불가·재시도 없음, belief_prepend는 belief_cross5 미채택 때 원인 수정 뒤 처음부터, w_belief2 뺌, 사슬은 belief_cross5에서 끝 ([032-R37](spec/2026_10_15_22_24_032-model-architecture.md) ⑥, [근거](report/experiment/2026_12_14_02_16_stage1_short_compare.md))
 - 23:30 — 발견: `belief_l`·`belief_prepend` 기울기 폭발은 GRU 상태가 포화 고정점에서 풀릴 때 역전파 증폭, 16 step g 끊기는 느린 기억 기울기 고리로 못 막음 ([리포트](report/investigation/2026_12_18_23_30_belief_lp_grad_explosion.md))
 - 23:30 — 결정(사용자 12-18): 근본 대책 코어 정규화(GRU 게이트·u LayerNorm) + 비상 장치 느린 기억 기울기 레인별 자르기, spec 개정안·브랜치 `core-norm` 사용자 확인 대기, 짧은 학습은 학습 호스트 허락 뒤 ([032-R37·R5](spec/2026_10_15_22_24_032-model-architecture.md))
 
 ## 2026-12-19
 - 01:47 — 결정(사용자 12-19): 코어 정규화·느린 기억 기울기 자르기(c 1e-3) spec 개정 확정, master 반영 뒤 `belief_l_corenorm` 짧은 학습(update 0~700), 통과(건너뛰기 0·노름 1e3 미만·손실 나쁘지 않음)하면 남은 칸에 켬 ([032-R37·R5](spec/2026_10_15_22_24_032-model-architecture.md))
+- 02:42 — 짧은 비교 belief_cross5 학습 끝(2,442, 571 재개 뒤 건너뜀 0) ([근거](report/experiment/2026_12_14_02_16_stage1_short_compare.md))
 - 04:04 — 결과: `belief_l_corenorm` 짧은 학습 통과 못 함 — update 1~184 정상(손실 원래보다 낮음), 185~190 연속 건너뜀(노름 5.3e3~2.8e4, 경계 자르기로 못 막음, 순전파 손실도 붕괴), 감시로 멈춤, 남은 칸에 안 켬 ([리포트](report/investigation/2026_12_18_23_30_belief_lp_grad_explosion.md) 6.1절)
 - 04:4x — 발견: N0 정규화 폭발은 16 step 구간 안 증폭(경계 g·h 모두 끊어도 6924), LN GRU 야코비안 2~3.6·z ≈ 0.5로 포화 없음 → 결정(코디네이터, K588 범위): GRU 형태 `core.gru_form` N1(DreamerV3)·N2(x 쪽만) 200 update 선별 뒤 고른 것으로 0~700 ([032-R37](spec/2026_10_15_22_24_032-model-architecture.md), [리포트](report/investigation/2026_12_18_23_30_belief_lp_grad_explosion.md) 6.1절)
 - 06:17 — 결과: N1(DreamerV3 GRU) 선별 200 통과(건너뛰기 0, 노름 최대 48.3, N0가 터진 185~190 정상), GRU 야코비안 0.92~0.99(1 아래) → 코디네이터 지시로 N2 멈춤(대안으로 남김), N1 ckpt-200에서 700까지 재개 ([리포트](report/investigation/2026_12_18_23_30_belief_lp_grad_explosion.md) 6.3절)
 - 09:04 — 결과: N1 짧은 학습 0~700 통과(건너뛰기 0, 노름 최대 59.4, 손실 0~299 원래보다 낮음) → 결정(코디네이터, K588·K585~K587): 대조 칸 `base_corenorm`·`mix50`·조건부 `mix25`·`belief_prepend`에 켜고 대조 칸을 새 기준선으로, `w_belief2` 뺌 ([032-R37](spec/2026_10_15_22_24_032-model-architecture.md) ⑥, [리포트](report/investigation/2026_12_18_23_30_belief_lp_grad_explosion.md) 6.3절)
+- 09:12 — 짧은 비교 대조 칸 base_corenorm 시작(코어 정규화 N1·`g_grad_cut` 16·`mem_grad_clip` 0.001) ([근거](report/experiment/2026_12_14_02_16_stage1_short_compare.md))
 - 11:21 — 결정(사용자 12-19, K590): 표본 섞기 칸 판정 = 표본 − 정답 조건 명시 정답 손실 차가 대조 칸보다 잡음 폭 넘게 작음 + 정답 조건 나빠짐 ≤ 표본 조건 개선의 절반, mix25는 절반 허용 넘을 때, 짧은 칸은 하한 ([032-R37](spec/2026_10_15_22_24_032-model-architecture.md) ⑥, [실행 표](report/plan/2026_12_13_02_20_stage1_short_compare_run.md))
 - 11:29 — 확정(코디네이터, K590·K532): 표본 조건 개선 없으면 절반 허용 0 → 정답 조건이 나빠지면 mix25 ([032-R37 ⑥](spec/2026_10_15_22_24_032-model-architecture.md))
-- 14:1x — 짧은 비교 belief_cross5 판정 기각(x 손실 나쁨, belief NLL 나음, 명시 정답 같음) ([근거](report/experiment/2026_12_14_02_16_stage1_short_compare.md))
+- 14:07 — 짧은 비교 belief_cross5 판정 기각(x 손실 나쁨, belief NLL 나음, 명시 정답 같음) ([근거](report/experiment/2026_12_14_02_16_stage1_short_compare.md))
