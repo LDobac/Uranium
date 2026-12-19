@@ -48,7 +48,7 @@ NOISE_RULE = ("one base cell, no seed reruns (K529, user 12-14). noise = paired 
 EXPLICIT_RULE = "explicit = explicit label loss without the outcome term (K534, user 12-14); explicit_all (with it) and outcome shown beside"
 GAP = "sample_minus_truth"
 HALF = 0.5
-SHORT_NOTE = "short cells (10M steps) read as a lower bound of the full run effect (K590)"
+SHORT_NOTE = "short cells ({steps:,} steps) read as a lower bound of the full run effect (K590)"
 COMBO = "combo"
 COMBO_CONFIG = "config.toml"
 COMBO_RULE = ("one winner per axis, the best when an axis has several, judged with the K203 rule against base, or the control cell when there is one (K263, K503, user 12-13; K585). "
@@ -603,11 +603,13 @@ def half_rule(j_truth: dict | None, j_sample: dict | None) -> dict | None:
 
 
 def mix_rule(j_gap: dict | None, half: dict | None, j_truth: dict, x: bool = False) -> bool | None:
+    if half is not None and not half["ok"]:
+        return False
     g = (j_gap or {}).get(GAP, {}).get("verdict")
     if g is None or g == "unknown" or half is None:
         return None
     xo = x_ok(j_truth, x)
-    if not half["ok"] or xo is False:
+    if xo is False:
         return False
     if xo is None:
         return None
@@ -927,7 +929,7 @@ def build_table(plan: Plan, cfg_root: Path, res: Results, k480_changed: bool | N
         elif c.when == "if_adopted" and verdicts.get(c.after, {}).get("adopt"):
             due.append({"cell": c.name, "why": f"{c.after} better than its baseline (K495)"})
         elif c.when == "if_truth_worse" and verdicts.get(c.after, {}).get("truth_worse"):
-            due.append({"cell": c.name, "why": f"{c.after} makes a truth-condition main metric worse (K532)"})
+            due.append({"cell": c.name, "why": f"{c.after} makes the truth condition worse past the half allowance or stopped at mid (K590)"})
         elif c.when == "if_rejected" and verdicts.get(c.after, {}).get("adopt") is False:
             due.append({"cell": c.name, "why": f"{c.after} not adopted (K587)"})
         elif c.when == "if_k480_changed" and k480_changed:
@@ -973,7 +975,7 @@ def build_table(plan: Plan, cfg_root: Path, res: Results, k480_changed: bool | N
                              "sample condition), and each truth-condition main metric (explicit loss, belief NLL) may get worse against the control "
                              "cell by at most half the sample-condition explicit loss gain against it (K590, user 12-19)"),
                      "mix25": "runs only when mix50 makes the truth condition worse by more than the half allowance, or mix50 stopped at mid (K590; K532)",
-                     "short": SHORT_NOTE,
+                     "short": SHORT_NOTE.format(steps=plan.steps),
                      "ref": "a cell with ref is judged against that control cell (base config and seed with core norm on, K585); with a control cell the combo is the control config plus the winners' axis changes (each against its own baseline) and is judged against the control cell (K585); reproduction noise still from base and base_rt",
                      "combo": COMBO_RULE, "mid_stop": "at the mid checkpoint both main metrics worse than the threshold against the baseline (base or the ref control cell) at the same update (K497, K529, K533)",
                      "boot": f"{res.n_boot} paired game bootstrap 95% (K262, K529)"}}
@@ -1021,7 +1023,8 @@ def markdown(t: dict) -> str:
     out = ("\n".join(lines) + "\n- 칸 값 (차 / 문턱 판정, CI 구간). 문턱 = max(잡음 폭, 재현 차)(K533). 잡음 폭 = 기준 한 칸과 같은 검증 판의 판 단위 짝 "
            "부트스트랩 95% 구간 반폭(K529). 나쁨 = 구간이 0보다 위이고 차 > 재현 차, 나음 = 구간이 0보다 아래이고 차 < −재현 차\n"
            f"- 재현 차(update {rp.get('update')}, 기준과 같은 설정·seed의 두 실행, K533): {rtxt}. 표본 조건·표본 품질은 재현 차를 재지 않아 부트스트랩만(K538)\n"
-           "- 명시 정답 손실: 판정은 승패 항 뺀 값, 승패 포함 값·승패 항은 나란히(K534)\n")
+           "- 명시 정답 손실: 판정은 승패 항 뺀 값, 승패 포함 값·승패 항은 나란히(K534)\n"
+           "- 짧은 칸 결과는 본 학습 효과의 하한으로 읽음(K590)\n")
     if any(r["axis"] == "mix" and ("sample" in r or "gap" in r) for r in t["rows"]):
         out += ("\n| 표본 섞기 칸 | 표본 − 정답 조건 명시 정답 손실 차(주 지표) | 표본 조건 명시 정답 손실 | 정답 조건 명시 정답 손실 | 정답 조건 belief NLL | 절반 허용(개선 / 허용 / 나빠짐) |\n"
                 "|---|---|---|---|---|---|\n")
@@ -1033,8 +1036,7 @@ def markdown(t: dict) -> str:
                 out += (f"| {r['cell']} | {_cellv(r.get('gap'), GAP)} | {_cellv(r.get('sample'), 'explicit')} | {_cellv(r.get('end'), 'explicit')} | "
                         f"{_cellv(r.get('end'), 'belief')} | {htxt} |\n")
         out += ("- 표본 섞기 판정(K590): 같은 체크포인트의 표본 조건 − 정답 조건 명시 정답 손실 차가 대조 칸 차보다 잡음 폭을 넘게 작고, "
-                "정답 조건 주 지표가 나빠지는 폭 ≤ 표본 조건 개선 폭의 절반(둘 다 대조 칸 대비). mix25는 mix50이 절반 허용을 넘길 때\n"
-                "- 짧은 칸(1,000만 step) 결과는 본 학습 효과의 하한으로 읽음(K590)\n")
+                "정답 조건 주 지표가 나빠지는 폭 ≤ 표본 조건 개선 폭의 절반(둘 다 대조 칸 대비, 개선 없으면 허용 0). mix25는 mix50이 절반 허용을 넘길 때\n")
     qrows = [r for r in t["rows"] if "quality" in r and r["axis"] != "base"]
     if qrows:
         qkeys = [f"q.{s}.{k}" for s in Q_SETS for k in Q_MEASURES]

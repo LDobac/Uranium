@@ -460,13 +460,13 @@ def test_compare_table_flow_k203_k263_k495_k496_k497_k529_k532_k533_k538(tmp_pat
     t[("mix50", cmp.GATE_END)] = _m(explicit=1.10, belief=2.005, latent=0.505)
     tab5 = cmp.build_table(plan, ROOT, _Fake(tmp_path, t))
     assert {r["cell"]: r for r in tab5["rows"]}["mix50"]["truth_worse"] is True
-    assert any(d["cell"] == "mix25" and "K532" in d["why"] for d in tab5["due"])
+    assert any(d["cell"] == "mix25" and "K590" in d["why"] for d in tab5["due"])
     del t[("mix50", cmp.GATE_END)], t[("mix50", cmp.GATE_SAMPLE)]
     t[("mix50", cmp.GATE_MID)] = _m(explicit=1.20, belief=2.20)
     tab6 = cmp.build_table(plan, ROOT, _Fake(tmp_path, t))
     r6 = {r["cell"]: r for r in tab6["rows"]}["mix50"]
     assert r6["mid"]["stop"] and r6["truth_worse"] is True and r6["adopt"] is False
-    assert any(d["cell"] == "mix25" and "K532" in d["why"] for d in tab6["due"])
+    assert any(d["cell"] == "mix25" and "K590" in d["why"] for d in tab6["due"])
 
 
 def test_compare_belief_quality_decides_within_nll_k205_k206_k259_k529(tmp_path):
@@ -915,7 +915,7 @@ def test_compare_combo_score_mix_uses_gap_k517_k529_k590():
     assert math.isclose(c["scores"]["mix25"], (0.40 - 0.50) / HALF) and math.isclose(c["scores"]["mix50"], (0.45 - 0.50) / HALF)
 
 
-def test_compare_mix_gap_and_half_rule_k590():
+def test_compare_mix_gap_and_half_rule_k590_032_r37():
     bt, bs = _b(explicit=1.00, belief=2.00), _b(explicit=1.50)
 
     def run(truth, sample):
@@ -923,8 +923,9 @@ def test_compare_mix_gap_and_half_rule_k590():
         gap, half = cmp.mix_gap(truth, sample, bt, bs), cmp.half_rule(jt, js)
         return gap, half, cmp.mix_rule(gap, half, jt)
 
-    gap, half, ok = run(_m(explicit=1.02, belief=2.01), _m(explicit=1.40))
-    assert gap[cmp.GAP]["verdict"] == cmp.BETTER and math.isclose(gap[cmp.GAP]["diff"], 0.38 - 0.50)
+    gap, half, ok = run(_m(explicit=1.02, belief=2.01), {"explicit": (1.40, 1.40 + 0.01 * Z[::-1])})
+    g = gap[cmp.GAP]
+    assert g["verdict"] == cmp.BETTER and math.isclose(g["diff"], 0.38 - 0.50) and 0 < g["noise"] < -g["diff"]
     assert math.isclose(half["gain"], 0.10) and math.isclose(half["allow"], 0.05) and half["ok"] and ok is True
     gap, half, ok = run(_m(explicit=1.06, belief=2.00), _m(explicit=1.40))
     assert gap[cmp.GAP]["verdict"] == cmp.BETTER and math.isclose(half["worse"]["explicit"], 0.06) and not half["ok"] and ok is False
@@ -935,10 +936,14 @@ def test_compare_mix_gap_and_half_rule_k590():
     assert gap[cmp.GAP]["diff"] < 0 and gap[cmp.GAP]["verdict"] == cmp.WITHIN and half["ok"] and ok is False
     gap, half, ok = run(_m(explicit=1.00, belief=2.00), _m(explicit=1.52))
     assert half["allow"] == 0.0 and half["ok"] and ok is False
-    assert cmp.half_rule({"explicit": {"diff": 0.0}}, {"explicit": {"diff": -0.1}}) is None and cmp.mix_rule(None, half, {}) is None
+    gap, half, ok = run(_m(explicit=1.003, belief=2.00), _m(explicit=1.52))
+    assert half["allow"] == 0.0 and not half["ok"] and ok is False
+    assert cmp.mix_rule(None, half, {}) is False
+    assert cmp.half_rule({"explicit": {"diff": 0.0}}, {"explicit": {"diff": -0.1}}) is None
+    assert cmp.mix_rule(None, {"ok": True}, {}) is None and cmp.mix_rule(gap, None, {}) is None
 
 
-def test_compare_mix_table_k590(tmp_path):
+def test_compare_mix_table_k590_032_r37(tmp_path):
     ctl = {("base_corenorm", cmp.GATE_END): _b(explicit=1.00, belief=2.00, latent=0.50), ("base_corenorm", cmp.GATE_SAMPLE): _b(explicit=1.50)}
     plan = cmp.load_plan(CELLS)
 
@@ -947,13 +952,14 @@ def test_compare_mix_table_k590(tmp_path):
         tab = cmp.build_table(plan, ROOT, _Fake(tmp_path, t))
         return tab, {r["cell"]: r for r in tab["rows"]}["mix50"], {d["cell"] for d in tab["due"]}
 
-    tab, row, due = table(_m(explicit=1.02, belief=2.01, latent=0.50), _m(explicit=1.40))
-    assert row["adopt"] is True and row["truth_worse"] is False and "mix25" not in due and row["half"]["ok"]
+    tab, row, due = table(_m(explicit=1.02, belief=2.01, latent=0.50), {"explicit": (1.40, 1.40 + 0.01 * Z[::-1])})
+    assert row["gap"][cmp.GAP]["noise"] > 0 and row["adopt"] is True and row["truth_worse"] is False and "mix25" not in due and row["half"]["ok"]
     md = cmp.markdown(tab)
     assert "표본 − 정답 조건 명시 정답 손실 차" in md and "하한" in md and "K590" in md and " 통과 |" in md and "K590" in tab["rule"]["mix"]
-    assert "lower bound" in tab["rule"]["short"]
+    assert "lower bound" in tab["rule"]["short"] and "10,000,000" in tab["rule"]["short"]
     tab, row, due = table(_m(explicit=1.06, belief=2.00, latent=0.50), _m(explicit=1.40))
     assert row["adopt"] is False and row["truth_worse"] is True and "mix25" in due and " 넘음 |" in cmp.markdown(tab)
+    assert "K590" in {d["cell"]: d["why"] for d in tab["due"]}["mix25"]
     tab, row, due = table(_m(explicit=1.00, belief=2.00, latent=0.50), {"explicit": (1.45, 1.45 + 0.2 * Z[::-1])})
     assert row["gap"][cmp.GAP]["verdict"] == cmp.WITHIN and row["adopt"] is False and row["truth_worse"] is False and "mix25" not in due
 
