@@ -46,6 +46,9 @@ NOISE_RULE = ("one base cell, no seed reruns (K529, user 12-14). noise = paired 
               "below 0 and below minus the reproduction difference, else within; noise width = interval half width; no reproduction difference "
               "yet or for that metric -> bootstrap only")
 EXPLICIT_RULE = "explicit = explicit label loss without the outcome term (K534, user 12-14); explicit_all (with it) and outcome shown beside"
+GAP = "sample_minus_truth"
+HALF = 0.5
+SHORT_NOTE = "short cells (10M steps) read as a lower bound of the full run effect (K590)"
 COMBO = "combo"
 COMBO_CONFIG = "config.toml"
 COMBO_RULE = ("one winner per axis, the best when an axis has several, judged with the K203 rule against base, or the control cell when there is one (K263, K503, user 12-13; K585). "
@@ -572,17 +575,43 @@ def adopt_rule(j: dict, tie: str, keys=MAIN, quality: str | None = None, x: bool
     return BETTER in vs or tie == TIE_ADOPT
 
 
-def mix_rule(j_truth: dict, j_sample: dict, x: bool = False) -> bool | None:
-    s = j_sample.get("explicit", {}).get("verdict")
-    vs = [j_truth[k]["verdict"] for k in MAIN if k in j_truth]
-    if s is None or len(vs) != len(MAIN) or "unknown" in vs + [s]:
+def gap_metric(sample: dict | None, truth: dict | None, key: str = "explicit") -> tuple | None:
+    if not sample or not truth or key not in sample or key not in truth:
+        return None
+    v, reps = sample[key]
+    t, treps = truth[key]
+    return v - t, np.asarray(reps, np.float64) - np.asarray(treps, np.float64)
+
+
+def mix_gap(c_truth: dict | None, c_sample: dict | None, b_truth: dict | None, b_sample: dict | None) -> dict | None:
+    cg, bg = gap_metric(c_sample, c_truth), gap_metric(b_sample, b_truth)
+    if cg is None or bg is None:
+        return None
+    return judge({GAP: cg}, {GAP: bg}, (GAP,))
+
+
+def half_rule(j_truth: dict | None, j_sample: dict | None) -> dict | None:
+    s = (j_sample or {}).get("explicit")
+    if s is None or any(k not in (j_truth or {}) for k in MAIN):
+        return None
+    gain = -s["diff"]
+    worse = {k: max(j_truth[k]["diff"], 0.0) for k in MAIN}
+    if not all(math.isfinite(v) for v in [gain, *worse.values()]):
+        return None
+    allow = HALF * max(gain, 0.0)
+    return {"gain": gain, "allow": allow, "worse": worse, "ok": all(v <= allow for v in worse.values())}
+
+
+def mix_rule(j_gap: dict | None, half: dict | None, j_truth: dict, x: bool = False) -> bool | None:
+    g = (j_gap or {}).get(GAP, {}).get("verdict")
+    if g is None or g == "unknown" or half is None:
         return None
     xo = x_ok(j_truth, x)
-    if WORSE in vs or xo is False:
+    if not half["ok"] or xo is False:
         return False
     if xo is None:
         return None
-    return s == BETTER
+    return g == BETTER
 
 
 def mid_stop(j: dict) -> bool | None:
@@ -778,7 +807,7 @@ def _score(j: dict | None, keys) -> float:
 
 def combo_score(row: dict) -> float:
     if row["axis"] == "mix":
-        return _score(row.get("sample"), ("explicit",))
+        return _score(row.get("gap"), (GAP,))
     return _score(row.get("end"), MAIN)
 
 
@@ -852,10 +881,15 @@ def build_table(plan: Plan, cfg_root: Path, res: Results, k480_changed: bool | N
             j_s = judge_cell(res, plan, c.name, GATE_SAMPLE, ref)
             if j_s is not None:
                 row["sample"] = j_s
-            ok = mix_rule(j_end, j_s, x) if (j_end is not None and j_s is not None) else None
-            vs = [j_end[k]["verdict"] for k in MAIN if k in j_end] if j_end is not None else []
+            j_gap = mix_gap(res.metrics(c.name, GATE_END), res.metrics(c.name, GATE_SAMPLE), res.metrics(ref, GATE_END), res.metrics(ref, GATE_SAMPLE))
+            if j_gap is not None:
+                row["gap"] = j_gap
+            half = half_rule(j_end, j_s)
+            if half is not None:
+                row["half"] = half
+            ok = mix_rule(j_gap, half, j_end, x) if j_end is not None else None
             stopped = bool(row.get("mid", {}).get("stop"))
-            row["truth_worse"] = True if WORSE in vs or stopped else None if len(vs) != len(MAIN) or "unknown" in vs else False
+            row["truth_worse"] = True if stopped else None if half is None else not half["ok"]
         else:
             jq, qv = quality_of(c.name, belief, ref)
             if belief:
@@ -934,8 +968,12 @@ def build_table(plan: Plan, cfg_root: Path, res: Results, k480_changed: bool | N
             "rule": {"main": list(MAIN), "explicit": EXPLICIT_RULE, "x_loss": X_RULE, "noise": NOISE_RULE,
                      "adopt": "no main metric worse than noise and one better (K203); tie=adopt cells also when all within (K205, K206)",
                      "belief_quality": "belief axes: belief NLL within noise -> sample quality (①-9, m 32, human and public bot, |calib|, CRPS, Brier) decides (K205, K259, 036 §2)", "quality_merge": QUALITY_RULE,
-                     "mix": "sample-condition explicit loss better than noise and truth-condition main metrics not worse (K260, K496)",
-                     "mix25": "runs only when mix50 makes a truth-condition main metric worse (K532, user 12-14)",
+                     "mix": ("main metric = sample-condition minus truth-condition explicit loss at the same checkpoint; the cell's gap must be below the "
+                             "control cell's gap by more than the noise (paired game bootstrap interval of the gap difference, bootstrap only like the "
+                             "sample condition), and each truth-condition main metric (explicit loss, belief NLL) may get worse against the control "
+                             "cell by at most half the sample-condition explicit loss gain against it (K590, user 12-19)"),
+                     "mix25": "runs only when mix50 makes the truth condition worse by more than the half allowance, or mix50 stopped at mid (K590; K532)",
+                     "short": SHORT_NOTE,
                      "ref": "a cell with ref is judged against that control cell (base config and seed with core norm on, K585); with a control cell the combo is the control config plus the winners' axis changes (each against its own baseline) and is judged against the control cell (K585); reproduction noise still from base and base_rt",
                      "combo": COMBO_RULE, "mid_stop": "at the mid checkpoint both main metrics worse than the threshold against the baseline (base or the ref control cell) at the same update (K497, K529, K533)",
                      "boot": f"{res.n_boot} paired game bootstrap 95% (K262, K529)"}}
@@ -984,11 +1022,19 @@ def markdown(t: dict) -> str:
            "부트스트랩 95% 구간 반폭(K529). 나쁨 = 구간이 0보다 위이고 차 > 재현 차, 나음 = 구간이 0보다 아래이고 차 < −재현 차\n"
            f"- 재현 차(update {rp.get('update')}, 기준과 같은 설정·seed의 두 실행, K533): {rtxt}. 표본 조건·표본 품질은 재현 차를 재지 않아 부트스트랩만(K538)\n"
            "- 명시 정답 손실: 판정은 승패 항 뺀 값, 승패 포함 값·승패 항은 나란히(K534)\n")
-    if any(r["axis"] == "mix" and "sample" in r for r in t["rows"]):
-        out += "\n| 표본 섞기 칸 | 표본 조건 명시 정답 손실 | 정답 조건 명시 정답 손실 | 정답 조건 belief NLL |\n|---|---|---|---|\n"
+    if any(r["axis"] == "mix" and ("sample" in r or "gap" in r) for r in t["rows"]):
+        out += ("\n| 표본 섞기 칸 | 표본 − 정답 조건 명시 정답 손실 차(주 지표) | 표본 조건 명시 정답 손실 | 정답 조건 명시 정답 손실 | 정답 조건 belief NLL | 절반 허용(개선 / 허용 / 나빠짐) |\n"
+                "|---|---|---|---|---|---|\n")
         for r in t["rows"]:
-            if r["axis"] == "mix" and "sample" in r:
-                out += f"| {r['cell']} | {_cellv(r['sample'], 'explicit')} | {_cellv(r.get('end'), 'explicit')} | {_cellv(r.get('end'), 'belief')} |\n"
+            if r["axis"] == "mix" and ("sample" in r or "gap" in r):
+                h = r.get("half")
+                htxt = "" if h is None else (f"{h['gain']:+.4f} / {h['allow']:.4f} / " + ", ".join(f"{k} {v:.4f}" for k, v in h["worse"].items())
+                                             + (" 통과" if h["ok"] else " 넘음"))
+                out += (f"| {r['cell']} | {_cellv(r.get('gap'), GAP)} | {_cellv(r.get('sample'), 'explicit')} | {_cellv(r.get('end'), 'explicit')} | "
+                        f"{_cellv(r.get('end'), 'belief')} | {htxt} |\n")
+        out += ("- 표본 섞기 판정(K590): 같은 체크포인트의 표본 조건 − 정답 조건 명시 정답 손실 차가 대조 칸 차보다 잡음 폭을 넘게 작고, "
+                "정답 조건 주 지표가 나빠지는 폭 ≤ 표본 조건 개선 폭의 절반(둘 다 대조 칸 대비). mix25는 mix50이 절반 허용을 넘길 때\n"
+                "- 짧은 칸(1,000만 step) 결과는 본 학습 효과의 하한으로 읽음(K590)\n")
     qrows = [r for r in t["rows"] if "quality" in r and r["axis"] != "base"]
     if qrows:
         qkeys = [f"q.{s}.{k}" for s in Q_SETS for k in Q_MEASURES]
