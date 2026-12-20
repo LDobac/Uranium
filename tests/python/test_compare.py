@@ -972,3 +972,17 @@ def test_compare_combo_score_seed1_over_bootstrap_half_width_k517_k529():
     other = cmp.judge(_m(explicit=2.0, belief=3.0), _b(explicit=1.00, belief=2.00), cmp.MAIN)
     assert cmp.combo_score({**a, "seed2": {"end": other}}) == cmp.combo_score(a)
     assert "seed 1 only" in cmp.COMBO_RULE and "K529" in cmp.COMBO_RULE
+
+
+def test_compare_markdown_control_quality_row_k585_032_r37(tmp_path):
+    plan = cmp.load_plan(CELLS)
+    plan.cells = [c for c in plan.cells if c.name in {"base", "base_corenorm", "belief_s"}]
+    t = {("base", cmp.GATE_END): _b(explicit=1.00, belief=2.00, latent=0.50), ("base", "quality"): _qb(0.30),
+         ("base_corenorm", cmp.GATE_END): _b(explicit=1.01, belief=1.90, latent=0.50), ("base_corenorm", "quality"): _qb(0.29),
+         ("belief_s", cmp.GATE_END): _m(explicit=0.95, belief=1.95, latent=0.50), ("belief_s", "quality"): _q(0.30)}
+    tab = cmp.build_table(plan, ROOT, _Fake(tmp_path, t))
+    rows = {r["cell"]: r for r in tab["rows"]}
+    assert "judge" not in rows["base_corenorm"]["quality"] and rows["belief_s"]["quality"]["judge"] is not None
+    md = cmp.markdown(tab)
+    qtab = md[md.index("| belief 축 칸 |"):]
+    assert "| belief_s |" in qtab and "| base_corenorm |" not in qtab.split("\n\n")[0]

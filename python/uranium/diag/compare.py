@@ -1037,7 +1037,7 @@ def markdown(t: dict) -> str:
                         f"{_cellv(r.get('end'), 'belief')} | {htxt} |\n")
         out += ("- 표본 섞기 판정(K590): 같은 체크포인트의 표본 조건 − 정답 조건 명시 정답 손실 차가 대조 칸 차보다 잡음 폭을 넘게 작고, "
                 "정답 조건 주 지표가 나빠지는 폭 ≤ 표본 조건 개선 폭의 절반(둘 다 대조 칸 대비, 개선 없으면 허용 0). mix25는 mix50이 절반 허용을 넘길 때\n")
-    qrows = [r for r in t["rows"] if "quality" in r and r["axis"] != "base"]
+    qrows = [r for r in t["rows"] if "quality" in r and r["axis"] not in ("base", REPRO, CONTROL)]
     if qrows:
         qkeys = [f"q.{s}.{k}" for s in Q_SETS for k in Q_MEASURES]
         out += ("\n| belief 축 칸 | belief NLL 판정 | 표본 품질 판정(①-9, K501) | " + " | ".join(qkeys) + " |\n|" + "---|" * (3 + len(qkeys)) + "\n")
