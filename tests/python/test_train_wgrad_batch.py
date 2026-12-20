@@ -269,7 +269,7 @@ def test_wgrad_batch_cuda_graph_capture_and_bf16_close_gpu_032_r19():
     net = _net("dreamer", seed=11).cuda()
     x, first, s0 = _inputs(net, b=2, t=16, seed=12)
     x, first = x.cuda(), first.cuda()
-    s0 = State(*(t.cuda() for t in (s0.g, s0.h, s0.k, s0.v, s0.n)))
+    s0 = State(*(t.detach().cuda() for t in (s0.g, s0.h, s0.k, s0.v, s0.n)))
 
     def once(batch, amp):
         net.zero_grad(set_to_none=True)
@@ -284,28 +284,30 @@ def test_wgrad_batch_cuda_graph_capture_and_bf16_close_gpu_032_r19():
     e_ref, e_got = bf16_grad_error(f32, ref), bf16_grad_error(f32, got)
     for k in ("median", "total"):
         assert e_got[k] <= 1.5 * e_ref[k] + 1e-3, (k, e_got, e_ref)
-    net.zero_grad(set_to_none=True)
-    for p in net.parameters():
+    cap = _net("dreamer", seed=11).cuda()
+    cap.load_state_dict(net.state_dict())
+    for p in cap.parameters():
         p.grad = torch.zeros_like(p)
     side = torch.cuda.Stream()
     side.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(side):
         for _ in range(2):
             with torch.autocast("cuda", dtype=torch.bfloat16):
-                loss = _loss(*net.core.seq_bank_eager(x, s0, first, True, True))
+                loss = _loss(*cap.core.seq_bank_eager(x, s0, first, True, True))
             loss.backward()
     torch.cuda.current_stream().wait_stream(side)
-    for p in net.parameters():
+    del loss
+    for p in cap.parameters():
         p.grad.zero_()
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         with torch.autocast("cuda", dtype=torch.bfloat16):
-            loss = _loss(*net.core.seq_bank_eager(x, s0, first, True, True))
+            loss = _loss(*cap.core.seq_bank_eager(x, s0, first, True, True))
         loss.backward()
-    for p in net.parameters():
+    for p in cap.parameters():
         p.grad.zero_()
     graph.replay()
     torch.cuda.synchronize()
-    replay = {k: p.grad.float().clone() for k, p in net.named_parameters() if k in got}
+    replay = {k: p.grad.float().clone() for k, p in cap.named_parameters() if k in got}
     for k, v in got.items():
         torch.testing.assert_close(replay[k], v, rtol=1e-2, atol=1e-2 * float(v.abs().max().clamp_min(1e-3)), msg=lambda m, k=k: f"{k}: {m}")
