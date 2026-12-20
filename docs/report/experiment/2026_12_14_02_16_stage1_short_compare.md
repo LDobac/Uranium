@@ -62,6 +62,21 @@
 | 12-19 01:16 | belief_cross5 같은 run 재개(ckpt-2164) → 02:42 끝(2,442, 571 재개 뒤 건너뜀 0) |
 | 12-19 09:12 | 대조 칸 base_corenorm 시작(코어 정규화 N1 = DreamerV3식 GRU, `g_grad_cut` 16, `mem_grad_clip` 0.001, master 416d224d; [032-R37](../../spec/2026_10_15_22_24_032-model-architecture.md), [조사](../investigation/2026_12_18_23_30_belief_lp_grad_explosion.md) 6.3절) |
 | 12-19 14:07 | belief_cross5 end 검증 끝 → 판정 기각(아래) |
+| 12-19 15:22 | base_corenorm 중간 검증 6판 뒤 1회 세그폴트(Linux ROCm 호스트, 커널 general protection fault, 지점은 우리 C++ 라이브러리 안 메모리 접근 없는 명령, 코드 결함 못 찾음, 원인 미확인) → 15:24 이어 돌려 정상. 다른 장비 재실행·같은 장비 끊고 이은 실행 모두 float16 1~4 ULP 차(GPU 비결정성)라 결과 그대로 씀. 20:03 CPU 부하 시험(stress-ng 검증 30분) 실패 0 |
+| 12-19 16:24 | 사용자 PC 사용으로 base_corenorm STOP(ckpt-1493) |
+| 12-19 19:33 | base_corenorm 중간 멈춤 판정(update 1221): 계속(아래) |
+| 12-19 21:09 | base·enc4x512 ckpt-2035 end 검증(시작점) 시작(Linux ROCm 호스트 두 대, 2442 판정과 나란히 볼 표용, 출력 `gate_end_2035`) |
+| 12-20 02:36 | base_corenorm 같은 run 재개(ckpt-1493, master 1db23a19, 학습 경로 변경 없음) |
+| 12-20 07:03 | base_corenorm 끝(2,442, 재개 뒤 건너뜀 0). 07:04 mix50 시작(master 1db23a19). 2035 검증 둘은 07:12 끊고 base_corenorm 2442 검증 먼저(이어 돌기) |
+| 12-20 12:1x | 학습 PC에서 검증 돌리기 통과 기준(코디네이터): 열별 Linux ROCm 호스트 두 대 차 이내(f16 4 ULP·f32 1e-6), 넘으면 14부분 판정 지표 차 ≤ 재현 차 1/10, TF32 끔. 시험은 belief_prepend_n1 끝 뒤 |
+| 12-20 16:20 | 사용자 PC 사용으로 mix50 STOP(ckpt-1668, 건너뜀 0) |
+| 12-20 18:36 | base_corenorm end 검증 끝 → 옛 base 대비 결과(아래) |
+| 12-20 18:47 | `compare table` markdown 출력 버그(대조 칸 belief 품질 행 KeyError) 고침 master 957be561 |
+| 12-20 19시 | 확인(`<R>/cell_vs_base_1220.json`·`corr_1220.txt`): 칸마다 데이터 순서 같음(데이터 공급 코드 변경 없음, train.py는 리팩터만; update별 손실 1차 차분 상관 0.55~0.95, 1·5 update 어긋내면 0 근처), x 손실 악화는 `g_grad_cut` 없는 enc_partnorm에도 있음, 끝난 칸 다섯 모두 2442 게임 값 차 +(enc4x512만 문턱 안), 2442까지 간 재현 쌍 없음 |
+| 12-20 19시 | 사용자 결정: 2442 재현 차 측정 — mix50 나머지 → base_rt를 ckpt-814에서 2442까지(master 957be561) → belief_prepend_n1. base_rt 2442 검증 뒤 base 대 base_rt 2442 차를 문턱으로 끝난 칸 모두 다시 판정, 코어 정규화 채택은 그 뒤 다시 정함. 19:4x 코디네이터: base_rt 1~407 = base 같은 가중치, 408~814 e73e3767, 815~2442 957be561, 재판정 표에 재현 차 = GPU 비결정성 + 코드 판 차로 적음 |
+| 12-20 20:04 | base ckpt-2035 end 검증 끝(enc4x512 2035 진행 중) |
+| 12-20 21:43 | mix50 중간 멈춤 판정(update 1221, 기준 base_corenorm): 계속(아래) |
+| 12-20 22:36 | mix50 같은 run 재개(ckpt-1668, master 957be561) |
 
 ### 항별 줄기 기울기 L2 (첫 점검 비교)
 첫 짧은 학습 값: [T 1,024 실측](../bench/2026_12_12_11_14_train_t1024.md) 4절.
@@ -111,7 +126,10 @@
 - belief_s 끝: 중간에 나았던 두 항이 끝에서 명시 정답 나쁨·belief NLL 같음으로 바뀜. 표본 품질 종합 같음. 출처 `<R>/table_belief_s_1218.md`.
 - 중간(1221) belief_cross5: 명시 정답 +0.031 나쁨(구간 +0.027~+0.035), belief NLL −4.02 나음(구간 −4.46~−3.55) → 멈추지 않음 [확인]. update 572부터 `g_grad_cut` 16
 - belief_cross5 끝: 같은 인코더 칸의 x 손실(잠재) 조건에 걸려 기각. 표본 품질 종합 같음. 재현 차는 update 814에서 잰 값이라는 한계. 출처 `<R>/table_cross5_1219.md`.
-- 출처: `compare table`·`compare mid`(모든 표 master e704ebc1, Linux CPU 호스트). `<R>` = 학습 호스트 `local/work/area2/compare_run/R/`, gate 결과 사본은 공용 드라이브 `scratch/area2_cmp_R/<칸>/`.
+- 중간(1221) base_corenorm(옛 base 대비): 명시 정답 −0.013 같음(구간 −0.016~−0.010), belief NLL −3.01 나음(구간 −3.29~−2.76) → 멈추지 않음 [확인]. 출처 `<R>/base_corenorm/mid_base_corenorm.json`(`compare mid`, master e704ebc1).
+- base_corenorm 끝(2442, 옛 base 대비): 명시 정답 +0.074 나쁨(구간 +0.069~+0.080), belief NLL −1.18 나음(구간 −1.39~−0.98), x 손실 +0.0080·게임 값 +0.050·사건 +0.024 나쁨, 복원·승패 같음, 표본 조건 명시 정답 +0.163 나쁨 [확인]. 재현 차(update 814)가 2442 흔들림을 대표하는지 몰라 채택은 base_rt 2442 뒤 다시 정함(진행 기록 12-20 19시). 출처 `<R>/base_corenorm/bcn_judge_1220.json`(compare 판정 함수를 부른 일회용 스크립트, master 1db23a19)·`table_bcn_1220b.md`(`compare table`, master 957be561).
+- 중간(1221) mix50(base_corenorm 대비): 명시 정답 −0.036 나음(구간 −0.040~−0.032), belief NLL −0.82 나음(구간 −1.04~−0.61) → 멈추지 않음 [확인]. 출처 `<R>/mix50/mid_mix50.json`(`compare mid`, master 1db23a19 이후 코드, 957be561은 표 markdown만 바꿈).
+- 출처: `compare table`·`compare mid`(위 각 줄에 적은 것 밖은 master e704ebc1, Linux CPU 호스트). `<R>` = 학습 호스트 `local/work/area2/compare_run/R/`, gate 결과 사본은 공용 드라이브 `scratch/area2_cmp_R/<칸>/`.
 
 ## 재현·재개 시험 (base_rt, 실행 표 5절)
 - 시작점: base ckpt-407 사본(sha 일치) → 공용 cmp-base_rt. 407 지점 차는 같은 파일이라 0. update 450에서 학습 프로세스 강제 종료 → 같은 명령으로 재시작 → ckpt-407에서 이어 814까지.
