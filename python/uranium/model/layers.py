@@ -32,6 +32,10 @@ class ResMlp(nn.Module):
         return x + self.l2(F.relu(self.l1(F.relu(x))))
 
 
+def call_linear(m, x):
+    return m(x)
+
+
 GRU_SPLIT = "split"
 GRU_X = "x"
 GRU_DREAMER = "dreamer"
@@ -56,22 +60,25 @@ class GruCell(nn.Module):
             self.ln_h = nn.LayerNorm(3 * d)
         self.norm = norm
 
-    def forward(self, x, h):
+    def linears(self) -> list:
+        return [self.xh] if self.form == GRU_DREAMER else [self.x, self.h]
+
+    def forward(self, x, h, lin=call_linear):
         if self.form == GRU_DREAMER:
-            reset, cand, update = self.ln(self.xh(torch.cat([h.to(x.dtype), x], -1))).chunk(3, -1)
+            reset, cand, update = self.ln(lin(self.xh, torch.cat([h.to(x.dtype), x], -1))).chunk(3, -1)
             reset = torch.sigmoid(reset)
             cand = torch.tanh(reset * cand)
             update = torch.sigmoid(update - 1.0)
             return (update * cand + (1.0 - update) * h).to(h.dtype)
         if self.form == GRU_SPLIT:
-            gx = self.ln_x(self.x(x)).chunk(3, -1)
-            gh = self.ln_h(self.h(h)).chunk(3, -1)
+            gx = self.ln_x(lin(self.x, x)).chunk(3, -1)
+            gh = self.ln_h(lin(self.h, h)).chunk(3, -1)
         elif self.form == GRU_X:
-            gx = self.ln_x(self.x(x)).chunk(3, -1)
-            gh = self.h(h).chunk(3, -1)
+            gx = self.ln_x(lin(self.x, x)).chunk(3, -1)
+            gh = lin(self.h, h).chunk(3, -1)
         else:
-            gx = self.x(x).chunk(3, -1)
-            gh = self.h(h).chunk(3, -1)
+            gx = lin(self.x, x).chunk(3, -1)
+            gh = lin(self.h, h).chunk(3, -1)
         r = torch.sigmoid(gx[0] + gh[0])
         z = torch.sigmoid(gx[1] + gh[1])
         cand = torch.tanh(gx[2] + r * gh[2])

@@ -8,7 +8,8 @@ import torch.nn.functional as F
 from uranium.device import train_compiled
 from uranium.kernels import MASKED
 from uranium.model.config import UraniumNetConfig
-from uranium.model.layers import GruCell
+from uranium.model.layers import GruCell, call_linear
+from uranium.model.wgrad import WgradBatch, wgrad_batch
 
 
 @dataclass
@@ -98,8 +99,8 @@ class Core(nn.Module):
         self.dense_writes = False
         self._pos_cache = None
 
-    def gru_input(self, xr):
-        u = self.inp(xr)
+    def gru_input(self, xr, lin=call_linear):
+        u = lin(self.inp, xr)
         return self.inp_ln(u) if self.inp_norm else u
 
     def zero_state(self, b: int, device, dtype=torch.float32) -> State:
@@ -194,30 +195,36 @@ class Core(nn.Module):
             out = out + pe[..., None] * (evh + pvh[ext_age])
         return out.reshape(b, -1)
 
-    def read(self, g, kc, vc, pk, pv, wc, ok, ext=None, ext_age=None):
-        q = self.read_q(g.detach())
+    def read(self, g, kc, vc, pk, pv, wc, ok, ext=None, ext_age=None, lin=call_linear):
+        q = lin(self.read_q, g.detach())
         lv = self.levels - 1
         r = self.attend_mem(q, kc[:, lv], vc[:, lv], pk[lv], pv[lv], wc, ok, self.read_heads, ext, ext_age)
-        return self.read_o(r)
+        return lin(self.read_o, r)
 
-    def new_token(self, g, kc, vc, pk, pv, wc, ok):
-        h = self.write(g)
+    def step_linears(self) -> list:
+        return [self.read_q, self.read_o, self.inp, *self.gru.linears()]
+
+    def write_linears(self) -> list:
+        return [self.write, *(getattr(layer, k) for layer in self.layers for k in ("q", "k", "v", "o", "l1", "l2")), self.read_k, self.read_v]
+
+    def new_token(self, g, kc, vc, pk, pv, wc, ok, lin=call_linear):
+        h = lin(self.write, g)
         levels = [h]
         p0 = self.pos[0].to(h.dtype)
         new_k, new_v = [], []
         for lv, layer in enumerate(self.layers):
             y = layer.ln1(h)
-            kn, vn = layer.k(y), layer.v(y)
+            kn, vn = lin(layer.k, y), lin(layer.v, y)
             new_k.append(kn)
             new_v.append(vn)
-            q = layer.q(y + p0)
+            q = lin(layer.q, y + p0)
             a = self.attend_mem(q, kc[:, lv], vc[:, lv], pk[lv], pv[lv], wc, ok, layer.heads, (kn, vn, torch.ones_like(ok[:, 0])), torch.zeros_like(wc))
-            h = h + layer.o(a)
-            h = h + layer.l2(F.gelu(layer.l1(layer.ln2(h))))
+            h = h + lin(layer.o, a)
+            h = h + lin(layer.l2, F.gelu(lin(layer.l1, layer.ln2(h))))
             levels.append(h)
         y = self.ln_out(h)
-        new_k.append(self.read_k(y))
-        new_v.append(self.read_v(y))
+        new_k.append(lin(self.read_k, y))
+        new_v.append(lin(self.read_v, y))
         return torch.stack(levels, 1), torch.stack(new_k, 1), torch.stack(new_v, 1)
 
     def empty_ext(self, s: State) -> Ext:
@@ -237,7 +244,7 @@ class Core(nn.Module):
             n += 1
         return out
 
-    def step_in_block(self, x, first, g, n, alive, ext: Ext, base: State, pk, pv, rows=None):
+    def step_in_block(self, x, first, g, n, alive, ext: Ext, base: State, pk, pv, rows=None, lin=call_linear):
         if first is not None:
             g = torch.where(first[:, None], torch.zeros_like(g), g)
             n = torch.where(first, torch.zeros_like(n), n)
@@ -249,20 +256,20 @@ class Core(nn.Module):
         ok = valid & alive[:, None] & ~(ext.ok[:, None] & (slots[None] == ext.slot[:, None]))
         e_age = (wc - 1 - ext.slot) % self.tokens
         lv = self.levels - 1
-        r = self.read(g, base.k, base.v, pk, pv, wc, ok, (ext.k[:, lv], ext.v[:, lv], ext.ok), e_age)
-        u = self.gru_input(torch.cat([x, r.to(x.dtype)], 1))
-        g = self.gru(u, g)
+        r = self.read(g, base.k, base.v, pk, pv, wc, ok, (ext.k[:, lv], ext.v[:, lv], ext.ok), e_age, lin)
+        u = self.gru_input(torch.cat([x, r.to(x.dtype)], 1), lin)
+        g = self.gru(u, g, lin)
         slot = wc % self.tokens
         w_ok = valid & alive[:, None] & (slots[None] != slot[:, None])
         if rows is None:
             write = n % self.every == self.every - 1
-            nh, nk, nv = self.new_token(g, base.k, base.v, pk, pv, wc + 1, w_ok)
+            nh, nk, nv = self.new_token(g, base.k, base.v, pk, pv, wc + 1, w_ok, lin)
             wm = write[:, None, None]
             ext = Ext(torch.where(wm, nh.to(ext.h.dtype), ext.h), torch.where(wm, nk.to(ext.k.dtype), ext.k), torch.where(wm, nv.to(ext.v.dtype), ext.v),
                       torch.where(write, slot, ext.slot), ext.ok | write)
         elif rows.numel():
             rows = rows.to(g.device)
-            nh, nk, nv = self.new_token(g[rows], base.k[rows], base.v[rows], pk, pv, wc[rows] + 1, w_ok[rows])
+            nh, nk, nv = self.new_token(g[rows], base.k[rows], base.v[rows], pk, pv, wc[rows] + 1, w_ok[rows], lin)
             ext = Ext(ext.h.index_copy(0, rows, nh.to(ext.h.dtype)), ext.k.index_copy(0, rows, nk.to(ext.k.dtype)), ext.v.index_copy(0, rows, nv.to(ext.v.dtype)),
                       ext.slot.index_copy(0, rows, slot[rows]), ext.ok.index_fill(0, rows, True))
         out = torch.cat([g, r.to(g.dtype)], 1)
@@ -290,11 +297,11 @@ class Core(nn.Module):
         s0 = s0.detach() if detach else s0
         fn = train_compiled("core", _seq_flat) if x.is_cuda and torch.is_grad_enabled() else None
         if fn is None:
-            return self.seq_bank_eager(x, s0, first, self.dense_writes)
-        f = fn(self, x, s0.g, s0.h, s0.n, first)
+            return self.seq_bank_eager(x, s0, first, self.dense_writes, wgrad_batch())
+        f = fn(self, x, s0.g, s0.h, s0.n, first, wgrad_batch())
         return f[0], f[1], State(*f[2:7]), Bank(State(*f[7:12]), *f[12:16])
 
-    def seq_bank_eager(self, x, s0: State, first, dense: bool):
+    def seq_bank_eager(self, x, s0: State, first, dense: bool, batch: bool = False):
         b, t, _ = x.shape
         s = self.refresh(s0)
         base = s
@@ -302,13 +309,16 @@ class Core(nn.Module):
         outs, us, written = [], [], []
         g, n = s.g, s.n
         sched = None if dense else self.write_rows(s.n, first, t)
+        wb = None
+        if batch and torch.is_grad_enabled():
+            wb = WgradBatch([(self.step_linears(), [b] * t), (self.write_linears(), [b] * t if sched is None else [r.numel() for r in sched])])
         for t0 in range(0, t, self.every):
             alive = torch.ones_like(n, dtype=torch.bool)
             ext = self.empty_ext(s)
             cap = ext
             for i in range(t0, min(t, t0 + self.every)):
                 out, u, g, n, alive, ext = self.step_in_block(x[:, i], None if first is None else first[:, i], g, n, alive, ext, s, pk, pv,
-                                                                     None if sched is None else sched[i])
+                                                                     None if sched is None else sched[i], call_linear if wb is None else wb.step(i))
                 hit = n % self.every == 0
                 cap = Ext(torch.where(hit[:, None, None], ext.h, cap.h), torch.where(hit[:, None, None], ext.k, cap.k),
                           torch.where(hit[:, None, None], ext.v, cap.v), ext.slot, cap.ok | hit)
@@ -343,7 +353,7 @@ class Core(nn.Module):
         return self.refresh(State(hs.g.to(device), hs.h.to(device), z, z.clone(), hs.n.to(device)))
 
 
-def _seq_flat(core: Core, x, g, h, n, first):
-    outs, us, s, bank = core.seq_bank_eager(x, State(g, h, h.new_empty(0), h.new_empty(0), n), first, True)
+def _seq_flat(core: Core, x, g, h, n, first, batch: bool = False):
+    outs, us, s, bank = core.seq_bank_eager(x, State(g, h, h.new_empty(0), h.new_empty(0), n), first, True, batch)
     b = bank.base
     return outs, us, s.g, s.h, s.k, s.v, s.n, b.g, b.h, b.k, b.v, b.n, bank.h, bank.k, bank.v, bank.ok

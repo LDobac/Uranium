@@ -5,6 +5,7 @@ import torch
 import torch.nn.functional as F
 
 import model_kit as kit
+from uranium.model.layers import call_linear
 
 
 def mha(q, k, v, heads):
@@ -184,10 +185,10 @@ def test_core_memory_gradient_flows_inside_segment_032_r5():
     assert x.grad[0, m.write_every - 1].abs().sum() > 0
 
 
-def _read_with_query_grad(self, g, kc, vc, pk, pv, wc, ok, ext=None, ext_age=None):
-    q = self.read_q(g)
+def _read_with_query_grad(self, g, kc, vc, pk, pv, wc, ok, ext=None, ext_age=None, lin=call_linear):
+    q = lin(self.read_q, g)
     lv = self.levels - 1
-    return self.read_o(self.attend_mem(q, kc[:, lv], vc[:, lv], pk[lv], pv[lv], wc, ok, self.read_heads, ext, ext_age))
+    return lin(self.read_o, self.attend_mem(q, kc[:, lv], vc[:, lv], pk[lv], pv[lv], wc, ok, self.read_heads, ext, ext_age))
 
 
 def _filled(net, b, seed):
