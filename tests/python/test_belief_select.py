@@ -108,9 +108,10 @@ def test_belief_select_sample_and_slices_same_032_r19(monkeypatch):
 def test_belief_select_same_bits_cuda_gpu_032_r19(monkeypatch, amp):
     if not torch.cuda.is_available():
         pytest.skip("no CUDA")
-    model = _real(d=64, blocks=2).cuda()
-    gr = torch.randn(64, GR, device="cuda")
+    model = _real(d=64, blocks=2)
     y = target(model, 64, 6)
+    model = model.cuda()
+    gr = torch.randn(64, GR, device="cuda")
     y = bm.BeliefTarget(y.idx.cuda(), y.frac.cuda(), y.mask.cuda())
 
     def ctx():
