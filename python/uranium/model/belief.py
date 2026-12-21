@@ -5,11 +5,19 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from uranium.env import env_choice
 from uranium.model.bins import BinLayout, belief_kinds
 from uranium.model.config import (
     BELIEF_SIZES, COND_CROSS, COND_CROSS5, COND_PIECES, NET_CHOICES, TOKENS_GROUP, TOKENS_VALUE, UraniumNetConfig,
 )
 from uranium.model.layers import FeedForward, Mlp
+
+BELIEF_SELECT = "URANIUM_BELIEF_SELECT"
+BELIEF_SELECT_MODES = ("off", "on")
+
+
+def belief_select() -> bool:
+    return env_choice(BELIEF_SELECT, BELIEF_SELECT_MODES, "off") == "on"
 
 
 @dataclass
@@ -235,13 +243,20 @@ class Belief(nn.Module):
     def token_logits(self, h, t0: int = 0, t1: int | None = None):
         t1 = self.n_tok if t1 is None else t1
         cols = self.tok_cols[t0:t1]
-        return torch.einsum("ntd,dtw->ntw", h, self.out_w.to(h.dtype)[:, cols]) + self.out_b.to(h.dtype)[cols]
+        w, b = self.out_w.to(h.dtype), self.out_b.to(h.dtype)
+        if belief_select():
+            flat = cols.reshape(-1)
+            w, b = w.index_select(1, flat).view(w.shape[0], *cols.shape), b.index_select(0, flat).view(cols.shape)
+        else:
+            w, b = w[:, cols], b[cols]
+        return torch.einsum("ntd,dtw->ntw", h, w) + b
 
     def logits(self, gr, idx, frac):
         x0, ckv = self.start(gr)
         h = self.decode(x0, ckv, self.token_embed(idx, frac))
         n = gr.shape[0]
-        return self.token_logits(h).reshape(n, -1)[:, self.col_pos]
+        flat = self.token_logits(h).reshape(n, -1)
+        return flat.index_select(1, self.col_pos) if belief_select() else flat[:, self.col_pos]
 
     def value_nll(self, gr, y: BeliefTarget):
         return self.layout.ce(self.logits(gr, y.idx, y.frac), y.idx, y.frac)
