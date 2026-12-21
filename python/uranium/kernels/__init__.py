@@ -11,6 +11,8 @@ from uranium.env import env_choice
 
 ENTITY_ATTN = "URANIUM_ENTITY_ATTN"
 ENTITY_ATTN_MODES = ("torch", "fused")
+ATTN_TC = "URANIUM_ATTN_TC"
+ATTN_TC_MODES = ("off", "on")
 REQUESTED = "requested:"
 MASKED = -1e9
 WIN_BUILD_ENV = {"TORCH_DONT_CHECK_COMPILER_ABI": "1"}
@@ -132,10 +134,30 @@ def check(net, device) -> str:
     return "fused"
 
 
+def attn_tc_requested() -> bool:
+    return env_choice(ATTN_TC, ATTN_TC_MODES, "off") == "on"
+
+
+def check_tc(attn: str, device, train: bool) -> str:
+    from uranium.kernels import attention
+
+    if not train:
+        return "on" if attn == "fused" and attention.tc_on() else "off"
+    on = attn == "fused" and attn_tc_requested()
+    if on and not attention.tc_supported(device):
+        print(f"[kernels] WARNING: {ATTN_TC}=on needs a CUDA sm80+ training device: the attn_bias fp32 kernel runs (060-R1 ⑥)", file=sys.stderr, flush=True)
+        on = False
+    if on and load("attn_bias_tc") is None:
+        raise KernelError(f"[kernels] attn_bias_tc: {ATTN_TC}=on is requested but the kernel did not build or load ({load_error('attn_bias_tc')}). Fix the build or set {ATTN_TC}=off (060-R1 ⑤)")
+    attention.set_tc(on)
+    return "on" if on else "off"
+
+
 def meta(net, device, train: bool = False, extra: dict | None = None) -> list[str]:
     from uranium.device import impl_settings, train_applied
 
-    applied = {ENTITY_ATTN: check(net, device), **train_applied(device, train), **(extra or {})}
+    attn = check(net, device)
+    applied = {ENTITY_ATTN: attn, ATTN_TC: check_tc(attn, device, train), **train_applied(device, train), **(extra or {})}
     out = []
     for s in impl_settings():
         k, want = s.split("=", 1)
