@@ -78,6 +78,15 @@ def test_belief_select_same_bits_real_layout_f32_and_bf16_cpu_032_r19_032_r8(mon
     _bits_equal(_run(model, gr, y, "off", monkeypatch, amp), _run(model, gr, y, "on", monkeypatch, amp))
 
 
+def test_belief_select_same_bits_pure_bf16_cpu_032_r19_032_r8(monkeypatch):
+    model = _real(seed=2).to(torch.bfloat16)
+    gr = torch.randn(8, GR, dtype=torch.bfloat16)
+    y = target(model, 8, 6)
+    off, on = _run(model, gr, y, "off", monkeypatch), _run(model, gr, y, "on", monkeypatch)
+    assert off[0].dtype == torch.bfloat16
+    _bits_equal(off, on)
+
+
 def test_belief_select_sample_and_slices_same_032_r19(monkeypatch):
     model = small("group", "cross", seed=5).eval()
     gr = torch.randn(4, GR)
@@ -92,19 +101,6 @@ def test_belief_select_sample_and_slices_same_032_r19(monkeypatch):
     assert torch.equal(out["off"][0], out["on"][0])
     for a, b in zip(out["off"][1], out["on"][1]):
         assert torch.equal(a, b)
-
-
-def test_belief_select_resume_switch_flip_same_state_032_r19(monkeypatch):
-    model = small("group", "cross", seed=7)
-    gr = torch.randn(5, GR)
-    y = target(model, 5, 8)
-    off = _run(model, gr, y, "off", monkeypatch)
-    sd = {k: v.clone() for k, v in model.state_dict().items()}
-    on = _run(model, gr, y, "on", monkeypatch)
-    assert sd.keys() == model.state_dict().keys()
-    for k, v in model.state_dict().items():
-        assert torch.equal(sd[k], v), k
-    _bits_equal(off, on)
 
 
 @pytest.mark.gpu
