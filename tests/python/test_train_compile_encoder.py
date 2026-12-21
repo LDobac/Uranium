@@ -168,6 +168,9 @@ def test_compile_encoder_cuda_fused_attention_dropout_recompute_gpu_032_r19_032_
     monkeypatch.setenv("URANIUM_ENTITY_ATTN", "fused")
     monkeypatch.setattr(dv, "_train_fns", {})
     torch._dynamo.reset()
+    monkeypatch.setattr(torch.backends.cuda.matmul, "allow_tf32", False)
+    monkeypatch.setattr(torch.backends.cudnn, "allow_tf32", False)
+    monkeypatch.setattr(torch.backends.cudnn, "deterministic", True)
     net, o = _setup(seed=7, b=8, n=64, **GPU_NET)
     net = net.cuda()
     o = o.to("cuda")
@@ -196,9 +199,11 @@ def test_compile_encoder_cuda_fused_attention_dropout_recompute_gpu_032_r19_032_
     finally:
         net.eval()
         torch._dynamo.reset()
-    tol = 2e-2 if amp else 1e-4
+    tol = 5e-2 if amp else 1e-4
     for x, y in zip(_fields(got)[:3], _fields(ref)[:3]):
-        torch.testing.assert_close(x.float(), y.float(), rtol=tol, atol=tol)
+        x, y = x.float(), y.float()
+        assert float((x - y).norm() / y.norm().clamp_min(1e-12)) <= (1e-2 if amp else 1e-5)
+        torch.testing.assert_close(x, y, rtol=tol, atol=tol)
     assert g_got.keys() == g_ref.keys() and g_ref
     scale = max(float(v.norm()) for v in g_ref.values())
     for k, v in g_ref.items():
