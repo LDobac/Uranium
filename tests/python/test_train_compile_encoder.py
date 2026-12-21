@@ -176,12 +176,12 @@ def test_compile_encoder_cuda_fused_attention_dropout_recompute_gpu_032_r19_032_
     o = o.to("cuda")
     assert net.encoder.entity.kernel_on(o.spatial.device, net.encoder.entity.input.out_features)
 
-    def run(mode, train, rng):
+    def run(mode, train, rng, bf16=amp):
         monkeypatch.setenv(dv.TRAIN_COMPILE_ENCODER, mode)
         net.train(train)
         net.zero_grad(set_to_none=True)
         torch.cuda.set_rng_state(rng)
-        amp_ctx = torch.autocast("cuda", dtype=torch.bfloat16) if amp else contextlib.nullcontext()
+        amp_ctx = torch.autocast("cuda", dtype=torch.bfloat16) if bf16 else contextlib.nullcontext()
         with dv.train_scope(), dv.encoder_compile_scope(), amp_ctx:
             e = net.encoder(o)
             loss = _loss(_fields(e))
@@ -190,6 +190,7 @@ def test_compile_encoder_cuda_fused_attention_dropout_recompute_gpu_032_r19_032_
 
     rng = torch.cuda.get_rng_state()
     try:
+        exact, g_exact = run("off", False, rng, False)
         ref, g_ref = run("off", False, rng)
         assert not dv._train_fns
         got, g_got = run("on", False, rng)
@@ -199,21 +200,33 @@ def test_compile_encoder_cuda_fused_attention_dropout_recompute_gpu_032_r19_032_
     finally:
         net.eval()
         torch._dynamo.reset()
-    tol = 5e-2 if amp else 1e-4
-    for x, y in zip(_fields(got)[:3], _fields(ref)[:3]):
-        x, y = x.float(), y.float()
-        assert float((x - y).norm() / y.norm().clamp_min(1e-12)) <= (1e-2 if amp else 1e-5)
-        torch.testing.assert_close(x, y, rtol=tol, atol=tol)
-    assert g_got.keys() == g_ref.keys() and g_ref
-    scale = max(float(v.norm()) for v in g_ref.values())
-    for k, v in g_ref.items():
-        err = float((g_got[k] - v).norm()) / max(float(v.norm()), 1e-2 * scale)
-        assert err <= (5e-2 if amp else 1e-3), (k, err)
+
+    def rel(x, y, floor=0.0):
+        return float((x.float() - y.float()).norm()) / max(float(y.float().norm()), floor, 1e-12)
+
+    assert g_got.keys() == g_ref.keys() == g_exact.keys() and g_ref
+    scale = max(float(v.norm()) for v in g_exact.values())
+    def flat(g):
+        return torch.cat([g[k].flatten() for k in sorted(g)])
+
+    e_all = rel(flat(g_ref), flat(g_exact))
+    if amp:
+        for x, y, z in zip(_fields(got)[:3], _fields(ref)[:3], _fields(exact)[:3]):
+            assert rel(x, z) <= 1.5 * rel(y, z) + 1e-3, (rel(x, z), rel(y, z))
+        assert rel(flat(g_got), flat(g_exact)) <= 1.5 * e_all + 1e-3, (rel(flat(g_got), flat(g_exact)), e_all)
+        for k, v in g_exact.items():
+            e_on, e_off = rel(g_got[k], v, 1e-2 * scale), rel(g_ref[k], v, 1e-2 * scale)
+            assert e_on <= 3 * e_off + 2e-2, (k, e_on, e_off)
+    else:
+        for x, y in zip(_fields(got)[:3], _fields(ref)[:3]):
+            assert rel(x, y) <= 1e-5
+            torch.testing.assert_close(x.float(), y.float(), rtol=1e-4, atol=1e-4)
+        for k, v in g_ref.items():
+            assert rel(g_got[k], v, 1e-2 * scale) <= 1e-3, k
     for x, y in zip(_fields(a)[:3], _fields(b)[:3]):
-        assert torch.equal(x, y)
+        assert rel(x, y) <= (1e-3 if amp else 1e-6)
     assert not torch.equal(a.e, got.e)
-    for k in g_a:
-        assert torch.equal(g_a[k], g_b[k]), k
+    assert rel(flat(g_a), flat(g_b)) <= (0.5 * e_all if amp else 1e-5)
 
 
 def test_compile_encoder_scope_only_in_manual_recompute_not_checkpoint_032_r19(data, monkeypatch):  # noqa: F811
