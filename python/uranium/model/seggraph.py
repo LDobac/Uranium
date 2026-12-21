@@ -5,6 +5,7 @@ from functools import partial
 
 import torch
 
+from uranium.device import encoder_compile_scope
 from uranium.env import env_choice
 from uranium.feat import N_MAX
 from uranium.model.belief import BeliefTarget
@@ -209,7 +210,8 @@ class SegmentGraphs:
 
     def _forward_body(self, fn, amp: list):
         st = self.state
-        with torch.enable_grad(), plain_chunks(), torch.autograd.graph.saved_tensors_hooks(_pack_nothing, _unpack_nothing), self._amp(amp):
+        with torch.enable_grad(), plain_chunks(), torch.autograd.graph.saved_tensors_hooks(_pack_nothing, _unpack_nothing), self._amp(amp), \
+                encoder_compile_scope():
             loss, parts, _, g, h, n = fn(st["g"], st["h"], st["n"])
         return loss.detach(), {k: v.detach() for k, v in parts.items()}, g.detach(), h.detach(), n.detach()
 
@@ -248,7 +250,7 @@ class SegmentGraphs:
     def _backward_body(self, fn, amp: list) -> None:
         st = self.state
         gb, hb = st["gb"], st["hb"]
-        with torch.enable_grad(), plain_chunks(), self._amp(amp):
+        with torch.enable_grad(), plain_chunks(), self._amp(amp), encoder_compile_scope():
             loss, _, _, go, ho, _ = fn(gb, hb, st["nb"])
         torch.autograd.backward([loss, go, ho], [None, st["dg"], st["dh"]])
 

@@ -8,7 +8,7 @@ import torch
 import torch.nn as nn
 from torch.utils.checkpoint import checkpoint
 
-from uranium.device import train_parts, train_scope
+from uranium.device import encoder_compile_scope, train_parts, train_scope
 from uranium.env import env_choice
 from uranium.model.batch import ActionBatch, ObsBatch
 from uranium.model.belief import Belief, BeliefConfig, BeliefTarget
@@ -345,7 +345,8 @@ def _manual_forward(model: Stage1, win: Window, state: State, drop, weights: Los
     for s0 in range(0, t, seg):
         draws: dict = {}
         saved.append((s0, g, h, n, torch.get_rng_state(), torch.cuda.get_rng_state(dev) if cuda else None, draws))
-        with torch.enable_grad(), plain_chunks(), torch.autograd.graph.saved_tensors_hooks(_pack_nothing, _unpack_nothing), _autocast(amp, cache):
+        with torch.enable_grad(), plain_chunks(), torch.autograd.graph.saved_tensors_hooks(_pack_nothing, _unpack_nothing), _autocast(amp, cache), \
+                encoder_compile_scope():
             loss, p, _, g, h, n = fn(s0, seg, weights, g, h, n, draws)
         loss, g, h, n = loss.detach(), g.detach(), h.detach(), n.detach()
         total = loss if total is None else total + loss
@@ -367,7 +368,7 @@ def window_backward(fn, seg: int, weights: LossWeights, saved: list, amp: list, 
                 torch.cuda.set_rng_state(dev_rng, dev)
             if i:
                 g, h = g.detach().requires_grad_(), h.detach().requires_grad_()
-            with torch.enable_grad(), plain_chunks(), _autocast(amp, cache):
+            with torch.enable_grad(), plain_chunks(), _autocast(amp, cache), encoder_compile_scope():
                 loss, _, _, go, ho, _ = fn(s0, seg, weights, g, h, n, draws)
             outs, grads = ([loss], [None]) if loss.requires_grad else ([], [])
             for o, d in ((go, dg), (ho, dh)):

@@ -6,6 +6,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from uranium.device import ENCODER_PART, train_compiled
 from uranium.kernels import MASKED, entity_attn_requested
 from uranium.model.batch import PER_ENTITY, ObsBatch
 from uranium.model.config import UraniumNetConfig
@@ -76,18 +77,21 @@ class EntityEncoder(nn.Module):
         return self.input(x)
 
     def use_kernel(self, x) -> bool:
-        if self.bias_table is None or x.device.type != "cuda" or entity_attn_requested() != "fused":
+        return self.kernel_on(x.device, x.shape[-1])
+
+    def kernel_on(self, device, d: int) -> bool:
+        if self.bias_table is None or device.type != "cuda" or entity_attn_requested() != "fused":
             return False
         from uranium.kernels.attention import HEAD_DIM, MAX_TABLE_ROWS, require
 
-        return x.shape[-1] // self.heads == HEAD_DIM and self.bias_table.shape[0] <= MAX_TABLE_ROWS and require(x.device)
+        return d // self.heads == HEAD_DIM and self.bias_table.shape[0] <= MAX_TABLE_ROWS and require(device)
 
-    def forward(self, e0, obs: ObsBatch):
+    def forward(self, e0, obs: ObsBatch, fused: bool | None = None):
         mask = obs.entity_mask
         x = e0
         h = self.heads
         bucket = distance_buckets(obs.entity_pos, obs.entity_cat[..., 1], self.buckets) if self.bias_table is not None else None
-        fused = self.use_kernel(x)
+        fused = self.use_kernel(x) if fused is None else fused
         if fused:
             from uranium.kernels.attention import fused as attn_bias
 
@@ -245,11 +249,12 @@ class Encoder(nn.Module):
         return simnorm(self.x_norm(self.x(z)), self.simnorm)
 
     def forward(self, obs: ObsBatch) -> Encoded:
-        e_in, s8, skips = self.front(obs)
-        e = self.entity(e_in, obs)
-        c = self.scalar(obs)
-        x = self.summary(self.pool(e, obs), s8, c, e.dtype)
-        return Encoded(x=x, e=e, s8=s8, skips=skips, c=c, s_raw=self.s_raw(obs))
+        fn = train_compiled(ENCODER_PART, _encode) if obs.spatial.is_cuda and torch.is_grad_enabled() else None
+        if fn is None:
+            x, e, s8, skips, c, s_raw = _encode(self, obs, None)
+        else:
+            x, e, s8, skips, c, s_raw = fn(self, obs, self.entity.kernel_on(obs.spatial.device, self.entity.input.out_features))
+        return Encoded(x=x, e=e, s8=s8, skips=list(skips), c=c, s_raw=s_raw)
 
     def grouped_x(self, obs: ObsBatch, n: np.ndarray, group: int):
         rows, width = obs.entity_mask.shape
@@ -272,3 +277,11 @@ class Encoder(nn.Module):
                 pooled, dtype = p.new_empty((rows,) + tuple(p.shape[1:])), e.dtype
             pooled[idx] = p
         return self.summary(pooled, s8, c, dtype)
+
+
+def _encode(enc: Encoder, obs: ObsBatch, fused: bool | None):
+    e_in, s8, skips = enc.front(obs)
+    e = enc.entity(e_in, obs) if fused is None else enc.entity(e_in, obs, fused)
+    c = enc.scalar(obs)
+    x = enc.summary(enc.pool(e, obs), s8, c, e.dtype)
+    return x, e, s8, skips, c, enc.s_raw(obs)

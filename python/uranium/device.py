@@ -76,7 +76,7 @@ IMPL_SWITCHES = (
     "URANIUM_TRAIN_COMPILE_PARTS", "URANIUM_FEED_HOST", "URANIUM_GATE_FAST",
     "URANIUM_TRAIN_GRAPH", "URANIUM_TRAIN_GRAPH_SEGMENT", "URANIUM_TRAIN_GRAPH_HOST_STATE", "URANIUM_TRAIN_PAD_ENTITIES",
     "URANIUM_TRAIN_PREFETCH", "URANIUM_TRAIN_EMA_GROUP", "URANIUM_TRAIN_ASYNC_PUSH", "URANIUM_TRAIN_WGRAD_BATCH",
-    "URANIUM_BELIEF_SELECT",
+    "URANIUM_BELIEF_SELECT", "URANIUM_TRAIN_COMPILE_ENCODER",
 )
 
 
@@ -94,7 +94,7 @@ def compile_graphs(key: str = "URANIUM_COMPILE") -> bool:
     return env_choice(key, COMPILE_MODES, "off") in ("reduce-overhead", "max-autotune")
 
 
-def compiled(fn, key: str = "URANIUM_COMPILE"):
+def compiled(fn, key: str = "URANIUM_COMPILE", dynamic: bool | None = None):
     mode = env_choice(key, COMPILE_MODES, "off")
     if mode == "off":
         return fn
@@ -103,7 +103,7 @@ def compiled(fn, key: str = "URANIUM_COMPILE"):
     if torch.cuda.is_available() and importlib.util.find_spec("triton") is None:
         print(f"[compile] {key}={mode} needs Triton (Windows: the triton-windows package); running eager", flush=True)
         return fn
-    dynamic = COMPILE_DYNAMIC[env_choice("URANIUM_COMPILE_DYNAMIC", tuple(COMPILE_DYNAMIC), "auto")]
+    dynamic = COMPILE_DYNAMIC[env_choice("URANIUM_COMPILE_DYNAMIC", tuple(COMPILE_DYNAMIC), "auto")] if dynamic is None else dynamic
     torch._dynamo.config.recompile_limit = max(torch._dynamo.config.recompile_limit, COMPILE_RECOMPILE_LIMIT)
     torch._inductor.config.fallback_random = env_choice("URANIUM_COMPILE_RNG", COMPILE_RNG_MODES, "eager") == "eager"
     return torch.compile(fn, mode=None if mode == "default" else mode, dynamic=dynamic)
@@ -113,9 +113,13 @@ TRAIN_COMPILE = "URANIUM_TRAIN_COMPILE"
 TRAIN_COMPILE_PARTS = "URANIUM_TRAIN_COMPILE_PARTS"
 TRAIN_COMPILE_MODES = ("off", "default", "max-autotune-no-cudagraphs")
 TRAIN_PARTS = ("core", "imagine", "head")
+TRAIN_COMPILE_ENCODER = "URANIUM_TRAIN_COMPILE_ENCODER"
+TRAIN_PAD_ENTITIES = "URANIUM_TRAIN_PAD_ENTITIES"
+ENCODER_PART = "encoder"
 FEED_HOST = "URANIUM_FEED_HOST"
 _train_fns: dict = {}
 _train_scope = 0
+_encoder_scope = 0
 
 
 @contextlib.contextmanager
@@ -132,6 +136,24 @@ def in_train_scope() -> bool:
     return _train_scope > 0
 
 
+@contextlib.contextmanager
+def encoder_compile_scope():
+    global _encoder_scope
+    _encoder_scope += 1
+    try:
+        yield
+    finally:
+        _encoder_scope -= 1
+
+
+def _pad_on() -> bool:
+    return os.environ.get(TRAIN_PAD_ENTITIES, "off") not in ("", "off")
+
+
+def encoder_compile_ok() -> bool:
+    return _encoder_scope > 0 and _pad_on()
+
+
 def train_parts() -> tuple:
     if env_choice(TRAIN_COMPILE, TRAIN_COMPILE_MODES, "off") == "off":
         return ()
@@ -140,15 +162,19 @@ def train_parts() -> tuple:
     bad = [p for p in parts if p not in TRAIN_PARTS]
     if bad:
         raise ValueError(f"{TRAIN_COMPILE_PARTS}={raw!r}: unknown parts {bad}, expected {TRAIN_PARTS}")
-    return parts
+    return parts + (ENCODER_PART,) if train_compile_encoder() and _pad_on() else parts
+
+
+def train_compile_encoder() -> bool:
+    return env_choice(TRAIN_COMPILE_ENCODER, ("off", "on"), "off") == "on"
 
 
 def train_compiled(part: str, fn):
-    if not _train_scope or part not in train_parts():
+    if not _train_scope or part not in train_parts() or (part == ENCODER_PART and not encoder_compile_ok()):
         return None
     key = (part, os.environ.get(TRAIN_COMPILE), os.environ.get("URANIUM_COMPILE_DYNAMIC"))
     if key not in _train_fns:
-        _train_fns[key] = compiled(fn, TRAIN_COMPILE)
+        _train_fns[key] = compiled(fn, TRAIN_COMPILE, False) if part == ENCODER_PART else compiled(fn, TRAIN_COMPILE)
     return _train_fns[key]
 
 
