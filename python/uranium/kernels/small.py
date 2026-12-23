@@ -9,8 +9,10 @@ from uranium.kernels import KernelError, load, load_error, on_gpu
 
 SMALL_LINEAR = "URANIUM_SMALL_LINEAR"
 SMALL_LINEAR_MODES = ("torch", "fused")
-MAX_ROWS = 8
-MIN_WEIGHTS = 1 << 18
+MAX_ROWS = 16
+WIDE_ROWS = 2
+WIDE_OUT = 512
+MIN_WEIGHTS = 1 << 17
 _WARNED: set = set()
 
 
@@ -19,8 +21,7 @@ def requested() -> str:
 
 
 def targets(net) -> dict:
-    return {n: m for n, m in net.named_modules() if type(m) is torch.nn.Linear and m.bias is not None and m.weight.numel() >= MIN_WEIGHTS
-            and m.in_features % 256 == 0 and m.out_features % 32 == 0}
+    return {n: m for n, m in net.named_modules() if type(m) is torch.nn.Linear and m.bias is not None and m.weight.numel() >= MIN_WEIGHTS and m.out_features % 32 == 0}
 
 
 def check(net, device, precision: str) -> str:
@@ -42,12 +43,16 @@ def applied(net, device, precision: str) -> dict:
     return {SMALL_LINEAR: check(net, device, precision)} if requested() == "fused" else {}
 
 
-def usable(x) -> bool:
-    return x.dim() == 2 and 0 < x.shape[0] <= MAX_ROWS and x.dtype == torch.float32 and not torch.is_grad_enabled() and not torch.is_autocast_enabled(x.device.type)
+def max_rows(m) -> int:
+    return WIDE_ROWS if m.in_features % 256 and m.out_features > WIDE_OUT else MAX_ROWS
+
+
+def usable(x, rows: int = MAX_ROWS) -> bool:
+    return x.dim() == 2 and 0 < x.shape[0] <= rows and x.dtype == torch.float32 and not torch.is_grad_enabled() and not torch.is_autocast_enabled(x.device.type)
 
 
 def _forward(self, x):
-    return load("core_loop").dense(x.contiguous(), self.weight, self.bias) if usable(x) else F.linear(x, self.weight, self.bias)
+    return load("core_loop").dense(x.contiguous(), self.weight, self.bias) if usable(x, max_rows(self)) else F.linear(x, self.weight, self.bias)
 
 
 def install(net, device, precision: str) -> None:

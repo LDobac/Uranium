@@ -13,12 +13,12 @@ constexpr int MAX_TOKENS = 128;
 constexpr int NG = 256;
 constexpr float MASKED = -1e9f;
 
-template <int NP, int RT>
+template <int NP, int RT, bool PAD>
 __global__ void __launch_bounds__(NP * W) linear_kernel(const float* __restrict__ x, const float* __restrict__ w, const float* __restrict__ b, const float* __restrict__ res, float* __restrict__ out, int R, int I, int O,
                                                        bool gelu) {
   __shared__ float4 xs[NP][RT][W / 4];
   float(*part)[RT][W] = reinterpret_cast<float(*)[RT][W]>(xs);
-  const int wi = threadIdx.x / W, l = threadIdx.x % W, IC = I / NP;
+  const int wi = threadIdx.x / W, l = threadIdx.x % W, IC = PAD ? (I + NP * W - 1) / (NP * W) * W : I / NP;
   const int o = blockIdx.x * W + l, r0 = blockIdx.y * RT, rn = min(RT, R - r0);
   float acc[RT];
 #pragma unroll
@@ -26,12 +26,20 @@ __global__ void __launch_bounds__(NP * W) linear_kernel(const float* __restrict_
   const float* wp = w + (size_t)o * I + wi * IC;
   const float* xp = x + (size_t)r0 * I + wi * IC;
   for (int c = 0; c < IC; c += W) {
+    const int have = I - wi * IC - c;
+    const bool in = !PAD || l < have;
 #pragma unroll
-    for (int r = 0; r < RT; ++r) part[wi][r][l] = r < rn ? xp[(size_t)r * I + c + l] : 0.f;
+    for (int r = 0; r < RT; ++r) part[wi][r][l] = r < rn && in ? xp[(size_t)r * I + c + l] : 0.f;
     __syncthreads();
 #pragma unroll
     for (int j = 0; j < W; j += 4) {
-      const float4 a = *reinterpret_cast<const float4*>(wp + c + j);
+      float4 a;
+      if constexpr (PAD) {
+        const float* p = wp + c + j;
+        a.x = j < have ? p[0] : 0.f, a.y = j + 1 < have ? p[1] : 0.f, a.z = j + 2 < have ? p[2] : 0.f, a.w = j + 3 < have ? p[3] : 0.f;
+      } else {
+        a = *reinterpret_cast<const float4*>(wp + c + j);
+      }
 #pragma unroll
       for (int r = 0; r < RT; ++r) {
         const float4 q = xs[wi][r][j / 4];
@@ -193,10 +201,10 @@ void check(const Tensor& t, torch::ScalarType type, at::IntArrayRef shape, const
 
 const float* ptr(const Tensor& t) { return t.data_ptr<float>(); }
 
-template <int NP, int RT>
+template <int NP, int RT, bool PAD = false>
 void launch(const Tensor& x, const Tensor& w, const float* b, const float* res, float* out, bool gelu) {
   const int R = x.size(0), I = x.size(1), O = w.size(0);
-  linear_kernel<NP, RT><<<dim3(O / W, (R + RT - 1) / RT), NP * W, 0, at::cuda::getCurrentCUDAStream()>>>(ptr(x), ptr(w), b, res, out, R, I, O, gelu);
+  linear_kernel<NP, RT, PAD><<<dim3(O / W, (R + RT - 1) / RT), NP * W, 0, at::cuda::getCurrentCUDAStream()>>>(ptr(x), ptr(w), b, res, out, R, I, O, gelu);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
@@ -205,14 +213,16 @@ Tensor dense(const Tensor& x, const Tensor& w, const Tensor* b = nullptr, const 
   check(w, torch::kFloat, {O, I}, "weight");
   if (b) check(*b, torch::kFloat, {O}, "bias");
   if (res) check(*res, torch::kFloat, {R, O}, "residual");
-  TORCH_CHECK(I % 256 == 0 && O % W == 0, "linear layer ", I, " -> ", O, " is not supported");
+  TORCH_CHECK(O % W == 0, "linear layer ", I, " -> ", O, " is not supported");
   auto out = torch::empty({R, O}, x.options());
   const float *bp = b ? ptr(*b) : nullptr, *rp = res ? ptr(*res) : nullptr;
   float* op = out.data_ptr<float>();
-  if (I % 1024 != 0) launch<8, 8>(x, w, bp, rp, op, gelu);
+  if (I % 256 != 0 && R <= 2) launch<32, 2, true>(x, w, bp, rp, op, gelu);
+  else if (I % 256 != 0) launch<16, 8, true>(x, w, bp, rp, op, gelu);
+  else if (I % 1024 != 0) launch<8, 8>(x, w, bp, rp, op, gelu);
   else if (R <= 2) launch<32, 2>(x, w, bp, rp, op, gelu);
-  else if (R <= 8 && I > 4096) launch<16, 8>(x, w, bp, rp, op, gelu);
-  else if (R <= 8 || I == 4096) launch<32, 8>(x, w, bp, rp, op, gelu);
+  else if (R <= 8 || I == 4096 || (R <= 16 && I >= 3072)) launch<32, 8>(x, w, bp, rp, op, gelu);
+  else if (R <= 16) launch<16, 16>(x, w, bp, rp, op, gelu);
   else launch<8, 16>(x, w, bp, rp, op, gelu);
   return out;
 }

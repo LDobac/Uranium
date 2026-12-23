@@ -45,8 +45,8 @@ def test_small_linear_start_error_and_unsupported_precision_060_r1(monkeypatch, 
 def test_small_linear_targets_and_untouched_reference_032_r19(monkeypatch):
     net = UraniumNet(UraniumNetConfig(), table_columns())
     names = set(sm.targets(net))
-    assert {"heads.type_in", "heads.ar_s", "encoder.map", "encoder.pool.out", "core_skip"} <= names
-    assert all(m.in_features % 256 == 0 and m.out_features % 32 == 0 for m in sm.targets(net).values())
+    assert {"heads.type_in", "heads.ar_s", "encoder.map", "encoder.pool.out", "core_skip", "heads.bypass.query", "encoder.scalar.out"} <= names
+    assert all(m.out_features % 32 == 0 for m in sm.targets(net).values())
     monkeypatch.setenv(sm.SMALL_LINEAR, "fused")
     sm.install(net, "cpu", "f32")
     assert not any("forward" in vars(m) for m in net.modules())
@@ -61,7 +61,7 @@ def test_small_linear_copy_uses_its_own_weights_032_r19(monkeypatch):
     with torch.no_grad():
         twin[0].weight.zero_()
         twin[0].bias.zero_()
-    x = torch.randn(9, 512)
+    x = torch.randn(17, 512)
     assert not twin(x).any() and torch.equal(net(x), torch.nn.functional.linear(x, net[0].weight, net[0].bias))
 
 
@@ -69,13 +69,13 @@ def test_small_linear_only_few_f32_rows_without_gradient_032_r19():
     x = torch.zeros(8, 4)
     assert not sm.usable(x)
     with torch.no_grad():
-        assert sm.usable(x) and not sm.usable(torch.zeros(9, 4)) and not sm.usable(torch.zeros(2, 3, 4)) and not sm.usable(x.double()) and not sm.usable(x[:0])
+        assert sm.usable(x) and not sm.usable(torch.zeros(17, 4)) and not sm.usable(x, 7) and not sm.usable(torch.zeros(2, 3, 4)) and not sm.usable(x.double()) and not sm.usable(x[:0])
         with torch.autocast("cpu", dtype=torch.bfloat16):
             assert not sm.usable(x)
 
 
 @pytest.mark.gpu
-@pytest.mark.parametrize("b", [1, 2, 3, 8, 9])
+@pytest.mark.parametrize("b", [1, 2, 3, 8, 9, 16, 17])
 def test_small_linear_act_same_as_reference_gpu_032_r19_060_r1(monkeypatch, b):
     if not torch.cuda.is_available():
         pytest.skip("no CUDA / ROCm device")
@@ -98,3 +98,20 @@ def test_small_linear_act_same_as_reference_gpu_032_r19_060_r1(monkeypatch, b):
         m = net.heads.type_in
         m.weight.mul_(2)
         torch.testing.assert_close(m(x[:, :1].expand(b, m.in_features)), torch.nn.functional.linear(x[:, :1].expand(b, m.in_features), m.weight, m.bias), rtol=1e-3, atol=1e-3)
+
+
+def test_small_linear_row_limit_by_shape_032_r19():
+    assert sm.max_rows(torch.nn.Linear(5120, 1024)) == 16 and sm.max_rows(torch.nn.Linear(5771, 256)) == 16 and sm.max_rows(torch.nn.Linear(1667, 1024)) == 2
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("i", [1, 31, 255, 257, 395, 550, 1023, 1667, 5771, 256, 768, 1024, 3072, 4096, 5120, 8192])
+def test_small_linear_kernel_same_as_reference_any_width_gpu_032_r19_060_r1(i):
+    if not torch.cuda.is_available():
+        pytest.skip("no CUDA / ROCm device")
+    torch.manual_seed(i)
+    m, mod = torch.nn.Linear(i, 64).cuda(), kernels.load("core_loop")
+    with torch.no_grad():
+        for b in (1, 2, 3, 8, 9, 16, 17, 33):
+            x = torch.randn(b, i, device="cuda")
+            torch.testing.assert_close(mod.dense(x, m.weight, m.bias), torch.nn.functional.linear(x, m.weight, m.bias), rtol=1e-4, atol=2e-5)
