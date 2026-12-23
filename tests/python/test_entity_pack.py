@@ -162,6 +162,50 @@ def test_entity_pack_act_runs_eager_and_matches_graph_032_r19(monkeypatch):
     ga.reset()
 
 
+@pytest.mark.gpu
+@pytest.mark.parametrize("n,width", [([1], 64), ([0, 64], 64), ([65, 130], 192), ([256, 3], 256), ([200, 384], 384), ([100], 100)])
+def test_entity_pack_full_width_same_as_padded_gpu_032_r19_060_r1(monkeypatch, n, width):
+    cfg, net = gpu_net()
+    monkeypatch.setenv(pack.ENTITY_PACK, "on")
+    if pack.full(net.entity, "cuda", "f32") is None:
+        pytest.skip("lane path runs on HIP with 32 lanes")
+    assert pack.full(net.entity, "cuda", "bf16") is None
+    obs = set_lengths(mk.obs(cfg, len(n), width, seed=3).to("cuda"), n)
+    obs.entity_mask[-1, 1] = False
+    m = obs.entity_mask
+    with torch.no_grad():
+        want, got = net.encode(obs), net.encode(obs, pack.FULL)
+        assert torch.isfinite(got.e).all()
+        torch.testing.assert_close(got.e[m], want.e[m], rtol=1e-4, atol=1e-4)
+        torch.testing.assert_close(got.x, want.x, rtol=1e-4, atol=1e-4)
+        tiles = kernels.load("attn_pack").live(pack.full_tiles(net.entity, len(n), width, "cuda"), m.reshape(-1)).cpu()
+    live = [int(r.nonzero().max()) + 1 if r.any() else 0 for r in m.cpu()]
+    assert tiles.tolist() == [[r * width, live[r], i, r * width * width] for r in range(len(n)) for i in range(0, width, pack.TILE)]
+
+
+@pytest.mark.gpu
+def test_entity_pack_graph_uses_full_width_and_follows_lengths_and_weights_032_r19_032_r16(monkeypatch):
+    cfg, net = gpu_net()
+    monkeypatch.setenv(pack.ENTITY_PACK, "on")
+    if pack.full(net.entity, "cuda", "f32") is None:
+        pytest.skip("lane path runs on HIP with 32 lanes")
+    seen, encode = [], pack.encode
+    monkeypatch.setattr(pack, "encode", lambda ent, e0, obs, n: seen.append(n) or encode(ent, e0, obs, n))
+    ga = GraphedAct(net, torch.device("cuda"), "f32")
+    for step, n in enumerate(([40, 7], [128, 1], [3, 90])):
+        if step == 2:
+            net.load_state_dict({k: v * 1.1 if k.startswith("encoder.entity.") and v.is_floating_point() else v for k, v in net.state_dict().items()})
+            ga.reset()
+        obs, st = set_lengths(mk.obs(cfg, 2, 128, seed=step).to("cuda"), n), net.zero_state(2, "cuda")
+        got = ga(obs, st, 0.0, np.array(n))
+        want = net.act(obs, st, 0.0)
+        assert all(torch.equal(got.chosen[k], want.chosen[k]) for k in want.chosen)
+        torch.testing.assert_close(got.head_logp, want.head_logp, rtol=1e-3, atol=1e-3)
+        torch.testing.assert_close(got.state.g, want.state.g, rtol=1e-4, atol=1e-4)
+    assert ga.captures == 2 and not ga.eager_keys and seen == [pack.FULL] * 6
+    ga.reset()
+
+
 def test_entity_pack_layer_weights_follow_weight_changes_032_r16_032_r19():
     ent = mk.tiny_net().entity
     first = pack.layer_weights(ent)

@@ -19,6 +19,22 @@ struct Tile {
   int token, n, first, pair;
 };
 
+__global__ void __launch_bounds__(BQ) live_kernel(const Tile* __restrict__ tiles, const bool* __restrict__ mask, Tile* __restrict__ out) {
+  __shared__ int last;
+  Tile c = tiles[blockIdx.x];
+  if (threadIdx.x == 0) last = 0;
+  __syncthreads();
+  int m = 0;
+  for (int j = threadIdx.x; j < c.n; j += BQ)
+    if (mask[c.token + j]) m = j + 1;
+  atomicMax(&last, m);
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    c.n = last;
+    out[blockIdx.x] = c;
+  }
+}
+
 __global__ void __launch_bounds__(BQ) bucket_kernel(const Tile* __restrict__ tiles, const float* __restrict__ pos, const int64_t* __restrict__ owner, uint8_t* __restrict__ out, int buckets) {
   const Tile c = tiles[blockIdx.x];
   for (int i = c.first; i < min(c.first + BQ, c.n); ++i) {
@@ -142,7 +158,7 @@ __global__ void __launch_bounds__(256) gelu_kernel(float* __restrict__ u, const 
 __device__ __forceinline__ float lane(float v, int j) { return __builtin_bit_cast(float, __builtin_amdgcn_readlane(__builtin_bit_cast(int, v), j)); }
 
 __global__ void __launch_bounds__(32) lane_kernel(const Tile* __restrict__ tiles, const float* __restrict__ qkv, const float* __restrict__ bias, const uint8_t* __restrict__ bucket, const float* __restrict__ table,
-                                                 const bool* __restrict__ key_ok, float* __restrict__ out, int H, int NB, float scale) {
+                                                 const bool* __restrict__ key_ok, float* __restrict__ out, int H, int NB, float scale, int width) {
   constexpr int RQ = BQ / 32, C = 8;
   const Tile c = tiles[blockIdx.x];
   const int h = blockIdx.y, id = threadIdx.x, D = H * DH, in = c.n - c.first;
@@ -218,6 +234,11 @@ __global__ void __launch_bounds__(32) lane_kernel(const Tile* __restrict__ tiles
 #pragma unroll
     for (int d = 0; d < DH; ++d) op[d] = o[r][d] * inv;
   }
+  for (int i = max(in, 0) + id; i < min(BQ, width - c.first); i += 32) {
+    float* op = out + (size_t)(c.token + c.first + i) * D + h * DH;
+#pragma unroll
+    for (int d = 0; d < DH; ++d) op[d] = 0.f;
+  }
 }
 #endif
 
@@ -233,6 +254,16 @@ int64_t check_tiles(const torch::Tensor& t) {
 
 const Tile* tiles_of(const torch::Tensor& t) { return reinterpret_cast<const Tile*>(t.data_ptr<int>()); }
 
+}
+
+torch::Tensor pack_live(torch::Tensor tiles, torch::Tensor mask) {
+  const c10::cuda::CUDAGuard guard(tiles.device());
+  const int64_t T = check_tiles(tiles);
+  check(mask, torch::kBool, {mask.numel()}, "mask");
+  auto out = torch::empty_like(tiles);
+  live_kernel<<<T, BQ, 0, at::cuda::getCurrentCUDAStream()>>>(tiles_of(tiles), mask.data_ptr<bool>(), reinterpret_cast<Tile*>(out.data_ptr<int>()));
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+  return out;
 }
 
 torch::Tensor pack_buckets(torch::Tensor tiles, torch::Tensor pos, torch::Tensor owner, int64_t pairs, int64_t buckets) {
@@ -270,7 +301,7 @@ bool pack_lanes() {
 #endif
 }
 
-torch::Tensor pack_lane_attention(torch::Tensor tiles, torch::Tensor qkv, torch::Tensor bias, torch::Tensor bucket, torch::Tensor table, torch::Tensor key_ok, double scale) {
+torch::Tensor pack_lane_attention(torch::Tensor tiles, torch::Tensor qkv, torch::Tensor bias, torch::Tensor bucket, torch::Tensor table, torch::Tensor key_ok, double scale, int64_t width) {
   TORCH_CHECK(pack_lanes(), "lane attention needs a HIP device with 32 lanes per wave");
   const c10::cuda::CUDAGuard guard(qkv.device());
   const int64_t T = check_tiles(tiles), M = qkv.size(0), H = table.size(0), NB = table.size(1);
@@ -279,7 +310,7 @@ torch::Tensor pack_lane_attention(torch::Tensor tiles, torch::Tensor qkv, torch:
   auto out = torch::empty({M, H * DH}, qkv.options());
 #ifdef URANIUM_LANES
   lane_kernel<<<dim3(T, H), 32, 0, at::cuda::getCurrentCUDAStream()>>>(tiles_of(tiles), qkv.data_ptr<float>(), bias.data_ptr<float>(), bucket.data_ptr<uint8_t>(), table.data_ptr<float>(), key_ok.data_ptr<bool>(),
-                                                                       out.data_ptr<float>(), H, NB, (float)scale);
+                                                                       out.data_ptr<float>(), H, NB, (float)scale, width);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 #endif
   return out;
@@ -308,6 +339,7 @@ torch::Tensor pack_gelu_(torch::Tensor u, torch::Tensor b) {
 }
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+  m.def("live", &pack_live, "tiles with the live length of each row");
   m.def("buckets", &pack_buckets, "distance and owner buckets of packed rows");
   m.def("attention", &pack_attention, "fused attention with the distance bias over packed rows, no gradient");
   m.def("lanes", &pack_lanes, "true where lane_attention runs");

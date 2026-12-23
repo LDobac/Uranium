@@ -237,7 +237,7 @@ class GraphedAct:
         state_copy_(s, state)
         return o, s
 
-    def _capture(self, obs: ObsBatch, state: State, temp: float, split: bool) -> dict:
+    def _capture(self, obs: ObsBatch, state: State, temp: float, split: bool, lengths=None) -> dict:
         g_obs, g_state = self._static(obs, state)
         g = {"obs": g_obs, "state": g_state, "graph": torch.cuda.CUDAGraph()}
         given = core_kernel.Reads(g_state) if split else g_state
@@ -245,18 +245,18 @@ class GraphedAct:
         side.wait_stream(torch.cuda.current_stream(self.device))
         with torch.cuda.stream(side):
             for _ in range(2):
-                probe = self.eager(g["obs"], given, temp)
+                probe = self.eager(g["obs"], given, temp, lengths)
         torch.cuda.current_stream(self.device).wait_stream(side)
         if not self.share:
             with torch.cuda.graph(g["graph"], pool=self.pool, capture_error_mode="thread_local"):
-                g["out"] = self.eager(g["obs"], given, temp)
+                g["out"] = self.eager(g["obs"], given, temp, lengths)
             self.captures += 1
             return g
         keys = list(probe.chosen)
         dst = [shared_view(self.outputs, i, t) for i, t in enumerate(step_tensors(probe))]
         del probe
         with torch.cuda.graph(g["graph"], pool=self.pool, capture_error_mode="thread_local"):
-            out = self.eager(g["obs"], given, temp)
+            out = self.eager(g["obs"], given, temp, lengths)
             for d, t in zip(dst, step_tensors(out), strict=True):
                 d.copy_(t)
             del out
@@ -298,7 +298,7 @@ class GraphedAct:
         try:
             g = self.graphs.get(key)
             if g is None:
-                g = self.graphs[key] = self._capture(obs, state, temp, split)
+                g = self.graphs[key] = self._capture(obs, state, temp, split, pack.full(self.net.entity, self.device, self.precision))
             obs_copy_(g["obs"], obs)
             state_copy_(g["state"], state)
             g["graph"].replay()

@@ -282,6 +282,7 @@ Tensor dense(const Tensor& x, const Tensor& w, const Tensor* b = nullptr, const 
   if (I % 128 != 0 && R <= 2) launch_pad<32, 2>(x, w, bp, rp, op, gelu);
   else if (I % 128 != 0) launch_pad<16, 8>(x, w, bp, rp, op, gelu);
   else if (R <= 2 && !wide) launch_row<8, 2, 4, 1024>(x, w, bp, rp, op, gelu);
+  else if (R > 16) launch_row<8, 16, 4, 128>(x, w, bp, rp, op, gelu);
   else if (R <= 8 || !wide) launch_row<8, 16, 2, 512>(x, w, bp, rp, op, gelu);
   else launch_row<16, 16, 2, 256>(x, w, bp, rp, op, gelu);
   return out;
@@ -366,10 +367,10 @@ std::vector<Tensor> write_step(Tensor g, Tensor k, Tensor v, Tensor pk, Tensor p
   return {torch::stack(hs, 1), torch::stack(ks, 1), torch::stack(vs, 1)};
 }
 
-torch::Tensor dense_step(torch::Tensor x, torch::Tensor w, torch::Tensor b) {
+torch::Tensor dense_step(torch::Tensor x, torch::Tensor w, std::optional<torch::Tensor> b) {
   const c10::cuda::CUDAGuard guard(x.device());
   check(x, torch::kFloat, {x.size(0), w.size(1)}, "x");
-  return dense(x, w, &b);
+  return dense(x, w, b ? &*b : nullptr);
 }
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
