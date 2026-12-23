@@ -68,7 +68,7 @@ class UraniumNet(nn.Module):
     def act(self, obs: ObsBatch, state: State, temp: float = 1.0, generator=None) -> ActOutput:
         enc = self.encode(obs)
         s, u, state = self.core_step(enc.x, state)
-        out = self.heads(self.skip(s, u), enc, obs, None, temp, generator)
+        out = self.heads(self.skip(s, u), enc, obs, None, temp, generator, dists=False)
         return ActOutput(out["chosen"], out["joint"], out["logp"], state)
 
     def forward_seq(self, obs: ObsBatch, labels: ActionBatch, s0: State, t: int, first=None, loc_rows=None) -> SeqOutput:

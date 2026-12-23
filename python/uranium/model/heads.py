@@ -5,6 +5,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from uranium.kernels import MASKED
+from uranium.kernels import select as select_kernel
 from uranium.model.batch import ActionBatch, ObsBatch
 from uranium.model.config import UraniumNetConfig
 from uranium.model.encoder import OWNER_SELF, Encoded
@@ -167,7 +168,7 @@ class PolicyHeads(nn.Module):
         x = x + u.to(x.dtype)
         return masked_log_softmax(self.type_out(x), type_mask)
 
-    def forward(self, sp, enc: Encoded, obs: ObsBatch, labels: ActionBatch | None = None, temp: float = 1.0, generator=None, loc_rows=None) -> dict:
+    def forward(self, sp, enc: Encoded, obs: ObsBatch, labels: ActionBatch | None = None, temp: float = 1.0, generator=None, loc_rows=None, dists: bool = True) -> dict:
         temp = 1.0 if labels is not None else temp
 
         def choose(logp, label):
@@ -185,7 +186,7 @@ class PolicyHeads(nn.Module):
         queued = choose(lp_queued, None if labels is None else labels.queued) * info["uses_queued"].long()
         ar = ar + self.ar_queued(queued)
 
-        sel, ar = self.selected(ar, enc.e, obs, info, None if labels is None else labels.selected.long(), temp, generator)
+        sel, ar = self.selected(ar, enc.e, obs, info, None if labels is None else labels.selected.long(), temp, generator, dists)
 
         logits = (self.tgt_key(enc.e) @ self.tgt_query(ar)[:, :, None]).squeeze(2)
         cap_ok = gather_cap(obs.unit_cap, info["target_cap"]) & obs.entity_mask
@@ -209,11 +210,13 @@ class PolicyHeads(nn.Module):
         dists = {"action": lp_action, "queued": lp_queued, "selected": sel["dists"], "selected_active": sel["active"], "target_unit": lp_tu, "target_loc": lp_loc}
         return {"chosen": chosen, "logp": logp, "joint": logp.sum(1), "entropy": ent, "used": used, "dists": dists}
 
-    def selected(self, ar, e, obs: ObsBatch, info: dict, labels, temp: float, generator):
+    def selected(self, ar, e, obs: ObsBatch, info: dict, labels, temp: float, generator, dists: bool = True):
         b, n, _ = e.shape
         dev = e.device
         keys = self.sel_key(e)
         kd = keys.shape[2]
+        if not dists and labels is None and not torch.is_grad_enabled() and b and 0 < n <= select_kernel.MAX_UNITS and select_kernel.check(self, dev) == "fused":
+            return self.selected_fused(ar, keys, obs, info, temp, generator)
         keys_all = torch.cat([keys, self.sel_end.to(keys.dtype).view(1, 1, kd).expand(b, 1, kd)], 1)
         is_self = obs.entity_cat[..., 1] == OWNER_SELF
         base = gather_cap(obs.unit_cap, info["select_cap"]) & is_self & obs.entity_mask
@@ -259,6 +262,15 @@ class PolicyHeads(nn.Module):
         ar = ar + self.ar_selected(mean_key) * info["uses_select"].to(ar.dtype)[:, None]
         sel = {"units": chosen_units, "chosen": torch.stack(choices, 1), "logp": logp, "entropy": ent, "dists": torch.stack(dists, 1), "active": torch.stack(actives, 1)}
         return sel, ar
+
+    def selected_fused(self, ar, keys, obs: ObsBatch, info: dict, temp: float, generator):
+        b, n, _ = keys.shape
+        base = gather_cap(obs.unit_cap, info["select_cap"]) & (obs.entity_cat[..., 1] == OWNER_SELF) & obs.entity_mask
+        noise = select_kernel.draw(b, n, self.max_select, keys.device, generator) if temp > 0 else None
+        chosen, units, sums, count, logp, ent = select_kernel.select(self, keys, self.sel_query(ar), base, obs.is_building, info, temp, noise)
+        mean_key = (sums / count.clamp_min(1.0)[:, None]).to(ar.dtype)
+        ar = ar + self.ar_selected(mean_key) * info["uses_select"].to(ar.dtype)[:, None]
+        return {"units": units, "chosen": chosen, "logp": logp, "entropy": ent, "dists": None, "active": None}, ar
 
 
 IMAGINE_THRESHOLD = 0.5
