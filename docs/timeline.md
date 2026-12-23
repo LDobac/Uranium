@@ -1110,3 +1110,4 @@
 - 10:31 — 새 리포트: 단계 ① 본 학습(시작 전, 시작 승인 대기) ([근거](report/experiment/2026_12_23_10_26_stage1_main.md)), 학습 속도 개선 2차(넷 합쳐 update −18%) ([근거](report/bench/2026_12_23_10_31_train_speed_opt2.md))
 - 11:51 — 학습 속도 개선 3차 시작, 첫 채택: 앞 계산은 상태만(update 15.80 → 13.64 s) ([근거](report/bench/2026_12_23_11_51_train_speed_opt3.md))
 - 12:54 — 추론 속도 개선: act 배치 16 55.4 → 30.3 ms, 배치 1 20.5 → 10.9 ms, belief 표본 64행 191.8 → 47.1 ms(Linux ROCm 호스트, 무작위 가중치, 스위치 기본 끔) ([근거](report/bench/2026_12_23_12_54_infer_speed_opt.md))
+- 14:17 — 결과: combo 끝(표본 조건, 구간만으로 판정) 명시 정답 mix50 대비 +0.004 나쁨, base_corenorm 대비 −0.265 나음. 본 학습 구성(belief_prepend 뺌) 그대로 ([근거](report/experiment/2026_12_14_02_16_stage1_short_compare.md))
