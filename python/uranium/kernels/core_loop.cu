@@ -256,10 +256,10 @@ Memory memory(const Tensor& k, const Tensor& v, const Tensor& pk, const Tensor& 
 
 }
 
-std::vector<Tensor> read_step(Tensor x, Tensor g, Tensor k, Tensor v, Tensor pk, Tensor pv, Tensor n, Weights w, int64_t every, int64_t heads, double inp_eps, double gru_eps) {
+std::vector<Tensor> read_step(Tensor x, Tensor g, Tensor k, Tensor v, Tensor pk, Tensor pv, Tensor n, c10::optional<Tensor> rows, Weights w, int64_t every, int64_t heads, double inp_eps, double gru_eps) {
   const c10::cuda::CUDAGuard guard(g.device());
-  const Memory m = memory(k, v, pk, pv, n, c10::nullopt, every);
-  const int64_t B = n.size(0), N = g.size(1);
+  const Memory m = memory(k, v, pk, pv, n, rows, every);
+  const int64_t B = rows ? rows->size(0) : n.size(0), N = g.size(1);
   TORCH_CHECK(w.size() == 11 && x.dim() == 2 && x.size(0) == B, "read_step inputs");
   check(x, torch::kFloat, {B, x.size(1)}, "x"), check(g, torch::kFloat, {B, N}, "g");
   const Tensor r = dense(attend(m, m.levels - 1, heads, dense(g, w[0], &w[1]), nullptr, nullptr), w[2], &w[3]);

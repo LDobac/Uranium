@@ -155,7 +155,10 @@ def state_copy_(dst: State, src: State) -> None:
         getattr(dst, f.name).copy_(getattr(src, f.name))
 
 
-def state_put_(bank: State, rows, sub: State) -> None:
+def state_put_(bank: State, rows, sub) -> None:
+    if isinstance(sub, core_kernel.Writes):
+        sub.put_(bank, rows)
+        return
     for f in fields(State):
         full = getattr(bank, f.name)
         full.index_copy_(0, rows, getattr(sub, f.name).to(full.dtype))
@@ -197,7 +200,8 @@ def step_of(keys: list, flat: list) -> Step:
 def first_rows(out: Step, b: int, padded: int) -> Step:
     if padded == b:
         return out
-    return Step({k: v[:b] for k, v in out.chosen.items()}, out.head_logp[:b], out.state.index(slice(0, b)))
+    return Step({k: v[:b] for k, v in out.chosen.items()}, out.head_logp[:b],
+                out.state.first(b) if isinstance(out.state, core_kernel.Writes) else out.state.index(slice(0, b)))
 
 
 class GraphedAct:
@@ -283,6 +287,8 @@ class GraphedAct:
             obs, state = obs.index(idx), state.index(idx)
         if packed:
             return first_rows(self.eager(obs, state, temp, np.append(lengths, np.zeros(bp - b, np.int64))), b, bp)
+        if isinstance(state, core_kernel.Slots):
+            state = state.gather()
         try:
             g = self.graphs.get(key)
             if g is None:
@@ -745,7 +751,8 @@ class ModelPolicy:
                     obs.type_mask[torch.as_tensor(pos, device=self.device)] = torch.as_tensor(np.stack([narrow[int(ok[j])] for j in pos]),
                                                                                              device=self.device)
             rows = torch.as_tensor([sess[i].slot for i in ok], device=self.device)
-            step = self.forward(obs, self.bank.index(rows), temp, ns[ok])
+            fused = core_kernel.check(self.net.core, self.device) == "fused"
+            step = self.forward(obs, core_kernel.Slots(self.bank, rows) if fused else self.bank.index(rows), temp, ns[ok])
             state_put_(self.bank, rows, step.state)
             ch = step.chosen
             packed = torch.cat([ch["action"][:, None], ch["queued"][:, None], ch["selected"], ch["target_unit"][:, None],

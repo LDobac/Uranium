@@ -91,7 +91,7 @@ def test_belief_loop_noise_same_draws_as_reference_032_r19(monkeypatch, many):
 
 @pytest.mark.gpu
 @pytest.mark.parametrize("size,cond", [("M", "cross"), ("S", "prepend")])
-@pytest.mark.parametrize("n,m,temp,kind", [(1, 8, 1.0, "gpu"), (3, 5, 0.7, "cpu"), (4, 2, 1.0, "many"), (33, 1, 1.0, "default"), (5, 1, 0.0, "gpu"), (64, 1, 1.0, "gpu")])
+@pytest.mark.parametrize("n,m,temp,kind", [(1, 8, 1.0, "gpu"), (3, 5, 0.7, "cpu"), (4, 2, 1.0, "many"), (24, 1, 1.0, "gpu"), (25, 1, 0.7, "gpu"), (31, 1, 1.0, "gpu"), (33, 1, 1.0, "default"), (5, 1, 0.0, "gpu"), (64, 1, 1.0, "gpu")])
 def test_belief_loop_same_samples_and_rng_gpu_032_r19_060_r1(monkeypatch, size, cond, n, m, temp, kind):
     if not torch.cuda.is_available():
         pytest.skip("no CUDA / ROCm device")

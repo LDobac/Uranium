@@ -16,7 +16,7 @@ constexpr int WIDE = 32;
 constexpr int NV = 16;
 constexpr float EPS = 1e-5f;
 
-#if (defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)) && !defined(BELIEF_LOOP_SHARED)
+#if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
 #define LANE
 constexpr int RT_MAX = 16;
 __device__ __forceinline__ float lane(float v, int j) { return __builtin_bit_cast(float, __builtin_amdgcn_readlane(__builtin_bit_cast(int, v), j)); }
@@ -352,7 +352,7 @@ torch::Tensor belief_loop(torch::Tensor x0, std::vector<torch::Tensor> blocks, s
   A.offs = offs.data_ptr<int>(), A.bins = bins.data_ptr<int>(), A.ranges = ranges;
   A.x = P(x), A.q = P(q), A.y = P(y), A.z = P(z), A.f = P(f), A.kc = P(kc), A.vc = P(vc), A.lg = P(lg), A.out = out.data_ptr<int64_t>();
   A.R = R, A.B = B, A.V = V, A.bmax = bmax, A.width = width, A.slots = slots, A.itemp = noise ? (float)(1.0 / temp) : 1.f;
-  if (R <= 24) token_loop<8>(A, stream);
+  if (R <= 24 || at::cuda::getCurrentDeviceProperties()->warpSize != W) token_loop<8>(A, stream);
   else token_loop<RT_MAX>(A, stream);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
   return out;

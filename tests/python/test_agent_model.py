@@ -692,3 +692,54 @@ def test_agent_passes_live_entity_counts_032_r19(tmp_path, monkeypatch):
     monkeypatch.setattr(p.net, "act", lambda obs, state, temp, lengths=None, act=p.net.act: seen.append((obs.entity_mask.shape, list(lengths))) or act(obs, state, temp, lengths=lengths))
     p.warmup(1)
     assert seen and all(n == [shape[1]] * shape[0] for shape, n in seen)
+
+
+def core_loop_net(seed):
+    return tiny(seed, summary={"x": 256}, core={"hidden": 512, "input": 256, "gru_norm": True, "gru_form": "dreamer", "inp_norm": True},
+                memory={"d_model": 256, "layers": 2, "heads": 4, "read_heads": 4, "ffn": 512, "tokens": 32})
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("graph", [False, True])
+def test_agent_core_loop_same_play_over_swap_restore_and_growth_032_r19_032_r14(tmp_path, monkeypatch, graph):
+    from uranium.agent.model import GraphedAct
+    from uranium.kernels import core as ck
+
+    gpu_or_skip()
+    a, b = save_ckpt(tmp_path / "a", core_loop_net(9)), save_ckpt(tmp_path / "b", core_loop_net(10))
+    ps = {}
+    for mode in ck.CORE_LOOP_MODES:
+        monkeypatch.setenv(ck.CORE_LOOP, mode)
+        ps[mode] = ModelPolicy(str(a), "cuda", "f32", sample="argmax", graph=graph, capacity=2)
+    assert "URANIUM_CORE_LOOP=fused" in ps["fused"].kernels
+    gs, kept = [game(i) for i in range(3)], {}
+    real = GraphedAct._capture
+
+    def flaky(self, obs, state, temp):
+        if self.net is ps["fused"].net and obs.rows == 4:
+            raise RuntimeError("simulated capture failure")
+        return real(self, obs, state, temp)
+
+    monkeypatch.setattr(GraphedAct, "_capture", flaky)
+    for step in range(20):
+        out = {}
+        for mode, p in ps.items():
+            monkeypatch.setenv(ck.CORE_LOOP, mode)
+            if step == 0:
+                for g in gs[:2]:
+                    p.start(g)
+            if step == 5:
+                p.start(gs[2])
+            if step == 9:
+                kept[mode] = p.slot_state(p.sessions[0].slot)
+            if step == 12:
+                p.set_slot_state(p.sessions[0].slot, kept[mode])
+            if step == 15:
+                p.request_load(str(b))
+            out[mode] = p.act(batch(gs[:2] if step < 5 else gs, step))
+        assert out["torch"] == out["fused"], step
+        torch.testing.assert_close(ps["fused"].last["head_logp"], ps["torch"].last["head_logp"], rtol=1e-3, atol=1e-3)
+    for i in range(3):
+        x, y = (p.slot_state(p.sessions[i].slot) for p in ps.values())
+        assert int(x["n"]) == int(y["n"]) and all(np.allclose(x[k], y[k], rtol=1e-3, atol=1e-3) for k in x)
+    assert ps["fused"].swaps == 1 and not any(p.act_errors for p in ps.values())
