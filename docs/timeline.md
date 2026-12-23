@@ -1111,4 +1111,4 @@
 - 11:51 — 학습 속도 개선 3차 시작, 첫 채택: 앞 계산은 상태만(update 15.80 → 13.64 s) ([근거](report/bench/2026_12_23_11_51_train_speed_opt3.md))
 - 12:54 — 추론 속도 개선: act 배치 16 55.4 → 30.3 ms, 배치 1 20.5 → 10.9 ms, belief 표본 64행 191.8 → 47.1 ms(Linux ROCm 호스트, 무작위 가중치, 스위치 기본 끔) ([근거](report/bench/2026_12_23_12_54_infer_speed_opt.md))
 - 14:17 — 결과: combo 끝(표본 조건, 구간만으로 판정) 명시 정답 mix50 대비 +0.004 나쁨, base_corenorm 대비 −0.265 나음. 본 학습 구성(belief_prepend 뺌) 그대로 ([근거](report/experiment/2026_12_14_02_16_stage1_short_compare.md))
-- 14:13 — 추론 커널 다섯을 실제 가중치·리플레이로 확인: 3,072관측 선택과 belief 표본이 끔과 모두 같음, act 배치 16 53.9 → 34.3 ms, 배치 1 20.4 → 10.9 ms → Linux ROCm 호스트 기본 켬, CUDA는 끔 ([근거](report/bench/2026_12_23_12_54_infer_speed_opt.md))
+- 14:39 — 추론 커널 다섯을 실제 가중치·리플레이로 확인: 선택은 두 대 합쳐 6,144행 중 동점에 가까운 1행만 다르고(끔끼리 배치만 바꿔도 같은 행이 다름) belief 표본은 모두 같음, act 배치 16 53.8 → 34.4 ms, 배치 1 20.4 → 10.9 ms → Linux ROCm 호스트 기본 켬, CUDA는 끔 ([근거](report/bench/2026_12_23_12_54_infer_speed_opt.md))
