@@ -110,6 +110,9 @@ def test_spatial_front_same_as_scatter_mean_gpu_032_r19_060_r1(b, n):
         got = kernels.load(sp.KERNEL).front(obs.spatial.float(), s.scatter(e0), obs.entity_cell.long(), obs.entity_mask)
         torch.testing.assert_close(got, want, rtol=1e-5, atol=1e-6)
         assert torch.equal(got == 0, want == 0) and torch.equal(got, kernels.load(sp.KERNEL).front(obs.spatial.float(), s.scatter(e0), obs.entity_cell.long(), obs.entity_mask))
+        bad = torch.where(obs.entity_mask, obs.entity_cell.long(), torch.full_like(obs.entity_cell.long(), -1))
+        bad[:, ::6] = torch.where(obs.entity_mask[:, ::6], bad[:, ::6], 99_999)
+        assert torch.equal(kernels.load(sp.KERNEL).front(obs.spatial.float(), s.scatter(e0), bad, obs.entity_mask), got)
 
 
 @pytest.mark.gpu

@@ -14,7 +14,9 @@ from uranium.agent import server as sv
 from uranium.agent.model import ACT_MS_WINDOW, CheckpointError, ModelPolicy, WrongModel, autocast, read_weights, shared_view, step_tensors
 from uranium.agent.policies import PolicySpec, Router
 from uranium.model.batch import ObsBatch
+from uranium.model.config import UraniumNetConfig
 from uranium.model.core import State
+from uranium.model.heads import table_columns
 from uranium.model.net import UraniumNet
 from uranium.step import STEP_FRAMES
 
@@ -761,6 +763,32 @@ def test_agent_small_linear_same_play_over_swap_032_r19_060_r1(tmp_path, monkeyp
         on = [n for n, m in ps[mode].net.named_modules() if "forward" in vars(m)]
         assert on == (list(small.targets(ps[mode].net)) if mode == "fused" else []) and (mode == "torch" or on)
     assert "URANIUM_SMALL_LINEAR=fused" in ps["fused"].kernels
+    gs = [game(i) for i in range(2)]
+    for p in ps.values():
+        for g in gs:
+            p.start(g)
+    for step in range(6):
+        if step == 3:
+            for p in ps.values():
+                p.request_load(str(b))
+        assert ps["torch"].act(batch(gs, step)) == ps["fused"].act(batch(gs, step))
+        torch.testing.assert_close(ps["fused"].last["head_logp"], ps["torch"].last["head_logp"], rtol=1e-3, atol=1e-3)
+    assert ps["fused"].swaps == 1 and not any(p.act_errors for p in ps.values())
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("graph", [False, True])
+def test_agent_spatial_fuse_installed_same_play_over_swap_032_r19_060_r1(tmp_path, monkeypatch, graph):
+    from uranium.kernels import spatial
+
+    gpu_or_skip()
+    a, b = save_ckpt(tmp_path / "a", UraniumNet(UraniumNetConfig(), table_columns())), save_ckpt(tmp_path / "b", UraniumNet(UraniumNetConfig(), table_columns()))
+    ps = {}
+    for mode in spatial.SPATIAL_FUSE_MODES:
+        monkeypatch.setenv(spatial.SPATIAL_FUSE, mode)
+        ps[mode] = ModelPolicy(str(a), "cuda", "f32", sample="argmax", graph=graph)
+        assert ("forward" in vars(ps[mode].net.encoder.spatial)) == (mode == "fused")
+    assert "URANIUM_SPATIAL_FUSE=fused" in ps["fused"].kernels
     gs = [game(i) for i in range(2)]
     for p in ps.values():
         for g in gs:
