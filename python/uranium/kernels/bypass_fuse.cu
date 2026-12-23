@@ -11,12 +11,14 @@ constexpr int MAX_WIDTH = 512;
 constexpr int MAX_UNITS = 2048;
 constexpr float MASKED = -1e9f;
 
+__device__ __forceinline__ float larger(float a, float b) { return b > a || b != b ? b : a; }
+
 template <bool MAX>
 __device__ __forceinline__ float reduce(float* buf, int id, float v) {
   buf[id] = v;
   __syncthreads();
   for (int m = T / 2; m > 0; m /= 2) {
-    if (id < m) buf[id] = MAX ? fmaxf(buf[id], buf[id + m]) : buf[id] + buf[id + m];
+    if (id < m) buf[id] = MAX ? larger(buf[id], buf[id + m]) : buf[id] + buf[id + m];
     __syncthreads();
   }
   const float s = buf[0];
@@ -54,7 +56,7 @@ __global__ void __launch_bounds__(T) bypass_kernel(const float* __restrict__ q, 
       s *= scale;
     }
     wt[n] = s;
-    m = fmaxf(m, s);
+    m = larger(m, s);
   }
   m = reduce<true>(buf, id, m);
   const bool any = m != MASKED;

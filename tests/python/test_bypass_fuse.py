@@ -112,6 +112,10 @@ def test_bypass_kernel_same_as_reference_bias_masks_empty_rows_gpu_032_r19_060_r
         torch.testing.assert_close(got, want, rtol=1e-4, atol=2e-5)
         assert b == 1 or not got[1].any()
         torch.testing.assert_close(mod.attend(q, torch.where(mask[:, :, None], e, float("nan")), *args), got, rtol=1e-6, atol=1e-6)
+        if b > 2 and n > 2:
+            q[2, 0] = float("nan")
+            want, got = m.attend(q, e, mask), mod.attend(q, e, *args)
+            assert want[2].isnan().any() and torch.equal(got.isnan(), want.isnan())
 
 
 @pytest.mark.gpu
