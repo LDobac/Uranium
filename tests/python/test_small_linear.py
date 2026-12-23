@@ -104,6 +104,25 @@ def test_small_linear_row_limit_by_shape_032_r19():
     assert sm.max_rows(torch.nn.Linear(5120, 1024)) == 16 and sm.max_rows(torch.nn.Linear(5771, 256)) == 16 and sm.max_rows(torch.nn.Linear(1667, 1024)) == 2
 
 
+def test_small_linear_wide_unaligned_layer_skips_kernel_above_two_rows_032_r19(monkeypatch):
+    seen = []
+
+    class Kernel:
+        def dense(self, x, w, b):
+            seen.append((tuple(x.shape), w.shape[0]))
+            return torch.nn.functional.linear(x, w, b)
+
+    monkeypatch.setattr(sm, "check", lambda net, device, precision: "fused")
+    monkeypatch.setattr(sm, "load", lambda name: Kernel())
+    net = torch.nn.ModuleList([torch.nn.Linear(1667, 1024), torch.nn.Linear(5120, 512)])
+    sm.install(net, "cuda", "f32")
+    with torch.no_grad():
+        for rows in (2, 3, 16, 17):
+            for m in net:
+                m(torch.zeros(rows, m.in_features))
+    assert seen == [((2, 1667), 1024), ((2, 5120), 512), ((3, 5120), 512), ((16, 5120), 512)]
+
+
 @pytest.mark.gpu
 @pytest.mark.parametrize("i", [1, 31, 255, 257, 395, 550, 1023, 1667, 5771, 256, 768, 1024, 3072, 4096, 5120, 8192])
 def test_small_linear_kernel_same_as_reference_any_width_gpu_032_r19_060_r1(i):

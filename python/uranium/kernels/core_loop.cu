@@ -31,7 +31,7 @@ __global__ void __launch_bounds__(NP * W) linear_kernel(const float* __restrict_
 #pragma unroll
     for (int r = 0; r < RT; ++r) part[wi][r][l] = r < rn && in ? xp[(size_t)r * I + c + l] : 0.f;
     __syncthreads();
-#pragma unroll
+#pragma unroll PAD ? 2 : W / 4
     for (int j = 0; j < W; j += 4) {
       float4 a;
       if constexpr (PAD) {
@@ -221,7 +221,7 @@ Tensor dense(const Tensor& x, const Tensor& w, const Tensor* b = nullptr, const 
   else if (I % 256 != 0) launch<16, 8, true>(x, w, bp, rp, op, gelu);
   else if (I % 1024 != 0) launch<8, 8>(x, w, bp, rp, op, gelu);
   else if (R <= 2) launch<32, 2>(x, w, bp, rp, op, gelu);
-  else if (R <= 8 || I == 4096 || (R <= 16 && I >= 3072)) launch<32, 8>(x, w, bp, rp, op, gelu);
+  else if (R <= 8 || I == 4096 || (R <= 16 && I >= 2048 && O <= 1024)) launch<32, 8>(x, w, bp, rp, op, gelu);
   else if (R <= 16) launch<16, 16>(x, w, bp, rp, op, gelu);
   else launch<8, 16>(x, w, bp, rp, op, gelu);
   return out;
