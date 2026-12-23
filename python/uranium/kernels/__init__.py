@@ -99,13 +99,15 @@ def entity_attn_requested() -> str:
 
 
 def entity_attn_unsupported(net) -> str | None:
+    return entity_shape_unsupported(net.entity.bias_table, net.cfg.entity.d_model, net.cfg.entity.heads)
+
+
+def entity_shape_unsupported(table, d: int, heads: int) -> str | None:
     from uranium.kernels.attention import HEAD_DIM, MAX_TABLE_ROWS
 
-    c = net.cfg.entity
-    table = net.entity.bias_table
     if table is None:
         return "distance bias off"
-    width = c.d_model // c.heads
+    width = d // heads
     rows = table.shape[0]
     if width != HEAD_DIM:
         return f"head width {width} != {HEAD_DIM}"

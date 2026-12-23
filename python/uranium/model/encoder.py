@@ -7,7 +7,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from uranium.device import ENCODER_PART, train_compiled
-from uranium.kernels import MASKED, entity_attn_requested
+from uranium.kernels import MASKED, entity_attn_requested, pack
 from uranium.model.batch import PER_ENTITY, ObsBatch
 from uranium.model.config import UraniumNetConfig
 from uranium.model.layers import DownBlock, FeedForward, Mlp, ResBlock, Stem, simnorm
@@ -248,13 +248,21 @@ class Encoder(nn.Module):
         z = torch.cat(parts, 1)
         return simnorm(self.x_norm(self.x(z)), self.simnorm)
 
-    def forward(self, obs: ObsBatch) -> Encoded:
+    def forward(self, obs: ObsBatch, lengths=None) -> Encoded:
+        if not self.training and not torch.is_grad_enabled() and pack.wanted(self.entity, obs.spatial.device, lengths):
+            e_in, s8, skips = self.front(obs)
+            return Encoded(*self.back(pack.encode(self.entity, e_in, obs, lengths), obs, s8, skips))
         fn = train_compiled(ENCODER_PART, _encode) if obs.spatial.is_cuda and torch.is_grad_enabled() else None
         if fn is None:
             x, e, s8, skips, c, s_raw = _encode(self, obs, None)
         else:
             x, e, s8, skips, c, s_raw = fn(self, obs, self.entity.kernel_on(obs.spatial.device, self.entity.input.out_features))
         return Encoded(x=x, e=e, s8=s8, skips=list(skips), c=c, s_raw=s_raw)
+
+    def back(self, e, obs: ObsBatch, s8, skips):
+        c = self.scalar(obs)
+        x = self.summary(self.pool(e, obs), s8, c, e.dtype)
+        return x, e, s8, skips, c, self.s_raw(obs)
 
     def grouped_x(self, obs: ObsBatch, n: np.ndarray, group: int):
         rows, width = obs.entity_mask.shape
@@ -282,6 +290,4 @@ class Encoder(nn.Module):
 def _encode(enc: Encoder, obs: ObsBatch, fused: bool | None):
     e_in, s8, skips = enc.front(obs)
     e = enc.entity(e_in, obs) if fused is None else enc.entity(e_in, obs, fused)
-    c = enc.scalar(obs)
-    x = enc.summary(enc.pool(e, obs), s8, c, e.dtype)
-    return x, e, s8, skips, c, enc.s_raw(obs)
+    return enc.back(e, obs, s8, skips)

@@ -108,7 +108,7 @@ def test_act_takes_no_privileged_input_032_ac5():
     names = {f.name for f in fields(ObsBatch)}
     assert not any("priv" in n for n in names)
     params = list(inspect.signature(UraniumNet.act).parameters)
-    assert params == ["self", "obs", "state", "temp", "generator"]
+    assert params == ["self", "obs", "state", "temp", "generator", "lengths"]
     net = kit.tiny_net()
     o = kit.obs(net.cfg, 3, 5, seed=3)
     with torch.no_grad():

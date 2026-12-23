@@ -18,6 +18,7 @@ from uranium.agent.batch import fields as batch_fields
 from uranium.agent.policies import act_msg
 from uranium.agent.server import Frame, Game, Result
 from uranium.env import env_choice
+from uranium.kernels import pack
 from uranium.model.batch import ObsBatch
 from uranium.model.config import UraniumNetConfig
 from uranium.model.core import State
@@ -202,9 +203,9 @@ class GraphedAct:
         self.inputs: dict = {}
         self.outputs: dict = {}
 
-    def eager(self, obs: ObsBatch, state: State, temp: float) -> Step:
+    def eager(self, obs: ObsBatch, state: State, temp: float, lengths=None) -> Step:
         with autocast(self.device, self.precision):
-            out = self.net.act(obs, state, temp)
+            out = self.net.act(obs, state, temp, lengths=lengths)
         return Step(out.chosen, out.head_logp, out.state)
 
     def reset(self) -> None:
@@ -260,8 +261,10 @@ class GraphedAct:
         self.eager_keys[key] = f"{type(e).__name__}: {e}"
         print(f"[agent] WARNING: graph {key} failed, eager from now on for this key ({type(e).__name__}: {e})", file=sys.stderr, flush=True)
 
-    def __call__(self, obs: ObsBatch, state: State, temp: float) -> Step:
+    def __call__(self, obs: ObsBatch, state: State, temp: float, lengths=None) -> Step:
         b = obs.rows
+        if pack.wanted(self.net.entity, self.device, lengths):
+            return self.eager(obs, state, temp, lengths)
         if self.max_batch and b > self.max_batch:
             return self.eager(obs, state, temp)
         bp = 1 << (b - 1).bit_length()
@@ -341,7 +344,8 @@ class ModelPolicy:
         self._check_dims(w.cfg)
         self.net = UraniumNet(w.cfg, table_columns()).to(self.device).eval()
         load_state(self.net, w.state, w.dir / MODEL_FILE, CheckpointError)
-        self.kernels = kernels.meta(self.net, self.device, extra={**belief_kernel.applied(None, self.device), **select_kernel.applied(self.net.heads, self.device)})
+        self.kernels = kernels.meta(self.net, self.device, extra={**belief_kernel.applied(None, self.device), **select_kernel.applied(self.net.heads, self.device),
+                                                                 **pack.applied(self.net.entity, self.device)})
         self.cfg_dict = w.cfg.to_dict()
         self.checkpoint, self.version, self.sha256 = w.name, w.version, w.sha256
         self.bank = self.net.zero_state(capacity, self.device)
@@ -431,7 +435,7 @@ class ModelPolicy:
                 obs = self._dummy_obs(b, w)
                 for t in temps:
                     try:
-                        self.forward(obs, self.net.zero_state(b, self.device), float(t))
+                        self.forward(obs, self.net.zero_state(b, self.device), float(t), np.full(b, w))
                     except torch.OutOfMemoryError as e:
                         failed.append([b, w, float(t)])
                         print(f"[agent] WARNING: warm-up shape (batch {b}, width {w}, temp {t}) out of memory: {e}", file=sys.stderr, flush=True)
@@ -605,11 +609,11 @@ class ModelPolicy:
                         last_action_unknown=torch.from_numpy(meta["last_action_unknown"][ok]).to(dev))
 
     @torch.no_grad()
-    def forward(self, obs: ObsBatch, state: State, temp: float) -> Step:
+    def forward(self, obs: ObsBatch, state: State, temp: float, lengths=None) -> Step:
         if self.graphed is not None:
-            return self.graphed(obs, state, temp)
+            return self.graphed(obs, state, temp, lengths)
         with autocast(self.device, self.precision):
-            out = self.net.act(obs, state, temp)
+            out = self.net.act(obs, state, temp, lengths=lengths)
         return Step(out.chosen, out.head_logp, out.state)
 
     def _branch_pre(self, frames: list[Frame], sess: list, rc: np.ndarray, idx: list, frame: np.ndarray, host: dict, out: list) -> tuple:
@@ -735,7 +739,7 @@ class ModelPolicy:
                     obs.type_mask[torch.as_tensor(pos, device=self.device)] = torch.as_tensor(np.stack([narrow[int(ok[j])] for j in pos]),
                                                                                              device=self.device)
             rows = torch.as_tensor([sess[i].slot for i in ok], device=self.device)
-            step = self.forward(obs, self.bank.index(rows), temp)
+            step = self.forward(obs, self.bank.index(rows), temp, ns[ok])
             state_put_(self.bank, rows, step.state)
             ch = step.chosen
             packed = torch.cat([ch["action"][:, None], ch["queued"][:, None], ch["selected"], ch["target_unit"][:, None],

@@ -47,8 +47,8 @@ class UraniumNet(nn.Module):
     def entity(self):
         return self.encoder.entity
 
-    def encode(self, obs: ObsBatch) -> Encoded:
-        return self.encoder(obs)
+    def encode(self, obs: ObsBatch, lengths=None) -> Encoded:
+        return self.encoder(obs, lengths)
 
     def zero_state(self, b: int, device=None) -> State:
         dev = device if device is not None else self.core.pos.device
@@ -65,8 +65,8 @@ class UraniumNet(nn.Module):
         return s + self.core_skip(u).to(s.dtype)
 
     @torch.no_grad()
-    def act(self, obs: ObsBatch, state: State, temp: float = 1.0, generator=None) -> ActOutput:
-        enc = self.encode(obs)
+    def act(self, obs: ObsBatch, state: State, temp: float = 1.0, generator=None, lengths=None) -> ActOutput:
+        enc = self.encode(obs, lengths)
         s, u, state = self.core_step(enc.x, state)
         out = self.heads(self.skip(s, u), enc, obs, None, temp, generator, dists=False)
         return ActOutput(out["chosen"], out["joint"], out["logp"], state)

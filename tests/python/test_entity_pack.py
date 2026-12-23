@@ -1,0 +1,139 @@
+import numpy as np
+import pytest
+import torch
+
+import model_kit as mk
+from uranium import device as dv
+from uranium import kernels
+from uranium.agent.model import GraphedAct
+from uranium.kernels import KernelError, pack
+from uranium.model.config import UraniumNetConfig
+from uranium.model.encoder import distance_buckets
+from uranium.model.heads import table_columns
+from uranium.model.net import UraniumNet
+
+
+def set_lengths(obs, n):
+    live = torch.arange(obs.entity_mask.shape[1], device=obs.entity_mask.device)[None] < torch.as_tensor(n, device=obs.entity_mask.device)[:, None]
+    obs.entity_mask[:] = live
+    obs.is_building[:] &= live
+    return obs
+
+
+def test_entity_pack_switch_default_off_and_listed_060_r1(monkeypatch):
+    monkeypatch.delenv(pack.ENTITY_PACK, raising=False)
+    assert not pack.requested()
+    monkeypatch.setenv(pack.ENTITY_PACK, "fused")
+    with pytest.raises(ValueError):
+        pack.requested()
+    assert pack.ENTITY_PACK in dv.IMPL_SWITCHES
+
+
+def test_entity_pack_load_failure_is_start_error_060_r1(monkeypatch):
+    def fail(name):
+        raise RuntimeError(f"simulated {name}")
+
+    monkeypatch.setattr(kernels, "_LOADED", {})
+    monkeypatch.setattr(kernels, "_ERRORS", {})
+    monkeypatch.setattr(kernels, "build", fail)
+    ent = UraniumNet(UraniumNetConfig(), table_columns()).entity
+    monkeypatch.setenv(pack.ENTITY_PACK, "off")
+    assert pack.applied(ent, "cuda") == {}
+    monkeypatch.setenv(pack.ENTITY_PACK, "on")
+    assert pack.applied(ent, "cpu") == {pack.ENTITY_PACK: "off"}
+    with pytest.raises(KernelError, match="simulated attn_pack"):
+        pack.applied(ent, "cuda")
+
+
+def test_entity_pack_unsupported_shape_warns_once_060_r1(monkeypatch, capsys):
+    monkeypatch.setattr(pack, "_WARNED", set())
+    monkeypatch.setattr(pack, "load", lambda name: pytest.fail("loaded"))
+    monkeypatch.setattr(pack, "entity_shape_unsupported", lambda *a: "head width 8 != 32")
+    monkeypatch.setenv(pack.ENTITY_PACK, "on")
+    ent = mk.tiny_net().entity
+    assert pack.check(ent, "cuda") == "off" and pack.check(ent, "cuda") == "off"
+    err = capsys.readouterr().err
+    assert err.count("[kernels] WARNING") == 1 and "head width 8" in err
+
+
+def test_entity_pack_plan_covers_every_live_token_032_r19():
+    n = [0, 1, 64, 65, 130]
+    tiles, index, pairs = pack.plan(n, 130)
+    want = [r * 130 + j for r, k in enumerate(n) for j in range(k)]
+    assert index.tolist() == want and pairs == sum(k * k for k in n)
+    rows = [int(t + i) for t, k, first, _ in tiles for i in range(first, min(first + pack.TILE, k))]
+    assert rows == list(range(sum(n)))
+    assert tiles[:, 3].tolist() == [0, 1, 1 + 64 ** 2, 1 + 64 ** 2] + [1 + 64 ** 2 + 65 ** 2] * 3
+    with pytest.raises(ValueError):
+        pack.plan([131], 130)
+
+
+def test_entity_pack_only_for_batches_without_gradient_032_r19(monkeypatch):
+    seen = []
+    monkeypatch.setattr(pack, "check", lambda ent, dev: "on")
+    monkeypatch.setattr(pack, "encode", lambda ent, e0, obs, n: seen.append(list(n)) or ent(e0, obs))
+    net = mk.tiny_net().eval()
+    obs, one = mk.obs(net.cfg, 3, 6), mk.obs(net.cfg, 2, 6)
+    want = net.act(obs, net.zero_state(3), 0.0)
+    got = net.act(obs, net.zero_state(3), 0.0, lengths=np.array([6, 6, 6]))
+    assert seen == [[6, 6, 6]] and torch.equal(want.state.g, got.state.g) and torch.equal(want.head_logp, got.head_logp)
+    net.act(one, net.zero_state(2), 0.0, lengths=np.array([6, 6]))
+    net.encode(obs, np.array([6, 6, 6]))
+    assert seen == [[6, 6, 6]]
+    net.train()
+    net.act(obs, net.zero_state(3), 0.0, lengths=np.array([6, 6, 6]))
+    assert seen == [[6, 6, 6]]
+
+
+def gpu_net():
+    if not torch.cuda.is_available():
+        pytest.skip("no CUDA / ROCm device")
+    torch.manual_seed(0)
+    cfg = UraniumNetConfig()
+    net = UraniumNet(cfg, table_columns()).cuda().eval()
+    with torch.no_grad():
+        net.entity.bias_table.normal_()
+    return cfg, net
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("n,width", [([1, 64, 65, 130, 0, 17], 192), ([256] * 3, 256), ([5, 3, 9], 64)])
+def test_entity_pack_same_as_padded_gpu_032_r19_060_r1(monkeypatch, n, width):
+    cfg, net = gpu_net()
+    obs = set_lengths(mk.obs(cfg, len(n), width, seed=3).to("cuda"), n)
+    obs.entity_mask[0, 0] = False
+    obs.entity_mask[1, 2] = False
+    with torch.no_grad():
+        monkeypatch.setenv(pack.ENTITY_PACK, "off")
+        want = net.encode(obs, np.array(n))
+        monkeypatch.setenv(pack.ENTITY_PACK, "on")
+        assert pack.wanted(net.entity, "cuda", n)
+        got = net.encode(obs, np.array(n))
+    m = obs.entity_mask
+    torch.testing.assert_close(got.e[m], want.e[m], rtol=1e-4, atol=1e-4)
+    torch.testing.assert_close(got.x, want.x, rtol=1e-4, atol=1e-4)
+    torch.testing.assert_close(got.s8, want.s8, rtol=1e-4, atol=1e-4)
+    tiles, index, pairs = pack.plan(n, width)
+    ix = torch.from_numpy(index).cuda()
+    have = kernels.load("attn_pack").buckets(torch.from_numpy(tiles).cuda(), obs.entity_pos.float().reshape(-1, 2)[ix],
+                                             obs.entity_cat[..., 1].reshape(-1)[ix].long(), pairs, net.entity.buckets)
+    ref = torch.cat([distance_buckets(obs.entity_pos[i:i + 1, :k], obs.entity_cat[i:i + 1, :k, 1], net.entity.buckets).flatten() for i, k in enumerate(n)])
+    assert torch.equal(have.long(), ref)
+
+
+@pytest.mark.gpu
+def test_entity_pack_act_runs_eager_and_matches_graph_032_r19(monkeypatch):
+    cfg, net = gpu_net()
+    n = np.array([40, 7, 63])
+    obs, st = set_lengths(mk.obs(cfg, 3, 64, seed=4).to("cuda"), n), net.zero_state(3, "cuda")
+    ga = GraphedAct(net, torch.device("cuda"), "f32")
+    monkeypatch.setenv(pack.ENTITY_PACK, "on")
+    got = ga(obs, st, 0.0, n)
+    assert not ga.graphs
+    monkeypatch.setenv(pack.ENTITY_PACK, "off")
+    want = ga(obs, st, 0.0, n)
+    assert len(ga.graphs) == 1
+    assert all(torch.equal(got.chosen[k], want.chosen[k]) for k in want.chosen)
+    torch.testing.assert_close(got.head_logp, want.head_logp, rtol=1e-3, atol=1e-3)
+    torch.testing.assert_close(got.state.g, want.state.g, rtol=1e-4, atol=1e-4)
+    ga.reset()

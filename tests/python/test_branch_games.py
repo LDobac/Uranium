@@ -495,9 +495,9 @@ def capture(p) -> list:
     seen = []
     orig = p.forward
 
-    def fwd(obs, state, temp):
+    def fwd(obs, state, temp, lengths=None):
         seen.append({k: getattr(obs, k).clone() for k in ("type_mask", "unit_cap", "loc_class_mask", "scalar", "entity_cat")})
-        return orig(obs, state, temp)
+        return orig(obs, state, temp, lengths)
 
     p.forward = fwd
     return seen

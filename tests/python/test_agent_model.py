@@ -265,11 +265,11 @@ def test_model_batch_error_ends_only_that_batch_032_r14_062_r2(tmp_path, monkeyp
     real = p.forward
     calls = []
 
-    def flaky(obs, state, temp):
+    def flaky(obs, state, temp, lengths=None):
         calls.append(obs.rows)
         if len(calls) == 2:
             raise RuntimeError("boom")
-        return real(obs, state, temp)
+        return real(obs, state, temp, lengths)
 
     monkeypatch.setattr(p, "forward", flaky)
     out = p.act(batch(gs, 0))
@@ -450,9 +450,9 @@ def test_eval_server_batch_within_warmup_range_020_r15_k566(tmp_path, monkeypatc
     rows = []
     forward = p.forward
 
-    def record(obs, state, temp):
+    def record(obs, state, temp, lengths=None):
         rows.append(obs.rows)
-        return forward(obs, state, temp)
+        return forward(obs, state, temp, lengths)
 
     monkeypatch.setattr(p, "forward", record)
     gs = [game(i) for i in range(20)]
@@ -677,3 +677,16 @@ def test_agent_meta_select_kernel_060_r1(tmp_path, monkeypatch):
     monkeypatch.setenv("URANIUM_SELECT_LOOP", "fused")
     p = ModelPolicy(str(tmp_path / "ck"), "cpu", "f32")
     assert "URANIUM_SELECT_LOOP=torch" in p.kernels and "URANIUM_SELECT_LOOP=fused" not in p.kernels
+
+
+def test_agent_passes_live_entity_counts_032_r19(tmp_path, monkeypatch):
+    from uranium.kernels import pack
+
+    save_ckpt(tmp_path / "ck", mk.tiny_net(side=128))
+    monkeypatch.setenv(pack.ENTITY_PACK, "on")
+    p = ModelPolicy(str(tmp_path / "ck"), "cpu", "f32")
+    assert "URANIUM_ENTITY_PACK=off" in p.kernels
+    seen = []
+    monkeypatch.setattr(p.net, "act", lambda obs, state, temp, lengths=None, act=p.net.act: seen.append((obs.entity_mask.shape, list(lengths))) or act(obs, state, temp, lengths=lengths))
+    p.warmup(1)
+    assert seen and all(n == [shape[1]] * shape[0] for shape, n in seen)
