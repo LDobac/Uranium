@@ -161,7 +161,7 @@ __global__ void __launch_bounds__(32) lane_kernel(const Tile* __restrict__ tiles
                                                  const bool* __restrict__ key_ok, float* __restrict__ out, int H, int NB, float scale, int width) {
   constexpr int RQ = BQ / 32, C = 8;
   const Tile c = tiles[blockIdx.x];
-  const int h = blockIdx.y, id = threadIdx.x, D = H * DH, in = c.n - c.first;
+  const int h = blockIdx.y, id = threadIdx.x, D = H * DH, in = c.n - c.first, keys = in > 0 ? c.n : 0;
   const size_t S = 3 * D;
   const float* base = qkv + c.token * S + h * DH;
   const float* bh = bias + h * DH;
@@ -177,7 +177,7 @@ __global__ void __launch_bounds__(32) lane_kernel(const Tile* __restrict__ tiles
 #pragma unroll
     for (int d = 0; d < DH; ++d) q[r][d] = base[row * S + d] + bh[d], o[r][d] = 0.f;
   }
-  for (int j0 = 0; j0 < c.n; j0 += C) {
+  for (int j0 = 0; j0 < keys; j0 += C) {
     float k[C], v[C], s[RQ][C], mx[RQ];
 #pragma unroll
     for (int j = 0; j < C; ++j) {

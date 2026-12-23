@@ -281,7 +281,9 @@ Tensor dense(const Tensor& x, const Tensor& w, const Tensor* b = nullptr, const 
   const bool wide = I * O >= (int64_t)1 << 25;
   if (I % 128 != 0 && R <= 2) launch_pad<32, 2>(x, w, bp, rp, op, gelu);
   else if (I % 128 != 0) launch_pad<16, 8>(x, w, bp, rp, op, gelu);
-  else if (R <= 2 && !wide) launch_row<8, 2, 4, 1024>(x, w, bp, rp, op, gelu);
+  else if (R <= 2 && wide) launch_row<2, 2, 2, 1024>(x, w, bp, rp, op, gelu);
+  else if (R <= 2 && (I <= 1024 || O <= 512)) launch_row<16, 2, 1, 1024>(x, w, bp, rp, op, gelu);
+  else if (R <= 2) launch_row<8, 2, 4, 1024>(x, w, bp, rp, op, gelu);
   else if (R > 16) launch_row<8, 16, 4, 128>(x, w, bp, rp, op, gelu);
   else if (R <= 8 || !wide) launch_row<8, 16, 2, 512>(x, w, bp, rp, op, gelu);
   else launch_row<16, 16, 2, 256>(x, w, bp, rp, op, gelu);
