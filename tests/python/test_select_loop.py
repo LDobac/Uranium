@@ -110,3 +110,50 @@ def test_select_loop_same_as_reference_gpu_032_r19_060_r1(monkeypatch, b, n, tem
     torch.testing.assert_close(y["logp"], x["logp"], rtol=1e-4, atol=1e-4)
     torch.testing.assert_close(y["entropy"], x["entropy"], rtol=1e-4, atol=1e-4)
     torch.testing.assert_close(ya, xa, rtol=1e-4, atol=1e-4)
+
+
+@pytest.mark.gpu
+def test_select_loop_last_supported_width_gpu_032_r19(monkeypatch):
+    if not torch.cuda.is_available():
+        pytest.skip("no CUDA / ROCm device")
+    cfg, h = heads()
+    h, n = h.cuda(), sk.MAX_UNITS
+    obs = mk.obs(cfg, 2, n, seed=2).to("cuda")
+    obs.unit_cap[:] = True
+    gen = torch.Generator("cuda").manual_seed(2)
+    e, ar = torch.randn(2, n, cfg.entity.d_model, device="cuda", generator=gen), torch.randn(2, cfg.heads.ar, device="cuda", generator=gen)
+    info = h.table.info((h.table.uses_select == 1).nonzero().flatten()[:2])
+    out = {}
+    with torch.no_grad():
+        for mode in sk.SELECT_LOOP_MODES:
+            monkeypatch.setenv(sk.SELECT_LOOP, mode)
+            out[mode] = h.selected(ar, e, obs, info, None, 1.0, torch.Generator("cuda").manual_seed(3), dists=False)[0]
+    assert torch.equal(out["torch"]["chosen"], out["fused"]["chosen"]) and torch.equal(out["torch"]["units"], out["fused"]["units"])
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("precision", ["f32", "bf16"])
+@pytest.mark.parametrize("temp", [0.0, 1.0])
+def test_select_loop_graph_replay_same_as_eager_gpu_032_r19(monkeypatch, precision, temp):
+    if not torch.cuda.is_available():
+        pytest.skip("no CUDA / ROCm device")
+    if precision == "bf16" and torch.version.hip:
+        pytest.skip("bf16 is the CUDA host precision (032-R8)")
+    from uranium.agent.model import GraphedAct
+    from uranium.model.net import UraniumNet
+
+    monkeypatch.setenv(sk.SELECT_LOOP, "fused")
+    torch.manual_seed(0)
+    net = UraniumNet(UraniumNetConfig(), table_columns()).cuda().eval()
+    ga = GraphedAct(net, torch.device("cuda"), precision)
+    st = net.zero_state(2, "cuda")
+    ga(mk.obs(net.cfg, 2, 64, seed=1).to("cuda"), st, temp)
+    obs = mk.obs(net.cfg, 2, 64, seed=2).to("cuda")
+    torch.cuda.manual_seed(5)
+    got = ga(obs, st, temp)
+    torch.cuda.manual_seed(5)
+    want = ga.eager(obs, st, temp)
+    assert len(ga.graphs) == 1 and not ga.eager_keys
+    assert all(torch.equal(got.chosen[k], want.chosen[k]) for k in want.chosen)
+    torch.testing.assert_close(got.head_logp, want.head_logp, rtol=1e-3, atol=1e-3)
+    ga.reset()

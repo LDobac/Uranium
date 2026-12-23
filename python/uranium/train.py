@@ -412,7 +412,7 @@ class Trainer:
         from uranium.kernels import belief as belief_kernel
 
         try:
-            self.kernels = kernels.meta(self.model.net, self.device, train=True, extra=belief_kernel.applied(self.model.belief, self.device))
+            self.kernels = kernels.meta(self.model.net, self.device, train=True, extra={**kernels.act_only(), **belief_kernel.applied(self.model.belief, self.device)})
         except (kernels.KernelError, ValueError):
             self.ctx.close()
             raise

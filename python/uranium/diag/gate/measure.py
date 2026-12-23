@@ -227,7 +227,7 @@ class GatePass:
 
         self.host = feed_host(self.device)
         self.impl = kernels.meta(self.model.net, self.device, extra={FEED_HOST: "on" if self.host else "off", GATE_FAST: "on" if gate_fast() else "off",
-                                                                       **belief_kernel.applied(self.model.belief, self.device)})
+                                                                       **kernels.act_only(), **belief_kernel.applied(self.model.belief, self.device)})
         self.hosted = None
         self.starts = self._start_keys(starts or [])
         self.branch = self._branch_keys()

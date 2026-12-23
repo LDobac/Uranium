@@ -134,6 +134,13 @@ def check(net, device) -> str:
     return "fused"
 
 
+def act_only() -> dict:
+    from uranium.kernels import pack, select
+
+    out = {select.SELECT_LOOP: "torch"} if select.requested() == "fused" else {}
+    return {**out, pack.ENTITY_PACK: "off"} if pack.requested() else out
+
+
 def meta(net, device, train: bool = False, extra: dict | None = None) -> list[str]:
     from uranium.device import impl_settings, train_applied
 

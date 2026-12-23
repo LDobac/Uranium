@@ -138,7 +138,7 @@ __global__ void __launch_bounds__(WG) select_kernel(const float* __restrict__ ke
     if (id == 0) chosen[(size_t)r * K + k] = pick;
     if (!is_end) {
       taken += 1.f;
-      if (id == 0) units[(size_t)r * N + pick] = true;
+      if (id == pick % WG) units[(size_t)r * N + pick] = true;
       if (k == 0) first_building = building[(size_t)r * N + pick];
     }
     ended = is_end;

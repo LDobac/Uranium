@@ -1226,8 +1226,11 @@ def test_belief_sample_generators_same_032_r19(tiny):
 
 def test_gate_records_used_belief_kernel_060_r1(tiny, monkeypatch):
     monkeypatch.setenv("URANIUM_BELIEF_LOOP", "fused")
+    monkeypatch.setenv("URANIUM_SELECT_LOOP", "fused")
+    monkeypatch.setenv("URANIUM_ENTITY_PACK", "on")
     p = _pass(tiny, tiny["base"] / "belief_loop")
     try:
+        assert {"URANIUM_SELECT_LOOP=torch", "requested:URANIUM_SELECT_LOOP=fused", "URANIUM_ENTITY_PACK=off", "requested:URANIUM_ENTITY_PACK=on"} <= set(p.impl)
         assert "URANIUM_BELIEF_LOOP=torch" in p.impl and "requested:URANIUM_BELIEF_LOOP=fused" in p.impl
     finally:
         p.close()

@@ -159,9 +159,12 @@ def test_belief_loop_graph_replay_reads_live_weights_gpu_032_r19(monkeypatch, te
 @pytest.mark.cpp
 def test_belief_loop_start_checks_record_used_kernel_060_r1(data, monkeypatch):  # noqa: F811
     monkeypatch.setenv(bk.BELIEF_LOOP, "fused")
+    monkeypatch.setenv("URANIUM_SELECT_LOOP", "fused")
+    monkeypatch.setenv("URANIUM_ENTITY_PACK", "on")
     tr = make(data)
     try:
         assert f"{bk.BELIEF_LOOP}=torch" in tr.kernels and f"requested:{bk.BELIEF_LOOP}=fused" in tr.kernels
         assert f"{bk.BELIEF_LOOP}=fused" not in tr.kernels
+        assert "URANIUM_SELECT_LOOP=torch" in tr.kernels and "URANIUM_ENTITY_PACK=off" in tr.kernels
     finally:
         tr.close()

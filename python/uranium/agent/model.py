@@ -193,6 +193,12 @@ def step_of(keys: list, flat: list) -> Step:
     return Step(dict(zip(keys, flat[:n])), flat[n], State(*flat[n + 1:]))
 
 
+def first_rows(out: Step, b: int, padded: int) -> Step:
+    if padded == b:
+        return out
+    return Step({k: v[:b] for k, v in out.chosen.items()}, out.head_logp[:b], out.state.index(slice(0, b)))
+
+
 class GraphedAct:
     def __init__(self, net: UraniumNet, device: torch.device, precision: str, max_batch: int = 0, share: bool = True):
         self.net, self.device, self.precision, self.max_batch, self.share = net, device, precision, max_batch, share
@@ -263,18 +269,19 @@ class GraphedAct:
 
     def __call__(self, obs: ObsBatch, state: State, temp: float, lengths=None) -> Step:
         b = obs.rows
-        if pack.wanted(self.net.entity, self.device, lengths):
-            return self.eager(obs, state, temp, lengths)
-        if self.max_batch and b > self.max_batch:
+        packed = pack.wanted(self.net.entity, self.device, lengths)
+        if not packed and self.max_batch and b > self.max_batch:
             return self.eager(obs, state, temp)
         bp = 1 << (b - 1).bit_length()
         key = (float(temp), bp, obs.entity_mask.shape[1])
-        if key in self.eager_keys:
+        if not packed and key in self.eager_keys:
             return self.eager(obs, state, temp)
         full_obs, full_state = obs, state
         if bp != b:
             idx = torch.cat([torch.arange(b, device=self.device), torch.zeros(bp - b, dtype=torch.long, device=self.device)])
             obs, state = obs.index(idx), state.index(idx)
+        if packed:
+            return first_rows(self.eager(obs, state, temp, np.append(lengths, np.zeros(bp - b, np.int64))), b, bp)
         try:
             g = self.graphs.get(key)
             if g is None:
@@ -286,9 +293,7 @@ class GraphedAct:
             self._fall_back(key, e)
             return self.eager(full_obs, full_state, temp)
         out: Step = g["out"]
-        if bp == b:
-            return out
-        return Step({k: v[:b] for k, v in out.chosen.items()}, out.head_logp[:b], out.state.index(slice(0, b)))
+        return first_rows(out, b, bp)
 
 
 @dataclass
