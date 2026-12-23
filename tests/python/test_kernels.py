@@ -44,6 +44,27 @@ def test_060_r1_backend_default_requests_fused(monkeypatch, backend):
     assert kernels.entity_attn_requested() == "fused"
 
 
+LOOPS = {"URANIUM_BELIEF_LOOP": "fused", "URANIUM_SELECT_LOOP": "fused", "URANIUM_ENTITY_PACK": "on", "URANIUM_CORE_LOOP": "fused", "URANIUM_SMALL_LINEAR": "fused"}
+
+
+@pytest.mark.parametrize("backend,want", [("rocm", LOOPS), ("cuda", {}), ("cpu", {})])
+def test_060_r1_inference_kernels_default_on_rocm_only(monkeypatch, backend, want):
+    for k in LOOPS:
+        monkeypatch.delenv(k, raising=False)
+    monkeypatch.setattr(device.torch.backends.cudnn, "benchmark", False)
+    device.configure(backend)
+    assert {k: v for k in LOOPS if (v := device.os.environ.get(k))} == want
+
+
+def test_060_r1_inference_kernels_off_switch_beats_the_default(monkeypatch):
+    off = {k: "off" if v == "on" else "torch" for k, v in LOOPS.items()}
+    for k, v in off.items():
+        monkeypatch.setenv(k, v)
+    monkeypatch.setattr(device.torch.backends.cudnn, "benchmark", False)
+    device.configure("rocm")
+    assert {k: device.os.environ[k] for k in LOOPS} == off
+
+
 def test_060_r1_cpu_backend_sets_no_kernel(monkeypatch):
     monkeypatch.delenv(ENTITY_ATTN, raising=False)
     device.configure("cpu")
