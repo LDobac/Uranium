@@ -296,7 +296,14 @@ std::vector<Tensor> write_step(Tensor g, Tensor k, Tensor v, Tensor pk, Tensor p
   return {torch::stack(hs, 1), torch::stack(ks, 1), torch::stack(vs, 1)};
 }
 
+torch::Tensor dense_step(torch::Tensor x, torch::Tensor w, torch::Tensor b) {
+  const c10::cuda::CUDAGuard guard(x.device());
+  check(x, torch::kFloat, {x.size(0), w.size(1)}, "x");
+  return dense(x, w, &b);
+}
+
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("read_step", &read_step, "memory read, core input and GRU of one act step, no gradient");
   m.def("write_step", &write_step, "new memory token of the due rows, no gradient");
+  m.def("dense", &dense_step, "linear layer of a few rows, no gradient");
 }

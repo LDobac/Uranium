@@ -1,0 +1,83 @@
+import pytest
+import torch
+
+import model_kit as mk
+from uranium import device as dv
+from uranium import kernels
+from uranium.kernels import KernelError
+from uranium.kernels import small as sm
+from uranium.model.config import UraniumNetConfig
+from uranium.model.heads import table_columns
+from uranium.model.net import UraniumNet
+
+
+def test_small_linear_switch_default_reference_and_listed_060_r1(monkeypatch):
+    monkeypatch.delenv(sm.SMALL_LINEAR, raising=False)
+    assert sm.requested() == "torch"
+    monkeypatch.setenv(sm.SMALL_LINEAR, "on")
+    with pytest.raises(ValueError):
+        sm.requested()
+    assert sm.SMALL_LINEAR in dv.IMPL_SWITCHES
+
+
+def test_small_linear_start_error_and_unsupported_precision_060_r1(monkeypatch, capsys):
+    def fail(name):
+        raise RuntimeError(f"simulated {name}")
+
+    monkeypatch.setattr(kernels, "_LOADED", {})
+    monkeypatch.setattr(kernels, "_ERRORS", {})
+    monkeypatch.setattr(kernels, "build", fail)
+    monkeypatch.setattr(sm, "_WARNED", set())
+    monkeypatch.setenv(sm.SMALL_LINEAR, "torch")
+    assert sm.applied("cuda", "f32") == {}
+    monkeypatch.setenv(sm.SMALL_LINEAR, "fused")
+    assert sm.applied("cpu", "f32") == {sm.SMALL_LINEAR: "torch"}
+    assert sm.check("cuda", "bf16") == "torch" and sm.check("cuda", "bf16") == "torch"
+    assert capsys.readouterr().err.count("[kernels] WARNING") == 1
+    with pytest.raises(KernelError, match="simulated core_loop"):
+        sm.applied("cuda", "f32")
+
+
+def test_small_linear_targets_and_untouched_reference_032_r19(monkeypatch):
+    net = UraniumNet(UraniumNetConfig(), table_columns())
+    names = set(sm.targets(net))
+    assert {"heads.type_in", "heads.ar_s", "encoder.map", "encoder.pool.out", "core_skip"} <= names
+    assert all(m.in_features % 256 == 0 and m.out_features % 32 == 0 for m in sm.targets(net).values())
+    monkeypatch.setenv(sm.SMALL_LINEAR, "fused")
+    sm.install(net, "cpu", "f32")
+    assert not any("forward" in vars(m) for m in net.modules())
+
+
+def test_small_linear_only_few_f32_rows_without_gradient_032_r19():
+    x = torch.zeros(8, 4)
+    assert not sm.usable(x)
+    with torch.no_grad():
+        assert sm.usable(x) and not sm.usable(torch.zeros(9, 4)) and not sm.usable(torch.zeros(2, 3, 4)) and not sm.usable(x.double()) and not sm.usable(x[:0])
+        with torch.autocast("cpu", dtype=torch.bfloat16):
+            assert not sm.usable(x)
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("b", [1, 2, 3, 8, 9])
+def test_small_linear_act_same_as_reference_gpu_032_r19_060_r1(monkeypatch, b):
+    if not torch.cuda.is_available():
+        pytest.skip("no CUDA / ROCm device")
+    torch.manual_seed(0)
+    net = UraniumNet(UraniumNetConfig(), table_columns()).cuda().eval()
+    obs, st = mk.obs(net.cfg, b, 64, seed=b).to("cuda"), net.zero_state(b, "cuda")
+    monkeypatch.setenv(sm.SMALL_LINEAR, "fused")
+    want = net.act(obs, st, 0.0)
+    keys = list(net.state_dict())
+    sm.install(net, "cuda", "f32")
+    assert list(net.state_dict()) == keys and sum("forward" in vars(m) for m in net.modules()) == len(sm.targets(net))
+    got = net.act(obs, st, 0.0)
+    assert all(torch.equal(got.chosen[k], want.chosen[k]) for k in want.chosen)
+    torch.testing.assert_close(got.head_logp, want.head_logp, rtol=1e-3, atol=1e-3)
+    torch.testing.assert_close(got.state.g, want.state.g, rtol=1e-3, atol=2e-4)
+    with torch.no_grad():
+        for n, m in sm.targets(net).items():
+            x = torch.randn(b, m.in_features, device="cuda")
+            torch.testing.assert_close(m(x), torch.nn.functional.linear(x, m.weight, m.bias), rtol=1e-3, atol=1e-3, msg=lambda t, n=n: f"{n}: {t}")
+        m = net.heads.type_in
+        m.weight.mul_(2)
+        torch.testing.assert_close(m(x[:, :1].expand(b, m.in_features)), torch.nn.functional.linear(x[:, :1].expand(b, m.in_features), m.weight, m.bias), rtol=1e-3, atol=1e-3)

@@ -135,11 +135,13 @@ def check(net, device) -> str:
 
 
 def act_only() -> dict:
-    from uranium.kernels import core, pack, select
+    from uranium.kernels import core, pack, select, small
 
     out = {core.CORE_LOOP: "torch"} if core.requested() == "fused" else {}
     if select.requested() == "fused":
         out[select.SELECT_LOOP] = "torch"
+    if small.requested() == "fused":
+        out[small.SMALL_LINEAR] = "torch"
     return {**out, pack.ENTITY_PACK: "off"} if pack.requested() else out
 
 
