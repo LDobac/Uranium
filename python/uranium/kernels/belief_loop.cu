@@ -13,9 +13,16 @@ constexpr int W = 32;
 constexpr int NW = 8;
 constexpr int WG = W * NW;
 constexpr int WIDE = 32;
-constexpr int RT = 8;
 constexpr int NV = 16;
 constexpr float EPS = 1e-5f;
+
+#if (defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)) && !defined(BELIEF_LOOP_SHARED)
+#define LANE
+constexpr int RT_MAX = 16;
+__device__ __forceinline__ float lane(float v, int j) { return __builtin_bit_cast(float, __builtin_amdgcn_readlane(__builtin_bit_cast(int, v), j)); }
+#else
+constexpr int RT_MAX = 8;
+#endif
 
 enum Out { QKV, ATTN_OUT, FFN_IN, FFN_OUT, LOGITS };
 
@@ -29,7 +36,7 @@ __global__ void __launch_bounds__(WG) transpose_kernel(const float* __restrict__
   for (int t = threadIdx.x; t < W * W; t += WG) out[(size_t)(i0 + t / W) * O + o0 + t % W] = tile[t % W][t / W];
 }
 
-template <int NP, int I, bool NORM, Out KIND>
+template <int NP, int I, bool NORM, Out KIND, int RT>
 __global__ void __launch_bounds__(NP * W) linear_kernel(const float* __restrict__ x, const float* __restrict__ w, int stride, const float* __restrict__ b, int O,
                                                        const float* __restrict__ lw, const float* __restrict__ lb, const float* __restrict__ res,
                                                        const float* __restrict__ add, float* __restrict__ out, float* __restrict__ kc, float* __restrict__ vc,
@@ -40,41 +47,56 @@ __global__ void __launch_bounds__(NP * W) linear_kernel(const float* __restrict_
   __shared__ float mean[RT];
   __shared__ float inv[RT];
   const int wi = threadIdx.x / W, l = threadIdx.x % W;
-  const int o = blockIdx.x * W + l, r0 = blockIdx.y * RT, rw = r0 + wi;
-  const bool col = o < O, mine = wi < RT && rw < R;
+  const int o = blockIdx.x * W + l, r0 = blockIdx.y * RT, rn = min(RT, R - r0);
+  const bool col = o < O;
   if (NORM) {
-    float s = 0.f, vals[I / W];
+    constexpr int HALF = (RT + NP - 1) / NP;
+    float vals[HALF][I / W], m[HALF];
 #pragma unroll
-    for (int k = 0; k < I / W; ++k) {
-      vals[k] = mine ? x[(size_t)rw * I + k * W + l] : 0.f;
-      s += vals[k];
-    }
-    if (wi < RT) part[wi][0][l] = s;
-    __syncthreads();
-    float m = 0.f;
-    if (wi < RT) {
-#pragma unroll 8
-      for (int k = 0; k < W; ++k) m += part[wi][0][k];
-    }
-    m *= 1.f / I;
-    s = 0.f;
+    for (int e = 0; e < HALF; ++e) {
+      const int r = wi + e * NP;
+      float s = 0.f;
 #pragma unroll
-    for (int k = 0; k < I / W; ++k) s += (vals[k] - m) * (vals[k] - m);
-    if (wi < RT) part[wi][1][l] = s;
+      for (int k = 0; k < I / W; ++k) {
+        vals[e][k] = r < rn ? x[(size_t)(r0 + r) * I + k * W + l] : 0.f;
+        s += vals[e][k];
+      }
+      part[wi][e][l] = s;
+    }
     __syncthreads();
-    if (wi < RT && l == 0) {
-      float v = 0.f;
+#pragma unroll
+    for (int e = 0; e < HALF; ++e) {
+      m[e] = 0.f;
 #pragma unroll 8
-      for (int k = 0; k < W; ++k) v += part[wi][1][k];
-      mean[wi] = m;
-      inv[wi] = 1.f / sqrtf(v * (1.f / I) + EPS);
+      for (int k = 0; k < W; ++k) m[e] += part[wi][e][k];
+      m[e] *= 1.f / I;
+    }
+    __syncthreads();
+#pragma unroll
+    for (int e = 0; e < HALF; ++e) {
+      float s = 0.f;
+#pragma unroll
+      for (int k = 0; k < I / W; ++k) s += (vals[e][k] - m[e]) * (vals[e][k] - m[e]);
+      part[wi][e][l] = s;
+    }
+    __syncthreads();
+    if (l == 0) {
+#pragma unroll
+      for (int e = 0; e < HALF; ++e) {
+        const int r = wi + e * NP;
+        if (r >= RT) continue;
+        float v = 0.f;
+#pragma unroll 8
+        for (int k = 0; k < W; ++k) v += part[wi][e][k];
+        mean[r] = m[e];
+        inv[r] = 1.f / sqrtf(v * (1.f / I) + EPS);
+      }
     }
     __syncthreads();
   }
   float acc[RT];
 #pragma unroll
   for (int r = 0; r < RT; ++r) acc[r] = 0.f;
-  const int rn = min(RT, R - r0);
   for (int c = 0; c < IC; c += W) {
     const int i0 = wi * IC + c;
     const float gw = NORM ? lw[i0 + l] : 1.f, gb = NORM ? lb[i0 + l] : 0.f;
@@ -84,6 +106,18 @@ __global__ void __launch_bounds__(NP * W) linear_kernel(const float* __restrict_
       v[r] = r < rn ? x[(size_t)(r0 + r) * I + i0 + l] : 0.f;
       if (NORM) v[r] = (v[r] - mean[r]) * inv[r] * gw + gb;
     }
+#ifdef LANE
+    if constexpr (RT > 8) {
+      const float* wp = w + (size_t)i0 * stride + min(o, O - 1);
+#pragma unroll
+      for (int j = 0; j < W; ++j) {
+        const float a = wp[(size_t)j * stride];
+#pragma unroll
+        for (int r = 0; r < RT; ++r) acc[r] += lane(v[r], j) * a;
+      }
+      continue;
+    }
+#endif
 #pragma unroll
     for (int r = 0; r < RT; r += 4) xs[wi][l][r / 4] = make_float4(v[r], v[r + 1], v[r + 2], v[r + 3]);
     __syncthreads();
@@ -106,10 +140,11 @@ __global__ void __launch_bounds__(NP * W) linear_kernel(const float* __restrict_
 #pragma unroll
   for (int r = 0; r < RT; ++r) part[wi][r][l] = acc[r];
   __syncthreads();
-  if (col && mine) {
+  for (int r = wi; col && r < rn; r += NP) {
+    const int rw = r0 + r;
     float y = 0.f;
 #pragma unroll 8
-    for (int p = 0; p < NP; ++p) y += part[p][wi][l];
+    for (int p = 0; p < NP; ++p) y += part[p][r][l];
     y += b[o];
     if (KIND == QKV) {
       const int h = (o % D) / DH, d = o % DH;
@@ -234,6 +269,7 @@ struct Loop {
   float itemp;
 };
 
+template <int RT>
 void token_loop(const Loop& A, cudaStream_t stream) {
   const unsigned rows = (A.R + RT - 1) / RT;
   const int R = A.R;
@@ -246,13 +282,13 @@ void token_loop(const Loop& A, cudaStream_t stream) {
     for (int64_t b = 0; b < A.B; ++b) {
       const float* const* p = &A.blocks[b * BLOCK_TENSORS];
       float *kp = A.kc + b * cache, *vp = A.vc + b * cache;
-      linear_kernel<NW, D, true, QKV><<<dim3(3 * D / W, rows), WG, 0, stream>>>(A.x, p[2], 3 * D, p[3], 3 * D, p[0], p[1], no, no, A.q, kp, vp, R, t, A.slots);
+      linear_kernel<NW, D, true, QKV, RT><<<dim3(3 * D / W, rows), WG, 0, stream>>>(A.x, p[2], 3 * D, p[3], 3 * D, p[0], p[1], no, no, A.q, kp, vp, R, t, A.slots);
       attn_kernel<<<R, WG, 0, stream>>>(A.q, kp, vp, A.z, t, A.slots);
-      linear_kernel<NW, D, false, ATTN_OUT><<<dim3(D / W, rows), WG, 0, stream>>>(A.z, p[4], D, p[5], D, no, no, A.x, A.adds.empty() ? no : A.adds[b], A.y, none, none, R, t, A.slots);
-      linear_kernel<NW, D, true, FFN_IN><<<dim3(F / W, rows), WG, 0, stream>>>(A.y, p[8], F, p[9], F, p[6], p[7], no, no, A.f, none, none, R, t, A.slots);
-      linear_kernel<WIDE, F, false, FFN_OUT><<<dim3(D / W, rows), WIDE * W, 0, stream>>>(A.f, p[10], D, p[11], D, no, no, A.y, no, A.x, none, none, R, t, A.slots);
+      linear_kernel<NW, D, false, ATTN_OUT, RT><<<dim3(D / W, rows), WG, 0, stream>>>(A.z, p[4], D, p[5], D, no, no, A.x, A.adds.empty() ? no : A.adds[b], A.y, none, none, R, t, A.slots);
+      linear_kernel<NW, D, true, FFN_IN, RT><<<dim3(F / W, rows), WG, 0, stream>>>(A.y, p[8], F, p[9], F, p[6], p[7], no, no, A.f, none, none, R, t, A.slots);
+      linear_kernel<WIDE, F, false, FFN_OUT, RT><<<dim3(D / W, rows), WIDE * W, 0, stream>>>(A.f, p[10], D, p[11], D, no, no, A.y, no, A.x, none, none, R, t, A.slots);
     }
-    linear_kernel<NW, D, true, LOGITS><<<dim3((C + W - 1) / W, rows), WG, 0, stream>>>(A.x, A.head[2] + c0, A.width, A.head[3] + c0, C, A.head[0], A.head[1], no, no, A.lg, none, none, R, t, A.slots);
+    linear_kernel<NW, D, true, LOGITS, RT><<<dim3((C + W - 1) / W, rows), WG, 0, stream>>>(A.x, A.head[2] + c0, A.width, A.head[3] + c0, C, A.head[0], A.head[1], no, no, A.lg, none, none, R, t, A.slots);
     pick_kernel<<<R, WG, 0, stream>>>(A.lg, A.noise ? A.noise + A.R * a * A.bmax : no, A.offs, A.bins, A.emb, t + 1 < T ? A.pos + (t + 1) * D : no, A.out, A.x, a, b1 - a, A.bmax, C,
                                       A.V, A.itemp);
     c0 += C;
@@ -316,7 +352,8 @@ torch::Tensor belief_loop(torch::Tensor x0, std::vector<torch::Tensor> blocks, s
   A.offs = offs.data_ptr<int>(), A.bins = bins.data_ptr<int>(), A.ranges = ranges;
   A.x = P(x), A.q = P(q), A.y = P(y), A.z = P(z), A.f = P(f), A.kc = P(kc), A.vc = P(vc), A.lg = P(lg), A.out = out.data_ptr<int64_t>();
   A.R = R, A.B = B, A.V = V, A.bmax = bmax, A.width = width, A.slots = slots, A.itemp = noise ? (float)(1.0 / temp) : 1.f;
-  token_loop(A, stream);
+  if (R <= 24) token_loop<8>(A, stream);
+  else token_loop<RT_MAX>(A, stream);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
   return out;
 }
