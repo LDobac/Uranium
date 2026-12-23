@@ -124,7 +124,7 @@ def test_small_linear_wide_unaligned_layer_skips_kernel_above_two_rows_032_r19(m
 
 
 @pytest.mark.gpu
-@pytest.mark.parametrize("i", [1, 31, 255, 257, 395, 550, 1023, 1667, 5771, 256, 768, 1024, 3072, 4096, 5120, 8192])
+@pytest.mark.parametrize("i", [1, 31, 255, 257, 395, 550, 1023, 1667, 5771, 128, 1920, 256, 768, 1024, 3072, 4096, 5120, 8192])
 def test_small_linear_kernel_same_as_reference_any_width_gpu_032_r19_060_r1(i):
     if not torch.cuda.is_available():
         pytest.skip("no CUDA / ROCm device")

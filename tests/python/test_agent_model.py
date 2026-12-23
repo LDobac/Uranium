@@ -11,7 +11,7 @@ import model_kit as mk
 from uranium import feat, proto
 from uranium import transport as tr
 from uranium.agent import server as sv
-from uranium.agent.model import ACT_MS_WINDOW, CheckpointError, ModelPolicy, WrongModel, autocast, read_weights, shared_view, state_put_, step_tensors
+from uranium.agent.model import ACT_MS_WINDOW, CheckpointError, ModelPolicy, Step, WrongModel, autocast, read_weights, shared_view, state_put_, step_tensors
 from uranium.agent.policies import PolicySpec, Router
 from uranium.model.batch import ObsBatch
 from uranium.model.config import UraniumNetConfig
@@ -764,6 +764,7 @@ def test_graph_core_split_writes_due_rows_like_reference_032_r19(tmp_path, monke
         monkeypatch.setenv(ck.CORE_LOOP, "fused")
         kept = State(*(getattr(state, f.name).clone() for f in fields(State)))
         got = p.graphed(obs, state, 0.0)
+        got = Step({k: v.clone() for k, v in got.chosen.items()}, got.head_logp, State(*(getattr(got.state, f.name).clone() for f in fields(State))))
         assert all(torch.equal(getattr(state, f.name), getattr(kept, f.name)) for f in fields(State))
         bank, rows = _rand_state(p, 6, gen), torch.tensor([4, 0, 5, 2][:b], device=p.device)
         for f in fields(State):
@@ -781,6 +782,29 @@ def test_graph_core_split_writes_due_rows_like_reference_032_r19(tmp_path, monke
         for k, v in want.chosen.items():
             assert torch.equal(got.chosen[k], v) and torch.equal(slots.chosen[k], v), k
     assert p.graphed.captures == 3 and not p.graphed.eager_keys
+
+
+@pytest.mark.gpu
+def test_graph_core_returned_state_feeds_next_step_032_r19(tmp_path, monkeypatch):
+    from uranium.kernels import core as ck
+
+    gpu_or_skip()
+    monkeypatch.setenv(ck.CORE_LOOP, "fused")
+    p = ModelPolicy(str(save_ckpt(tmp_path / "a", core_loop_net(9))), "cuda", "f32", sample="argmax", graph=True)
+    gen, every = torch.Generator().manual_seed(4), p.net.core.every
+    got = want = _rand_state(p, 2, gen)
+    got.n.copy_(torch.tensor([every - 3, 2 * every - 2], device=p.device))
+    for _ in range(every + 3):
+        obs = _rand_obs(p, 2, 64, gen)
+        monkeypatch.setenv(ck.CORE_LOOP, "torch")
+        want = p.net.act(obs, want, 0.0).state
+        monkeypatch.setenv(ck.CORE_LOOP, "fused")
+        got = p.graphed(obs, got, 0.0).state
+        assert torch.equal(got.n, want.n)
+        for name in ("g", "h", "k", "v"):
+            w = getattr(want, name)
+            torch.testing.assert_close(getattr(got, name).to(w.dtype), w, rtol=1e-3, atol=1e-3)
+    assert p.graphed.captures == 1 and not p.graphed.eager_keys
 
 
 @pytest.mark.gpu

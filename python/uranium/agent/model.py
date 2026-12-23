@@ -309,7 +309,8 @@ class GraphedAct:
         if split:
             bank, at = (full_state.bank, full_state.at) if isinstance(full_state, core_kernel.Slots) else (full_state, None)
             with autocast(self.device, self.precision):
-                w = core_kernel.write_due(self.net.core, out.state, bank, at)
+                w = out.state if at is not None else core_kernel.Writes(out.state.g.clone(), out.state.n.clone())
+                w = core_kernel.write_due(self.net.core, w, bank, at)
             out = Step(out.chosen, out.head_logp, w if at is not None else w.state(bank))
         return out
 
