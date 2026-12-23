@@ -1113,3 +1113,5 @@
 - 14:17 — 결과: combo 끝(표본 조건, 구간만으로 판정) 명시 정답 mix50 대비 +0.004 나쁨, base_corenorm 대비 −0.265 나음. 본 학습 구성(belief_prepend 뺌) 그대로 ([근거](report/experiment/2026_12_14_02_16_stage1_short_compare.md))
 - 14:39 — 추론 커널 다섯을 실제 가중치·리플레이로 확인: 선택은 두 대 합쳐 6,144행 중 동점에 가까운 1행만 다르고(끔끼리 배치만 바꿔도 같은 행이 다름) belief 표본은 모두 같음, act 배치 16 53.8 → 34.4 ms, 배치 1 20.4 → 10.9 ms → Linux ROCm 호스트 기본 켬, CUDA는 끔 ([근거](report/bench/2026_12_23_12_54_infer_speed_opt.md))
 - 15:10 — 유닛 transformer 커널 추가 단축(ROCm): 실제 자료 act 배치 16 34.3 → 31.0 ms(bc250_1), 37.3 → 33.7 ms(bc250_2), 배치 1·belief 그대로 ([근거](report/bench/2026_12_23_12_54_infer_speed_opt.md))
+- 15:22 — 발견: bc250_1 GPU의 WGP 하나가 지수·로그·역수 등을 마지막 몇 자리 틀림(대부분 1~3 ULP, 최대 상대 3.9e-6), bc250_2는 정상 → 비트 일치 시험은 bc250_2에서만, 그 WGP를 끌지는 사용자 결정 대기 ([근거](report/bench/2026_12_23_12_54_infer_speed_opt.md))
+- 15:36 — 지도 CNN 커널 추가(ROCm 기본 켬, CUDA 끔): 실제 자료 act 배치 16 31.0 → 28.3 ms(bc250_1), 34.1 → 31.4 ms(bc250_2), 배치 1도 약 0.3 ms 줄어듦 ([근거](report/bench/2026_12_23_12_54_infer_speed_opt.md))

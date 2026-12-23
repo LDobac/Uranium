@@ -44,7 +44,8 @@ def test_060_r1_backend_default_requests_fused(monkeypatch, backend):
     assert kernels.entity_attn_requested() == "fused"
 
 
-LOOPS = {"URANIUM_BELIEF_LOOP": "fused", "URANIUM_SELECT_LOOP": "fused", "URANIUM_ENTITY_PACK": "on", "URANIUM_CORE_LOOP": "fused", "URANIUM_SMALL_LINEAR": "fused"}
+LOOPS = {"URANIUM_BELIEF_LOOP": "fused", "URANIUM_SELECT_LOOP": "fused", "URANIUM_ENTITY_PACK": "on", "URANIUM_CORE_LOOP": "fused", "URANIUM_SMALL_LINEAR": "fused",
+         "URANIUM_SPATIAL_FUSE": "fused"}
 
 
 @pytest.mark.parametrize("backend,want", [("rocm", LOOPS), ("cuda", {}), ("cpu", {})])
