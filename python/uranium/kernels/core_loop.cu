@@ -31,7 +31,7 @@ __global__ void __launch_bounds__(NP * W) linear_kernel(const float* __restrict_
 #pragma unroll
     for (int r = 0; r < RT; ++r) part[wi][r][l] = r < rn && in ? xp[(size_t)r * I + c + l] : 0.f;
     __syncthreads();
-#pragma unroll PAD ? 2 : W / 4
+#pragma unroll (PAD ? 2 : W / 4)
     for (int j = 0; j < W; j += 4) {
       float4 a;
       if constexpr (PAD) {
