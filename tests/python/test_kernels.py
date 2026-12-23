@@ -45,7 +45,7 @@ def test_060_r1_backend_default_requests_fused(monkeypatch, backend):
 
 
 LOOPS = {"URANIUM_BELIEF_LOOP": "fused", "URANIUM_SELECT_LOOP": "fused", "URANIUM_ENTITY_PACK": "on", "URANIUM_CORE_LOOP": "fused", "URANIUM_SMALL_LINEAR": "fused",
-         "URANIUM_SPATIAL_FUSE": "fused"}
+         "URANIUM_SPATIAL_FUSE": "fused", "URANIUM_BYPASS_FUSE": "fused"}
 
 
 @pytest.mark.parametrize("backend,want", [("rocm", LOOPS), ("cuda", {}), ("cpu", {})])

@@ -1231,9 +1231,10 @@ def test_gate_records_used_belief_kernel_060_r1(tiny, monkeypatch):
     monkeypatch.setenv("URANIUM_CORE_LOOP", "fused")
     monkeypatch.setenv("URANIUM_SMALL_LINEAR", "fused")
     monkeypatch.setenv("URANIUM_SPATIAL_FUSE", "fused")
+    monkeypatch.setenv("URANIUM_BYPASS_FUSE", "fused")
     p = _pass(tiny, tiny["base"] / "belief_loop")
     try:
-        assert {"URANIUM_SPATIAL_FUSE=torch", "requested:URANIUM_SPATIAL_FUSE=fused", "URANIUM_SMALL_LINEAR=torch", "URANIUM_CORE_LOOP=torch", "requested:URANIUM_CORE_LOOP=fused", "URANIUM_SELECT_LOOP=torch", "requested:URANIUM_SELECT_LOOP=fused", "URANIUM_ENTITY_PACK=off", "requested:URANIUM_ENTITY_PACK=on"} <= set(p.impl)
+        assert {"URANIUM_BYPASS_FUSE=torch", "requested:URANIUM_BYPASS_FUSE=fused", "URANIUM_SPATIAL_FUSE=torch", "requested:URANIUM_SPATIAL_FUSE=fused", "URANIUM_SMALL_LINEAR=torch", "URANIUM_CORE_LOOP=torch", "requested:URANIUM_CORE_LOOP=fused", "URANIUM_SELECT_LOOP=torch", "requested:URANIUM_SELECT_LOOP=fused", "URANIUM_ENTITY_PACK=off", "requested:URANIUM_ENTITY_PACK=on"} <= set(p.impl)
         assert "URANIUM_BELIEF_LOOP=torch" in p.impl and "requested:URANIUM_BELIEF_LOOP=fused" in p.impl
     finally:
         p.close()

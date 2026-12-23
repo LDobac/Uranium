@@ -84,6 +84,35 @@ __global__ void __launch_bounds__(CH) mean_kernel(const float* __restrict__ v, c
   out[((size_t)blockIdx.y * (c0 + CH) + c0 + id) * hw + c] = s / k;
 }
 
+__global__ void __launch_bounds__(T) join_kernel(const float* __restrict__ x, const float* __restrict__ y, float* __restrict__ out, int64_t nx, int64_t ny) {
+  const int64_t all = nx + ny;
+  for (int i = 0; i < COPY; ++i) {
+    const int64_t at = ((int64_t)blockIdx.x * COPY + i) * T + threadIdx.x;
+    if (at >= all) return;
+    float v;
+    if (at < nx) {
+      v = x[blockIdx.y * nx + at];
+      v = v <= 0.f ? 0.f : v;
+    } else {
+      v = y[blockIdx.y * ny + at - nx];
+    }
+    out[blockIdx.y * all + at] = v;
+  }
+}
+
+__global__ void __launch_bounds__(T) tail_kernel(const float* __restrict__ x, const float* __restrict__ w, const float* __restrict__ b, float* __restrict__ out, int C, int hw) {
+  const int p = blockIdx.x * T + threadIdx.x;
+  if (p >= hw) return;
+  const float* xp = x + (size_t)blockIdx.y * C * hw + p;
+  float y = b[0];
+#pragma unroll 8
+  for (int c = 0; c < C; ++c) {
+    const float v = xp[(size_t)c * hw];
+    y += (v <= 0.f ? 0.f : v) * w[c];
+  }
+  out[(size_t)blockIdx.y * hw + p] = y;
+}
+
 void check(const torch::Tensor& t, torch::ScalarType type, at::IntArrayRef shape, const char* name) {
   TORCH_CHECK(t.is_cuda() && t.scalar_type() == type && t.is_contiguous() && t.sizes() == shape, name, ": contiguous GPU ", type, " of shape ", shape, ", got ", t.scalar_type(), " ", t.sizes());
 }
@@ -119,7 +148,31 @@ torch::Tensor spatial_front(torch::Tensor sp, torch::Tensor v, torch::Tensor cel
   return out;
 }
 
+torch::Tensor spatial_join(torch::Tensor x, torch::Tensor y) {
+  const c10::cuda::CUDAGuard guard(x.device());
+  TORCH_CHECK(x.dim() == 4 && y.dim() == 4 && x.numel() > 0 && y.numel() > 0, "x, y: [B, C, H, W]");
+  const int64_t B = x.size(0), C = x.size(1), S = y.size(1), hw = x.size(2) * x.size(3);
+  check(x, torch::kFloat, {B, C, x.size(2), x.size(3)}, "x"), check(y, torch::kFloat, {B, S, x.size(2), x.size(3)}, "y");
+  auto out = torch::empty({B, C + S, x.size(2), x.size(3)}, x.options());
+  join_kernel<<<dim3(((C + S) * hw + COPY * T - 1) / (COPY * T), B), T, 0, at::cuda::getCurrentCUDAStream()>>>(x.data_ptr<float>(), y.data_ptr<float>(), out.data_ptr<float>(), C * hw, S * hw);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+  return out;
+}
+
+torch::Tensor spatial_tail(torch::Tensor x, torch::Tensor w, torch::Tensor b) {
+  const c10::cuda::CUDAGuard guard(x.device());
+  TORCH_CHECK(x.dim() == 4 && x.numel() > 0, "x: [B, C, H, W]");
+  const int64_t B = x.size(0), C = x.size(1), hw = x.size(2) * x.size(3);
+  check(x, torch::kFloat, {B, C, x.size(2), x.size(3)}, "x"), check(w, torch::kFloat, {1, C, 1, 1}, "w"), check(b, torch::kFloat, {1}, "b");
+  auto out = torch::empty({B, hw}, x.options());
+  tail_kernel<<<dim3((hw + T - 1) / T, B), T, 0, at::cuda::getCurrentCUDAStream()>>>(x.data_ptr<float>(), w.data_ptr<float>(), b.data_ptr<float>(), out.data_ptr<float>(), C, hw);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+  return out;
+}
+
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("norm_relu", &spatial_norm_relu, "relu(group_norm(x)), f32, no gradient");
   m.def("front", &spatial_front, "map channels followed by the per-cell mean of unit vectors");
+  m.def("join", &spatial_join, "relu(x) followed by the channels of y, no gradient");
+  m.def("tail", &spatial_tail, "1x1 convolution to one channel after relu, flattened, no gradient");
 }

@@ -47,7 +47,7 @@ def test_spatial_fuse_start_error_and_unsupported_060_r1(monkeypatch, capsys):
     with pytest.raises(KernelError, match="simulated spatial_fuse"):
         sp.applied(net, "cuda", "f32")
     sp.install(net, "cpu", "f32")
-    assert "forward" not in vars(net.encoder.spatial)
+    assert "forward" not in vars(net.encoder.spatial) and "forward" not in vars(net.heads.location)
     net.encoder.spatial.scatter = torch.nn.Linear(384, 16)
     assert "16 scatter channels" in sp.unsupported(net, "f32")
 
@@ -63,6 +63,8 @@ def test_spatial_fuse_falls_back_to_reference_with_gradient_032_r19(monkeypatch)
     sp.install(net, "cuda", "f32")
     assert "forward" in vars(net.encoder.spatial) and list(net.state_dict()) == keys
     assert torch.equal(net.encoder.spatial(e0, obs)[0], want)
+    ar, enc = torch.randn(2, net.cfg.heads.ar), net.encode(obs)
+    assert torch.equal(net.heads.location(ar, enc.s8, enc.skips), type(net.heads.location).forward(net.heads.location, ar, enc.s8, enc.skips))
     with torch.no_grad():
         assert sp.usable(e0) and not sp.usable(e0.double()) and not sp.usable(e0[:, :0])
         with torch.autocast("cpu", dtype=torch.bfloat16):
@@ -113,6 +115,35 @@ def test_spatial_front_same_as_scatter_mean_gpu_032_r19_060_r1(b, n):
         bad = torch.where(obs.entity_mask, obs.entity_cell.long(), torch.full_like(obs.entity_cell.long(), -1))
         bad[:, ::6] = torch.where(obs.entity_mask[:, ::6], bad[:, ::6], 99_999)
         assert torch.equal(kernels.load(sp.KERNEL).front(obs.spatial.float(), s.scatter(e0), bad, obs.entity_mask), got)
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("b,c,s,side", [(1, 1, 1, 1), (3, 16, 128, 8), (16, 64, 64, 32), (2, 32, 7, 37)])
+def test_spatial_join_and_tail_same_as_reference_gpu_032_r19_060_r1(b, c, s, side):
+    gpu()
+    torch.manual_seed(side)
+    x, y, out, mod = torch.randn(b, c, side, side, device="cuda"), torch.randn(b, s, side, side, device="cuda"), torch.nn.Conv2d(c, 1, 1).cuda(), kernels.load(sp.KERNEL)
+    x[0, 0, 0, 0] = 0.0
+    with torch.no_grad():
+        assert torch.equal(mod.join(x, y), torch.cat([F.relu(x), y], 1))
+        torch.testing.assert_close(mod.tail(x, out.weight, out.bias), out(F.relu(x)).flatten(1), rtol=1e-4, atol=1e-5)
+        x[0, 0, 0, 0] = float("nan")
+        assert torch.isnan(mod.join(x, y)[0, 0, 0, 0]) and torch.isnan(mod.tail(x, out.weight, out.bias)[0, 0])
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("b", [1, 16])
+def test_spatial_location_head_same_as_reference_gpu_032_r19_060_r1(monkeypatch, b):
+    gpu()
+    net = full().cuda()
+    on = copy.deepcopy(net)
+    monkeypatch.setenv(sp.SPATIAL_FUSE, "fused")
+    sp.install(on, "cuda", "f32")
+    assert "forward" in vars(on.heads.location) and list(on.state_dict()) == list(net.state_dict())
+    with torch.no_grad():
+        obs, ar = mk.obs(net.cfg, b, 64, seed=b).to("cuda"), torch.randn(b, net.cfg.heads.ar, device="cuda")
+        enc = net.encode(obs)
+        torch.testing.assert_close(on.heads.location(ar, enc.s8, enc.skips), net.heads.location(ar, enc.s8, enc.skips), rtol=1e-3, atol=1e-4)
 
 
 @pytest.mark.gpu

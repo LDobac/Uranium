@@ -135,7 +135,7 @@ def check(net, device) -> str:
 
 
 def act_only() -> dict:
-    from uranium.kernels import core, pack, select, small, spatial
+    from uranium.kernels import bypass, core, pack, select, small, spatial
 
     out = {core.CORE_LOOP: "torch"} if core.requested() == "fused" else {}
     if select.requested() == "fused":
@@ -144,6 +144,8 @@ def act_only() -> dict:
         out[small.SMALL_LINEAR] = "torch"
     if spatial.requested() == "fused":
         out[spatial.SPATIAL_FUSE] = "torch"
+    if bypass.requested() == "fused":
+        out[bypass.BYPASS_FUSE] = "torch"
     return {**out, pack.ENTITY_PACK: "off"} if pack.requested() else out
 
 

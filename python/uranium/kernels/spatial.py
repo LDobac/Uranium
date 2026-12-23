@@ -75,6 +75,18 @@ def _forward(self, e0, obs):
     return x, skips[:3]
 
 
+def _location(self, ar, s8, skips):
+    x = self.ar(ar)
+    if not usable(s8) or x.dtype != torch.float32:
+        return type(self).forward(self, ar, s8, skips)
+    mod = load(KERNEL)
+    x = mod.join(x.view(x.shape[0], self.channels, *s8.shape[2:]), s8.contiguous())
+    for up, y in zip(self.ups[:3], (skips[2], skips[1], skips[0]), strict=True):
+        x = mod.join(up(x), y.contiguous())
+    return mod.tail(self.ups[3](x), self.out.weight, self.out.bias)
+
+
 def install(net, device, precision: str) -> None:
     if check(net, device, precision) == "fused":
         net.encoder.spatial.forward = MethodType(_forward, net.encoder.spatial)
+        net.heads.location.forward = MethodType(_location, net.heads.location)

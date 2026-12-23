@@ -788,7 +788,34 @@ def test_agent_spatial_fuse_installed_same_play_over_swap_032_r19_060_r1(tmp_pat
         monkeypatch.setenv(spatial.SPATIAL_FUSE, mode)
         ps[mode] = ModelPolicy(str(a), "cuda", "f32", sample="argmax", graph=graph)
         assert ("forward" in vars(ps[mode].net.encoder.spatial)) == (mode == "fused")
+    assert "forward" in vars(ps["fused"].net.heads.location)
     assert "URANIUM_SPATIAL_FUSE=fused" in ps["fused"].kernels
+    gs = [game(i) for i in range(2)]
+    for p in ps.values():
+        for g in gs:
+            p.start(g)
+    for step in range(6):
+        if step == 3:
+            for p in ps.values():
+                p.request_load(str(b))
+        assert ps["torch"].act(batch(gs, step)) == ps["fused"].act(batch(gs, step))
+        torch.testing.assert_close(ps["fused"].last["head_logp"], ps["torch"].last["head_logp"], rtol=1e-3, atol=1e-3)
+    assert ps["fused"].swaps == 1 and not any(p.act_errors for p in ps.values())
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("graph", [False, True])
+def test_agent_bypass_fuse_installed_same_play_over_swap_032_r19_060_r1(tmp_path, monkeypatch, graph):
+    from uranium.kernels import bypass
+
+    gpu_or_skip()
+    a, b = save_ckpt(tmp_path / "a", UraniumNet(UraniumNetConfig(), table_columns())), save_ckpt(tmp_path / "b", UraniumNet(UraniumNetConfig(), table_columns()))
+    ps = {}
+    for mode in bypass.BYPASS_FUSE_MODES:
+        monkeypatch.setenv(bypass.BYPASS_FUSE, mode)
+        ps[mode] = ModelPolicy(str(a), "cuda", "f32", sample="argmax", graph=graph)
+        assert ("attend" in vars(ps[mode].net.heads.bypass)) == (mode == "fused")
+    assert "URANIUM_BYPASS_FUSE=fused" in ps["fused"].kernels
     gs = [game(i) for i in range(2)]
     for p in ps.values():
         for g in gs:
