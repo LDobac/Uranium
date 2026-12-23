@@ -74,18 +74,29 @@ class Slots:
     def gather(self):
         return self.bank.index(self.at)
 
+    def reads(self):
+        b = self.bank
+        return type(b)(b.g[self.at], b.h[:0], b.k[self.at], b.v[self.at], b.n[self.at])
+
+
+@dataclass
+class Reads:
+    state: object
+
 
 @dataclass
 class Writes:
     g: torch.Tensor
     n: torch.Tensor
-    due: torch.Tensor
-    slot: torch.Tensor
+    due: torch.Tensor | None = None
+    slot: torch.Tensor | None = None
     h: torch.Tensor | None = None
     k: torch.Tensor | None = None
     v: torch.Tensor | None = None
 
     def first(self, b: int) -> "Writes":
+        if self.due is None:
+            return Writes(self.g[:b], self.n[:b])
         keep = (self.due < b).nonzero().squeeze(1)
         new = [None if t is None else t[keep] for t in (self.h, self.k, self.v)]
         return Writes(self.g[:b], self.n[:b], self.due[keep], self.slot[keep], *new)
@@ -98,6 +109,15 @@ class Writes:
             bank.v[rows, :, self.slot] = self.v.to(bank.v.dtype)
         bank.g.index_copy_(0, at, self.g.to(bank.g.dtype))
         bank.n.index_copy_(0, at, self.n)
+
+    def state(self, s):
+        if self.h is None:
+            return type(s)(self.g.to(s.g.dtype), s.h, s.k, s.v, self.n)
+        out = type(s)(self.g.to(s.g.dtype), s.h.clone(), s.k.clone(), s.v.clone(), self.n)
+        out.h[self.due, self.slot] = self.h.to(s.h.dtype)
+        out.k[self.due, :, self.slot] = self.k.to(s.k.dtype)
+        out.v[self.due, :, self.slot] = self.v.to(s.v.dtype)
+        return out
 
 
 def _read(core, mod, x, g, k, v, pk, pv, n, rows):
@@ -113,41 +133,26 @@ def _write(core, mod, g, k, v, pk, pv, n, rows):
 
 
 def step(core, x, s):
-    if isinstance(s, Slots):
-        return _step_rows(core, x, s.bank, s.at)
-    if torch.cuda.is_current_stream_capturing():
-        return _step_all(core, x, s)
-    out, u, w = _step_rows(core, x, s, None)
-    if w.h is None:
-        return out, u, type(s)(w.g.to(s.g.dtype), s.h, s.k, s.v, w.n)
-    state = type(s)(w.g.to(s.g.dtype), s.h.clone(), s.k.clone(), s.v.clone(), w.n)
-    state.h[w.due, w.slot] = w.h.to(s.h.dtype)
-    state.k[w.due, :, w.slot] = w.k.to(s.k.dtype)
-    state.v[w.due, :, w.slot] = w.v.to(s.v.dtype)
-    return out, u, state
+    if isinstance(s, Reads):
+        return _read_rows(core, x, s.state, None)
+    bank, at = (s.bank, s.at) if isinstance(s, Slots) else (s, None)
+    out, u, w = _read_rows(core, x, bank, at)
+    w = write_due(core, w, bank, at)
+    return out, u, w if at is not None else w.state(bank)
 
 
-def _step_rows(core, x, s, at):
-    mod = load("core_loop")
+def _read_rows(core, x, s, at):
     pk, pv = (_flat(t) for t in core.pos_kv_cached())
-    k, v, n = _flat(s.k), _flat(s.v), s.n if at is None else s.n[at]
-    r, u, g = _read(core, mod, x, _flat(s.g if at is None else s.g[at]), k, v, pk, pv, s.n, at)
+    r, u, g = _read(core, load("core_loop"), x, _flat(s.g if at is None else s.g[at]), _flat(s.k), _flat(s.v), pk, pv, s.n, at)
+    return torch.cat([g, r], 1), u, Writes(g, (s.n if at is None else s.n[at]) + 1)
+
+
+@torch.no_grad()
+def write_due(core, w: Writes, s, at) -> Writes:
+    n = w.n - 1
     due = (n % core.every == core.every - 1).nonzero().squeeze(1)
-    out, w = torch.cat([g, r], 1), Writes(g, n + 1, due, n[due] // core.every % core.tokens)
+    out = Writes(w.g, w.n, due, n[due] // core.every % core.tokens)
     if due.numel():
-        w.h, w.k, w.v = _write(core, mod, g[due], k, v, pk, pv, s.n, due if at is None else at[due])
-    return out, u, w
-
-
-def _step_all(core, x, s):
-    mod = load("core_loop")
-    pk, pv = (_flat(t) for t in core.pos_kv_cached())
-    k, v = _flat(s.k), _flat(s.v)
-    r, u, g = _read(core, mod, x, _flat(s.g), k, v, pk, pv, s.n, None)
-    nh, nk, nv = _write(core, mod, g, k, v, pk, pv, s.n, None)
-    slot = s.n // core.every % core.tokens
-    hit = (s.n % core.every == core.every - 1)[:, None] & (torch.arange(core.tokens, device=s.n.device)[None] == slot[:, None])
-    h = torch.where(hit[:, :, None, None], nh[:, None].to(s.h.dtype), s.h)
-    hk = hit[:, None, :, None]
-    state = type(s)(g.to(s.g.dtype), h, torch.where(hk, nk[:, :, None].to(s.k.dtype), s.k), torch.where(hk, nv[:, :, None].to(s.v.dtype), s.v), s.n + 1)
-    return torch.cat([g, r], 1), u, state
+        pk, pv = (_flat(t) for t in core.pos_kv_cached())
+        out.h, out.k, out.v = _write(core, load("core_loop"), _flat(w.g[due]), _flat(s.k), _flat(s.v), pk, pv, s.n, due if at is None else at[due])
+    return out

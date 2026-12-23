@@ -11,7 +11,7 @@ import model_kit as mk
 from uranium import feat, proto
 from uranium import transport as tr
 from uranium.agent import server as sv
-from uranium.agent.model import ACT_MS_WINDOW, CheckpointError, ModelPolicy, WrongModel, autocast, read_weights, shared_view, step_tensors
+from uranium.agent.model import ACT_MS_WINDOW, CheckpointError, ModelPolicy, WrongModel, autocast, read_weights, shared_view, state_put_, step_tensors
 from uranium.agent.policies import PolicySpec, Router
 from uranium.model.batch import ObsBatch
 from uranium.model.config import UraniumNetConfig
@@ -718,10 +718,10 @@ def test_agent_core_loop_same_play_over_swap_restore_and_growth_032_r19_032_r14(
     gs, kept = [game(i) for i in range(3)], {}
     real = GraphedAct._capture
 
-    def flaky(self, obs, state, temp):
+    def flaky(self, obs, state, temp, *rest):
         if self.net is ps["fused"].net and obs.rows == 4:
             raise RuntimeError("simulated capture failure")
-        return real(self, obs, state, temp)
+        return real(self, obs, state, temp, *rest)
 
     monkeypatch.setattr(GraphedAct, "_capture", flaky)
     for step in range(20):
@@ -746,6 +746,41 @@ def test_agent_core_loop_same_play_over_swap_restore_and_growth_032_r19_032_r14(
         x, y = (p.slot_state(p.sessions[i].slot) for p in ps.values())
         assert int(x["n"]) == int(y["n"]) and all(np.allclose(x[k], y[k], rtol=1e-3, atol=1e-3) for k in x)
     assert ps["fused"].swaps == 1 and not any(p.act_errors for p in ps.values())
+
+
+@pytest.mark.gpu
+def test_graph_core_split_writes_due_rows_like_reference_032_r19(tmp_path, monkeypatch):
+    from uranium.kernels import core as ck
+
+    gpu_or_skip()
+    monkeypatch.setenv(ck.CORE_LOOP, "fused")
+    p = ModelPolicy(str(save_ckpt(tmp_path / "a", core_loop_net(9))), "cuda", "f32", sample="argmax", graph=True)
+    gen, every = torch.Generator().manual_seed(3), p.net.core.every
+    for b, n in ((1, [every - 1]), (2, [0, 2 * every - 1]), (3, [every - 1, 5, 33 * every - 1]), (4, [1, 2, 3, 4]), (3, [every - 1] * 3)):
+        obs, state = _rand_obs(p, b, 64, gen), _rand_state(p, b, gen)
+        state.n.copy_(torch.tensor(n, device=p.device))
+        monkeypatch.setenv(ck.CORE_LOOP, "torch")
+        want = p.net.act(obs, state, 0.0)
+        monkeypatch.setenv(ck.CORE_LOOP, "fused")
+        kept = State(*(getattr(state, f.name).clone() for f in fields(State)))
+        got = p.graphed(obs, state, 0.0)
+        assert all(torch.equal(getattr(state, f.name), getattr(kept, f.name)) for f in fields(State))
+        bank, rows = _rand_state(p, 6, gen), torch.tensor([4, 0, 5, 2][:b], device=p.device)
+        for f in fields(State):
+            getattr(bank, f.name)[rows] = getattr(state, f.name)
+        rest = torch.tensor([i for i in range(6) if i not in rows.tolist()], device=p.device)
+        before = bank.index(rest)
+        slots = p.graphed(obs, ck.Slots(bank, rows), 0.0)
+        assert slots.state.due.tolist() == [i for i, v in enumerate(n) if v % every == every - 1]
+        state_put_(bank, rows, slots.state)
+        for f in fields(State):
+            w = getattr(want.state, f.name)
+            torch.testing.assert_close(getattr(got.state, f.name).to(w.dtype), w, rtol=1e-3, atol=1e-3)
+            torch.testing.assert_close(getattr(bank, f.name)[rows].to(w.dtype), w, rtol=1e-3, atol=1e-3)
+            assert torch.equal(getattr(bank, f.name)[rest], getattr(before, f.name))
+        for k, v in want.chosen.items():
+            assert torch.equal(got.chosen[k], v) and torch.equal(slots.chosen[k], v), k
+    assert p.graphed.captures == 3 and not p.graphed.eager_keys
 
 
 @pytest.mark.gpu

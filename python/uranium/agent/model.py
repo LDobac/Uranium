@@ -189,12 +189,14 @@ def shared_view(store: dict, key, t: torch.Tensor) -> torch.Tensor:
 
 
 def step_tensors(s: Step) -> list:
-    return list(s.chosen.values()) + [s.head_logp] + [getattr(s.state, f.name) for f in fields(State)]
+    state = [s.state.g, s.state.n] if isinstance(s.state, core_kernel.Writes) else [getattr(s.state, f.name) for f in fields(State)]
+    return list(s.chosen.values()) + [s.head_logp] + state
 
 
 def step_of(keys: list, flat: list) -> Step:
     n = len(keys)
-    return Step(dict(zip(keys, flat[:n])), flat[n], State(*flat[n + 1:]))
+    state = flat[n + 1:]
+    return Step(dict(zip(keys, flat[:n])), flat[n], core_kernel.Writes(*state) if len(state) == 2 else State(*state))
 
 
 def first_rows(out: Step, b: int, padded: int) -> Step:
@@ -235,25 +237,26 @@ class GraphedAct:
         state_copy_(s, state)
         return o, s
 
-    def _capture(self, obs: ObsBatch, state: State, temp: float) -> dict:
+    def _capture(self, obs: ObsBatch, state: State, temp: float, split: bool) -> dict:
         g_obs, g_state = self._static(obs, state)
         g = {"obs": g_obs, "state": g_state, "graph": torch.cuda.CUDAGraph()}
+        given = core_kernel.Reads(g_state) if split else g_state
         side = torch.cuda.Stream(self.device)
         side.wait_stream(torch.cuda.current_stream(self.device))
         with torch.cuda.stream(side):
             for _ in range(2):
-                probe = self.eager(g["obs"], g["state"], temp)
+                probe = self.eager(g["obs"], given, temp)
         torch.cuda.current_stream(self.device).wait_stream(side)
         if not self.share:
             with torch.cuda.graph(g["graph"], pool=self.pool, capture_error_mode="thread_local"):
-                g["out"] = self.eager(g["obs"], g["state"], temp)
+                g["out"] = self.eager(g["obs"], given, temp)
             self.captures += 1
             return g
         keys = list(probe.chosen)
         dst = [shared_view(self.outputs, i, t) for i, t in enumerate(step_tensors(probe))]
         del probe
         with torch.cuda.graph(g["graph"], pool=self.pool, capture_error_mode="thread_local"):
-            out = self.eager(g["obs"], g["state"], temp)
+            out = self.eager(g["obs"], given, temp)
             for d, t in zip(dst, step_tensors(out), strict=True):
                 d.copy_(t)
             del out
@@ -287,20 +290,28 @@ class GraphedAct:
             obs, state = obs.index(idx), state.index(idx)
         if packed:
             return first_rows(self.eager(obs, state, temp, np.append(lengths, np.zeros(bp - b, np.int64))), b, bp)
-        if isinstance(state, core_kernel.Slots):
+        split = core_kernel.check(self.net.core, self.device) == "fused"
+        if split:
+            state = (state if isinstance(state, core_kernel.Slots) else core_kernel.Slots(state, torch.arange(bp, device=self.device))).reads()
+        elif isinstance(state, core_kernel.Slots):
             state = state.gather()
         try:
             g = self.graphs.get(key)
             if g is None:
-                g = self.graphs[key] = self._capture(obs, state, temp)
+                g = self.graphs[key] = self._capture(obs, state, temp, split)
             obs_copy_(g["obs"], obs)
             state_copy_(g["state"], state)
             g["graph"].replay()
         except Exception as e:
             self._fall_back(key, e)
             return self.eager(full_obs, full_state, temp)
-        out: Step = g["out"]
-        return first_rows(out, b, bp)
+        out = first_rows(g["out"], b, bp)
+        if split:
+            bank, at = (full_state.bank, full_state.at) if isinstance(full_state, core_kernel.Slots) else (full_state, None)
+            with autocast(self.device, self.precision):
+                w = core_kernel.write_due(self.net.core, out.state, bank, at)
+            out = Step(out.chosen, out.head_logp, w if at is not None else w.state(bank))
+        return out
 
 
 @dataclass

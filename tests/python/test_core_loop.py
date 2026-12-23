@@ -107,7 +107,7 @@ def test_core_loop_same_as_reference_gpu_032_r19_060_r1(monkeypatch, inp_norm, n
 
 
 @pytest.mark.gpu
-def test_core_loop_graph_capture_writes_due_rows_gpu_032_r19(monkeypatch):
+def test_core_loop_graph_reads_then_writes_due_rows_gpu_032_r19(monkeypatch):
     if not torch.cuda.is_available():
         pytest.skip("no CUDA / ROCm device")
     cfg, c = core()
@@ -117,16 +117,19 @@ def test_core_loop_graph_capture_writes_due_rows_gpu_032_r19(monkeypatch):
         s, x = filled(cfg, c, [3, 3]), torch.randn(2, cfg.summary.x, device="cuda")
         side = torch.cuda.Stream()
         with torch.cuda.stream(side):
-            ck.step(c, x, s)
+            ck.step(c, x, ck.Reads(s))
         side.synchronize()
         g = torch.cuda.CUDAGraph()
         with torch.cuda.graph(g):
-            _, _, got = ck.step(c, x, s)
+            _, _, got = ck.step(c, x, ck.Reads(s))
+        assert got.due is None and got.h is None
         for n in ([3, 3], [7, 4], [15, 1023]):
             s.n.copy_(torch.tensor(n, device="cuda"))
             x.normal_()
             g.replay()
-            close(got, c.step(x, s)[2])
+            w = ck.write_due(c, got, s, None)
+            assert w.due.tolist() == [i for i, v in enumerate(n) if v % 8 == 7]
+            close(w.state(s), c.step(x, s)[2])
         g.reset()
 
 
