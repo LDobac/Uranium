@@ -43,6 +43,9 @@ def test_entity_pack_load_failure_is_start_error_060_r1(monkeypatch):
     assert pack.applied(ent, "cpu") == {pack.ENTITY_PACK: "off"}
     with pytest.raises(KernelError, match="simulated attn_pack"):
         pack.applied(ent, "cuda")
+    monkeypatch.setitem(kernels._LOADED, "attn_pack", object())
+    with pytest.raises(KernelError, match="simulated core_loop"):
+        pack.applied(ent, "cuda")
 
 
 def test_entity_pack_unsupported_shape_warns_once_060_r1(monkeypatch, capsys):

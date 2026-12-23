@@ -63,9 +63,10 @@ def plan(lengths, width: int) -> tuple[np.ndarray, np.ndarray, int]:
 
 def full_tiles(entity, b: int, width: int, device):
     have = entity.__dict__.setdefault("_pack_tiles", {})
-    if (b, width) not in have:
-        have[b, width] = torch.from_numpy(plan([width] * b, width)[0]).to(device)
-    return have[b, width]
+    key = (b, width, device)
+    if key not in have:
+        have[key] = torch.from_numpy(plan([width] * b, width)[0]).to(device)
+    return have[key]
 
 
 def layer_weights(entity) -> list:
