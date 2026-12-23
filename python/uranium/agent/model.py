@@ -358,7 +358,7 @@ class ModelPolicy:
         load_state(self.net, w.state, w.dir / MODEL_FILE, CheckpointError)
         self.kernels = kernels.meta(self.net, self.device, extra={**belief_kernel.applied(None, self.device), **select_kernel.applied(self.net.heads, self.device),
                                                                  **pack.applied(self.net.entity, self.device), **core_kernel.applied(self.net.core, self.device),
-                                                                 **small.applied(self.device, precision)})
+                                                                 **small.applied(self.net, self.device, precision)})
         small.install(self.net, self.device, precision)
         self.cfg_dict = w.cfg.to_dict()
         self.checkpoint, self.version, self.sha256 = w.name, w.version, w.sha256

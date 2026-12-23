@@ -1,3 +1,5 @@
+import copy
+
 import pytest
 import torch
 
@@ -24,18 +26,20 @@ def test_small_linear_start_error_and_unsupported_precision_060_r1(monkeypatch, 
     def fail(name):
         raise RuntimeError(f"simulated {name}")
 
+    net = UraniumNet(UraniumNetConfig(), table_columns())
     monkeypatch.setattr(kernels, "_LOADED", {})
     monkeypatch.setattr(kernels, "_ERRORS", {})
     monkeypatch.setattr(kernels, "build", fail)
     monkeypatch.setattr(sm, "_WARNED", set())
     monkeypatch.setenv(sm.SMALL_LINEAR, "torch")
-    assert sm.applied("cuda", "f32") == {}
+    assert sm.applied(net, "cuda", "f32") == {}
     monkeypatch.setenv(sm.SMALL_LINEAR, "fused")
-    assert sm.applied("cpu", "f32") == {sm.SMALL_LINEAR: "torch"}
-    assert sm.check("cuda", "bf16") == "torch" and sm.check("cuda", "bf16") == "torch"
+    assert sm.applied(net, "cpu", "f32") == {sm.SMALL_LINEAR: "torch"}
+    assert sm.check(net, "cuda", "bf16") == "torch" and sm.check(net, "cuda", "bf16") == "torch"
     assert capsys.readouterr().err.count("[kernels] WARNING") == 1
+    assert sm.check(mk.tiny_net(), "cuda", "f32") == "torch" and "no large linear layer" in capsys.readouterr().err
     with pytest.raises(KernelError, match="simulated core_loop"):
-        sm.applied("cuda", "f32")
+        sm.applied(net, "cuda", "f32")
 
 
 def test_small_linear_targets_and_untouched_reference_032_r19(monkeypatch):
@@ -46,6 +50,19 @@ def test_small_linear_targets_and_untouched_reference_032_r19(monkeypatch):
     monkeypatch.setenv(sm.SMALL_LINEAR, "fused")
     sm.install(net, "cpu", "f32")
     assert not any("forward" in vars(m) for m in net.modules())
+
+
+def test_small_linear_copy_uses_its_own_weights_032_r19(monkeypatch):
+    monkeypatch.setattr(sm, "check", lambda net, device, precision: "fused")
+    net = torch.nn.Sequential(torch.nn.Linear(512, 512))
+    sm.install(net, "cuda", "f32")
+    assert "forward" in vars(net[0])
+    twin = copy.deepcopy(net)
+    with torch.no_grad():
+        twin[0].weight.zero_()
+        twin[0].bias.zero_()
+    x = torch.randn(9, 512)
+    assert not twin(x).any() and torch.equal(net(x), torch.nn.functional.linear(x, net[0].weight, net[0].bias))
 
 
 def test_small_linear_only_few_f32_rows_without_gradient_032_r19():

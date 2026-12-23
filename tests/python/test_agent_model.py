@@ -744,3 +744,31 @@ def test_agent_core_loop_same_play_over_swap_restore_and_growth_032_r19_032_r14(
         x, y = (p.slot_state(p.sessions[i].slot) for p in ps.values())
         assert int(x["n"]) == int(y["n"]) and all(np.allclose(x[k], y[k], rtol=1e-3, atol=1e-3) for k in x)
     assert ps["fused"].swaps == 1 and not any(p.act_errors for p in ps.values())
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("graph", [False, True])
+def test_agent_small_linear_same_play_over_swap_032_r19_060_r1(tmp_path, monkeypatch, graph):
+    from uranium.kernels import small
+
+    gpu_or_skip()
+    size = {"summary": {"x": 256}, "core": {"hidden": 512}, "heads": {"ar": 512}}
+    a, b = save_ckpt(tmp_path / "a", tiny(9, **size)), save_ckpt(tmp_path / "b", tiny(10, **size))
+    ps = {}
+    for mode in small.SMALL_LINEAR_MODES:
+        monkeypatch.setenv(small.SMALL_LINEAR, mode)
+        ps[mode] = ModelPolicy(str(a), "cuda", "f32", sample="argmax", graph=graph)
+        on = [n for n, m in ps[mode].net.named_modules() if "forward" in vars(m)]
+        assert on == (list(small.targets(ps[mode].net)) if mode == "fused" else []) and (mode == "torch" or on)
+    assert "URANIUM_SMALL_LINEAR=fused" in ps["fused"].kernels
+    gs = [game(i) for i in range(2)]
+    for p in ps.values():
+        for g in gs:
+            p.start(g)
+    for step in range(6):
+        if step == 3:
+            for p in ps.values():
+                p.request_load(str(b))
+        assert ps["torch"].act(batch(gs, step)) == ps["fused"].act(batch(gs, step))
+        torch.testing.assert_close(ps["fused"].last["head_logp"], ps["torch"].last["head_logp"], rtol=1e-3, atol=1e-3)
+    assert ps["fused"].swaps == 1 and not any(p.act_errors for p in ps.values())
