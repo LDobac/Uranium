@@ -214,3 +214,18 @@ def test_entity_pack_lane_path_same_as_packed_reference_gpu_032_r19_060_r1(monke
             torch.testing.assert_close(got, want, rtol=1e-4, atol=2e-5)
             net.entity.load_state_dict({k: v * 1.1 for k, v in net.entity.state_dict().items()})
         assert not torch.allclose(got, pack.encode(net.entity, e0, obs, n), rtol=1e-3, atol=1e-3)
+
+
+@pytest.mark.gpu
+def test_entity_pack_buckets_symmetric_per_row_gpu_032_r19():
+    cfg, net = gpu_net()
+    n = [1, 64, 65, 130, 9]
+    obs = set_lengths(mk.obs(cfg, len(n), 192, seed=8).to("cuda"), n)
+    tiles, index, pairs = pack.plan(n, 192)
+    index = torch.from_numpy(index).cuda()
+    got = kernels.load("attn_pack").buckets(torch.from_numpy(tiles).cuda(), obs.entity_pos.float().reshape(-1, 2)[index], obs.entity_cat[..., 1].reshape(-1)[index].long(), pairs, net.entity.buckets)
+    at = 0
+    for k in n:
+        b = got[at:at + k * k].view(k, k)
+        assert torch.equal(b, b.t())
+        at += k * k
