@@ -347,17 +347,20 @@ class Belief(nn.Module):
     def vector(self, values):
         return self.vec(values.to(self.vec.l1.weight.dtype))
 
+    def draw(self, gr, rate: float, generator=None, cache: dict | None = None):
+        if cache is not None and "s" in cache:
+            rng_set(cache["rng"], generator, gr.device)
+            return cache["s"], cache["pick"]
+        with torch.no_grad():
+            s = self.normalize_bins(self.sample(gr.detach(), 1, 1.0, generator)[:, 0])
+        pick = torch.rand(gr.shape[0], generator=generator, device=gr.device) < rate
+        if cache is not None:
+            cache.update(s=s, pick=pick, rng=rng_get(generator, gr.device))
+        return s, pick
+
     def condition(self, gr, y: BeliefTarget, rate: float, generator=None, cache: dict | None = None):
         values = self.normalize_target(y)
         if rate > 0:
-            if cache is not None and "s" in cache:
-                s, pick = cache["s"], cache["pick"]
-                rng_set(cache["rng"], generator, values.device)
-            else:
-                with torch.no_grad():
-                    s = self.normalize_bins(self.sample(gr.detach(), 1, 1.0, generator)[:, 0])
-                pick = torch.rand(values.shape[0], generator=generator, device=values.device) < rate
-                if cache is not None:
-                    cache.update(s=s, pick=pick, rng=rng_get(generator, values.device))
+            s, pick = self.draw(gr, rate, generator, cache)
             values = torch.where(pick[:, None], s, values)
         return self.vector(values)

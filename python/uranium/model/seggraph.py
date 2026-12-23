@@ -101,6 +101,9 @@ class _Entry:
             torch._foreach_copy_(self.flat, [t.detach() for t in flat])
         self.fwd = None
         self.bwd = None
+        self.draws = 0
+        self.layout = None
+        self.vec = None
 
     def load(self, flat: list) -> None:
         with torch.no_grad():
@@ -111,8 +114,8 @@ class _Entry:
 
 
 class SegmentGraphs:
-    def __init__(self, model, seg: int, weights, device: torch.device):
-        self.model, self.seg, self.weights, self.device = model, seg, weights, device
+    def __init__(self, model, seg: int, weights, device: torch.device, late: bool = False):
+        self.model, self.seg, self.weights, self.device, self.late = model, seg, weights, device, late
         model.net.core.dense_writes = True
         self.mempool = torch.cuda.MemPool()
         self.pool = self.mempool.id
@@ -198,12 +201,12 @@ class SegmentGraphs:
         if extra:
             raise RuntimeError(f"graph warmup left {len(extra)} live blocks ({sum(s for _, s in extra)} bytes) in the graph pool")
 
-    def _warm_backward(self, fn, amp: list) -> None:
+    def _warm_backward(self, fn, amp: list, sink=None) -> None:
         held = [p.grad for p in self.params]
         for p in self.params:
             p.grad = None
         try:
-            self._side(lambda: self._backward_body(fn, amp))
+            self._side(lambda: self._backward_body(fn, amp, sink))
         finally:
             for p, gr in zip(self.params, held):
                 p.grad = gr
@@ -214,6 +217,44 @@ class SegmentGraphs:
                 encoder_compile_scope():
             loss, parts, _, g, h, n = fn(st["g"], st["h"], st["n"])
         return loss.detach(), {k: v.detach() for k, v in parts.items()}, g.detach(), h.detach(), n.detach()
+
+    def _state_body(self, fn, amp: list):
+        st = self.state
+        with torch.enable_grad(), plain_chunks(), torch.autograd.graph.saved_tensors_hooks(_pack_nothing, _unpack_nothing), self._amp(amp), \
+                encoder_compile_scope():
+            *_, g, h, n = fn(st["g"], st["h"], st["n"], state_only=True)
+        return g.detach(), h.detach(), n.detach()
+
+    def _generator(self):
+        return torch.cuda.default_generators[self.device.index if self.device.index is not None else torch.cuda.current_device()]
+
+    def _capture_state(self, e: _Entry, amp: list) -> None:
+        torch.cuda.empty_cache()
+        fn = self._fn(e)
+        st = self.state
+        keep = [st[k].clone() for k in ("g", "h", "n")]
+        self._side(lambda: self._state_body(fn, amp))
+        gen = self._generator()
+        start = gen.get_offset()
+        self._side(lambda: self._forward_body(fn, amp))
+        e.draws = gen.get_offset() - start
+        if self.allowed is None:
+            self._warm_backward(fn, amp)
+            self.allowed = self._live()
+        self._check_pool()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, pool=self.pool, stream=self.stream, capture_error_mode="thread_local"):
+            g, h, n = self._state_body(fn, amp)
+            with torch.no_grad():
+                st["g"].copy_(g)
+                st["h"].copy_(h)
+                st["n"].copy_(n)
+        del g, h, n
+        with torch.no_grad():
+            for k, t in zip(("g", "h", "n"), keep):
+                st[k].copy_(t)
+        e.fwd = graph
+        self.captures += 1
 
     def _capture_forward(self, e: _Entry, amp: list) -> None:
         torch.cuda.empty_cache()
@@ -247,11 +288,14 @@ class SegmentGraphs:
         e.fwd = graph
         self.captures += 1
 
-    def _backward_body(self, fn, amp: list) -> None:
+    def _backward_body(self, fn, amp: list, sink=None) -> None:
         st = self.state
         gb, hb = st["gb"], st["hb"]
         with torch.enable_grad(), plain_chunks(), self._amp(amp), encoder_compile_scope():
-            loss, _, _, go, ho, _ = fn(gb, hb, st["nb"])
+            loss, parts, _, go, ho, _ = fn(gb, hb, st["nb"])
+        if sink is not None:
+            sink({"loss": loss.detach(), **parts})
+        del parts
         torch.autograd.backward([loss, go, ho], [None, st["dg"], st["dh"]])
 
     def _capture_backward(self, e: _Entry, amp: list) -> None:
@@ -259,14 +303,26 @@ class SegmentGraphs:
         fn = self._fn(e)
         st = self.state
         keep = [st["dg"].clone(), st["dh"].clone()]
-        self._warm_backward(fn, amp)
+        sink = None
+        if self.late:
+            def learn(vals):
+                e.layout = [(k, tuple(v.shape), v.numel()) for k, v in vals.items()]
+
+            def sink(vals):
+                with torch.no_grad():
+                    torch.cat([v.float().reshape(-1) for v in vals.values()], out=e.vec)
+
+            self._warm_backward(fn, amp, learn)
+            e.vec = torch.empty(sum(n for *_, n in e.layout), dtype=torch.float32, device=self.device)
+        else:
+            self._warm_backward(fn, amp)
         self._check_pool()
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph, pool=self.pool, stream=self.stream, capture_error_mode="thread_local"):
             with torch.no_grad():
                 st["gb"].grad.zero_()
                 st["hb"].grad.zero_()
-            self._backward_body(fn, amp)
+            self._backward_body(fn, amp, sink)
             with torch.no_grad():
                 st["dg"].copy_(st["gb"].grad)
                 st["dh"].copy_(st["hb"].grad)
@@ -294,6 +350,15 @@ class SegmentGraphs:
             e = self._entry(segment_inputs(win, x_target, counts, bel_count, drop, s0, seg, r))
             rng = torch.cuda.get_rng_state(dev)
             saved.append((s0, *self._keep(len(saved)), rng))
+            if self.late:
+                if e.fwd is None:
+                    self._capture_state(e, amp)
+                    torch.cuda.set_rng_state(rng, dev)
+                gen = self._generator()
+                start = gen.get_offset()
+                e.fwd.replay()
+                gen.set_offset(start + e.draws)
+                continue
             if e.fwd is None:
                 fresh = self.acc is None
                 self._capture_forward(e, amp)
@@ -301,8 +366,8 @@ class SegmentGraphs:
                     torch._foreach_zero_(list(self.acc.values()))
                 torch.cuda.set_rng_state(rng, dev)
             e.fwd.replay()
-        total = self.acc["loss"].clone()
-        parts = {k: v.clone() for k, v in self.acc.items() if k != "loss"}
+        total = None if self.late else self.acc["loss"].clone()
+        parts = None if self.late else {k: v.clone() for k, v in self.acc.items() if k != "loss"}
         out = State(st["g"].clone(), st["h"].clone(), st["h"].new_empty(0), st["h"].new_empty(0), st["n"].clone())
         return total, parts, out, partial(self.backward, win, x_target, counts, bel_count, drop, saved, amp, cut, clip)
 
@@ -317,7 +382,7 @@ class SegmentGraphs:
             t.copy_(st[k], non_blocking=True)
         return out
 
-    def backward(self, win, x_target, counts: dict, bel_count, drop, saved: list, amp: list, cut: int = 0, clip=None) -> None:
+    def backward(self, win, x_target, counts: dict, bel_count, drop, saved: list, amp: list, cut: int = 0, clip=None):
         from uranium.model.stage1 import cut_at
 
         seg, dev = self.seg, self.device
@@ -327,6 +392,7 @@ class SegmentGraphs:
             p.grad = b
         with torch.no_grad():
             torch._foreach_zero_(self.gbuf + [st["dg"], st["dh"]])
+        got = []
         with torch.random.fork_rng(devices=[dev]):
             for s0, g, h, n, rng in reversed(saved):
                 e = self._entry(segment_inputs(win, x_target, counts, bel_count, drop, s0, seg, r))
@@ -337,12 +403,33 @@ class SegmentGraphs:
                 if e.bwd is None:
                     self._capture_backward(e, amp)
                 torch.cuda.set_rng_state(rng, dev)
-                e.bwd.replay()
+                if self.late:
+                    gen = self._generator()
+                    start = gen.get_offset()
+                    e.bwd.replay()
+                    if gen.get_offset() - start != e.draws:
+                        raise RuntimeError(f"segment {s0}: the recompute drew {gen.get_offset() - start} random offsets, the state forward skipped {e.draws} (032-R19)")
+                    got.append((e.layout, e.vec.clone()))
+                else:
+                    e.bwd.replay()
                 if cut_at(s0, cut):
                     with torch.no_grad():
                         st["dg"].zero_()
                         if clip is not None:
                             clip.inplace(st["dh"])
+        return _totals(got[::-1]) if self.late else None
+
+
+def _totals(got: list) -> tuple:
+    vals: dict = {}
+    host = torch.cat([v for _, v in got]).cpu()
+    at = 0
+    for layout, _ in got:
+        for k, shape, n in layout:
+            v = host[at:at + n].view(shape)
+            vals[k] = vals[k] + v if k in vals else v
+            at += n
+    return vals.pop("loss"), vals
 
 
 def release(model) -> bool:
@@ -358,7 +445,10 @@ def release(model) -> bool:
 
 
 def runner(model, seg: int, weights, device: torch.device) -> SegmentGraphs:
+    from uranium.model.stage1 import state_forward
+
+    late = state_forward()
     r = _RUNNERS.get(model)
-    if r is None or r.seg != seg or r.weights != weights:
-        r = _RUNNERS[model] = SegmentGraphs(model, seg, weights, device)
+    if r is None or r.seg != seg or r.weights != weights or r.late != late:
+        r = _RUNNERS[model] = SegmentGraphs(model, seg, weights, device, late)
     return r

@@ -774,18 +774,25 @@ class Trainer:
                 loss, parts, out, backward = window_forward(m, win, st, drop, self.weights, self._run_segment(), self.cfg.g_grad_cut, clip)
             else:
                 loss, parts, out = window_loss(m, win, st, drop, self.weights, self.cfg.segment, self.recompute, cut=self.cfg.g_grad_cut, clip=clip)
+        late = loss is None
+        if late:
+            self.opt.zero_grad(set_to_none=True)
+            loss, parts = backward()
         sn = parts.pop(SIMNORM, None)
         vals = {k: float(v) for k, v in parts.items()}
         finite = math.isfinite(float(loss.detach())) and all(math.isfinite(v) for v in vals.values())
         lr = self.lr_now()
         norm = float("nan")
         skipped = not finite
+        if late and skipped:
+            clip = self._mem_clip()
         if finite:
-            self.opt.zero_grad(set_to_none=True)
-            if backward is None:
-                loss.backward()
-            else:
-                backward()
+            if not late:
+                self.opt.zero_grad(set_to_none=True)
+                if backward is None:
+                    loss.backward()
+                else:
+                    backward()
             self.after_backward()
             norm = float(torch.nn.utils.clip_grad_norm_(self.params, self.cfg.grad_clip))
             skipped = skip_norm(norm)

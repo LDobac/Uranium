@@ -27,6 +27,7 @@ TRAIN_GRAPH_SEGMENTS = ("8", "16")
 SIMNORM = "simnorm"
 EMA_GROUP = "URANIUM_TRAIN_EMA_GROUP"
 EMA_GROUPS = ("off", "16", "32")
+STATE_FORWARD = "URANIUM_TRAIN_STATE_FORWARD"
 
 
 @dataclass
@@ -85,6 +86,10 @@ def ema_group() -> int:
     return 0 if v == "off" else int(v)
 
 
+def state_forward() -> bool:
+    return env_choice(STATE_FORWARD, ("off", "on"), "off") == "on"
+
+
 @torch.no_grad()
 def ema_targets(wm: WorldModel, win: Window, length: int, seg: int):
     group = ema_group() if win.n_of is not None else 0
@@ -129,13 +134,15 @@ def segment_scope(model: Stage1, g):
         yield
 
 
-def _segment(model: Stage1, win: Window, x_target, counts: dict, bel_count, drop, s0: int, seg: int, w: LossWeights, g, h, n, cache: dict | None = None):
+def _segment(model: Stage1, win: Window, x_target, counts: dict, bel_count, drop, s0: int, seg: int, w: LossWeights, g, h, n, cache: dict | None = None,
+             state_only: bool = False):
     scope = partial(segment_scope, model, g)
     with chunk_scope(scope), scope():
-        return _segment_body(model, win, x_target, counts, bel_count, drop, s0, seg, w, g, h, n, cache)
+        return _segment_body(model, win, x_target, counts, bel_count, drop, s0, seg, w, g, h, n, cache, state_only)
 
 
-def _segment_body(model: Stage1, win: Window, x_target, counts: dict, bel_count, drop, s0: int, seg: int, w: LossWeights, g, h, n, cache: dict | None = None):
+def _segment_body(model: Stage1, win: Window, x_target, counts: dict, bel_count, drop, s0: int, seg: int, w: LossWeights, g, h, n, cache: dict | None = None,
+                  state_only: bool = False):
     net, wm, bel = model.net, model.wm, model.belief
     lanes, s1, r = win.lanes, s0 + seg, wm.cfg.reach()
     rows = lanes * seg
@@ -144,6 +151,10 @@ def _segment_body(model: Stage1, win: Window, x_target, counts: dict, bel_count,
     x = enc.x.view(lanes, seg, -1)
     st = State(g, h, h.new_empty(0), h.new_empty(0), n)
     gr, u, out, bank = net.core.seq_bank(x, st, win.first[:, s0:s1], detach=False)
+    if state_only:
+        if w.mix > 0 and cache is not None:
+            bel.draw(gr.reshape(rows, -1), w.mix, cache=cache)
+        return None, None, None, out.g, out.h, out.n
     y = BeliefTarget(win.belief.idx[:, s0:s1].reshape(rows, -1), win.belief.frac[:, s0:s1].reshape(rows, -1), win.belief.mask[:, s0:s1].reshape(rows))
     b = bel.condition(gr.reshape(rows, -1), y, w.mix, cache=cache).view(lanes, seg, -1)
     labels: ActionBatch = win.labels_of(s0, s1)
@@ -327,8 +338,9 @@ def window_forward(model: Stage1, win: Window, state: State, drop, weights: Loss
         total, parts, out, back = _manual_forward(model, win, state, drop, weights, seg, x_target, counts, bel_count, amp, False, cut, clip)
 
         def first_backward():
-            back()
+            res = back()
             graphs.learn_params(model.parameters(), win.extra.params(model) if hasattr(win.extra, "params") else ())
+            return res
 
         return total, parts, out, first_backward
     return _manual_forward(model, win, state, drop, weights, seg, x_target, counts, bel_count, amp, cut=cut, clip=clip)
@@ -339,6 +351,7 @@ def _manual_forward(model: Stage1, win: Window, state: State, drop, weights: Los
     t = win.steps
     dev = state.g.device
     cuda = dev.type == "cuda"
+    late = state_forward()
     fn = partial(_segment, model, win, x_target, counts, bel_count, drop)
     g, h, n = state.g, state.h, state.n
     total, parts, saved = None, {}, []
@@ -347,18 +360,22 @@ def _manual_forward(model: Stage1, win: Window, state: State, drop, weights: Los
         saved.append((s0, g, h, n, torch.get_rng_state(), torch.cuda.get_rng_state(dev) if cuda else None, draws))
         with torch.enable_grad(), plain_chunks(), torch.autograd.graph.saved_tensors_hooks(_pack_nothing, _unpack_nothing), _autocast(amp, cache), \
                 encoder_compile_scope():
-            loss, p, _, g, h, n = fn(s0, seg, weights, g, h, n, draws)
-        loss, g, h, n = loss.detach(), g.detach(), h.detach(), n.detach()
+            loss, p, _, g, h, n = fn(s0, seg, weights, g, h, n, draws, late)
+        g, h, n = g.detach(), h.detach(), n.detach()
+        if late:
+            continue
+        loss = loss.detach()
         total = loss if total is None else total + loss
         for k, v in p.items():
             parts[k] = parts.get(k, 0.0) + v
     out = State(g, h, h.new_empty(0), h.new_empty(0), n)
-    return total, parts, out, partial(window_backward, fn, seg, weights, saved, amp, dev, cache, cut, clip)
+    return total, None if late else parts, out, partial(window_backward, fn, seg, weights, saved, amp, dev, cache, cut, clip, late)
 
 
 def window_backward(fn, seg: int, weights: LossWeights, saved: list, amp: list, dev: torch.device, cache: bool = True, cut: int = 0,
-                    clip: MemClip | None = None) -> None:
+                    clip: MemClip | None = None, late: bool = False):
     cuda = dev.type == "cuda"
+    got = []
     dg = dh = None
     with torch.random.fork_rng(devices=[dev] if cuda else []):
         for i in range(len(saved) - 1, -1, -1):
@@ -369,7 +386,9 @@ def window_backward(fn, seg: int, weights: LossWeights, saved: list, amp: list, 
             if i:
                 g, h = g.detach().requires_grad_(), h.detach().requires_grad_()
             with torch.enable_grad(), plain_chunks(), _autocast(amp, cache), encoder_compile_scope():
-                loss, _, _, go, ho, _ = fn(s0, seg, weights, g, h, n, draws)
+                loss, p, _, go, ho, _ = fn(s0, seg, weights, g, h, n, draws)
+            if late:
+                got.append((loss.detach(), p))
             outs, grads = ([loss], [None]) if loss.requires_grad else ([], [])
             for o, d in ((go, dg), (ho, dh)):
                 if d is not None and o.requires_grad:
@@ -380,3 +399,11 @@ def window_backward(fn, seg: int, weights: LossWeights, saved: list, amp: list, 
             dg, dh = (None if cut_at(s0, cut) else g.grad, h.grad) if i else (None, None)
             if clip is not None and dh is not None and cut_at(s0, cut):
                 dh = clip(dh)
+    if not late:
+        return None
+    total, parts = None, {}
+    for loss, p in reversed(got):
+        total = loss if total is None else total + loss
+        for k, v in p.items():
+            parts[k] = parts.get(k, 0.0) + v
+    return total, parts

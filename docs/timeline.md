@@ -1108,3 +1108,4 @@
 - 10:2x — 결정(사용자): 본 학습 구성 = 코어 정규화 + mix50, belief_prepend 뺌(조합 규칙은 통과했지만 mix50보다 나쁨) ([근거](report/experiment/2026_12_23_10_26_stage1_main.md))
 - 10:28 — combo 표본 조건 검증은 Linux ROCm 호스트 한 대만 계속, 학습 PC와 다른 한 대는 최적화 작업에 넘김 ([근거](report/experiment/2026_12_14_02_16_stage1_short_compare.md))
 - 10:31 — 새 리포트: 단계 ① 본 학습(시작 전, 시작 승인 대기) ([근거](report/experiment/2026_12_23_10_26_stage1_main.md)), 학습 속도 개선 2차(넷 합쳐 update −18%) ([근거](report/bench/2026_12_23_10_31_train_speed_opt2.md))
+- 11:51 — 학습 속도 개선 3차 시작, 첫 채택: 앞 계산은 상태만(update 15.80 → 13.64 s) ([근거](report/bench/2026_12_23_11_51_train_speed_opt3.md))

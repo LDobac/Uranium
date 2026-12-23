@@ -570,6 +570,18 @@ def test_stage2_graph_switch_manual_matches_checkpoint_cpu_032_r19_041_r17(data,
     assert "URANIUM_TRAIN_GRAPH" not in train.CUDA_TRAIN_DEFAULTS
 
 
+def test_stage2_state_forward_matches_full_forward_cpu_032_r19(data, monkeypatch):
+    from uranium.model import stage1
+
+    out = {}
+    for mode in ("off", "on"):
+        monkeypatch.setenv(stage1.STATE_FORWARD, mode)
+        out[mode] = _graph_run(data, monkeypatch, "manual", 3)
+    ref, got = out["off"], out["on"]
+    assert got[0] == ref[0] and got[2] == ref[2] and got[4] == ref[4]
+    assert _same_grads(ref[1], got[1])
+
+
 def test_stage2_graph_defaults_only_when_unset_on_cuda_032_r19(monkeypatch, tmp_path):
     import os
 
