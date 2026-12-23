@@ -237,9 +237,9 @@ def test_compile_encoder_scope_only_in_manual_recompute_not_checkpoint_032_r19(d
     seen = []
     orig = Encoder.forward
 
-    def spy(self, obs):
+    def spy(self, obs, *rest):
         seen.append((dv._encoder_scope, torch.is_grad_enabled()))
-        return orig(self, obs)
+        return orig(self, obs, *rest)
 
     monkeypatch.setattr(Encoder, "forward", spy)
     tr = make(data, grad_terms_every=0)
