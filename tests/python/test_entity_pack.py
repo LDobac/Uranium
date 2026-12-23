@@ -160,3 +160,57 @@ def test_entity_pack_act_runs_eager_and_matches_graph_032_r19(monkeypatch):
     torch.testing.assert_close(got.head_logp, want.head_logp, rtol=1e-3, atol=1e-3)
     torch.testing.assert_close(got.state.g, want.state.g, rtol=1e-4, atol=1e-4)
     ga.reset()
+
+
+def test_entity_pack_layer_weights_follow_weight_changes_032_r16_032_r19():
+    ent = mk.tiny_net().entity
+    first = pack.layer_weights(ent)
+    assert pack.layer_weights(ent) is first
+    y, h = ent.layers[-1], ent.heads
+    qkv, bias, table, o, l1, l2 = first[-1]
+    d = y.q.in_features
+    assert torch.equal(qkv[:, d:2 * d], y.k.weight.t()) and torch.equal(bias[2 * d:], y.v.bias) and torch.equal(table, ent.bias_table[:, -h:].t())
+    assert torch.equal(o, y.o.weight.t()) and torch.equal(l1, y.ffn.l1.weight.t()) and torch.equal(l2, y.ffn.l2.weight.t())
+    for name in ("layers.0.q.weight", "layers.1.v.bias", "layers.1.ffn.l2.weight", "bias_table"):
+        before = pack.layer_weights(ent)
+        ent.load_state_dict({k: v + 1 if k == name else v.clone() for k, v in ent.state_dict().items()})
+        now = pack.layer_weights(ent)
+        assert now is not before and any(not torch.equal(a, b) for x, z in zip(before, now) for a, b in zip(x, z))
+    assert not any("pack" in k for k in ent.state_dict())
+
+
+def test_entity_pack_lane_path_only_for_f32_of_the_kernel_width_032_r19():
+    class Mod:
+        lanes = staticmethod(lambda: True)
+
+    ent = UraniumNet(UraniumNetConfig(), table_columns()).entity
+    x = torch.zeros(3, pack.WIDTH)
+    assert pack.lanes(ent, x, Mod)
+    assert not pack.lanes(ent, x.half(), Mod) and not pack.lanes(ent, x[:, :32], Mod)
+    with torch.autocast("cpu", dtype=torch.bfloat16):
+        assert not pack.lanes(ent, x, Mod)
+    Mod.lanes = staticmethod(lambda: False)
+    assert not pack.lanes(ent, x, Mod)
+
+
+@pytest.mark.gpu
+def test_entity_pack_lane_path_same_as_packed_reference_gpu_032_r19_060_r1(monkeypatch):
+    cfg, net = gpu_net()
+    if not kernels.load("attn_pack").lanes():
+        pytest.skip("lane path runs on HIP with 32 lanes")
+    n, lane = [1, 64, 65, 130, 0, 17, 7, 8, 9], pack.lanes
+    obs = set_lengths(mk.obs(cfg, len(n), 192, seed=6).to("cuda"), n)
+    obs.entity_mask[0, 0] = False
+    obs.entity_mask[3, 5:90] = False
+    calls = []
+    with torch.no_grad():
+        e0 = net.entity.embed(obs)
+        for step in range(2):
+            monkeypatch.setattr(pack, "lanes", lambda *a: False)
+            want = pack.encode(net.entity, e0, obs, n)
+            monkeypatch.setattr(pack, "lanes", lambda *a: calls.append(lane(*a)) or calls[-1])
+            got = pack.encode(net.entity, e0, obs, n)
+            assert calls[-1] and torch.isfinite(got).all()
+            torch.testing.assert_close(got, want, rtol=1e-4, atol=2e-5)
+            net.entity.load_state_dict({k: v * 1.1 for k, v in net.entity.state_dict().items()})
+        assert not torch.allclose(got, pack.encode(net.entity, e0, obs, n), rtol=1e-3, atol=1e-3)

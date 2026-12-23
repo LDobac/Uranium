@@ -11,6 +11,7 @@ ENTITY_PACK = "URANIUM_ENTITY_PACK"
 ENTITY_PACK_MODES = ("off", "on")
 TILE = 64
 MIN_ROWS = 3
+WIDTH = 384
 _WARNED: set = set()
 
 
@@ -51,6 +52,38 @@ def plan(lengths, width: int) -> tuple[np.ndarray, np.ndarray, int]:
     return np.array(tiles, np.int32).reshape(-1, 4), index.astype(np.int64), int((n * n).sum())
 
 
+def layer_weights(entity) -> list:
+    ps = [p for y in entity.layers for m in (y.q, y.k, y.v, y.o, y.ffn.l1, y.ffn.l2) for p in (m.weight, m.bias)] + [entity.bias_table]
+    key = tuple((p.data_ptr(), p._version, p.dtype) for p in ps)
+    have = getattr(entity, "_pack_weights", None)
+    if have is not None and have[0] == key:
+        return have[1]
+    out, h = [], entity.heads
+    for i, y in enumerate(entity.layers):
+        qkv = torch.cat([m.weight for m in (y.q, y.k, y.v)]).t().contiguous()
+        out.append((qkv, torch.cat([m.bias for m in (y.q, y.k, y.v)]), entity.bias_table[:, i * h:(i + 1) * h].t().contiguous(), y.o.weight.t().contiguous(),
+                    y.ffn.l1.weight.t().contiguous(), y.ffn.l2.weight.t().contiguous()))
+    entity._pack_weights = (key, out)
+    return out
+
+
+def lanes(entity, x, mod) -> bool:
+    return x.dtype == torch.float32 == entity.bias_table.dtype and x.shape[1] == WIDTH and not torch.is_autocast_enabled(x.device.type) and mod.lanes()
+
+
+def lane_layers(entity, mod, x, tiles, bucket, ok, scale: float):
+    def norm(x, f, fb, ln, keep=True):
+        return mod.add_norm(x, f, fb, ln.weight, ln.bias, ln.eps, keep)
+
+    x, y = norm(x, None, None, entity.layers[0].ln1)
+    for i, (layer, (qkv, bias, table, o, l1, l2)) in enumerate(zip(entity.layers, layer_weights(entity))):
+        a = mod.lane_attention(tiles, y @ qkv, bias, bucket, table, ok, scale)
+        x, y = norm(x, a @ o, layer.o.bias, layer.ln2)
+        last = i + 1 == len(entity.layers)
+        x, y = norm(x, mod.gelu_(y @ l1, layer.ffn.l1.bias) @ l2, layer.ffn.l2.bias, entity.ln_out if last else entity.layers[i + 1].ln1, not last)
+    return y
+
+
 def encode(entity, e0, obs, lengths):
     b, width, d = e0.shape
     tiles, index, pairs = plan(lengths, width)
@@ -63,10 +96,13 @@ def encode(entity, e0, obs, lengths):
     ok = obs.entity_mask.reshape(-1)[index]
     bucket = mod.buckets(tiles, obs.entity_pos.float().reshape(-1, 2)[index], obs.entity_cat[..., 1].reshape(-1)[index].long(), pairs, entity.buckets)
     h, scale = entity.heads, 1.0 / math.sqrt(d // entity.heads)
-    for i, layer in enumerate(entity.layers):
-        y = layer.ln1(x)
-        q, k, v = layer.q(y), layer.k(y), layer.v(y)
-        x = x + layer.o(mod.attention(tiles, q, k, v, bucket, entity.bias_table[:, i * h:(i + 1) * h].float().contiguous(), ok, scale))
-        x = x + layer.ffn(layer.ln2(x))
-    x = entity.ln_out(x)
+    if lanes(entity, x, mod):
+        x = lane_layers(entity, mod, x, tiles, bucket, ok, scale)
+    else:
+        for i, layer in enumerate(entity.layers):
+            y = layer.ln1(x)
+            q, k, v = layer.q(y), layer.k(y), layer.v(y)
+            x = x + layer.o(mod.attention(tiles, q, k, v, bucket, entity.bias_table[:, i * h:(i + 1) * h].float().contiguous(), ok, scale))
+            x = x + layer.ffn(layer.ln2(x))
+        x = entity.ln_out(x)
     return out.to(x.dtype).index_copy_(0, index, x).view(b, width, d)
