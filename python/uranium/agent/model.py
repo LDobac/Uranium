@@ -18,6 +18,7 @@ from uranium.agent.batch import fields as batch_fields
 from uranium.agent.policies import act_msg
 from uranium.agent.server import Frame, Game, Result
 from uranium.env import env_choice
+from uranium.kernels import core as core_kernel
 from uranium.kernels import pack
 from uranium.model.batch import ObsBatch
 from uranium.model.config import UraniumNetConfig
@@ -350,7 +351,7 @@ class ModelPolicy:
         self.net = UraniumNet(w.cfg, table_columns()).to(self.device).eval()
         load_state(self.net, w.state, w.dir / MODEL_FILE, CheckpointError)
         self.kernels = kernels.meta(self.net, self.device, extra={**belief_kernel.applied(None, self.device), **select_kernel.applied(self.net.heads, self.device),
-                                                                 **pack.applied(self.net.entity, self.device)})
+                                                                 **pack.applied(self.net.entity, self.device), **core_kernel.applied(self.net.core, self.device)})
         self.cfg_dict = w.cfg.to_dict()
         self.checkpoint, self.version, self.sha256 = w.name, w.version, w.sha256
         self.bank = self.net.zero_state(capacity, self.device)

@@ -3,6 +3,7 @@ from dataclasses import dataclass
 import torch
 import torch.nn as nn
 
+from uranium.kernels import core as core_kernel
 from uranium.model.batch import ActionBatch, ObsBatch, PrivBatch
 from uranium.model.config import UraniumNetConfig
 from uranium.model.core import Bank, Core, HostState, State
@@ -67,7 +68,8 @@ class UraniumNet(nn.Module):
     @torch.no_grad()
     def act(self, obs: ObsBatch, state: State, temp: float = 1.0, generator=None, lengths=None) -> ActOutput:
         enc = self.encode(obs, lengths)
-        s, u, state = self.core_step(enc.x, state)
+        fused = core_kernel.check(self.core, state.n.device) == "fused"
+        s, u, state = core_kernel.step(self.core, enc.x, state) if fused else self.core_step(enc.x, state)
         out = self.heads(self.skip(s, u), enc, obs, None, temp, generator, dists=False)
         return ActOutput(out["chosen"], out["joint"], out["logp"], state)
 

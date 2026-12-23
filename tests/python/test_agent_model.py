@@ -675,8 +675,10 @@ def test_agent_meta_no_belief_kernel_060_r1(tmp_path, monkeypatch):
 def test_agent_meta_select_kernel_060_r1(tmp_path, monkeypatch):
     save_ckpt(tmp_path / "ck", mk.tiny_net(side=128))
     monkeypatch.setenv("URANIUM_SELECT_LOOP", "fused")
+    monkeypatch.setenv("URANIUM_CORE_LOOP", "fused")
     p = ModelPolicy(str(tmp_path / "ck"), "cpu", "f32")
     assert "URANIUM_SELECT_LOOP=torch" in p.kernels and "URANIUM_SELECT_LOOP=fused" not in p.kernels
+    assert "URANIUM_CORE_LOOP=torch" in p.kernels
 
 
 def test_agent_passes_live_entity_counts_032_r19(tmp_path, monkeypatch):

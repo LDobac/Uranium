@@ -1,0 +1,302 @@
+#include <torch/extension.h>
+#include <ATen/cuda/CUDAContext.h>
+#include <c10/cuda/CUDAGuard.h>
+
+#include <vector>
+
+namespace {
+
+constexpr int W = 32;
+constexpr int DH = 64;
+constexpr int HB = 4;
+constexpr int MAX_TOKENS = 128;
+constexpr int NG = 256;
+constexpr float MASKED = -1e9f;
+
+template <int NP, int RT>
+__global__ void __launch_bounds__(NP * W) linear_kernel(const float* __restrict__ x, const float* __restrict__ w, const float* __restrict__ b, const float* __restrict__ res, float* __restrict__ out, int R, int I, int O,
+                                                       bool gelu) {
+  __shared__ float4 xs[NP][RT][W / 4];
+  float(*part)[RT][W] = reinterpret_cast<float(*)[RT][W]>(xs);
+  const int wi = threadIdx.x / W, l = threadIdx.x % W, IC = I / NP;
+  const int o = blockIdx.x * W + l, r0 = blockIdx.y * RT, rn = min(RT, R - r0);
+  float acc[RT];
+#pragma unroll
+  for (int r = 0; r < RT; ++r) acc[r] = 0.f;
+  const float* wp = w + (size_t)o * I + wi * IC;
+  const float* xp = x + (size_t)r0 * I + wi * IC;
+  for (int c = 0; c < IC; c += W) {
+#pragma unroll
+    for (int r = 0; r < RT; ++r) part[wi][r][l] = r < rn ? xp[(size_t)r * I + c + l] : 0.f;
+    __syncthreads();
+#pragma unroll
+    for (int j = 0; j < W; j += 4) {
+      const float4 a = *reinterpret_cast<const float4*>(wp + c + j);
+#pragma unroll
+      for (int r = 0; r < RT; ++r) {
+        const float4 q = xs[wi][r][j / 4];
+        acc[r] = fmaf(q.w, a.w, fmaf(q.z, a.z, fmaf(q.y, a.y, fmaf(q.x, a.x, acc[r]))));
+      }
+    }
+    __syncthreads();
+  }
+#pragma unroll
+  for (int r = 0; r < RT; ++r) part[wi][r][l] = acc[r];
+  __syncthreads();
+  for (int r = wi; r < rn; r += NP) {
+    float y = b ? b[o] : 0.f;
+#pragma unroll 8
+    for (int p = 0; p < NP; ++p) y += part[p][r][l];
+    if (gelu) y = 0.5f * y * (1.f + erff(y * 0.70710678118654752440f));
+    if (res) y += res[(size_t)(r0 + r) * O + o];
+    out[(size_t)(r0 + r) * O + o] = y;
+  }
+}
+
+__global__ void __launch_bounds__(NG) norm_kernel(const float* __restrict__ x, const float* __restrict__ w, const float* __restrict__ b, const float* __restrict__ shift, float* __restrict__ out, float* __restrict__ moved,
+                                                 int N, float eps) {
+  __shared__ float buf[NG];
+  __shared__ float stat[2];
+  const int id = threadIdx.x;
+  const float* xp = x + (size_t)blockIdx.x * N;
+  for (int pass = 0; pass < 2; ++pass) {
+    float s = 0.f;
+    for (int i = id; i < N; i += NG) {
+      const float v = pass ? xp[i] - stat[0] : xp[i];
+      s += pass ? v * v : v;
+    }
+    buf[id] = s;
+    __syncthreads();
+    for (int m = NG / 2; m > 0; m /= 2) {
+      if (id < m) buf[id] += buf[id + m];
+      __syncthreads();
+    }
+    if (id == 0) stat[pass] = buf[0] / N;
+    __syncthreads();
+  }
+  const float inv = 1.f / sqrtf(stat[1] + eps);
+  for (int i = id; i < N; i += NG) {
+    const float y = (xp[i] - stat[0]) * inv * w[i] + b[i];
+    out[(size_t)blockIdx.x * N + i] = y;
+    if (moved) moved[(size_t)blockIdx.x * N + i] = y + shift[i];
+  }
+}
+
+__device__ __forceinline__ float sigmoid(float v) { return 1.f / (1.f + expf(-v)); }
+
+__global__ void __launch_bounds__(NG) gru_kernel(const float* __restrict__ y, const float* __restrict__ h, float* __restrict__ out, int N) {
+  const size_t r = blockIdx.y;
+  const int i = blockIdx.x * NG + threadIdx.x;
+  if (i >= N) return;
+  const float* yp = y + r * 3 * N;
+  const float reset = sigmoid(yp[i]), cand = tanhf(reset * yp[N + i]), update = sigmoid(yp[2 * N + i] - 1.f);
+  out[r * N + i] = update * cand + (1.f - update) * h[r * N + i];
+}
+
+__global__ void __launch_bounds__(HB * W) attend_kernel(const float* __restrict__ q, const float* __restrict__ kc, const float* __restrict__ vc, const float* __restrict__ pk, const float* __restrict__ pv,
+                                                       const float* __restrict__ ek, const float* __restrict__ ev, const int64_t* __restrict__ rows, const int64_t* __restrict__ count, float* __restrict__ out, int LV, int T,
+                                                       int H, int every, float scale) {
+  __shared__ float4 qs[HB][DH / 4];
+  __shared__ float ps[HB][MAX_TOKENS + 1];
+  __shared__ float buf[HB][W];
+  __shared__ float stat[HB];
+  const int hi = threadIdx.x / W, l = threadIdx.x % W, h = blockIdx.y * HB + hi, D = H * DH;
+  const size_t r = blockIdx.x, src = rows ? rows[r] : r;
+  const int64_t wc = count[src] / every;
+  const int written = (int)min(wc, (int64_t)T), slot = ev ? (int)(wc % T) : -1, newest = (int)((wc + (ev ? 1 : 0) - 1 + T) % T);
+  const float* kp = kc + src * LV * T * D + h * DH;
+  const float* vp = vc + src * LV * T * D + h * DH;
+  float* qf = reinterpret_cast<float*>(qs[hi]);
+#pragma unroll
+  for (int d = l; d < DH; d += W) qf[d] = q[r * D + h * DH + d];
+  __syncthreads();
+  float m = MASKED;
+  for (int t = l; t < T; t += W) {
+    float s = MASKED;
+    if (t < written && t != slot) {
+      const float4* a = reinterpret_cast<const float4*>(kp + (size_t)t * D);
+      const float4* p = reinterpret_cast<const float4*>(pk + (size_t)((newest - t + T) % T) * D + h * DH);
+      float st = 0.f, sp = 0.f;
+#pragma unroll
+      for (int d = 0; d < DH / 4; ++d) {
+        const float4 c = qs[hi][d], u = a[d], g = p[d];
+        st += c.x * u.x + c.y * u.y + c.z * u.z + c.w * u.w;
+        sp += c.x * g.x + c.y * g.y + c.z * g.z + c.w * g.w;
+      }
+      s = (st + sp) * scale;
+    }
+    ps[hi][t] = s;
+    m = fmaxf(m, s);
+  }
+  if (ek) {
+    float s = 0.f;
+#pragma unroll
+    for (int d = l; d < DH; d += W) s += qf[d] * (ek[r * D + h * DH + d] + pk[h * DH + d]);
+    buf[hi][l] = s;
+    __syncthreads();
+    if (l == 0) {
+      s = 0.f;
+#pragma unroll 8
+      for (int j = 0; j < W; ++j) s += buf[hi][j];
+      ps[hi][T] = s * scale;
+    }
+    __syncthreads();
+    m = fmaxf(m, ps[hi][T]);
+  }
+  __syncthreads();
+  buf[hi][l] = m;
+  __syncthreads();
+#pragma unroll 8
+  for (int j = 0; j < W; ++j) m = fmaxf(m, buf[hi][j]);
+  float z = l == 0 && ek ? expf(ps[hi][T] - m) : 0.f;
+  for (int t = l; t < T; t += W) z += expf(ps[hi][t] - m);
+  __syncthreads();
+  buf[hi][l] = z;
+  __syncthreads();
+  if (l == 0) {
+    z = 0.f;
+#pragma unroll 8
+    for (int j = 0; j < W; ++j) z += buf[hi][j];
+    stat[hi] = 1.f / z;
+  }
+  __syncthreads();
+  const bool any = ek || written > 0;
+  float o[DH / W];
+#pragma unroll
+  for (int e = 0; e < DH / W; ++e) o[e] = 0.f;
+  if (any) {
+    const float inv = stat[hi];
+    for (int t = 0; t < written; ++t) {
+      if (t == slot) continue;
+      const float p = expf(ps[hi][t] - m) * inv;
+      const float* a = vp + (size_t)t * D + l;
+      const float* g = pv + (size_t)((newest - t + T) % T) * D + h * DH + l;
+#pragma unroll
+      for (int e = 0; e < DH / W; ++e) o[e] += p * (a[e * W] + g[e * W]);
+    }
+    if (ek) {
+      const float p = expf(ps[hi][T] - m) * inv;
+#pragma unroll
+      for (int e = 0; e < DH / W; ++e) o[e] += p * (ev[r * D + h * DH + e * W + l] + pv[h * DH + e * W + l]);
+    }
+  }
+#pragma unroll
+  for (int e = 0; e < DH / W; ++e) out[r * D + h * DH + e * W + l] = o[e];
+}
+
+using Tensor = torch::Tensor;
+using Weights = std::vector<Tensor>;
+
+void check(const Tensor& t, torch::ScalarType type, at::IntArrayRef shape, const char* name) {
+  TORCH_CHECK(t.is_cuda() && t.scalar_type() == type && t.is_contiguous() && t.sizes() == shape, name, ": contiguous GPU ", type, " of shape ", shape, ", got ", t.scalar_type(), " ", t.sizes());
+}
+
+const float* ptr(const Tensor& t) { return t.data_ptr<float>(); }
+
+template <int NP, int RT>
+void launch(const Tensor& x, const Tensor& w, const float* b, const float* res, float* out, bool gelu) {
+  const int R = x.size(0), I = x.size(1), O = w.size(0);
+  linear_kernel<NP, RT><<<dim3(O / W, (R + RT - 1) / RT), NP * W, 0, at::cuda::getCurrentCUDAStream()>>>(ptr(x), ptr(w), b, res, out, R, I, O, gelu);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+Tensor dense(const Tensor& x, const Tensor& w, const Tensor* b = nullptr, const Tensor* res = nullptr, bool gelu = false) {
+  const int64_t R = x.size(0), I = x.size(1), O = w.size(0);
+  check(w, torch::kFloat, {O, I}, "weight");
+  if (b) check(*b, torch::kFloat, {O}, "bias");
+  if (res) check(*res, torch::kFloat, {R, O}, "residual");
+  TORCH_CHECK(I % 256 == 0 && O % W == 0, "linear layer ", I, " -> ", O, " is not supported");
+  auto out = torch::empty({R, O}, x.options());
+  const float *bp = b ? ptr(*b) : nullptr, *rp = res ? ptr(*res) : nullptr;
+  float* op = out.data_ptr<float>();
+  if (I % 1024 != 0) launch<8, 8>(x, w, bp, rp, op, gelu);
+  else if (R <= 2) launch<32, 2>(x, w, bp, rp, op, gelu);
+  else if (R <= 8 && I > 4096) launch<16, 8>(x, w, bp, rp, op, gelu);
+  else if (R <= 8 || I == 4096) launch<32, 8>(x, w, bp, rp, op, gelu);
+  else launch<8, 16>(x, w, bp, rp, op, gelu);
+  return out;
+}
+
+Tensor normalize(const Tensor& x, const Tensor& w, const Tensor& b, double eps, const Tensor* shift = nullptr, Tensor* moved = nullptr) {
+  const int64_t R = x.size(0), N = x.size(1);
+  check(w, torch::kFloat, {N}, "norm weight"), check(b, torch::kFloat, {N}, "norm bias");
+  auto out = torch::empty_like(x);
+  if (moved) *moved = torch::empty_like(x);
+  norm_kernel<<<R, NG, 0, at::cuda::getCurrentCUDAStream()>>>(ptr(x), ptr(w), ptr(b), shift ? ptr(*shift) : nullptr, out.data_ptr<float>(), moved ? moved->data_ptr<float>() : nullptr, N, (float)eps);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+  return out;
+}
+
+struct Memory {
+  Tensor k, v, pk, pv, count, rows;
+  int64_t levels, tokens, d;
+  int every;
+};
+
+Tensor attend(const Memory& m, int64_t level, int64_t heads, const Tensor& q, const Tensor* ek, const Tensor* ev) {
+  TORCH_CHECK(m.d == heads * DH && heads % HB == 0, "memory attention: head width must be ", DH);
+  const int64_t R = q.size(0), at = level * m.tokens * m.d;
+  auto out = torch::empty_like(q);
+  attend_kernel<<<dim3(R, heads / HB), HB * W, 0, at::cuda::getCurrentCUDAStream()>>>(ptr(q), ptr(m.k) + at, ptr(m.v) + at, ptr(m.pk) + at, ptr(m.pv) + at, ek ? ptr(*ek) : nullptr, ev ? ptr(*ev) : nullptr,
+                                                                                     m.rows.defined() ? m.rows.data_ptr<int64_t>() : nullptr, m.count.data_ptr<int64_t>(), out.data_ptr<float>(), m.levels, m.tokens, heads,
+                                                                                     m.every, 1.f / sqrtf((float)DH));
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+  return out;
+}
+
+Memory memory(const Tensor& k, const Tensor& v, const Tensor& pk, const Tensor& pv, const Tensor& count, c10::optional<Tensor> rows, int64_t every) {
+  TORCH_CHECK(k.dim() == 4, "k: [B, levels, tokens, d]");
+  const int64_t B = k.size(0), LV = k.size(1), T = k.size(2), D = k.size(3);
+  TORCH_CHECK(T % W == 0 && T <= MAX_TOKENS && every > 0, "memory tokens");
+  check(k, torch::kFloat, {B, LV, T, D}, "k"), check(v, torch::kFloat, {B, LV, T, D}, "v");
+  check(pk, torch::kFloat, {LV, T, D}, "pk"), check(pv, torch::kFloat, {LV, T, D}, "pv"), check(count, torch::kLong, {B}, "n");
+  if (rows) check(*rows, torch::kLong, {rows->size(0)}, "rows");
+  return {k, v, pk, pv, count, rows ? *rows : Tensor(), LV, T, D, (int)every};
+}
+
+}
+
+std::vector<Tensor> read_step(Tensor x, Tensor g, Tensor k, Tensor v, Tensor pk, Tensor pv, Tensor n, Weights w, int64_t every, int64_t heads, double inp_eps, double gru_eps) {
+  const c10::cuda::CUDAGuard guard(g.device());
+  const Memory m = memory(k, v, pk, pv, n, c10::nullopt, every);
+  const int64_t B = n.size(0), N = g.size(1);
+  TORCH_CHECK(w.size() == 11 && x.dim() == 2 && x.size(0) == B, "read_step inputs");
+  check(x, torch::kFloat, {B, x.size(1)}, "x"), check(g, torch::kFloat, {B, N}, "g");
+  const Tensor r = dense(attend(m, m.levels - 1, heads, dense(g, w[0], &w[1]), nullptr, nullptr), w[2], &w[3]);
+  Tensor u = dense(torch::cat({x, r}, 1), w[4], &w[5]);
+  if (w[6].defined() && w[6].numel()) u = normalize(u, w[6], w[7], inp_eps);
+  const Tensor y = normalize(dense(torch::cat({g, u}, 1), w[8]), w[9], w[10], gru_eps);
+  check(y, torch::kFloat, {B, 3 * N}, "gru output");
+  auto out = torch::empty_like(g);
+  gru_kernel<<<dim3((N + NG - 1) / NG, B), NG, 0, at::cuda::getCurrentCUDAStream()>>>(ptr(y), ptr(g), out.data_ptr<float>(), N);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+  return {r, u, out};
+}
+
+std::vector<Tensor> write_step(Tensor g, Tensor k, Tensor v, Tensor pk, Tensor pv, Tensor n, c10::optional<Tensor> rows, Tensor pos0, std::vector<Weights> layers, Weights last, int64_t every, int64_t heads, double eps) {
+  const c10::cuda::CUDAGuard guard(g.device());
+  const Memory m = memory(k, v, pk, pv, n, rows, every);
+  const int64_t R = rows ? rows->size(0) : n.size(0);
+  TORCH_CHECK((int64_t)layers.size() + 1 == m.levels && last.size() == 8, "write_step weights");
+  check(g, torch::kFloat, {R, g.size(1)}, "g"), check(pos0, torch::kFloat, {m.d}, "pos0");
+  Tensor h = dense(g, last[0], &last[1]);
+  Weights hs{h}, ks, vs;
+  for (size_t i = 0; i < layers.size(); ++i) {
+    const Weights& w = layers[i];
+    TORCH_CHECK(w.size() == 16, "write_step layer weights");
+    Tensor moved;
+    const Tensor y = normalize(h, w[0], w[1], eps, &pos0, &moved);
+    const Tensor kn = dense(y, w[4], &w[5]), vn = dense(y, w[6], &w[7]);
+    h = dense(attend(m, i, heads, dense(moved, w[2], &w[3]), &kn, &vn), w[8], &w[9], &h);
+    h = dense(dense(normalize(h, w[10], w[11], eps), w[12], &w[13], nullptr, true), w[14], &w[15], &h);
+    hs.push_back(h), ks.push_back(kn), vs.push_back(vn);
+  }
+  const Tensor y = normalize(h, last[2], last[3], eps);
+  ks.push_back(dense(y, last[4], &last[5])), vs.push_back(dense(y, last[6], &last[7]));
+  return {torch::stack(hs, 1), torch::stack(ks, 1), torch::stack(vs, 1)};
+}
+
+PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+  m.def("read_step", &read_step, "memory read, core input and GRU of one act step, no gradient");
+  m.def("write_step", &write_step, "new memory token of the due rows, no gradient");
+}
