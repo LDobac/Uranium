@@ -6,6 +6,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from uranium.env import env_choice
+from uranium.kernels import belief as belief_kernel
 from uranium.model.bins import BinLayout, belief_kinds
 from uranium.model.config import (
     BELIEF_SIZES, COND_CROSS, COND_CROSS5, COND_PIECES, NET_CHOICES, TOKENS_GROUP, TOKENS_VALUE, UraniumNetConfig,
@@ -280,6 +281,9 @@ class Belief(nn.Module):
         if generators is not None and len(generators) != n:
             raise ValueError(f"belief sample: {len(generators)} generators for {n} rows")
         rows = n * m
+        if belief_kernel.check(self, gr.device) == "fused":
+            noise = self.sample_noise(rows, m, gr.device, generator, generators) if temp > 0 else None
+            return belief_kernel.sample(self, gr, m, temp, noise).view(n, m, -1)
         x0, ckv = self.start(gr.repeat_interleave(m, 0))
         ckvs = [blk.cross_kv(ckv) if ckv is not None else None for blk in self.blocks]
         heads, dh = self.cfg.heads, self.d // self.cfg.heads
@@ -307,6 +311,21 @@ class Belief(nn.Module):
             if t + 1 < self.n_tok:
                 x = self.token_embed(out, zero, t, t + 1)[:, 0]
         return out.view(n, m, -1)
+
+    def sample_noise(self, rows: int, m: int, device, generator=None, generators=None):
+        bmax = max(self.layout.bins)
+        gens = [generator] if generators is None else generators
+        each = rows if generators is None else m
+        devs = {device if g is None else g.device for g in gens}
+        if len(devs) != 1:
+            raise ValueError("belief sample: generators on more than one device")
+        u = torch.empty(rows * self.layout.values * bmax, dtype=torch.float32, device=devs.pop())
+        for a, b in self.ranges:
+            size = each * (b - a) * bmax
+            for i, g in enumerate(gens):
+                at = rows * a * bmax + i * size
+                u[at:at + size].uniform_(1e-6, 1.0 - 1e-6, generator=g)
+        return u.to(device)
 
     def value_logits(self, flat, t: int, a: int, b: int):
         c0 = self.layout.offset[a]

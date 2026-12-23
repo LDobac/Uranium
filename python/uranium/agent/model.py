@@ -323,6 +323,7 @@ class ModelPolicy:
                  feat_threads: int = 1, sample: str = DEFAULT_SAMPLE, graph: bool | None = None, graph_max_batch: int | None = None,
                  locate=checkpoint_dir, seed: int = 0):
         from uranium import kernels
+        from uranium.kernels import belief as belief_kernel
         from uranium.model.heads import table_columns
 
         if sample not in SAMPLES:
@@ -339,7 +340,7 @@ class ModelPolicy:
         self._check_dims(w.cfg)
         self.net = UraniumNet(w.cfg, table_columns()).to(self.device).eval()
         load_state(self.net, w.state, w.dir / MODEL_FILE, CheckpointError)
-        self.kernels = kernels.meta(self.net, self.device)
+        self.kernels = kernels.meta(self.net, self.device, extra=belief_kernel.applied(None, self.device))
         self.cfg_dict = w.cfg.to_dict()
         self.checkpoint, self.version, self.sha256 = w.name, w.version, w.sha256
         self.bank = self.net.zero_state(capacity, self.device)

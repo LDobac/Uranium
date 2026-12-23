@@ -409,9 +409,10 @@ class Trainer:
         self.model = Stage1.build(net_cfg, cols, self.bins.self_bins(), self.bins.priv_bins(), self.bins.belief_bins(), self.bins.belief_nrep(),
                                   wm_cfg or WMConfig(), belief_kw).to(self.device)
         from uranium import kernels
+        from uranium.kernels import belief as belief_kernel
 
         try:
-            self.kernels = kernels.meta(self.model.net, self.device, train=True)
+            self.kernels = kernels.meta(self.model.net, self.device, train=True, extra=belief_kernel.applied(self.model.belief, self.device))
         except (kernels.KernelError, ValueError):
             self.ctx.close()
             raise

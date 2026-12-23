@@ -663,3 +663,10 @@ def _shared_vs_own(tmp_path, monkeypatch):
     g = runs["on"][1]
     assert g.share and not runs["off"][1].share and g.captures == 7 and len(g.graphs) == 7
     assert len(g.inputs) == len(fields(ObsBatch)) + len(fields(State)) and len(g.outputs) == len(outs[0])
+
+
+def test_agent_meta_no_belief_kernel_060_r1(tmp_path, monkeypatch):
+    save_ckpt(tmp_path / "ck", mk.tiny_net(side=128))
+    monkeypatch.setenv("URANIUM_BELIEF_LOOP", "fused")
+    p = ModelPolicy(str(tmp_path / "ck"), "cpu", "f32")
+    assert "URANIUM_BELIEF_LOOP=torch" in p.kernels and "URANIUM_BELIEF_LOOP=fused" not in p.kernels

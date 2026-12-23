@@ -1224,6 +1224,15 @@ def test_belief_sample_generators_same_032_r19(tiny):
         bel.sample(gr, 3, 1.0, generators=[torch.Generator()])
 
 
+def test_gate_records_used_belief_kernel_060_r1(tiny, monkeypatch):
+    monkeypatch.setenv("URANIUM_BELIEF_LOOP", "fused")
+    p = _pass(tiny, tiny["base"] / "belief_loop")
+    try:
+        assert "URANIUM_BELIEF_LOOP=torch" in p.impl and "requested:URANIUM_BELIEF_LOOP=fused" in p.impl
+    finally:
+        p.close()
+
+
 def test_gate_fast_same_as_reference_032_r19(tiny, ref_run, monkeypatch):
     from uranium.device import GATE_FAST
     from uranium.diag.gate import measure as gm
