@@ -1130,3 +1130,4 @@
 - 04:55 — CUDA 추론 기본값: `URANIUM_CORE_LOOP` 켬(act bf16 배치 1 4.71 → 3.40, 배치 16 11.70 → 9.48 ms), `URANIUM_SPATIAL_FUSE` 끔. 첫 CUDA 시험 실패 7개는 반올림, 시험 조건 수정 ([근거](report/bench/2026_12_23_12_54_infer_speed_opt.md))
 - 05:03 — 학습 속도 개선 3차 마무리: update 15.77 → 10.07 s(−36%), 새 스위치 10개 채택(PREFETCH 뺌), 새 모양 compile은 따로 듦 ([근거](report/bench/2026_12_23_11_51_train_speed_opt3.md))
 - 05:54 — 단계 ① 본 학습 시작(사용자 승인, run `stage1-main`, 커밋 `2caa535e`, 학습 PC). 예상 update 약 10.8 s, 첫 반 바퀴(36,808 update) 약 4.6일 뒤 [계산] ([근거](report/experiment/2026_12_23_10_26_stage1_main.md))
+- 06:50 — 본 학습 처음부터 다시 시작: 첫 시작은 띄운 코디네이터 세션이 닫힐 때 함께 종료된 것으로 봄 [추정](06:47, update 193, 체크포인트 없음). 이번에는 세션과 분리해 띄움 ([근거](report/experiment/2026_12_23_10_26_stage1_main.md))
