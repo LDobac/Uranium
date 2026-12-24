@@ -28,6 +28,7 @@ from uranium.storage.status import ckpt_name
 VERSION = 3
 STATE = "train_state.json"
 OPTIM = "optim-adamw.safetensors"
+SAVE_FLUSH = 256 << 20
 LANES = "lanes.safetensors"
 MODEL = "model.safetensors"
 BINS = "bins.json"
@@ -1077,9 +1078,39 @@ def _param_names(opt, model) -> list[str]:
     return out
 
 
+def write_tensors(tensors: dict, path: Path) -> None:
+    import torch
+    from safetensors.torch import save
+
+    kinds = sorted({t.dtype for t in tensors.values()}, key=str)
+    probe = save({str(d): torch.zeros(1, dtype=d) for d in kinds})
+    head = json.loads(probe[8:8 + int.from_bytes(probe[:8], "little")])
+    rank = {d: head[str(d)]["data_offsets"][0] for d in kinds}
+    names = sorted(tensors, key=lambda k: (rank[tensors[k].dtype], k))
+    out, at = {}, 0
+    for k in names:
+        t = tensors[k]
+        n = t.numel() * t.element_size()
+        out[k] = {"dtype": head[str(t.dtype)]["dtype"], "shape": list(t.shape), "data_offsets": [at, at + n]}
+        at += n
+    text = json.dumps(out, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    text += b" " * (-len(text) % 8)
+    held = 0
+    with open(path, "wb") as f:
+        f.write(len(text).to_bytes(8, "little") + text)
+        for k in names:
+            t = tensors[k].detach().cpu().contiguous().reshape(-1)
+            if t.numel():
+                f.write(t.view(torch.uint8).numpy())
+            held += t.numel() * t.element_size()
+            if held >= SAVE_FLUSH:
+                f.flush()
+                os.fsync(f.fileno())
+                held = 0
+
+
 def save_optimizer(opt, model, path: Path) -> list[dict]:
     import torch
-    from safetensors.torch import save_file
 
     names = _param_names(opt, model)
     sd = opt.state_dict()
@@ -1088,8 +1119,8 @@ def save_optimizer(opt, model, path: Path) -> list[dict]:
         for k, v in st.items():
             if not isinstance(v, torch.Tensor):
                 raise TypeError(f"optimizer state {names[i]}.{k} is not a tensor")
-            flat[f"{names[i]}.{k}"] = v.detach().cpu().contiguous()
-    save_file({k: flat[k] for k in sorted(flat)}, str(path))
+            flat[f"{names[i]}.{k}"] = v
+    write_tensors(flat, path)
     groups = []
     for grp in sd["param_groups"]:
         g = {k: v for k, v in grp.items() if k != "params"}
@@ -1180,10 +1211,7 @@ def model_meta(model, belief_kw: dict | None = None) -> dict:
 
 
 def save_model(model, path: Path) -> None:
-    from safetensors.torch import save_file
-
-    sd = model.state_dict()
-    save_file({k: sd[k].detach().cpu().contiguous() for k in sorted(sd)}, str(path))
+    write_tensors(model.state_dict(), path)
 
 
 def load_model(model, path: Path) -> None:
