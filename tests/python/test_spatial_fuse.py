@@ -150,6 +150,8 @@ def test_spatial_location_head_same_as_reference_gpu_032_r19_060_r1(monkeypatch,
 @pytest.mark.parametrize("b", [1, 2, 16])
 def test_spatial_fuse_act_same_as_reference_eager_and_graph_gpu_032_r19_060_r1(monkeypatch, b):
     gpu()
+    monkeypatch.setattr(torch.backends.cuda.matmul, "allow_tf32", False)
+    monkeypatch.setattr(torch.backends.cudnn, "allow_tf32", False)
     net = full().cuda()
     on = copy.deepcopy(net)
     monkeypatch.setenv(sp.SPATIAL_FUSE, "fused")

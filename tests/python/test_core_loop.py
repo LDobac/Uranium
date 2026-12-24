@@ -219,6 +219,8 @@ def test_core_loop_graph_act_same_as_eager_over_steps_gpu_032_r19(monkeypatch, p
     from uranium.model.heads import table_columns
     from uranium.model.net import UraniumNet
 
+    monkeypatch.setattr(torch.backends.cuda.matmul, "allow_tf32", False)
+    monkeypatch.setattr(torch.backends.cudnn, "allow_tf32", False)
     torch.manual_seed(0)
     cfg = UraniumNetConfig()
     cfg.core.gru_norm, cfg.core.gru_form, cfg.core.inp_norm = True, "dreamer", True
@@ -226,7 +228,8 @@ def test_core_loop_graph_act_same_as_eager_over_steps_gpu_032_r19(monkeypatch, p
     monkeypatch.setenv(ck.CORE_LOOP, "fused")
     base, rows = filled(cfg, net.core, [6, 12, 1022, 0]), torch.tensor([2, 0, 1], device="cuda")
     ga = GraphedAct(net, torch.device("cuda"), precision, share=share)
-    a, b = (base.index(torch.arange(4, device="cuda")) for _ in range(2))
+    pad = torch.tensor([0, 1, 2, 0], device="cuda")
+    a, b, c = (base.index(torch.arange(4, device="cuda")) for _ in range(3))
     for i in range(3):
         obs = mk.obs(cfg, 3, 64, seed=20 + i).to("cuda")
         got = ga(obs, a.index(rows), 0.0)
@@ -234,6 +237,11 @@ def test_core_loop_graph_act_same_as_eager_over_steps_gpu_032_r19(monkeypatch, p
         want = ga.eager(obs, ck.Slots(b, rows), 0.0)
         state_put_(b, rows, want.state)
         assert all(torch.equal(got.chosen[k], want.chosen[k]) for k in want.chosen)
-        close(b, a)
+        same = ga.eager(obs.index(pad), ck.Slots(c, rows[pad]), 0.0)
+        state_put_(c, rows, same.state.first(3))
+        assert all(torch.equal(got.chosen[k], same.chosen[k][:3]) for k in same.chosen)
+        close(a, c)
+        if precision == "f32":
+            close(b, a)
     assert len(ga.graphs) == 1 and not ga.eager_keys
     ga.reset()
