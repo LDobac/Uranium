@@ -195,16 +195,32 @@ def test_all_switches_match_all_off_gpu_032_r19_032_r8(data, monkeypatch, stage,
     assert live["losses"] == pytest.approx(off["losses"], rel=2e-3)
 
 
-@pytest.mark.parametrize("stage", [1, 2])
-def test_all_switches_match_all_off_fp32_gpu_032_r19(data, monkeypatch, stage):
-    off = _run(data, monkeypatch, stage, 0, False, fp32=True)
-    got = _run(data, monkeypatch, stage, 0, True, fp32=True)
+def test_all_switches_match_all_off_fp32_gpu_032_r19(data, monkeypatch):
+    off = _run(data, monkeypatch, 1, 0, False, fp32=True)
+    got = _run(data, monkeypatch, 1, 0, True, fp32=True)
     assert got["graph"] == [True] * 3
     for u, (a, b) in enumerate(zip(got["grads"], off["grads"]), 1):
-        print(f"[fp32 own weights] stage {stage} update {u}: {_norm_rel(a, b)}")
+        print(f"[fp32 own weights] stage 1 update {u}: {_norm_rel(a, b)}")
         assert_grads_close(a, b, 1e-3, 1e-3 if u < 3 else 1e-2)
     assert got["losses"] == pytest.approx(off["losses"], rel=1e-3)
     _assert_ends(got["ends"], off["ends"], 1e-3, 1e-3)
+
+
+def test_all_switches_match_all_off_fp32_stage2_gpu_032_r19(data, monkeypatch):
+    off = _run(data, monkeypatch, 2, 0, False, fp32=True)
+    got = _run(data, monkeypatch, 2, 0, True, fp32=True, lead=off)
+    assert got["graph"] == [True] * 3
+    for u, (a, b) in enumerate(zip(got["grads"], off["grads"]), 1):
+        print(f"[fp32 same weights] stage 2 update {u}: {_gap(a, b)} {_norm_rel(a, b)}")
+        assert_grads_close(a, b, 1e-5, 1e-4)
+    assert got["losses"] == pytest.approx(off["losses"], rel=1e-5)
+    _assert_ends(got["ends"], off["ends"], 1e-5, 1e-5)
+    del got
+    own = _run(data, monkeypatch, 2, 0, True, fp32=True)
+    gaps = [_norm_rel(a, b) for a, b in zip(own["grads"], off["grads"])]
+    print(f"[fp32 own weights] stage 2: {gaps}")
+    assert own["graph"] == [True] * 3 and max(gaps[:2]) <= 1e-4
+    assert own["losses"] == pytest.approx(off["losses"], rel=1e-3)
 
 
 def _saved(data, d, monkeypatch, fp32: bool) -> tuple:
