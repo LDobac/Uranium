@@ -7,6 +7,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from uranium.device import ENCODER_PART, train_compiled
+from uranium.env import env_choice
 from uranium.kernels import MASKED, entity_attn_requested, pack
 from uranium.model.batch import PER_ENTITY, ObsBatch
 from uranium.model.config import UraniumNetConfig
@@ -15,6 +16,34 @@ from uranium.model.layers import DownBlock, FeedForward, Mlp, ResBlock, Stem, si
 OWNER_SELF, OWNER_ENEMY, OWNER_NEUTRAL = 0, 1, 2
 GROUPS = (OWNER_SELF, OWNER_ENEMY, OWNER_NEUTRAL)
 CELL_DOWN = 16
+EMA_WIDTH = 32
+ENTITY_SPLIT = "URANIUM_TRAIN_ENTITY_SPLIT"
+ENTITY_SPLITS = ("off", "2", "4")
+SPLIT_WIDTH = 64
+
+
+@dataclass
+class Split:
+    order: torch.Tensor
+    widths: tuple
+
+
+def entity_split() -> int:
+    v = env_choice(ENTITY_SPLIT, ENTITY_SPLITS, "off")
+    return 0 if v == "off" else int(v)
+
+
+def split_rows(n: np.ndarray, width: int, groups: int, device) -> Split | None:
+    n = np.asarray(n).reshape(-1)
+    if groups < 2 or n.size % groups:
+        return None
+    order = np.ascontiguousarray(np.argsort(n, kind="stable"), dtype=np.int64)
+    top = n[order].reshape(groups, -1).max(1)
+    widths = tuple(min(width, -(-max(1, int(k)) // SPLIT_WIDTH) * SPLIT_WIDTH) for k in top[:-1]) + (width,)
+    if widths[0] == width:
+        return None
+    idx = torch.from_numpy(order)
+    return Split(idx.pin_memory().to(device, non_blocking=True) if device.type == "cuda" else idx, widths)
 
 
 @dataclass
@@ -86,7 +115,17 @@ class EntityEncoder(nn.Module):
 
         return d // self.heads == HEAD_DIM and self.bias_table.shape[0] <= MAX_TABLE_ROWS and require(device)
 
-    def forward(self, e0, obs: ObsBatch, fused: bool | None = None):
+    def drop_masks(self, rows: int, n: int, device) -> list | None:
+        drop = self.layers[0].ffn.dropout
+        if not (drop.training and drop.p > 0):
+            return None
+        w = self.layers[0].ffn.l1.weight
+        on = torch.is_autocast_enabled(device.type)
+        ones = torch.ones((rows, n, w.shape[0]), dtype=torch.get_autocast_dtype(device.type) if on else w.dtype, device=device)
+        with torch.no_grad():
+            return [F.dropout(ones, drop.p) != 0 for _ in self.layers]
+
+    def forward(self, e0, obs: ObsBatch, fused: bool | None = None, keep: list | None = None):
         mask = obs.entity_mask
         x = e0
         h = self.heads
@@ -106,7 +145,7 @@ class EntityEncoder(nn.Module):
                 a = F.scaled_dot_product_attention(q, k, v, attn_mask=add.to(q.dtype))
             b, _, n, dh = a.shape
             x = x + layer.o(a.transpose(1, 2).reshape(b, n, h * dh))
-            x = x + layer.ffn(layer.ln2(x))
+            x = x + layer.ffn(layer.ln2(x), None if keep is None else keep[l])
         return self.ln_out(x)
 
 
@@ -264,6 +303,26 @@ class Encoder(nn.Module):
         x = self.summary(self.pool(e, obs), s8, c, e.dtype)
         return x, e, s8, skips, c, self.s_raw(obs)
 
+    def split_forward(self, obs: ObsBatch, split: Split) -> Encoded:
+        dev = obs.entity_mask.device
+        rows, width = obs.entity_mask.shape
+        on = obs.spatial.is_cuda and torch.is_grad_enabled()
+        front, part, out = (((train_compiled(ENCODER_PART, f, f.__name__) if on else None) or f) for f in (_split_front, _split_part, _split_out))
+        fused = self.entity.kernel_on(dev, self.entity.input.out_features)
+        keep = self.entity.drop_masks(rows, width, dev)
+        e_in, s8, skips, c, s_raw = front(self, obs)
+        size = rows // len(split.widths)
+        es, ps = [], []
+        for i, k in enumerate(split.widths):
+            idx = split.order[i * size:(i + 1) * size]
+            sub = replace(obs, **{f: getattr(obs, f)[idx, :k] for f in PER_ENTITY})
+            e, p = part(self, e_in[idx, :k], sub, fused, None if keep is None else [m[idx, :k] for m in keep])
+            es.append(e if k == width else F.pad(e, (0, 0, 0, width - k)))
+            ps.append(p)
+        back = torch.empty_like(split.order).scatter_(0, split.order, torch.arange(rows, device=dev))
+        e = torch.cat(es).index_select(0, back)
+        return Encoded(x=out(self, torch.cat(ps).index_select(0, back), s8, c, e[0, 0]), e=e, s8=s8, skips=list(skips), c=c, s_raw=s_raw)
+
     def grouped_x(self, obs: ObsBatch, n: np.ndarray, group: int):
         rows, width = obs.entity_mask.shape
         k_all = min(width, max(1, int(n.max())))
@@ -286,8 +345,55 @@ class Encoder(nn.Module):
             pooled[idx] = p
         return self.summary(pooled, s8, c, dtype)
 
+    def grouped_static(self, obs: ObsBatch, n: np.ndarray, group: int, fns: tuple):
+        front, rows_of, out = fns
+        rows, width = obs.entity_mask.shape
+        dev = obs.entity_mask.device
+        fused = self.entity.kernel_on(dev, self.entity.input.out_features)
+        e_in, s8, c = front(self, obs)
+        order = np.ascontiguousarray(np.argsort(n, kind="stable"), dtype=np.int64)
+        idx_all = torch.from_numpy(order)
+        idx_all = idx_all.pin_memory().to(dev, non_blocking=True) if dev.type == "cuda" else idx_all
+        got = []
+        for a in range(0, rows, group):
+            idx = idx_all[a:a + group]
+            k = min(width, -(-max(1, int(n[order[min(rows, a + group) - 1]])) // EMA_WIDTH) * EMA_WIDTH)
+            sub = replace(obs, **{f: getattr(obs, f)[idx, :k] for f in PER_ENTITY})
+            got.append(rows_of(self, e_in[idx, :k], sub, fused))
+        pooled = torch.cat([p for p, _ in got])
+        pooled = torch.empty_like(pooled).index_copy_(0, idx_all, pooled)
+        return out(self, pooled, s8, c, got[-1][1])
+
+
+def ema_front(enc: Encoder, obs: ObsBatch):
+    e_in, s8, _ = enc.front(obs)
+    return e_in, s8, enc.scalar(obs)
+
+
+def ema_rows(enc: Encoder, e_in, obs: ObsBatch, fused: bool):
+    e = enc.entity(e_in, obs, fused)
+    return enc.pool(e, obs), e[0, 0]
+
+
+def ema_out(enc: Encoder, pooled, s8, c, like):
+    return enc.summary(pooled, s8, c, like.dtype)
+
 
 def _encode(enc: Encoder, obs: ObsBatch, fused: bool | None):
     e_in, s8, skips = enc.front(obs)
     e = enc.entity(e_in, obs) if fused is None else enc.entity(e_in, obs, fused)
     return enc.back(e, obs, s8, skips)
+
+
+def _split_front(enc: Encoder, obs: ObsBatch):
+    e_in, s8, skips = enc.front(obs)
+    return e_in, s8, skips, enc.scalar(obs), enc.s_raw(obs)
+
+
+def _split_part(enc: Encoder, e_in, obs: ObsBatch, fused: bool, keep: list | None):
+    e = enc.entity(e_in, obs, fused, keep)
+    return e, enc.pool(e, obs)
+
+
+def _split_out(enc: Encoder, pooled, s8, c, like):
+    return enc.summary(pooled, s8, c, like.dtype)

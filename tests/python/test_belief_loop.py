@@ -24,6 +24,122 @@ def real(size="M", cond="cross", sharp=True, **kw):
     return bel
 
 
+@pytest.fixture
+def tc_flag():
+    before = bk.tc_on()
+    yield
+    bk.set_tc(before)
+
+
+def test_belief_tc_start_check_rules_060_r1_032_r19(monkeypatch, capsys, tc_flag):
+    bel = real("S")
+    monkeypatch.setattr(bk, "load", lambda name: object())
+    monkeypatch.setattr(bk, "tc_supported", lambda device: True)
+    monkeypatch.setenv(bk.BELIEF_LOOP, "fused")
+    monkeypatch.delenv(bk.BELIEF_TC, raising=False)
+    assert bk.applied(bel, "cuda", train=True) == {bk.BELIEF_LOOP: "fused", bk.BELIEF_TC: "off"} and not bk.tc_on()
+    monkeypatch.setenv(bk.BELIEF_TC, "on")
+    assert bk.applied(bel, "cuda") == {bk.BELIEF_LOOP: "fused", bk.BELIEF_TC: "off"} and not bk.tc_on()
+    assert bk.applied(bel, "cuda", train=True) == {bk.BELIEF_LOOP: "fused", bk.BELIEF_TC: "on"} and bk.tc_on()
+    assert bk.applied(bel, "cuda") == {bk.BELIEF_LOOP: "fused", bk.BELIEF_TC: "on"}
+    monkeypatch.setattr(bk, "tc_supported", lambda device: False)
+    assert bk.applied(bel, "cuda", train=True)[bk.BELIEF_TC] == "off" and not bk.tc_on()
+    assert "sm80" in capsys.readouterr().err
+    monkeypatch.setenv(bk.BELIEF_LOOP, "torch")
+    assert bk.applied(bel, "cuda", train=True) == {bk.BELIEF_TC: "off"} and capsys.readouterr().err == ""
+    monkeypatch.setenv(bk.BELIEF_TC, "yes")
+    monkeypatch.setenv(bk.BELIEF_LOOP, "fused")
+    with pytest.raises(ValueError):
+        bk.applied(bel, "cuda", train=True)
+    assert bk.BELIEF_TC in dv.IMPL_SWITCHES
+
+
+def test_belief_tc_passes_live_bf16_weights_032_r19(monkeypatch, tc_flag):
+    seen = {}
+
+    class Mod:
+        @staticmethod
+        def sample(x0, blocks, adds, head, emb, pos, offs, bins, ranges, noise, bmax, temp, weights):
+            seen.update(blocks=blocks, weights=weights)
+            return torch.zeros(x0.shape[0], 1)
+
+    bel = real("S")
+    monkeypatch.setattr(bk, "load", lambda name: Mod)
+    gr = torch.zeros(2, GR)
+    bk.set_tc(False)
+    bk.sample(bel, gr, 1, 1.0, None)
+    assert seen["weights"] == [] and [b.numel() for b in seen["blocks"]].count(0) == 0
+    bk.set_tc(True)
+    bk.sample(bel, gr, 1, 1.0, None)
+    want = [m.weight for b in bel.blocks for m in (b.qkv, b.o, b.ffn.l1, b.ffn.l2)]
+    assert len(seen["weights"]) == len(want) and all(torch.equal(a, w.to(torch.bfloat16)) for a, w in zip(seen["weights"], want))
+    assert [i % 12 for i, b in enumerate(seen["blocks"]) if b.numel() == 0] == [2, 4, 8, 10] * len(bel.blocks)
+    assert all(b.dtype == torch.float32 for b in seen["blocks"])
+
+
+def tc_or_skip():
+    if not torch.cuda.is_available() or not bk.tc_supported("cuda"):
+        pytest.skip("CUDA sm80+ training host")
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("size,cond", [("M", "cross"), ("S", "prepend")])
+@pytest.mark.parametrize("n,m", [(64, 1), (33, 1), (3, 5), (1, 8), (32, 4)])
+def test_belief_tc_is_as_close_to_fp32_as_bf16_reference_gpu_032_r19(monkeypatch, tc_flag, size, cond, n, m):
+    tc_or_skip()
+    bel = real(size, cond).cuda()
+    gr = torch.randn(n, GR, device="cuda", generator=torch.Generator("cuda").manual_seed(n))
+
+    def run(mode, tc=False, amp=False):
+        monkeypatch.setenv(bk.BELIEF_LOOP, mode)
+        bk.set_tc(tc)
+        g = torch.Generator("cuda").manual_seed(5)
+        with torch.autocast("cuda", dtype=torch.bfloat16, enabled=amp, cache_enabled=False):
+            return bel.sample(gr, m, 1.0, generator=g), g.get_state()
+
+    full, s0 = run("fused")
+    ref, _ = run("torch", amp=True)
+    got, s1 = run("fused", tc=True, amp=True)
+    again, _ = run("fused", tc=True, amp=True)
+    near = [(x == full).float().mean().item() for x in (got, ref)]
+    print(f"[belief_tc] {size} {cond} {n}x{m}: same values as fp32 {near[0]:.4f}, bf16 reference {near[1]:.4f}")
+    assert got.shape == full.shape and got.dtype == full.dtype and torch.equal(got, again) and torch.equal(s0, s1)
+    assert near[0] >= near[1] - 0.02
+
+
+@pytest.mark.gpu
+def test_belief_tc_graph_replay_reads_live_weights_gpu_032_r19(monkeypatch, tc_flag):
+    tc_or_skip()
+    monkeypatch.setenv(bk.BELIEF_LOOP, "fused")
+    bk.set_tc(True)
+    bel = real("M").cuda()
+    gr = torch.randn(64, GR, device="cuda")
+
+    def run():
+        with torch.autocast("cuda", dtype=torch.bfloat16, cache_enabled=False):
+            return bel.sample(gr, 1, 1.0)
+
+    side = torch.cuda.Stream()
+    with torch.cuda.stream(side):
+        run()
+    side.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        out = run()
+    seen = []
+    for step in range(2):
+        torch.cuda.manual_seed(30 + step)
+        want = run()
+        torch.cuda.manual_seed(30 + step)
+        graph.replay()
+        assert torch.equal(out, want)
+        seen.append(want)
+        with torch.no_grad():
+            for p in bel.parameters():
+                p.mul_(-1.0)
+    assert not torch.equal(*seen)
+
+
 def test_belief_loop_switch_default_reference_and_listed_060_r1(monkeypatch):
     monkeypatch.delenv(bk.BELIEF_LOOP, raising=False)
     assert bk.requested() == "torch"

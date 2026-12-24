@@ -79,7 +79,8 @@ IMPL_SWITCHES = (
     "URANIUM_TRAIN_PREFETCH", "URANIUM_TRAIN_EMA_GROUP", "URANIUM_TRAIN_ASYNC_PUSH", "URANIUM_TRAIN_WGRAD_BATCH",
     "URANIUM_BELIEF_SELECT", "URANIUM_BELIEF_LOOP", "URANIUM_SELECT_LOOP", "URANIUM_ENTITY_PACK", "URANIUM_CORE_LOOP", "URANIUM_SMALL_LINEAR", "URANIUM_SPATIAL_FUSE", "URANIUM_BYPASS_FUSE",
     "URANIUM_TRAIN_COMPILE_ENCODER",
-    "URANIUM_TRAIN_STATE_FORWARD",
+    "URANIUM_TRAIN_STATE_FORWARD", "URANIUM_TRAIN_COMPILE_EMA", "URANIUM_TRAIN_BF16_WEIGHTS",
+    "URANIUM_TRAIN_WGRAD_SEGMENTS", "URANIUM_TRAIN_KEEP_LINEAR", "URANIUM_TRAIN_ENTITY_SPLIT", "URANIUM_TRAIN_COPY_AHEAD", "URANIUM_ATTN_TC", "URANIUM_BELIEF_TC",
 )
 
 
@@ -117,6 +118,7 @@ TRAIN_COMPILE_PARTS = "URANIUM_TRAIN_COMPILE_PARTS"
 TRAIN_COMPILE_MODES = ("off", "default", "max-autotune-no-cudagraphs")
 TRAIN_PARTS = ("core", "imagine", "head")
 TRAIN_COMPILE_ENCODER = "URANIUM_TRAIN_COMPILE_ENCODER"
+TRAIN_COMPILE_EMA = "URANIUM_TRAIN_COMPILE_EMA"
 TRAIN_PAD_ENTITIES = "URANIUM_TRAIN_PAD_ENTITIES"
 ENCODER_PART = "encoder"
 FEED_HOST = "URANIUM_FEED_HOST"
@@ -172,10 +174,23 @@ def train_compile_encoder() -> bool:
     return env_choice(TRAIN_COMPILE_ENCODER, ("off", "on"), "off") == "on"
 
 
-def train_compiled(part: str, fn):
+def ema_compiled(part: str, fn):
+    if env_choice(TRAIN_COMPILE_EMA, ("off", "on"), "off") == "off" or not _pad_on() or env_choice(TRAIN_COMPILE, TRAIN_COMPILE_MODES, "off") == "off":
+        return None
+    key = (part, os.environ.get(TRAIN_COMPILE), None)
+    if key not in _train_fns:
+        _train_fns[key] = compiled(fn, TRAIN_COMPILE, False)
+    return _train_fns[key]
+
+
+def encoder_scope_on() -> bool:
+    return _encoder_scope > 0
+
+
+def train_compiled(part: str, fn, name: str | None = None):
     if not _train_scope or part not in train_parts() or (part == ENCODER_PART and not encoder_compile_ok()):
         return None
-    key = (part, os.environ.get(TRAIN_COMPILE), os.environ.get("URANIUM_COMPILE_DYNAMIC"))
+    key = (name or part, os.environ.get(TRAIN_COMPILE), os.environ.get("URANIUM_COMPILE_DYNAMIC"))
     if key not in _train_fns:
         _train_fns[key] = compiled(fn, TRAIN_COMPILE, False) if part == ENCODER_PART else compiled(fn, TRAIN_COMPILE)
     return _train_fns[key]

@@ -13,8 +13,9 @@ from uranium.model.config import UraniumNetConfig
 from uranium.model.core import Bank, State
 from uranium.model.encoder import Encoded, Encoder
 from uranium.model.heads import ActionTable, coarse_cells, threshold_mask
-from uranium.model.layers import Mlp, simnorm
+from uranium.model.layers import Mlp, call_linear, simnorm
 from uranium.model.rollout import Imaginer, chunk_call
+from uranium.model.wgrad import grad_store, sink_linear
 
 WIN, LOSS, DRAW = 0, 1, 2
 PARTS = ("latent", "self", "priv", "event", "outcome", "terminal", "mask")
@@ -153,8 +154,8 @@ class WMHead(nn.Module):
         self.widths = widths
         self.x_norm = nn.LayerNorm(widths[0])
 
-    def forward(self, z):
-        x, *rest = self.out(F.relu(self.l2(F.relu(self.l1(z))))).split(self.widths, -1)
+    def forward(self, z, lin=call_linear):
+        x, *rest = lin(self.out, F.relu(lin(self.l2, F.relu(lin(self.l1, z))))).split(self.widths, -1)
         return (self.x_norm(x), *rest)
 
 
@@ -185,9 +186,9 @@ class EmaEncoder(nn.Module):
         return self.enc(obs).x
 
     @torch.no_grad()
-    def grouped(self, obs: ObsBatch, n, group: int):
+    def grouped(self, obs: ObsBatch, n, group: int, fns=None):
         self.enc.eval()
-        return self.enc.grouped_x(obs, n, group)
+        return self.enc.grouped_x(obs, n, group) if fns is None else self.enc.grouped_static(obs, n, group, fns)
 
 
 class WorldModel(nn.Module):
@@ -228,10 +229,14 @@ class WorldModel(nn.Module):
     def unknown(self, a, rows):
         return torch.where(rows.bool()[..., None], self.unknown_action.to(a.dtype).expand_as(a), a)
 
-    def heads(self, gr, a, b, k: int) -> WMOut:
+    def head_linears(self, k: int) -> list:
+        head = self.heads_k[self.cfg.distances.index(k)]
+        return [head.l1, head.l2, head.out]
+
+    def heads(self, gr, a, b, k: int, lin=call_linear) -> WMOut:
         head = self.heads_k[self.cfg.distances.index(k)]
         z = torch.cat([gr, a.to(gr.dtype), b.to(gr.dtype)], -1)
-        x, s, p, ev, oc, te, m = head(z)
+        x, s, p, ev, oc, te, m = head(z, lin)
         return WMOut(simnorm(x, self.simnorm), s, p, ev, oc, te.squeeze(-1), m)
 
     def head_event(self, gr, a, b, k: int):
@@ -250,8 +255,8 @@ class WorldModel(nn.Module):
         s, _, state = net.core_step(out.x.to(gr.dtype), state)
         return out, s, state
 
-    def recon(self, x):
-        return self.recon_head(x)
+    def recon(self, x, lin=call_linear):
+        return self.recon_head(x, lin)
 
     def ema_targets(self, obs: ObsBatch, lanes: int):
         if self.ema is None:
@@ -288,13 +293,13 @@ def part_weights(ok: dict, count=None):
     return m / (m.sum(0) if count is None else count.to(m.device)).clamp_min(1.0)
 
 
-def _head_chunk(wm: WorldModel, k: int, gr, a, b, x_t, w, *tg):
-    out = wm.heads(gr, a, b, k)
+def _head_chunk(wm: WorldModel, k: int, gr, a, b, x_t, w, *tg, sinks=None):
+    out = wm.heads(gr, a, b, k, sink_linear(wm.head_linears(k), sinks))
     return (row_parts(wm, out, x_t, dict(zip(TARGET_KEYS, tg))) * w).sum(0), out.x
 
 
-def _recon_chunk(wm: WorldModel, x, idx, frac, w):
-    return (wm.self_layout.ce(wm.recon(x), idx, frac).mean(-1) * w).sum()
+def _recon_chunk(wm: WorldModel, x, idx, frac, w, sinks=None):
+    return (wm.self_layout.ce(wm.recon(x, sink_linear([wm.recon_head.l1, wm.recon_head.l2], sinks)), idx, frac).mean(-1) * w).sum()
 
 
 def chunked(fn, chunk: int, rows: int, *args):
@@ -307,10 +312,15 @@ def chunked(fn, chunk: int, rows: int, *args):
     return out
 
 
+def sinked(fn, mods: list, chunk: int, rows: int):
+    store = grad_store()
+    return fn if store is None or 0 < chunk < rows else partial(fn, sinks=store.take(mods, rows))
+
+
 def head_loss(wm: WorldModel, k: int, gr, a, b, x_t, tg: dict, ok: dict, count=None):
     rows = gr.shape[0]
     fn = (train_compiled("head", _head_chunk) if gr.is_cuda and torch.is_grad_enabled() else None) or _head_chunk
-    res = chunked(partial(fn, wm, k), wm.cfg.loss_chunk, rows, gr, a, b, x_t, part_weights(ok, count), *[tg[n] for n in TARGET_KEYS])
+    res = chunked(sinked(partial(fn, wm, k), wm.head_linears(k), wm.cfg.loss_chunk, rows), wm.cfg.loss_chunk, rows, gr, a, b, x_t, part_weights(ok, count), *[tg[n] for n in TARGET_KEYS])
     parts = torch.stack([r[0] for r in res]).sum(0)
     return dict(zip(PARTS, parts.unbind())), torch.cat([r[1] for r in res])
 
@@ -318,7 +328,7 @@ def head_loss(wm: WorldModel, k: int, gr, a, b, x_t, tg: dict, ok: dict, count=N
 def recon_loss(wm: WorldModel, x, idx, frac, ok, count=None):
     m = ok.float()
     w = m / (m.sum() if count is None else count.to(m.device)).clamp_min(1.0)
-    return torch.stack(chunked(partial(_recon_chunk, wm), wm.cfg.loss_chunk, x.shape[0], x, idx, frac, w)).sum()
+    return torch.stack(chunked(sinked(partial(_recon_chunk, wm), [wm.recon_head.l1, wm.recon_head.l2], wm.cfg.loss_chunk, x.shape[0]), wm.cfg.loss_chunk, x.shape[0], x, idx, frac, w)).sum()
 
 
 def shifted(t, k: int, steps: int):

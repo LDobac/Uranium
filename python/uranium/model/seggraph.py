@@ -1,19 +1,41 @@
+import contextlib
 import dataclasses
 import gc
+import os
 import weakref
 from functools import partial
 
 import torch
+import torch.nn as nn
 
-from uranium.device import encoder_compile_scope
+from uranium.device import TRAIN_COMPILE, encoder_compile_scope, train_parts
 from uranium.env import env_choice
 from uranium.feat import N_MAX
-from uranium.model.belief import BeliefTarget
+from uranium.kernels.attention import tc_on
+from uranium.kernels.belief import tc_on as belief_tc_on
+from uranium.model.belief import Belief, BeliefTarget
 from uranium.model.core import State
+from uranium.model.encoder import entity_split
 from uranium.model.rollout import plain_chunks
+from uranium.model.wgrad import KEEP_LINEAR, WGRAD_BATCH, CoreOutputs, GradStore, keep_linear, wgrad_batch, wgrad_segments
 
 _RUNNERS: "weakref.WeakKeyDictionary" = weakref.WeakKeyDictionary()
 HOST_STATE = "URANIUM_TRAIN_GRAPH_HOST_STATE"
+BF16_WEIGHTS = "URANIUM_TRAIN_BF16_WEIGHTS"
+COPY_AHEAD = "URANIUM_TRAIN_COPY_AHEAD"
+AHEAD_SEGMENTS = 1
+
+
+def bf16_weights() -> bool:
+    return env_choice(BF16_WEIGHTS, ("off", "on"), "off") == "on"
+
+
+def copy_ahead() -> bool:
+    return env_choice(COPY_AHEAD, ("off", "on"), "off") == "on"
+
+
+def built_with() -> tuple:
+    return wgrad_batch(), entity_split(), tc_on(), belief_tc_on(), train_parts(), os.environ.get(TRAIN_COMPILE)
 
 
 def _pack_nothing(t):
@@ -51,6 +73,7 @@ def _key(spec, flat: list) -> tuple:
 
 
 def segment_inputs(win, x_target, counts: dict, bel_count, drop, s0: int, seg: int, r: int) -> dict:
+    from uranium.model.encoder import split_rows
     from uranium.model.stage1 import sub_acts, sub_target
 
     s1 = s0 + seg
@@ -59,6 +82,9 @@ def segment_inputs(win, x_target, counts: dict, bel_count, drop, s0: int, seg: i
            "tgt": sub_target(win.tgt, s0, s1 + r), "acts": sub_acts(win.acts, s0, s1, r),
            "belief": BeliefTarget(b.idx[:, s0:s1], b.frac[:, s0:s1], b.mask[:, s0:s1]), "x_target": x_target[:, s0:s1 + r],
            "drop": drop[:, s0:s1], "counts": counts, "bel_count": bel_count}
+    groups = entity_split()
+    if groups and win.n_of is not None:
+        out["split"] = split_rows(win.n_of(s0, s1), out["obs"].entity_mask.shape[1], groups, x_target.device)
     if win.extra is not None:
         static = getattr(win.extra, "static", None)
         if static is None:
@@ -71,6 +97,7 @@ def segment_inputs(win, x_target, counts: dict, bel_count, drop, s0: int, seg: i
 class _StaticWindow:
     def __init__(self, lanes: int, seg: int, inp: dict):
         self.lanes, self.steps = lanes, seg
+        self.split, self.n_of = inp.get("split"), None
         self._obs, self._labels = inp["obs"], inp["labels"]
         self.first, self.unknown, self.tgt, self.acts, self.belief = inp["first"], inp["unknown"], inp["tgt"], inp["acts"], inp["belief"]
         self.extra = inp["extra_static"](inp["extra"]) if "extra" in inp else None
@@ -113,9 +140,62 @@ class _Entry:
         return _unflat(self.spec, iter(self.flat))
 
 
+class Bf16Weights:
+    def __init__(self, model, params: list):
+        many = {id(p) for p in (*model.wm.act.parameters(), model.belief.out_b, *(model.net.encoder.entity.parameters() if entity_split() else ()))}
+        used = {id(p) for p in params} - many
+        made: dict = {}
+        self.slots, self.pairs = [], []
+        for m in model.modules():
+            names = ("weight", "bias") if isinstance(m, (nn.Linear, nn.Conv2d)) else ("out_w", "out_b") if isinstance(m, Belief) else ()
+            for k in names:
+                p = m._parameters.get(k)
+                if p is None or id(p) not in used or p.dtype != torch.float32:
+                    continue
+                if id(p) not in made:
+                    made[id(p)] = torch.empty_like(p, dtype=torch.bfloat16).requires_grad_()
+                    made[id(p)].full = p
+                    self.pairs.append((p, made[id(p)]))
+                self.slots.append((m, k, p, made[id(p)]))
+
+    @torch.no_grad()
+    def load(self) -> None:
+        torch._foreach_copy_([s for _, s in self.pairs], [p for p, _ in self.pairs])
+
+    @contextlib.contextmanager
+    def used(self):
+        try:
+            for m, k, _, s in self.slots:
+                m._parameters[k] = s
+            yield
+        finally:
+            for m, k, p, _ in self.slots:
+                m._parameters[k] = p
+
+    @torch.no_grad()
+    def add_grads(self) -> None:
+        for p, s in self.pairs:
+            if s.grad is not None and p.grad is not None:
+                p.grad.add_(s.grad)
+            s.grad = None
+
+
 class SegmentGraphs:
-    def __init__(self, model, seg: int, weights, device: torch.device, late: bool = False):
-        self.model, self.seg, self.weights, self.device, self.late = model, seg, weights, device, late
+    def __init__(self, model, seg: int, weights, device: torch.device, late: bool = False, bf16: bool = False, keep: int = 0,
+                 linear: bool = False):
+        if linear and not (late and (keep or wgrad_batch())):
+            raise RuntimeError(f"{KEEP_LINEAR}=on needs URANIUM_TRAIN_STATE_FORWARD=on and {WGRAD_BATCH}=on (032-R19)")
+        self.model, self.seg, self.weights, self.device, self.late, self.bf16 = model, seg, weights, device, late, bf16
+        self.casts = None
+        self.store = GradStore(keep) if keep else None
+        self.keep_n = keep
+        self.linear = linear
+        self.made_with = built_with()
+        self.copier = torch.cuda.Stream(device) if copy_ahead() else None
+        self.outs = CoreOutputs() if linear else None
+        self.outs_kept: list = []
+        self.flush_graph = None
+        self.grads: dict = {}
         model.net.core.dense_writes = True
         self.mempool = torch.cuda.MemPool()
         self.pool = self.mempool.id
@@ -131,10 +211,13 @@ class SegmentGraphs:
         self.trainable: list = []
         self.host: list = []
 
+    @contextlib.contextmanager
     def _amp(self, amp: list):
         from uranium.model.stage1 import _autocast
 
-        return _autocast(amp, False)
+        with _autocast(amp, False), contextlib.nullcontext() if self.casts is None else self.casts.used(), \
+                contextlib.nullcontext() if self.store is None else self.store.used():
+            yield
 
     def _fn(self, entry: _Entry):
         from uranium.model.stage1 import _segment
@@ -142,6 +225,35 @@ class SegmentGraphs:
         inp = entry.inputs()
         win = _StaticWindow(inp["tgt"].valid.shape[0], self.seg, inp)
         return partial(_segment, self.model, win, inp["x_target"], inp["counts"], inp["bel_count"], inp["drop"], 0, self.seg, self.weights)
+
+    def _feed(self, keys, make):
+        if self.copier is None:
+            for k in keys:
+                yield k, make(k)
+            return
+        main = torch.cuda.current_stream(self.device)
+        self.copier.wait_stream(main)
+        main.wait_stream(self.copier)
+        keys, ready, ran = list(keys), None, []
+        for i, k in enumerate(keys):
+            if ready is None:
+                inp = make(k)
+            else:
+                inp, done = ready
+                main.wait_event(done)
+                flat: list = []
+                _flat(inp, flat)
+                for t in flat:
+                    if t.is_cuda:
+                        t.record_stream(main)
+            yield k, inp
+            del inp
+            ran.append(main.record_event())
+            if len(ran) > AHEAD_SEGMENTS:
+                ran.pop(0).synchronize()
+            if i + 1 < len(keys):
+                with torch.cuda.stream(self.copier):
+                    ready = make(keys[i + 1]), self.copier.record_event()
 
     def _entry(self, inp: dict) -> _Entry:
         flat: list = []
@@ -164,6 +276,9 @@ class SegmentGraphs:
 
     def ready(self) -> bool:
         return self.params is not None
+
+    def rounds_apart(self) -> bool:
+        return bool(self.bf16 or self.keep_n or self.linear or entity_split())
 
     def learn_params(self, params, extra=()) -> None:
         params = list(params)
@@ -199,6 +314,9 @@ class SegmentGraphs:
     def _check_pool(self) -> None:
         extra = self._live() - self.allowed
         if extra:
+            gc.collect()
+            extra = self._live() - self.allowed
+        if extra:
             raise RuntimeError(f"graph warmup left {len(extra)} live blocks ({sum(s for _, s in extra)} bytes) in the graph pool")
 
     def _warm_backward(self, fn, amp: list, sink=None) -> None:
@@ -221,7 +339,7 @@ class SegmentGraphs:
     def _state_body(self, fn, amp: list):
         st = self.state
         with torch.enable_grad(), plain_chunks(), torch.autograd.graph.saved_tensors_hooks(_pack_nothing, _unpack_nothing), self._amp(amp), \
-                encoder_compile_scope():
+                encoder_compile_scope(), contextlib.nullcontext() if self.outs is None else self.outs.recording():
             *_, g, h, n = fn(st["g"], st["h"], st["n"], state_only=True)
         return g.detach(), h.detach(), n.detach()
 
@@ -234,12 +352,15 @@ class SegmentGraphs:
         st = self.state
         keep = [st[k].clone() for k in ("g", "h", "n")]
         self._side(lambda: self._state_body(fn, amp))
+        if self.outs is not None:
+            self.outs.allocate()
         gen = self._generator()
         start = gen.get_offset()
         self._side(lambda: self._forward_body(fn, amp))
         e.draws = gen.get_offset() - start
         if self.allowed is None:
             self._warm_backward(fn, amp)
+            gc.collect()
             self.allowed = self._live()
         self._check_pool()
         graph = torch.cuda.CUDAGraph()
@@ -249,6 +370,8 @@ class SegmentGraphs:
                 st["g"].copy_(g)
                 st["h"].copy_(h)
                 st["n"].copy_(n)
+            if self.outs is not None:
+                self.outs.write()
         del g, h, n
         with torch.no_grad():
             for k, t in zip(("g", "h", "n"), keep):
@@ -269,6 +392,7 @@ class SegmentGraphs:
         self._side(lambda: self._forward_body(fn, amp))
         if self.allowed is None:
             self._warm_backward(fn, amp)
+            gc.collect()
             self.allowed = self._live()
         self._check_pool()
         with torch.no_grad():
@@ -291,12 +415,15 @@ class SegmentGraphs:
     def _backward_body(self, fn, amp: list, sink=None) -> None:
         st = self.state
         gb, hb = st["gb"], st["hb"]
-        with torch.enable_grad(), plain_chunks(), self._amp(amp), encoder_compile_scope():
+        with torch.enable_grad(), plain_chunks(), self._amp(amp), encoder_compile_scope(), \
+                contextlib.nullcontext() if self.outs is None else self.outs.using():
             loss, parts, _, go, ho, _ = fn(gb, hb, st["nb"])
         if sink is not None:
             sink({"loss": loss.detach(), **parts})
         del parts
         torch.autograd.backward([loss, go, ho], [None, st["dg"], st["dh"]])
+        if self.casts is not None:
+            self.casts.add_grads()
 
     def _capture_backward(self, e: _Entry, amp: list) -> None:
         torch.cuda.empty_cache()
@@ -316,12 +443,16 @@ class SegmentGraphs:
             e.vec = torch.empty(sum(n for *_, n in e.layout), dtype=torch.float32, device=self.device)
         else:
             self._warm_backward(fn, amp)
+        if self.store is not None and self.store.slots is None:
+            self.store.allocate(self.device)
         self._check_pool()
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph, pool=self.pool, stream=self.stream, capture_error_mode="thread_local"):
             with torch.no_grad():
                 st["gb"].grad.zero_()
                 st["hb"].grad.zero_()
+            if self.store is not None:
+                self.store.clear()
             self._backward_body(fn, amp, sink)
             with torch.no_grad():
                 st["dg"].copy_(st["gb"].grad)
@@ -332,11 +463,28 @@ class SegmentGraphs:
         e.bwd = graph
         self.captures += 1
 
+    def _flush(self) -> None:
+        if self.flush_graph is None:
+            self._side(lambda: self.store.flush(self.grads))
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph, pool=self.pool, stream=self.stream, capture_error_mode="thread_local"):
+                self.store.flush(self.grads, self.keep_n)
+            self.flush_graph = graph
+        else:
+            self.flush_graph.replay()
+        self.store.held = 0
+
     def forward(self, win, state: State, x_target, counts: dict, bel_count, drop, amp: list, cut: int = 0, clip=None):
         t, seg = win.steps, self.seg
         r = self.model.wm.cfg.reach()
         dev = self.device
         self.check_params()
+        if self.bf16:
+            if ("cuda", True, torch.bfloat16) not in amp:
+                raise RuntimeError(f"{BF16_WEIGHTS}=on needs bf16 autocast (032-R8)")
+            if self.casts is None:
+                self.casts = Bf16Weights(self.model, self.params)
+            self.casts.load()
         self._buffers(state)
         st = self.state
         with torch.no_grad():
@@ -346,8 +494,9 @@ class SegmentGraphs:
             if self.acc is not None:
                 torch._foreach_zero_(list(self.acc.values()))
         saved = []
-        for s0 in range(0, t, seg):
-            e = self._entry(segment_inputs(win, x_target, counts, bel_count, drop, s0, seg, r))
+        for s0, inp in self._feed(range(0, t, seg), lambda s: segment_inputs(win, x_target, counts, bel_count, drop, s, seg, r)):
+            e = self._entry(inp)
+            del inp
             rng = torch.cuda.get_rng_state(dev)
             saved.append((s0, *self._keep(len(saved)), rng))
             if self.late:
@@ -358,6 +507,12 @@ class SegmentGraphs:
                 start = gen.get_offset()
                 e.fwd.replay()
                 gen.set_offset(start + e.draws)
+                if self.outs is not None:
+                    i = len(saved) - 1
+                    if i == len(self.outs_kept):
+                        self.outs_kept.append(self.outs.save(None))
+                    else:
+                        self.outs.save(self.outs_kept[i])
                 continue
             if e.fwd is None:
                 fresh = self.acc is None
@@ -378,8 +533,16 @@ class SegmentGraphs:
         if i == len(self.host):
             self.host.append(tuple(torch.empty(st[k].shape, dtype=st[k].dtype, pin_memory=True) for k in ("g", "h", "n")))
         out = self.host[i]
-        for t, k in zip(out, ("g", "h", "n")):
-            t.copy_(st[k], non_blocking=True)
+        if self.copier is None:
+            for t, k in zip(out, ("g", "h", "n")):
+                t.copy_(st[k], non_blocking=True)
+            return out
+        held = [st[k].clone() for k in ("g", "h", "n")]
+        self.copier.wait_stream(torch.cuda.current_stream(self.device))
+        with torch.cuda.stream(self.copier):
+            for t, c in zip(out, held):
+                t.copy_(c, non_blocking=True)
+                c.record_stream(self.copier)
         return out
 
     def backward(self, win, x_target, counts: dict, bel_count, drop, saved: list, amp: list, cut: int = 0, clip=None):
@@ -390,16 +553,31 @@ class SegmentGraphs:
         st = self.state
         for p, b in zip(self.params, self.gbuf):
             p.grad = b
+        self.grads = dict(zip(self.params, self.gbuf))
+        if self.store is not None:
+            self.store.held = 0
         with torch.no_grad():
             torch._foreach_zero_(self.gbuf + [st["dg"], st["dh"]])
         got = []
+
+        def make(i: int) -> dict:
+            s0, *held, _ = saved[i]
+            if self.copier is not None:
+                held = [v.to(dev, non_blocking=True) for v in held]
+            return {"inputs": segment_inputs(win, x_target, counts, bel_count, drop, s0, seg, r), "state": dict(zip(("g", "h", "n"), held))}
+
         with torch.random.fork_rng(devices=[dev]):
-            for s0, g, h, n, rng in reversed(saved):
-                e = self._entry(segment_inputs(win, x_target, counts, bel_count, drop, s0, seg, r))
+            for i, inp in self._feed(range(len(saved) - 1, -1, -1), make):
+                s0, *_, rng = saved[i]
+                g, h, n = (inp["state"][k] for k in ("g", "h", "n"))
+                e = self._entry(inp["inputs"])
+                del inp
                 with torch.no_grad():
                     st["gb"].copy_(g, non_blocking=True)
                     st["hb"].copy_(h, non_blocking=True)
                     st["nb"].copy_(n, non_blocking=True)
+                if self.outs is not None:
+                    self.outs.load(self.outs_kept[i])
                 if e.bwd is None:
                     self._capture_backward(e, amp)
                 torch.cuda.set_rng_state(rng, dev)
@@ -412,11 +590,16 @@ class SegmentGraphs:
                     got.append((e.layout, e.vec.clone()))
                 else:
                     e.bwd.replay()
+                if self.store is not None and self.store.push():
+                    self._flush()
                 if cut_at(s0, cut):
                     with torch.no_grad():
                         st["dg"].zero_()
                         if clip is not None:
                             clip.inplace(st["dh"])
+            if self.store is not None and self.store.held:
+                self.store.flush(self.grads)
+                self.store.held = 0
         return _totals(got[::-1]) if self.late else None
 
 
@@ -447,8 +630,8 @@ def release(model) -> bool:
 def runner(model, seg: int, weights, device: torch.device) -> SegmentGraphs:
     from uranium.model.stage1 import state_forward
 
-    late = state_forward()
+    late, bf16, keep, linear = state_forward(), bf16_weights(), wgrad_segments(), keep_linear()
     r = _RUNNERS.get(model)
-    if r is None or r.seg != seg or r.weights != weights or r.late != late:
-        r = _RUNNERS[model] = SegmentGraphs(model, seg, weights, device, late)
+    if r is None or r.seg != seg or r.weights != weights or r.late != late or r.bf16 != bf16 or r.keep_n != keep or r.linear != linear or r.made_with != built_with() or (r.copier is not None) != copy_ahead():
+        r = _RUNNERS[model] = SegmentGraphs(model, seg, weights, device, late, bf16, keep, linear)
     return r

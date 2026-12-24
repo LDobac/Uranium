@@ -9,7 +9,7 @@ from uranium.device import train_compiled
 from uranium.kernels import MASKED
 from uranium.model.config import UraniumNetConfig
 from uranium.model.layers import GruCell, call_linear
-from uranium.model.wgrad import WgradBatch, wgrad_batch
+from uranium.model.wgrad import WgradBatch, core_outputs, grad_store, wgrad_batch
 
 
 @dataclass
@@ -207,6 +207,9 @@ class Core(nn.Module):
     def write_linears(self) -> list:
         return [self.write, *(getattr(layer, k) for layer in self.layers for k in ("q", "k", "v", "o", "l1", "l2")), self.read_k, self.read_v]
 
+    def sink_linears(self) -> list:
+        return [*self.step_linears(), *self.write_linears()]
+
     def new_token(self, g, kc, vc, pk, pv, wc, ok, lin=call_linear):
         h = lin(self.write, g)
         levels = [h]
@@ -296,12 +299,24 @@ class Core(nn.Module):
     def seq_bank(self, x, s0: State, first=None, detach: bool = True):
         s0 = s0.detach() if detach else s0
         fn = train_compiled("core", _seq_flat) if x.is_cuda and torch.is_grad_enabled() else None
-        if fn is None:
-            return self.seq_bank_eager(x, s0, first, self.dense_writes, wgrad_batch())
-        f = fn(self, x, s0.g, s0.h, s0.n, first, wgrad_batch())
+        store = grad_store()
+        sinks = store.take(self.sink_linears(), x.shape[0] * x.shape[1]) if store is not None and self.dense_writes else None
+        batch = wgrad_batch() or sinks is not None
+        keep = core_outputs()
+        if keep is not None:
+            if not (batch and self.dense_writes and torch.is_grad_enabled()):
+                raise RuntimeError("stored core outputs need the batched weight gradient and dense writes (032-R19)")
+            kept, record = (keep.fixed, False) if keep.mode == "use" else (None, True)
+            f = (fn or _seq_flat)(self, x, s0.g, s0.h, s0.n, first, batch, sinks, kept, record)
+            if record:
+                keep.made = list(f[16:])
+        elif fn is None:
+            return self.seq_bank_eager(x, s0, first, self.dense_writes, batch, sinks)
+        else:
+            f = fn(self, x, s0.g, s0.h, s0.n, first, batch) if sinks is None else fn(self, x, s0.g, s0.h, s0.n, first, batch, sinks)
         return f[0], f[1], State(*f[2:7]), Bank(State(*f[7:12]), *f[12:16])
 
-    def seq_bank_eager(self, x, s0: State, first, dense: bool, batch: bool = False):
+    def seq_bank_eager(self, x, s0: State, first, dense: bool, batch: bool = False, sinks=None, kept=None, made: list | None = None):
         b, t, _ = x.shape
         s = self.refresh(s0)
         base = s
@@ -311,7 +326,9 @@ class Core(nn.Module):
         sched = None if dense else self.write_rows(s.n, first, t)
         wb = None
         if batch and torch.is_grad_enabled():
-            wb = WgradBatch([(self.step_linears(), [b] * t), (self.write_linears(), [b] * t if sched is None else [r.numel() for r in sched])])
+            wb = WgradBatch([(self.step_linears(), [b] * t), (self.write_linears(), [b] * t if sched is None else [r.numel() for r in sched])],
+                            None if sinks is None else dict(zip(self.sink_linears(), sinks)),
+                            None if kept is None else dict(zip(self.sink_linears(), kept)))
         for t0 in range(0, t, self.every):
             alive = torch.ones_like(n, dtype=torch.bool)
             ext = self.empty_ext(s)
@@ -328,6 +345,8 @@ class Core(nn.Module):
             s = self.merge(s, g, n, ext)
         bank = Bank(base, torch.stack([c.h for c in written], 1), torch.stack([c.k for c in written], 1),
                     torch.stack([c.v for c in written], 1), torch.stack([c.ok for c in written], 1))
+        if made is not None:
+            made += [torch.cat(wb.made[m]) for m in self.sink_linears()]
         return torch.stack(outs, 1), torch.stack(us, 1), s, bank
 
     def reset_rows(self, s: State, rows) -> State:
@@ -353,7 +372,8 @@ class Core(nn.Module):
         return self.refresh(State(hs.g.to(device), hs.h.to(device), z, z.clone(), hs.n.to(device)))
 
 
-def _seq_flat(core: Core, x, g, h, n, first, batch: bool = False):
-    outs, us, s, bank = core.seq_bank_eager(x, State(g, h, h.new_empty(0), h.new_empty(0), n), first, True, batch)
+def _seq_flat(core: Core, x, g, h, n, first, batch: bool = False, sinks=None, kept=None, record: bool = False):
+    made: list = []
+    outs, us, s, bank = core.seq_bank_eager(x, State(g, h, h.new_empty(0), h.new_empty(0), n), first, True, batch, sinks, kept, made if record else None)
     b = bank.base
-    return outs, us, s.g, s.h, s.k, s.v, s.n, b.g, b.h, b.k, b.v, b.n, bank.h, bank.k, bank.v, bank.ok
+    return outs, us, s.g, s.h, s.k, s.v, s.n, b.g, b.h, b.k, b.v, b.n, bank.h, bank.k, bank.v, bank.ok, *made

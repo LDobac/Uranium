@@ -124,9 +124,9 @@ def test_wgrad_batch_off_without_grad_and_on_flat_path_032_r19(monkeypatch):
     made = []
     real = wgrad.WgradBatch.__init__
 
-    def spy(self, groups):
+    def spy(self, groups, *rest):
         made.append(len(groups))
-        real(self, groups)
+        real(self, groups, *rest)
 
     monkeypatch.setattr(wgrad.WgradBatch, "__init__", spy)
     with torch.no_grad():

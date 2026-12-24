@@ -10,6 +10,8 @@ from torch.utils.checkpoint import checkpoint
 from uranium.device import train_compiled
 from uranium.kernels import MASKED
 from uranium.model.core import Bank, Core, split_heads
+from uranium.model.layers import call_linear
+from uranium.model.wgrad import grad_store, sink_linear
 
 _PLAIN = contextvars.ContextVar("uranium_plain_chunks", default=False)
 _SCOPE = contextvars.ContextVar("uranium_chunk_scope", default=None)
@@ -110,32 +112,33 @@ def _visible(core: Core, wc, wc_real, game, widx, gid, ok):
     return age, vis & (age >= 0) & (age < core.tokens)
 
 
-def _new_token(core: Core, g, wc, wc_real, game, k, v, widx, gid, ok, pk, pv):
+def _new_token(core: Core, g, wc, wc_real, game, k, v, widx, gid, ok, pk, pv, lin=call_linear):
     age, vis = _visible(core, wc + 1, wc_real, game, widx, gid, ok)
-    h = core.write(g)
+    h = lin(core.write, g)
     p0 = core.pos[0].to(h.dtype)
     ones = torch.ones_like(wc, dtype=torch.bool)
     zero = torch.zeros_like(wc)
     for lv, layer in enumerate(core.layers):
         y = layer.ln1(h)
-        kn, vn = layer.k(y), layer.v(y)
-        a = window_attend(layer.q(y + p0), k[:, :, lv], v[:, :, lv], pk[lv], pv[lv], age, vis, layer.heads, (kn, vn, ones), zero)
-        h = h + layer.o(a)
-        h = h + layer.l2(F.gelu(layer.l1(layer.ln2(h))))
+        kn, vn = lin(layer.k, y), lin(layer.v, y)
+        a = window_attend(lin(layer.q, y + p0), k[:, :, lv], v[:, :, lv], pk[lv], pv[lv], age, vis, layer.heads, (kn, vn, ones), zero)
+        h = h + lin(layer.o, a)
+        h = h + lin(layer.l2, F.gelu(lin(layer.l1, layer.ln2(h))))
     y = core.ln_out(h)
-    return core.read_k(y), core.read_v(y)
+    return lin(core.read_k, y), lin(core.read_v, y)
 
 
-def _step(core: Core, x, g, n, wc_real, game, ek, ev, e_widx, e_ok, k, v, widx, gid, ok, pk, pv):
+def _step(core: Core, x, g, n, wc_real, game, ek, ev, e_widx, e_ok, k, v, widx, gid, ok, pk, pv, sinks=None):
     b, t, _ = x.shape
+    lin = sink_linear(core.sink_linears(), sinks)
     wc = n // core.every
     age, vis = _visible(core, wc, wc_real, game, widx, gid, ok)
     lv = core.levels - 1
-    r = core.read_o(window_attend(core.read_q(g.detach()), k[:, :, lv], v[:, :, lv], pk[lv], pv[lv], age, vis, core.read_heads, (ek, ev, e_ok), wc - 1 - e_widx))
-    u = core.gru_input(torch.cat([x, r.to(x.dtype)], -1))
-    g = core.gru(u.reshape(b * t, -1), g.reshape(b * t, -1)).view(b, t, -1)
+    r = lin(core.read_o, window_attend(lin(core.read_q, g.detach()), k[:, :, lv], v[:, :, lv], pk[lv], pv[lv], age, vis, core.read_heads, (ek, ev, e_ok), wc - 1 - e_widx))
+    u = core.gru_input(torch.cat([x, r.to(x.dtype)], -1), lin)
+    g = core.gru(u.reshape(b * t, -1), g.reshape(b * t, -1), lin).view(b, t, -1)
     write = (n % core.every == core.every - 1)[..., None]
-    nk, nv = _new_token(core, g, wc, wc_real, game, k, v, widx, gid, ok, pk, pv)
+    nk, nv = _new_token(core, g, wc, wc_real, game, k, v, widx, gid, ok, pk, pv, lin)
     ek = torch.where(write, nk.to(ek.dtype), ek)
     ev = torch.where(write, nv.to(ev.dtype), ev)
     return torch.cat([g, r.to(g.dtype)], -1), g, ek, ev
@@ -168,7 +171,8 @@ class Imaginer:
         shared = (self.k, self.v, self.widx, self.gid, self.ok, self.pk, self.pv)
         fn = partial((train_compiled("imagine", _step) if x.is_cuda and torch.is_grad_enabled() else None) or _step, core)
         if self.chunk <= 0 or self.chunk >= t:
-            outs = [fn(*rows, *shared)]
+            store = grad_store()
+            outs = [fn(*rows, *shared) if store is None else fn(*rows, *shared, store.take(core.sink_linears(), x.shape[0] * t))]
         else:
             outs = [chunk_call(fn, *[r[:, t0:t0 + self.chunk] for r in rows], *shared) for t0 in range(0, t, self.chunk)]
         gr, g, ek, ev = (torch.cat(z, 1) for z in zip(*outs))

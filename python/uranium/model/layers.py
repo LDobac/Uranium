@@ -18,8 +18,9 @@ class Mlp(nn.Module):
         self.l1 = nn.Linear(d_in, d_hidden)
         self.l2 = nn.Linear(d_hidden, d_out)
 
-    def forward(self, x):
-        return self.l2(F.relu(self.l1(x)))
+    def forward(self, x, lin=None):
+        lin = lin or call_linear
+        return lin(self.l2, F.relu(lin(self.l1, x)))
 
 
 class ResMlp(nn.Module):
@@ -92,8 +93,10 @@ class FeedForward(nn.Module):
         self.l2 = nn.Linear(ffn, d)
         self.dropout = nn.Dropout(dropout)
 
-    def forward(self, x):
-        return self.l2(self.dropout(F.gelu(self.l1(x))))
+    def forward(self, x, keep=None):
+        y = F.gelu(self.l1(x))
+        y = self.dropout(y) if keep is None else y.masked_fill(~keep, 0.0) * (1.0 / (1.0 - self.dropout.p))
+        return self.l2(y)
 
 
 def zero_linear(d_in: int, d_out: int) -> nn.Linear:

@@ -8,12 +8,13 @@ import torch
 import torch.nn as nn
 from torch.utils.checkpoint import checkpoint
 
-from uranium.device import encoder_compile_scope, train_parts, train_scope
+from uranium.device import ema_compiled, encoder_compile_scope, encoder_scope_on, train_parts, train_scope
 from uranium.env import env_choice
 from uranium.model.batch import ActionBatch, ObsBatch
 from uranium.model.belief import Belief, BeliefConfig, BeliefTarget
 from uranium.model.config import UraniumNetConfig
 from uranium.model.core import State
+from uranium.model.encoder import ema_front, ema_out, ema_rows, entity_split, split_rows
 from uranium.model.layers import simnorm_sums
 from uranium.model.net import UraniumNet
 from uranium.model.rollout import chunk_scope, plain_chunks
@@ -73,6 +74,16 @@ class Window:
     n_of: Callable | None = None
 
 
+def segment_split(win, width: int, s0: int, s1: int, device):
+    given = getattr(win, "split", None)
+    if given is not None:
+        return given
+    groups = entity_split()
+    if not groups or win.n_of is None or not encoder_scope_on():
+        return None
+    return split_rows(win.n_of(s0, s1), width, groups, device)
+
+
 def sub_target(t: WMTarget, a: int, b: int) -> WMTarget:
     return WMTarget(*(getattr(t, f)[:, a:b] for f in t.__dataclass_fields__))
 
@@ -93,11 +104,13 @@ def state_forward() -> bool:
 @torch.no_grad()
 def ema_targets(wm: WorldModel, win: Window, length: int, seg: int):
     group = ema_group() if win.n_of is not None else 0
+    parts = (ema_compiled("ema_front", ema_front), ema_compiled("ema_rows", ema_rows), ema_compiled("ema_out", ema_out)) if group and win.first.is_cuda else (None,)
+    fns = parts if all(p is not None for p in parts) else None
     out = []
     for s0 in range(0, length, seg):
         s1 = min(length, s0 + seg)
         obs = win.obs_of(s0, s1)
-        x = wm.ema.grouped(obs, np.asarray(win.n_of(s0, s1)).reshape(-1), group) if group else wm.ema(obs)
+        x = wm.ema.grouped(obs, np.asarray(win.n_of(s0, s1)).reshape(-1), group, fns) if group else wm.ema(obs)
         out.append(x.view(win.lanes, s1 - s0, -1))
     return torch.cat(out, 1)
 
@@ -147,7 +160,8 @@ def _segment_body(model: Stage1, win: Window, x_target, counts: dict, bel_count,
     lanes, s1, r = win.lanes, s0 + seg, wm.cfg.reach()
     rows = lanes * seg
     obs: ObsBatch = win.obs_of(s0, s1)
-    enc = net.encode(obs)
+    split = segment_split(win, obs.entity_mask.shape[1], s0, s1, g.device)
+    enc = net.encode(obs) if split is None else net.encoder.split_forward(obs, split)
     x = enc.x.view(lanes, seg, -1)
     st = State(g, h, h.new_empty(0), h.new_empty(0), n)
     gr, u, out, bank = net.core.seq_bank(x, st, win.first[:, s0:s1], detach=False)
@@ -333,17 +347,34 @@ def window_forward(model: Stage1, win: Window, state: State, drop, weights: Loss
         from uranium.model.seggraph import runner
 
         graphs = runner(model, seg, weights, dev)
+        extra = win.extra.params(model) if hasattr(win.extra, "params") else ()
+        if not graphs.ready() and graphs.rounds_apart():
+            _learn_params(graphs, model, win, state, drop, weights, seg, x_target, counts, bel_count, amp, cut, extra)
         if graphs.ready():
             return graphs.forward(win, state, x_target, counts, bel_count, drop, amp, cut, clip)
         total, parts, out, back = _manual_forward(model, win, state, drop, weights, seg, x_target, counts, bel_count, amp, False, cut, clip)
 
         def first_backward():
             res = back()
-            graphs.learn_params(model.parameters(), win.extra.params(model) if hasattr(win.extra, "params") else ())
+            graphs.learn_params(model.parameters(), extra)
             return res
 
         return total, parts, out, first_backward
     return _manual_forward(model, win, state, drop, weights, seg, x_target, counts, bel_count, amp, cut=cut, clip=clip)
+
+
+def _learn_params(graphs, model: Stage1, win: Window, state: State, drop, weights: LossWeights, seg: int, x_target, counts: dict, bel_count, amp: list,
+                  cut: int, extra) -> None:
+    def clear():
+        for p in model.parameters():
+            p.grad = None
+
+    clear()
+    with torch.random.fork_rng(devices=[state.g.device]):
+        *_, back = _manual_forward(model, win, state, drop, weights, seg, x_target, counts, bel_count, amp, False, cut)
+        back()
+    graphs.learn_params(model.parameters(), extra)
+    clear()
 
 
 def _manual_forward(model: Stage1, win: Window, state: State, drop, weights: LossWeights, seg: int, x_target, counts: dict, bel_count, amp: list,
