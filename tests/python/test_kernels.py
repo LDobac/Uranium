@@ -48,8 +48,8 @@ LOOPS = {"URANIUM_BELIEF_LOOP": "fused", "URANIUM_SELECT_LOOP": "fused", "URANIU
          "URANIUM_SPATIAL_FUSE": "fused", "URANIUM_BYPASS_FUSE": "fused"}
 
 
-@pytest.mark.parametrize("backend,want", [("rocm", LOOPS), ("cuda", {}), ("cpu", {})])
-def test_060_r1_inference_kernels_default_on_rocm_only(monkeypatch, backend, want):
+@pytest.mark.parametrize("backend,want", [("rocm", LOOPS), ("cuda", {"URANIUM_CORE_LOOP": "fused"}), ("cpu", {})])
+def test_060_r1_inference_kernels_backend_defaults(monkeypatch, backend, want):
     for k in LOOPS:
         monkeypatch.delenv(k, raising=False)
     monkeypatch.setattr(device.torch.backends.cudnn, "benchmark", False)
@@ -57,12 +57,13 @@ def test_060_r1_inference_kernels_default_on_rocm_only(monkeypatch, backend, wan
     assert {k: v for k in LOOPS if (v := device.os.environ.get(k))} == want
 
 
-def test_060_r1_inference_kernels_off_switch_beats_the_default(monkeypatch):
+@pytest.mark.parametrize("backend", ["rocm", "cuda"])
+def test_060_r1_inference_kernels_off_switch_beats_the_default(monkeypatch, backend):
     off = {k: "off" if v == "on" else "torch" for k, v in LOOPS.items()}
     for k, v in off.items():
         monkeypatch.setenv(k, v)
     monkeypatch.setattr(device.torch.backends.cudnn, "benchmark", False)
-    device.configure("rocm")
+    device.configure(backend)
     assert {k: device.os.environ[k] for k in LOOPS} == off
 
 

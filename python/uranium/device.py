@@ -34,7 +34,7 @@ def resolve(backend: str | None) -> tuple[str, torch.device, str]:
 IMPL_DEFAULTS = {
     "rocm": {"URANIUM_ENTITY_ATTN": "fused", "URANIUM_BELIEF_LOOP": "fused", "URANIUM_SELECT_LOOP": "fused", "URANIUM_ENTITY_PACK": "on",
              "URANIUM_CORE_LOOP": "fused", "URANIUM_SMALL_LINEAR": "fused", "URANIUM_SPATIAL_FUSE": "fused", "URANIUM_BYPASS_FUSE": "fused"},
-    "cuda": {"URANIUM_ENTITY_ATTN": "fused"},
+    "cuda": {"URANIUM_ENTITY_ATTN": "fused", "URANIUM_CORE_LOOP": "fused"},
     "cpu": {},
 }
 
