@@ -124,7 +124,7 @@ def _gated_targets(monkeypatch) -> threading.Event:
 
     def gated(*a, **k):
         if threading.current_thread().name.startswith("train-ahead"):
-            gate.wait(GATE_S)
+            gate.wait()
         return real(*a, **k)
 
     monkeypatch.setattr(wt, "window_targets", gated)
@@ -177,10 +177,21 @@ def test_prefetch_save_waits_for_the_running_fetch_061_r7(data1, tmp_path, monke
     d.mkdir()
     try:
         _until_ahead(tr)
-        assert not tr._ahead.done()
-        threading.Timer(0.5, gate.set).start()
+        ahead, seen = tr._ahead, []
+
+        def opens(real):
+            def call(*a, **k):
+                seen.append(ahead.done())
+                gate.set()
+                return real(*a, **k)
+
+            return call
+
+        ahead.result = opens(ahead.result)
+        monkeypatch.setattr(train.futures, "wait", opens(train.futures.wait))
+        assert not ahead.done()
         tr.save(d)
-        assert tr._ahead.done()
+        assert seen and seen[0] is False and ahead.done()
         meta = json.loads((d / train.STATE).read_text(encoding="utf-8"))
         assert meta["feed"]["pos"] == list(tr.pos_before)
         assert "URANIUM_TRAIN_PREFETCH=on" in meta["kernels"]
