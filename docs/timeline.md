@@ -1136,3 +1136,8 @@
 - 13:13 — 본 학습 commit 메모리: 페이지 파일은 늘리지 않고 원인을 고침(사용자 결정 K621) ([근거](report/experiment/2026_12_23_10_26_stage1_main.md))
 - 13:28 — 본 학습 update 2,000 점검·저장 때 남은 commit 최소 0.39 GB(자동 재시작 없음, Windows가 페이지 파일을 스스로 늘림) ([근거](report/experiment/2026_12_23_10_26_stage1_main.md))
 - 14:27 — 본 학습 메모리 수정 적용(`b8bae189`, update 2224에서 재개, 약 30분 멈춤): 시작 뒤 약 30 update 시점 private 34.1 → 30.9 GiB, 손실 차 최대 2.0e-5(30 update), 속도 그대로. 오래 돌 때 늘어나는 양은 미확인(다음 확인 update 4,000) ([근거](report/experiment/2026_12_23_10_26_stage1_main.md))
+- 20:27 — 본 학습 멈춤(사용자 PC 사용, update 4114) → 22:34 재개(PC 재부팅 뒤, 잃은 update 없음) ([근거](report/experiment/2026_12_23_10_26_stage1_main.md))
+- 23:20 — 발견: 본 학습은 재개 뒤 25번째 그래프 모양 무렵부터 update가 0.5~0.9 s 느려짐. 데이터 차이 아님 [확인], 카드 메모리 넘침이 유력 [추정] ([근거](report/experiment/2026_12_23_10_26_stage1_main.md))
+
+## 2026-12-26
+- 04:43 — 본 학습에 `URANIUM_TRAIN_SPLIT_FLOOR=192` 적용(`40e9984a`, update 6008에서 재개, 한 번에 남는 그래프 최대 25 → 20모양, 코디네이터 결정 K625): GPU 시험 통과(30 update 손실 상대 차 최대 7.1e-4), 느려짐이 사라지는지는 update 6,583 무렵 확인 ([근거](report/experiment/2026_12_23_10_26_stage1_main.md))
