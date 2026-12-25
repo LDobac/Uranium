@@ -19,6 +19,8 @@ CELL_DOWN = 16
 EMA_WIDTH = 32
 ENTITY_SPLIT = "URANIUM_TRAIN_ENTITY_SPLIT"
 ENTITY_SPLITS = ("off", "2", "4")
+SPLIT_FLOOR = "URANIUM_TRAIN_SPLIT_FLOOR"
+SPLIT_FLOORS = ("off", "192")
 SPLIT_WIDTH = 64
 
 
@@ -33,13 +35,20 @@ def entity_split() -> int:
     return 0 if v == "off" else int(v)
 
 
+def split_floor() -> int:
+    v = env_choice(SPLIT_FLOOR, SPLIT_FLOORS, "off")
+    return 0 if v == "off" else int(v)
+
+
 def split_rows(n: np.ndarray, width: int, groups: int, device) -> Split | None:
     n = np.asarray(n).reshape(-1)
     if groups < 2 or n.size % groups:
         return None
     order = np.ascontiguousarray(np.argsort(n, kind="stable"), dtype=np.int64)
     top = n[order].reshape(groups, -1).max(1)
-    widths = tuple(min(width, -(-max(1, int(k)) // SPLIT_WIDTH) * SPLIT_WIDTH) for k in top[:-1]) + (width,)
+    floor = split_floor()
+    floor = floor if floor < width else 0
+    widths = tuple(min(width, max(floor, -(-max(1, int(k)) // SPLIT_WIDTH) * SPLIT_WIDTH)) for k in top[:-1]) + (width,)
     if widths[0] == width:
         return None
     idx = torch.from_numpy(order)

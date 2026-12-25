@@ -29,6 +29,84 @@ def test_split_rows_widths_and_order_032_r19(monkeypatch):
     assert em.split_rows(np.array([10, 30]), 32, 2, cpu) is None
 
 
+def test_split_floor_raises_only_the_narrow_groups_032_r19(monkeypatch):
+    from uranium import device as dv
+    from uranium.model import encoder as em
+
+    cpu = torch.device("cpu")
+    n = np.array([[200, 10], [70, 64]])
+    monkeypatch.delenv(em.SPLIT_FLOOR, raising=False)
+    assert em.split_floor() == 0 and em.SPLIT_FLOOR in dv.IMPL_SWITCHES
+    base = em.split_rows(n, 256, 2, cpu)
+    assert base.widths == (64, 256)
+    monkeypatch.setenv(em.SPLIT_FLOOR, "192")
+    s = em.split_rows(n, 256, 2, cpu)
+    assert s.widths == (192, 256) and torch.equal(s.order, base.order)
+    assert em.split_rows(np.array([10, 20, 230, 240, 250, 260, 270, 280]), 320, 4, cpu).widths == (192, 256, 320, 320)
+    for width in (128, 192, 256, 512):
+        for k in range(1, width + 1):
+            rows = np.array([1, k, width, width])
+            monkeypatch.setenv(em.SPLIT_FLOOR, "off")
+            a = em.split_rows(rows, width, 2, cpu)
+            monkeypatch.setenv(em.SPLIT_FLOOR, "192")
+            b = em.split_rows(rows, width, 2, cpu)
+            assert (a is None) is (b is None)
+            if a is not None:
+                assert b.widths == ((max(192, a.widths[0]), width) if width > 192 else a.widths)
+    monkeypatch.setenv(em.SPLIT_FLOOR, "100")
+    with pytest.raises(ValueError, match=em.SPLIT_FLOOR):
+        em.split_floor()
+
+
+@pytest.mark.parametrize("late", ["off", "on"])
+def test_split_floor_gives_the_same_loss_grads_and_random_state_cpu_032_r19(data, monkeypatch, late):
+    from uranium import train
+    from uranium.model import encoder as em
+    from uranium.model import stage1
+
+    monkeypatch.setattr(em, "SPLIT_WIDTH", 2)
+    monkeypatch.setattr(em, "SPLIT_FLOORS", ("off", "12"))
+    monkeypatch.setenv(train.PAD_ENTITIES, "32")
+    monkeypatch.setenv(stage1.TRAIN_GRAPH, "manual")
+    monkeypatch.setenv(stage1.STATE_FORWARD, late)
+    monkeypatch.setenv(em.ENTITY_SPLIT, "2")
+    real = em.split_rows
+    out = {}
+    for mode in ("off", "12"):
+        monkeypatch.setenv(em.SPLIT_FLOOR, mode)
+        widths = []
+
+        def spy(n, width, groups, device, widths=widths):
+            s = real(n, width, groups, device)
+            widths.append((width, None if s is None else s.widths))
+            return s
+
+        monkeypatch.setattr(stage1, "split_rows", spy)
+        tr = make(data, grad_terms_every=0)
+        seen = []
+        step = tr.opt.step
+
+        def keep(*a, tr=tr, step=step, seen=seen, **k):
+            seen.append({n: p.grad.clone() for n, p in tr.model.named_parameters() if p.grad is not None})
+            return step(*a, **k)
+
+        tr.opt.step = keep
+        try:
+            assert all(m.training for m in tr.model.net.encoder.entity.modules())
+            assert tr.train()
+            out[mode] = (tr.last["loss"], seen, torch.get_rng_state(), widths)
+        finally:
+            tr.close()
+    (l0, g0, r0, w0), (l1, g1, r1, w1) = out["off"], out["12"]
+    assert [(w, s is None) for w, s in w0] == [(w, s is None) for w, s in w1]
+    assert w0 and {w for w, _ in w0} == {32} and all(s[0] < 12 for _, s in w0) and all(s == (12, 32) for _, s in w1)
+    assert torch.equal(r0, r1) and l1 == pytest.approx(l0, rel=1e-6)
+    for a, b in zip(g0, g1):
+        assert a.keys() == b.keys()
+        for k, v in a.items():
+            torch.testing.assert_close(b[k], v, rtol=1e-3, atol=2e-5 * max(float(v.abs().max()), 1e-3), msg=lambda s, k=k: f"{k}: {s}")
+
+
 @pytest.mark.parametrize("late", ["off", "on"])
 def test_split_gives_reference_loss_grads_and_random_state_cpu_032_r19(data, monkeypatch, late):
     from uranium.model import encoder as em
