@@ -1100,7 +1100,8 @@ def test_alloc_conf_default_only_when_unset_on_cuda_user_2026_12_12(monkeypatch,
     from uranium import train
 
     env = {}
-    assert train.alloc_default(env) == "expandable_segments:True" and env == {train.ALLOC_CONF: "expandable_segments:True"}
+    want = "expandable_segments:True,pinned_max_round_threshold_mb:8"
+    assert train.alloc_default(env) == want and env == {train.ALLOC_CONF: want}
     env = {train.ALLOC_CONF: "max_split_size_mb:512"}
     assert train.alloc_default(env) == "max_split_size_mb:512"
     missing = str(tmp_path / "none.toml")
@@ -1113,7 +1114,7 @@ def test_alloc_conf_default_only_when_unset_on_cuda_user_2026_12_12(monkeypatch,
     assert train.ALLOC_CONF not in __import__("os").environ
     with pytest.raises(FileNotFoundError):
         train.main(["--run", "x", "--config", missing])
-    assert __import__("os").environ[train.ALLOC_CONF] == "expandable_segments:True"
+    assert __import__("os").environ[train.ALLOC_CONF] == want
     monkeypatch.setenv(train.ALLOC_CONF, "max_split_size_mb:512")
     with pytest.raises(FileNotFoundError):
         train.main(["--run", "x", "--config", missing])

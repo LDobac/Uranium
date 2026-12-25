@@ -344,3 +344,41 @@ def test_last_stored_frame_from_build_meta_048_r1():
     assert sh.last_stored_frame({}) is None
     n = (35605 - 1) // 6 + 1
     assert sh.train_steps(n, 8, sh.last_stored_frame({"last_frame": 35606, "observations": 17803})) == (35605 - 1) // 8 + 1
+
+
+def test_catalog_shares_equal_strings_and_keeps_meta_060_r3(data):
+    folders, _ = data
+    items = ld.catalog(folders)
+    assert len(items) == 6 and [json.dumps(it.meta) for it in items] == [json.dumps(sh.Reader(it.folder).meta(it.entry)) for it in items]
+    seen = {}
+
+    def walk(x):
+        if type(x) is str:
+            assert seen.setdefault(x, x) is x
+        for v in [*x.keys(), *x.values()] if type(x) is dict else x if type(x) is list else ():
+            walk(v)
+
+    for it in items:
+        walk(it.meta)
+
+
+def test_game_cache_reads_games_without_a_second_index_060_r3(data, monkeypatch):
+    from uranium.shard import wmtargets as wt
+
+    folders, _ = data
+    items = ld.catalog(folders)
+    cache = wt.GameCache(None)
+    try:
+        with monkeypatch.context() as m:
+            m.setattr(sh, "read_index", lambda folder: pytest.fail("index read again"))
+            r = cache._reader(items[0].folder)
+            assert r.entries == [] and cache._reader(items[0].folder) is r
+        want = sh.Reader(items[0].folder)
+        mine = [it for it in items if it.folder == items[0].folder]
+        for it in mine:
+            e = it.entry
+            assert r.cmd(e) == want.cmd(e) and r.event(e) == want.event(e) and r.meta(e) == want.meta(e)
+            assert [r.bundle(e, i) for i in range(len(e.bundles))] == [want.bundle(e, i) for i in range(len(e.bundles))]
+        assert len(wt.RetryReader(items[0].folder).entries) == len(mine) == 3
+    finally:
+        cache.close()

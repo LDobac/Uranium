@@ -390,3 +390,38 @@ def test_feed_host_and_compile_resume_on_cuda_041_r40_032_r19(monkeypatch, tmp_p
     finally:
         b.close()
     assert got == want and len(got) == 4
+
+
+class _FakeKernel:
+    def __init__(self, src, metadata_group, hash):
+        self.src, self.hash = src, hash
+        self.asm = {k.rsplit(".", 1)[1]: p for k, p in metadata_group.items() if not k.endswith(".json")}
+        self.metadata_group = metadata_group
+
+
+def test_triton_kernels_keep_only_the_binary_060_r3(monkeypatch):
+    files = {f"k.{e}": f"p/{e}" for e in ("json", "source", "ttir", "ttgir", "llir", "ptx", "cubin")}
+    cls = type("Kernel", (_FakeKernel,), {})
+    monkeypatch.delenv(dv.TRITON_BINARY_ONLY, raising=False)
+    dv.drop_triton_text(cls)
+    once = cls.__init__
+    dv.drop_triton_text(cls)
+    assert cls.__init__ is once
+    k = cls("src", files, "h")
+    assert k.asm == {"cubin": "p/cubin"} and (k.src, k.hash) == ("src", "h") and k.metadata_group is files and len(files) == 7
+    monkeypatch.setenv(dv.TRITON_BINARY_ONLY, "off")
+    assert set(cls("src", files, "h").asm) == {"source", "ttir", "ttgir", "llir", "ptx", "cubin"}
+    monkeypatch.setenv(dv.TRITON_BINARY_ONLY, "maybe")
+    with pytest.raises(ValueError):
+        cls("src", files, "h")
+    assert dv.TRITON_BINARY_ONLY in dv.IMPL_SWITCHES
+
+
+def test_triton_kernel_class_takes_the_patched_arguments_060_r3():
+    compiler = pytest.importorskip("triton.compiler.compiler")
+    import inspect
+
+    init = compiler.CompiledKernel.__init__
+    if getattr(init, "drops_text", False):
+        init = next(c.cell_contents for c in init.__closure__ if callable(c.cell_contents))
+    assert list(inspect.signature(init).parameters) == ["self", "src", "metadata_group", "hash"]

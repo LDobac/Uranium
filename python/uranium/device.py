@@ -81,6 +81,7 @@ IMPL_SWITCHES = (
     "URANIUM_TRAIN_COMPILE_ENCODER",
     "URANIUM_TRAIN_STATE_FORWARD", "URANIUM_TRAIN_COMPILE_EMA", "URANIUM_TRAIN_BF16_WEIGHTS",
     "URANIUM_TRAIN_WGRAD_SEGMENTS", "URANIUM_TRAIN_KEEP_LINEAR", "URANIUM_TRAIN_ENTITY_SPLIT", "URANIUM_TRAIN_COPY_AHEAD", "URANIUM_ATTN_TC", "URANIUM_BELIEF_TC",
+    "URANIUM_TRITON_BINARY_ONLY",
 )
 
 
@@ -92,10 +93,30 @@ COMPILE_MODES = ("off", "default", "max-autotune", "max-autotune-no-cudagraphs",
 COMPILE_DYNAMIC = {"auto": None, "on": True, "off": False}
 COMPILE_RECOMPILE_LIMIT = 64
 COMPILE_RNG_MODES = ("eager", "inductor")
+TRITON_BINARY_ONLY = "URANIUM_TRITON_BINARY_ONLY"
+TRITON_TEXT = (".source", ".ttir", ".ttgir", ".llir", ".ptx", ".amdgcn")
 
 
 def compile_graphs(key: str = "URANIUM_COMPILE") -> bool:
     return env_choice(key, COMPILE_MODES, "off") in ("reduce-overhead", "max-autotune")
+
+
+def triton_binary_only() -> bool:
+    return env_choice(TRITON_BINARY_ONLY, ("off", "on"), "on") == "on"
+
+
+def drop_triton_text(cls) -> None:
+    init = cls.__init__
+    if getattr(init, "drops_text", False):
+        return
+
+    def __init__(self, src, metadata_group, hash):
+        files = {k: p for k, p in metadata_group.items() if not k.endswith(TRITON_TEXT)} if triton_binary_only() else metadata_group
+        init(self, src, files, hash)
+        self.metadata_group = metadata_group
+
+    __init__.drops_text = True
+    cls.__init__ = __init__
 
 
 def compiled(fn, key: str = "URANIUM_COMPILE", dynamic: bool | None = None):
@@ -107,6 +128,10 @@ def compiled(fn, key: str = "URANIUM_COMPILE", dynamic: bool | None = None):
     if torch.cuda.is_available() and importlib.util.find_spec("triton") is None:
         print(f"[compile] {key}={mode} needs Triton (Windows: the triton-windows package); running eager", flush=True)
         return fn
+    if torch.cuda.is_available() and triton_binary_only():
+        from triton.compiler.compiler import CompiledKernel
+
+        drop_triton_text(CompiledKernel)
     dynamic = COMPILE_DYNAMIC[env_choice("URANIUM_COMPILE_DYNAMIC", tuple(COMPILE_DYNAMIC), "auto")] if dynamic is None else dynamic
     torch._dynamo.config.recompile_limit = max(torch._dynamo.config.recompile_limit, COMPILE_RECOMPILE_LIMIT)
     torch._inductor.config.fallback_random = env_choice("URANIUM_COMPILE_RNG", COMPILE_RNG_MODES, "eager") == "eager"

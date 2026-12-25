@@ -142,10 +142,10 @@ def provisional_bins(dims: dict) -> Bins:
 
 
 class RetryReader(Reader):
-    def __init__(self, folder: Path, tries: int = READ_RETRIES, retry_ms: int = RETRY_MS):
+    def __init__(self, folder: Path, tries: int = READ_RETRIES, retry_ms: int = RETRY_MS, index: bool = True):
         self.tries, self.retry_ms = int(tries), int(retry_ms)
         self.folder = Path(folder)
-        self.entries = self._retry(lambda: Reader(self.folder).entries)
+        self.entries = self._retry(lambda: Reader(self.folder).entries) if index else []
 
     def _retry(self, fn):
         wait = self.retry_ms / 1000.0
@@ -179,7 +179,7 @@ class GameCache:
         with self._lock:
             r = self._readers.get(folder)
         if r is None:
-            r = RetryReader(folder, self.read_tries, self.retry_ms)
+            r = RetryReader(folder, self.read_tries, self.retry_ms, index=False)
             with self._lock:
                 r = self._readers.setdefault(folder, r)
         return r

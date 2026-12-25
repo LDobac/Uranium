@@ -99,8 +99,18 @@ def bc_excluded(meta: dict) -> tuple[str, ...]:
     return tuple(out)
 
 
+def share_strings(x, seen: dict):
+    if type(x) is str:
+        return seen.setdefault(x, x)
+    if type(x) is dict:
+        return {seen.setdefault(k, k): share_strings(v, seen) for k, v in x.items()}
+    if type(x) is list:
+        return [share_strings(v, seen) for v in x]
+    return x
+
+
 def catalog(folders: Iterable[Path]) -> list[Item]:
-    out, seen = [], {}
+    out, seen, strings = [], {}, {}
     for folder in folders:
         folder = Path(folder)
         r = Reader(folder)
@@ -108,7 +118,7 @@ def catalog(folders: Iterable[Path]) -> list[Item]:
             if e.key in seen:
                 raise ShardError(f"{e.key[0]} p{e.key[1]}: in {seen[e.key]} and {folder}")
             seen[e.key] = folder
-            out.append(Item(folder, e, r.meta(e)))
+            out.append(Item(folder, e, share_strings(r.meta(e), strings)))
     return out
 
 
