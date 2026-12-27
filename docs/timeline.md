@@ -1143,3 +1143,7 @@
 - 04:43 — 본 학습에 `URANIUM_TRAIN_SPLIT_FLOOR=192` 적용(`40e9984a`, update 6008에서 재개, 한 번에 남는 그래프 최대 25 → 20모양, 코디네이터 결정 K625): GPU 시험 통과(30 update 손실 상대 차 최대 7.1e-4), 느려짐이 사라지는지는 update 6,583 무렵 확인 ([근거](report/experiment/2026_12_23_10_26_stage1_main.md))
 - 07:09 — 폭 수정 뒤 본 학습 느려짐 나타나지 않음(update 6,800까지, 옛 폭이면 25모양째인 6,583 뒤에도 update 시간 그대로·카드 메모리 넘침 0) ([근거](report/experiment/2026_12_23_10_26_stage1_main.md))
 - 11:32 — 본 학습 멈춤(사용자 PC 사용, update 8311) → 12:25 재개(약 53분, 잃은 update 없음) ([근거](report/experiment/2026_12_23_10_26_stage1_main.md))
+
+## 2026-12-27
+- 08:02 — 본 학습 멈춤(사용자 PC 사용, update 14979) → 15:10 재개(약 7시간 5분, 잃은 update 없음) ([근거](report/experiment/2026_12_23_10_26_stage1_main.md))
+- 21:07 — 본 학습 중지 절차 교체: 로컬 저장 뒤 바로 학습 프로세스를 끝내고 공용 복사는 별도 프로세스로([041-R40](spec/2026_10_15_22_24_041-imitation-learning.md) 개정, 사용자 확인 K627). 작은 CPU run 시험 통과, 본 학습에서는 아직 안 씀 ([근거](report/experiment/2026_12_23_10_26_stage1_main.md))
