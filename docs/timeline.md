@@ -1145,5 +1145,5 @@
 - 11:32 — 본 학습 멈춤(사용자 PC 사용, update 8311) → 12:25 재개(약 53분, 잃은 update 없음) ([근거](report/experiment/2026_12_23_10_26_stage1_main.md))
 
 ## 2026-12-27
-- 08:02 — 본 학습 멈춤(사용자 PC 사용, update 14979) → 15:10 재개(약 7시간 5분, 잃은 update 없음) ([근거](report/experiment/2026_12_23_10_26_stage1_main.md))
+- 08:02 — 본 학습 멈춤(사용자 PC 사용, update 14979) → 15:10 재개(약 7시간 8분, 잃은 update 없음) ([근거](report/experiment/2026_12_23_10_26_stage1_main.md))
 - 21:07 — 본 학습 중지 절차 교체: 로컬 저장 뒤 바로 학습 프로세스를 끝내고 공용 복사는 별도 프로세스로([041-R40](spec/2026_10_15_22_24_041-imitation-learning.md) 개정, 사용자 확인 K627). 작은 CPU run 시험 통과, 본 학습에서는 아직 안 씀 ([근거](report/experiment/2026_12_23_10_26_stage1_main.md))
