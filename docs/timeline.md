@@ -1155,3 +1155,6 @@
 - 20:34 — 발견: CUDA에서 `URANIUM_ENTITY_PACK=on`(기본값 아님)이면 새 추론 그래프가 해제된 가중치를 읽는 버그를 반영 전 리뷰에서 찾아 고침 ([근거](report/bench/2026_12_28_20_50_infer_speed_opt2.md))
 - 21:20 — 학습 속도 4차 스위치 구현, 기본 모두 `off`([032-R19](spec/2026_10_15_22_24_032-model-architecture.md), 사용자 확인): CPU 시험 648개 통과(6개는 다른 조건에서 다시 돌려 통과), 작은 모델 GPU 시험·실제 크기 시험·속도 측정은 아직 ([근거](report/bench/2026_12_28_19_55_train_speed_opt4.md))
 - 22:00 — 추론 속도 개선 2차: act 배치 16 23.4 → 22.5 ms, belief 1개 16.9 → 15.2 ms(bc250_1), 관문 구간당 5.34 → 3.36 s, belief 64개는 약 0.4 ms 늘어남. CUDA 추론 기본값에 `URANIUM_BELIEF_LOOP`·`URANIUM_SELECT_LOOP` 켬 ([근거](report/bench/2026_12_28_20_50_infer_speed_opt2.md))
+
+## 2026-12-29
+- 01:57 — 관문 전체 비교 끝(12-28 22:15 시작, update 23,710, 925창): 새 추론 코드가 미리 고정한 기준 통과, 상대 차 최대 4.2e-6, 평가 7,172 → 4,456 s. 반 바퀴 평가에 쓸지는 결정 전 ([근거](report/bench/2026_12_28_20_50_infer_speed_opt2.md))
