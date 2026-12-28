@@ -19,6 +19,9 @@ constexpr int NW = 8;
 constexpr int WG = W * NW;
 constexpr int WIDE = 32;
 constexpr int NV = 16;
+constexpr int ROW_NP = 8;
+constexpr int ROW_RT = 2;
+constexpr int ROW_MAX = 2;
 constexpr float EPS = 1e-5f;
 
 #if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
@@ -39,6 +42,26 @@ __global__ void __launch_bounds__(WG) transpose_kernel(const float* __restrict__
   __syncthreads();
 #pragma unroll
   for (int t = threadIdx.x; t < W * W; t += WG) out[(size_t)(i0 + t / W) * O + o0 + t % W] = tile[t % W][t / W];
+}
+
+template <Out KIND>
+__device__ __forceinline__ void put(float y, int rw, int o, int O, const float* res, const float* add, float* out, float* kc, float* vc, int t, int slots) {
+  if (KIND == QKV) {
+    const int h = (o % D) / DH, d = o % DH;
+    if (o < D) out[(size_t)rw * D + o] = y;
+    else if (o < 2 * D) kc[(((size_t)rw * H + h) * DH + d) * slots + t] = y;
+    else vc[(((size_t)rw * H + h) * slots + t) * DH + d] = y;
+  } else if (KIND == ATTN_OUT) {
+    y += res[(size_t)rw * D + o];
+    if (add) y += add[(size_t)rw * D + o];
+    out[(size_t)rw * D + o] = y;
+  } else if (KIND == FFN_IN) {
+    out[(size_t)rw * F + o] = 0.5f * y * (1.f + erff(y * 0.70710678118654752440f));
+  } else if (KIND == FFN_OUT) {
+    out[(size_t)rw * D + o] = y + res[(size_t)rw * D + o];
+  } else {
+    out[(size_t)rw * O + o] = y;
+  }
 }
 
 template <int NP, int I, bool NORM, Out KIND, int RT>
@@ -151,22 +174,84 @@ __global__ void __launch_bounds__(NP * W) linear_kernel(const float* __restrict_
 #pragma unroll 8
     for (int p = 0; p < NP; ++p) y += part[p][r][l];
     y += b[o];
-    if (KIND == QKV) {
-      const int h = (o % D) / DH, d = o % DH;
-      if (o < D) out[(size_t)rw * D + o] = y;
-      else if (o < 2 * D) kc[(((size_t)rw * H + h) * DH + d) * slots + t] = y;
-      else vc[(((size_t)rw * H + h) * slots + t) * DH + d] = y;
-    } else if (KIND == ATTN_OUT) {
-      y += res[(size_t)rw * D + o];
-      if (add) y += add[(size_t)rw * D + o];
-      out[(size_t)rw * D + o] = y;
-    } else if (KIND == FFN_IN) {
-      out[(size_t)rw * F + o] = 0.5f * y * (1.f + erff(y * 0.70710678118654752440f));
-    } else if (KIND == FFN_OUT) {
-      out[(size_t)rw * D + o] = y + res[(size_t)rw * D + o];
-    } else {
-      out[(size_t)rw * O + o] = y;
+    put<KIND>(y, rw, o, O, res, add, out, kc, vc, t, slots);
+  }
+}
+
+template <int I, bool NORM, Out KIND>
+__global__ void __launch_bounds__(ROW_NP * W) row_kernel(const float* __restrict__ x, const float* __restrict__ w, const float* __restrict__ b, int O, const float* __restrict__ lw,
+                                                    const float* __restrict__ lb, const float* __restrict__ res, const float* __restrict__ add, float* __restrict__ out,
+                                                    float* __restrict__ kc, float* __restrict__ vc, int R, int t, int slots) {
+  constexpr int NP = ROW_NP, RT = ROW_RT, TC = 512, TILE = RT * TC / 4, SUMS = NP * RT * W / 4, SIZE = TILE > SUMS ? TILE : SUMS;
+  static_assert(I % TC == 0 && (!NORM || I == TC) && RT <= NP);
+  __shared__ float4 buf[SIZE];
+  __shared__ float stat[RT][2];
+  float* part = reinterpret_cast<float*>(buf);
+  const int id = threadIdx.x, wi = id / W, l = id % W, r0 = blockIdx.y * RT, rn = min(RT, R - r0), o = blockIdx.x * NP + wi;
+  const float* xp = x + (size_t)r0 * I;
+  if (NORM) {
+    const bool on = wi < rn;
+    const float* row = xp + (size_t)(on ? wi : 0) * I + l;
+    float v[I / W], s = 0.f, m = 0.f;
+#pragma unroll
+    for (int k = 0; k < I / W; ++k) s += v[k] = row[k * W];
+    part[id] = s;
+    __syncthreads();
+#pragma unroll 8
+    for (int k = 0; k < W; ++k) m += part[wi * W + k];
+    m *= 1.f / I;
+    __syncthreads();
+    s = 0.f;
+#pragma unroll
+    for (int k = 0; k < I / W; ++k) s += (v[k] - m) * (v[k] - m);
+    part[id] = s;
+    __syncthreads();
+    if (l == 0 && on) {
+      s = 0.f;
+#pragma unroll 8
+      for (int k = 0; k < W; ++k) s += part[wi * W + k];
+      stat[wi][0] = m;
+      stat[wi][1] = 1.f / sqrtf(s * (1.f / I) + EPS);
     }
+    __syncthreads();
+  }
+  float acc[RT] = {};
+  const float* wp = w + (size_t)o * I + l * 4;
+  for (int c = 0; c < I; c += TC) {
+    for (int j = id; j < TILE; j += NP * W) {
+      const int r = j / (TC / 4), k = j % (TC / 4);
+      float4 q = make_float4(0.f, 0.f, 0.f, 0.f);
+      if (r < rn) {
+        q = reinterpret_cast<const float4*>(xp + (size_t)r * I + c)[k];
+        if (NORM) {
+          const float4 g = reinterpret_cast<const float4*>(lw)[k], h = reinterpret_cast<const float4*>(lb)[k];
+          const float m = stat[r][0], v = stat[r][1];
+          q = make_float4((q.x - m) * v * g.x + h.x, (q.y - m) * v * g.y + h.y, (q.z - m) * v * g.z + h.z, (q.w - m) * v * g.w + h.w);
+        }
+      }
+      buf[j] = q;
+    }
+    __syncthreads();
+#pragma unroll
+    for (int s = 0; s < TC; s += W * 4) {
+      const float4 a = *reinterpret_cast<const float4*>(wp + c + s);
+#pragma unroll
+      for (int r = 0; r < RT; ++r) {
+        const float4 q = buf[r * (TC / 4) + s / 4 + l];
+        acc[r] = fmaf(q.w, a.w, fmaf(q.z, a.z, fmaf(q.y, a.y, fmaf(q.x, a.x, acc[r]))));
+      }
+    }
+    __syncthreads();
+  }
+#pragma unroll
+  for (int r = 0; r < RT; ++r) part[(wi * RT + r) * W + l] = acc[r];
+  __syncthreads();
+  if (l < rn) {
+    const float* s = part + (wi * RT + l) * W;
+    float y = b[o];
+#pragma unroll 8
+    for (int j = 0; j < W; ++j) y += s[j];
+    put<KIND>(y, r0 + l, o, O, res, add, out, kc, vc, t, slots);
   }
 }
 
@@ -437,6 +522,7 @@ struct Loop {
 #endif
   int64_t* out;
   int64_t R, B, V, bmax, width, slots;
+  bool few;
   float itemp;
 };
 
@@ -458,6 +544,19 @@ void block_tc(const Loop& A, int64_t b, int64_t t, float* kp, float* vp, cudaStr
 }
 #endif
 
+void block_rows(const Loop& A, int64_t b, int64_t t, float* kp, float* vp, cudaStream_t stream) {
+  const int R = A.R;
+  const unsigned rows = (R + ROW_RT - 1) / ROW_RT;
+  const float* const* p = &A.blocks[b * BLOCK_TENSORS];
+  const float* no = nullptr;
+  float* none = nullptr;
+  row_kernel<D, true, QKV><<<dim3(3 * D / ROW_NP, rows), ROW_NP * W, 0, stream>>>(A.x, p[2], p[3], 3 * D, p[0], p[1], no, no, A.q, kp, vp, R, t, A.slots);
+  attn_kernel<<<R, WG, 0, stream>>>(A.q, kp, vp, A.z, t, A.slots);
+  row_kernel<D, false, ATTN_OUT><<<dim3(D / ROW_NP, rows), ROW_NP * W, 0, stream>>>(A.z, p[4], p[5], D, no, no, A.x, A.adds.empty() ? no : A.adds[b], A.y, none, none, R, t, A.slots);
+  row_kernel<D, true, FFN_IN><<<dim3(F / ROW_NP, rows), ROW_NP * W, 0, stream>>>(A.y, p[8], p[9], F, p[6], p[7], no, no, A.f, none, none, R, t, A.slots);
+  row_kernel<F, false, FFN_OUT><<<dim3(D / ROW_NP, rows), ROW_NP * W, 0, stream>>>(A.f, p[10], p[11], D, no, no, A.y, no, A.x, none, none, R, t, A.slots);
+}
+
 template <int RT>
 void token_loop(const Loop& A, cudaStream_t stream) {
   const unsigned rows = (A.R + RT - 1) / RT;
@@ -477,6 +576,10 @@ void token_loop(const Loop& A, cudaStream_t stream) {
         continue;
       }
 #endif
+      if (A.few) {
+        block_rows(A, b, t, kp, vp, stream);
+        continue;
+      }
       linear_kernel<NW, D, true, QKV, RT><<<dim3(3 * D / W, rows), WG, 0, stream>>>(A.x, p[2], 3 * D, p[3], 3 * D, p[0], p[1], no, no, A.q, kp, vp, R, t, A.slots);
       attn_kernel<<<R, WG, 0, stream>>>(A.q, kp, vp, A.z, t, A.slots);
       linear_kernel<NW, D, false, ATTN_OUT, RT><<<dim3(D / W, rows), WG, 0, stream>>>(A.z, p[4], D, p[5], D, no, no, A.x, A.adds.empty() ? no : A.adds[b], A.y, none, none, R, t, A.slots);
@@ -540,12 +643,14 @@ torch::Tensor belief_loop(torch::Tensor x0, std::vector<torch::Tensor> blocks, s
   auto out = torch::empty({R, V}, x0.options().dtype(torch::kLong));
   auto stream = at::cuda::getCurrentCUDAStream();
   constexpr int64_t BLOCK_WEIGHTS = (int64_t)D * (3 * D + D + F + F);
-  auto packed = torch::empty({weights.empty() ? B * BLOCK_WEIGHTS : 0}, x0.options());
+  const bool few = weights.empty() && x0.size(0) <= ROW_MAX;
+  auto packed = torch::empty({weights.empty() && !few ? B * BLOCK_WEIGHTS : 0}, x0.options());
   auto P = [](const torch::Tensor& t) { return t.data_ptr<float>(); };
   Loop A;
+  A.few = few;
   float* w = P(packed);
   for (size_t i = 0; i < blocks.size(); ++i) {
-    if (blocks[i].dim() == 1 || !weights.empty()) {
+    if (blocks[i].dim() == 1 || !weights.empty() || few) {
       A.blocks.push_back(P(blocks[i]));
       continue;
     }

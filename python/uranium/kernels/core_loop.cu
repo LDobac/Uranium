@@ -8,7 +8,6 @@ namespace {
 
 constexpr int W = 32;
 constexpr int DH = 64;
-constexpr int HB = 4;
 constexpr int MAX_TOKENS = 128;
 constexpr int NG = 256;
 constexpr float MASKED = -1e9f;
@@ -129,11 +128,19 @@ __global__ void __launch_bounds__(NG) norm_kernel(const float* __restrict__ x, c
     }
     buf[id] = s;
     __syncthreads();
-    for (int m = NG / 2; m > 0; m /= 2) {
-      if (id < m) buf[id] += buf[id + m];
-      __syncthreads();
+    if (id < W) {
+      s = 0.f;
+#pragma unroll
+      for (int j = 0; j < NG; j += W) s += buf[j + id];
+      buf[id] = s;
     }
-    if (id == 0) stat[pass] = buf[0] / N;
+    __syncthreads();
+    if (id == 0) {
+      s = 0.f;
+#pragma unroll 8
+      for (int j = 0; j < W; ++j) s += buf[j];
+      stat[pass] = s / N;
+    }
     __syncthreads();
   }
   const float inv = 1.f / sqrtf(stat[1] + eps);
@@ -155,25 +162,26 @@ __global__ void __launch_bounds__(NG) gru_kernel(const float* __restrict__ y, co
   out[r * N + i] = update * cand + (1.f - update) * h[r * N + i];
 }
 
-__global__ void __launch_bounds__(HB * W) attend_kernel(const float* __restrict__ q, const float* __restrict__ kc, const float* __restrict__ vc, const float* __restrict__ pk, const float* __restrict__ pv,
-                                                       const float* __restrict__ ek, const float* __restrict__ ev, const int64_t* __restrict__ rows, const int64_t* __restrict__ count, float* __restrict__ out, int LV, int T,
-                                                       int H, int every, float scale) {
+template <int HB, int PT>
+__global__ void __launch_bounds__(HB * PT * W) attend_kernel(const float* __restrict__ q, const float* __restrict__ kc, const float* __restrict__ vc, const float* __restrict__ pk, const float* __restrict__ pv,
+                                                            const float* __restrict__ ek, const float* __restrict__ ev, const int64_t* __restrict__ rows, const int64_t* __restrict__ count, float* __restrict__ out, int LV,
+                                                            int T, int H, int every, float scale) {
+  constexpr int NL = PT * W;
   __shared__ float4 qs[HB][DH / 4];
   __shared__ float ps[HB][MAX_TOKENS + 1];
-  __shared__ float buf[HB][W];
-  __shared__ float stat[HB];
-  const int hi = threadIdx.x / W, l = threadIdx.x % W, h = blockIdx.y * HB + hi, D = H * DH;
+  __shared__ float buf[HB][PT * DH];
+  __shared__ float stat[HB][2];
+  const int hi = threadIdx.x / NL, id = threadIdx.x % NL, wi = id / W, l = id % W, h = blockIdx.y * HB + hi, D = H * DH;
   const size_t r = blockIdx.x, src = rows ? rows[r] : r;
   const int64_t wc = count[src] / every;
   const int written = (int)min(wc, (int64_t)T), slot = ev ? (int)(wc % T) : -1, newest = (int)((wc + (ev ? 1 : 0) - 1 + T) % T);
   const float* kp = kc + src * LV * T * D + h * DH;
   const float* vp = vc + src * LV * T * D + h * DH;
   float* qf = reinterpret_cast<float*>(qs[hi]);
-#pragma unroll
-  for (int d = l; d < DH; d += W) qf[d] = q[r * D + h * DH + d];
+  for (int d = id; d < DH; d += NL) qf[d] = q[r * D + h * DH + d];
   __syncthreads();
   float m = MASKED;
-  for (int t = l; t < T; t += W) {
+  for (int t = id; t < T; t += NL) {
     float s = MASKED;
     if (t < written && t != slot) {
       const float4* a = reinterpret_cast<const float4*>(kp + (size_t)t * D);
@@ -192,55 +200,63 @@ __global__ void __launch_bounds__(HB * W) attend_kernel(const float* __restrict_
   }
   if (ek) {
     float s = 0.f;
-#pragma unroll
-    for (int d = l; d < DH; d += W) s += qf[d] * (ek[r * D + h * DH + d] + pk[h * DH + d]);
-    buf[hi][l] = s;
+    for (int d = id; d < DH; d += NL) s += qf[d] * (ek[r * D + h * DH + d] + pk[h * DH + d]);
+    buf[hi][id] = s;
     __syncthreads();
-    if (l == 0) {
+    if (id == 0) {
       s = 0.f;
 #pragma unroll 8
-      for (int j = 0; j < W; ++j) s += buf[hi][j];
+      for (int j = 0; j < NL; ++j) s += buf[hi][j];
       ps[hi][T] = s * scale;
     }
     __syncthreads();
     m = fmaxf(m, ps[hi][T]);
   }
   __syncthreads();
-  buf[hi][l] = m;
+  buf[hi][id] = m;
   __syncthreads();
+  if (id == 0) {
 #pragma unroll 8
-  for (int j = 0; j < W; ++j) m = fmaxf(m, buf[hi][j]);
-  float z = l == 0 && ek ? expf(ps[hi][T] - m) : 0.f;
-  for (int t = l; t < T; t += W) z += expf(ps[hi][t] - m);
-  __syncthreads();
-  buf[hi][l] = z;
-  __syncthreads();
-  if (l == 0) {
-    z = 0.f;
-#pragma unroll 8
-    for (int j = 0; j < W; ++j) z += buf[hi][j];
-    stat[hi] = 1.f / z;
+    for (int j = 0; j < NL; ++j) m = fmaxf(m, buf[hi][j]);
+    stat[hi][0] = m;
   }
   __syncthreads();
-  const bool any = ek || written > 0;
-  float o[DH / W];
+  m = stat[hi][0];
+  float z = id == 0 && ek ? expf(ps[hi][T] - m) : 0.f;
+  for (int t = id; t < T; t += NL) z += expf(ps[hi][t] - m);
+  buf[hi][id] = z;
+  __syncthreads();
+  if (id == 0) {
+    z = 0.f;
+#pragma unroll 8
+    for (int j = 0; j < NL; ++j) z += buf[hi][j];
+    stat[hi][1] = 1.f / z;
+  }
+  __syncthreads();
+  const float inv = stat[hi][1];
+  float o[DH / W] = {};
+  for (int t = wi; t < written; t += PT) {
+    if (t == slot) continue;
+    const float p = expf(ps[hi][t] - m) * inv;
+    const float* a = vp + (size_t)t * D + l;
+    const float* g = pv + (size_t)((newest - t + T) % T) * D + h * DH + l;
 #pragma unroll
-  for (int e = 0; e < DH / W; ++e) o[e] = 0.f;
-  if (any) {
-    const float inv = stat[hi];
-    for (int t = 0; t < written; ++t) {
-      if (t == slot) continue;
-      const float p = expf(ps[hi][t] - m) * inv;
-      const float* a = vp + (size_t)t * D + l;
-      const float* g = pv + (size_t)((newest - t + T) % T) * D + h * DH + l;
+    for (int e = 0; e < DH / W; ++e) o[e] += p * (a[e * W] + g[e * W]);
+  }
+  if (ek && wi == 0) {
+    const float p = expf(ps[hi][T] - m) * inv;
 #pragma unroll
-      for (int e = 0; e < DH / W; ++e) o[e] += p * (a[e * W] + g[e * W]);
-    }
-    if (ek) {
-      const float p = expf(ps[hi][T] - m) * inv;
+    for (int e = 0; e < DH / W; ++e) o[e] += p * (ev[r * D + h * DH + e * W + l] + pv[h * DH + e * W + l]);
+  }
+  if (PT > 1) {
 #pragma unroll
-      for (int e = 0; e < DH / W; ++e) o[e] += p * (ev[r * D + h * DH + e * W + l] + pv[h * DH + e * W + l]);
-    }
+    for (int e = 0; e < DH / W; ++e) buf[hi][wi * DH + e * W + l] = o[e];
+    __syncthreads();
+    if (wi) return;
+#pragma unroll
+    for (int p = 1; p < PT; ++p)
+#pragma unroll
+      for (int e = 0; e < DH / W; ++e) o[e] += buf[hi][p * DH + e * W + l];
   }
 #pragma unroll
   for (int e = 0; e < DH / W; ++e) out[r * D + h * DH + e * W + l] = o[e];
@@ -306,14 +322,21 @@ struct Memory {
   int every;
 };
 
-Tensor attend(const Memory& m, int64_t level, int64_t heads, const Tensor& q, const Tensor* ek, const Tensor* ev) {
+template <int HB, int PT>
+void launch_attend(const Memory& m, int64_t level, int64_t heads, const Tensor& q, const Tensor* ek, const Tensor* ev, float* out) {
   TORCH_CHECK(m.d == heads * DH && heads % HB == 0, "memory attention: head width must be ", DH);
   const int64_t R = q.size(0), at = level * m.tokens * m.d;
-  auto out = torch::empty_like(q);
-  attend_kernel<<<dim3(R, heads / HB), HB * W, 0, at::cuda::getCurrentCUDAStream()>>>(ptr(q), ptr(m.k) + at, ptr(m.v) + at, ptr(m.pk) + at, ptr(m.pv) + at, ek ? ptr(*ek) : nullptr, ev ? ptr(*ev) : nullptr,
-                                                                                     m.rows.defined() ? m.rows.data_ptr<int64_t>() : nullptr, m.count.data_ptr<int64_t>(), out.data_ptr<float>(), m.levels, m.tokens, heads,
-                                                                                     m.every, 1.f / sqrtf((float)DH));
+  attend_kernel<HB, PT><<<dim3(R, heads / HB), HB * PT * W, 0, at::cuda::getCurrentCUDAStream()>>>(ptr(q), ptr(m.k) + at, ptr(m.v) + at, ptr(m.pk) + at, ptr(m.pv) + at, ek ? ptr(*ek) : nullptr, ev ? ptr(*ev) : nullptr,
+                                                                                                 m.rows.defined() ? m.rows.data_ptr<int64_t>() : nullptr, m.count.data_ptr<int64_t>(), out, m.levels, m.tokens, heads,
+                                                                                                 m.every, 1.f / sqrtf((float)DH));
   C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+Tensor attend(const Memory& m, int64_t level, int64_t heads, const Tensor& q, const Tensor* ek, const Tensor* ev) {
+  auto out = torch::empty_like(q);
+  float* p = out.data_ptr<float>();
+  if (q.size(0) <= 4) launch_attend<1, 4>(m, level, heads, q, ek, ev, p);
+  else launch_attend<2, 2>(m, level, heads, q, ek, ev, p);
   return out;
 }
 
