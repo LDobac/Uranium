@@ -167,8 +167,8 @@ cp -n <shared>/datasets/replays/build/maps/*.toml <URANIUM_MAPS_DIR>/     # Wind
 | `URANIUM_TRAIN_MAP_SUMMARY` | 좌우·상하 뒤집은 판의 지도 요약 정답 계산 위치: `host` = C++ 스레드(비트 같음), `device` = 기준(GPU 계산 뒤 되읽기). `URANIUM_FEED_HOST` 또는 `URANIUM_TRAIN_PREFETCH` 켬에서 동작, 아니면 `device` | `device`(측정 전) | 학습 안 함 |
 | `URANIUM_TRAIN_POS_GATHER` | 느린 기억 읽기의 상대 위치 표 색인을 기억 가중치 더하기로 바꿔 역전파의 정렬·누적을 없앰(같은 수식, 합 순서만 다름). `off` = 기준. 스위치 바꿔 재개 가능 | `off`(측정 전) | 학습 안 함 |
 | `URANIUM_TRAIN_EMA_SPAN` | `URANIUM_TRAIN_EMA_GROUP`의 행 묶음을 구간 `2`·`4`·`8`개에 걸쳐 개체 수 순으로 정렬(같은 수식, 패딩만 줄어 반올림 위치만 다름). `off` = 기준(구간마다). 스위치 바꿔 재개 가능 | `off`(측정 전) | 학습 안 함 |
-| `URANIUM_TRAIN_TERMS_ONCE` | 기울기 항 점검(`grad_terms_every`)을 앞 계산 한 번 뒤 항을 `1`·`2`·`3`개씩 묶어 역전파로, 구간 그래프를 버리지 않음(같은 정의, 클수록 카드 메모리 더 씀). `off` = 기준(항마다 앞 계산). 스위치 바꿔 재개 가능 | `off`(측정 전) | 학습 안 함 |
-| `URANIUM_TRAIN_WRITE_ROWS` | 학습 코어의 느린 기억 쓰기 Linear를 쓰는 레인 행만 계산하는 직접 쓴 커널 `write_rows`로(CUDA 학습 전용, 같은 수식, 안 쓰는 행은 결과에 안 들어감). `URANIUM_TRAIN_WGRAD_BATCH` 또는 `URANIUM_TRAIN_WGRAD_SEGMENTS` 켬 필요. `off` = 기준. 스위치 바꿔 재개 가능 | `off`(측정 전) | 학습 안 함 |
+| `URANIUM_TRAIN_TERMS_ONCE` | 기울기 항 점검(`grad_terms_every`)을 앞 계산 한 번 뒤 항마다 구간을 다시 계산해 역전파로, 구간 그래프를 버리지 않음(같은 정의). `off` = 기준(항마다 앞 계산). 스위치 바꿔 재개 가능 | `off`(측정 전) | 학습 안 함 |
+| `URANIUM_TRAIN_WRITE_ROWS` | 학습 코어의 느린 기억 쓰기 Linear를 쓰는 레인 행만 계산하는 직접 쓴 커널 `write_rows`로(CUDA 학습 전용, 같은 수식, 안 쓰는 행은 결과에 안 들어감). `URANIUM_TRAIN_WGRAD_BATCH` 켬 필요(구간 그래프 `on`이면 `URANIUM_TRAIN_WGRAD_SEGMENTS` 켬도 됨). `off` = 기준. 스위치 바꿔 재개 가능 | `off`(측정 전) | 학습 안 함 |
 | `URANIUM_TRITON_BINARY_ONLY` | `torch.compile` 커널을 올릴 때 Triton 소스·중간 텍스트(source·ttir·ttgir·llir·ptx·amdgcn)를 호스트 메모리에 두지 않고 실행 파일과 메타만 읽음(커널·컴파일 캐시 같음). `off` = 기준. 스위치 바꿔 재개 가능 | `on` | `on` |
 | `URANIUM_RL_CHANNELS_LAST` | RL 학습기·KL 참조 모델만 channels-last + stem 채움(추론 서버 모델은 그대로) | `off` | `off` |
 | `URANIUM_ADAM`, `URANIUM_COMPILE_DYNAMIC`, `URANIUM_COMPILE_RNG` | 기본값 유지(`COMPILE_DYNAMIC=on`은 재컴파일 못 없앰) | - | - |

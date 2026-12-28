@@ -157,8 +157,25 @@ def test_switch_keeps_loss_and_grads_032_r19(data, monkeypatch, key, on):
         tr.close()
 
 
-@pytest.mark.parametrize("stage,together", [(1, "1"), (1, "2"), (1, "3"), (2, "2")])
-def test_terms_in_one_forward_equal_separate_runs_035_r5_032_r19(data, monkeypatch, stage, together):
+def _compiled_core(monkeypatch) -> list:
+    from uranium.model.core import Bank, Core, State, _seq_flat
+
+    plain, ran = Core.seq_bank_eager, []
+    fn = torch.compile(_seq_flat, backend="aot_eager", fullgraph=True)
+
+    def through(self, x, s0, first, dense, batch=False, *a, **k):
+        if torch.compiler.is_compiling() or not torch.is_grad_enabled():
+            return plain(self, x, s0, first, dense, batch, *a, **k)
+        ran.append(1)
+        f = fn(self, x, s0.g, s0.h, s0.n, first, batch)
+        return f[0], f[1], State(*f[2:7]), Bank(State(*f[7:12]), *f[12:16])
+
+    monkeypatch.setattr(Core, "seq_bank_eager", through)
+    return ran
+
+
+@pytest.mark.parametrize("stage,compiled", [(1, False), (2, False), (1, True)])
+def test_terms_in_one_forward_equal_separate_runs_035_r5_032_r19(data, monkeypatch, stage, compiled):
     from uranium.model import stage1
     from uranium.model.core import State
 
@@ -169,13 +186,15 @@ def test_terms_in_one_forward_equal_separate_runs_035_r5_032_r19(data, monkeypat
         g, h, n = tr._zero_state()
         st = State(g + 0.1, h + 0.1, h.new_empty(0), h.new_empty(0), n + 40)
         drop = torch.rand(tr.cfg.lanes, tr.cfg.steps, generator=torch.Generator().manual_seed(1)) < 0.5
+        core = _compiled_core(monkeypatch) if compiled else []
         rng = torch.get_rng_state()
         want = tr._grad_terms(win, st, drop)
         assert torch.equal(torch.get_rng_state(), rng)
         ran = _spy(monkeypatch, stage1, "window_terms")
-        monkeypatch.setenv(stage1.TERMS_ONCE, together)
+        monkeypatch.setenv(stage1.TERMS_ONCE, "on")
+        core.clear()
         got = tr._grad_terms(win, st, drop)
-        assert len(ran) == 1
+        assert len(ran) == 1 and bool(core) is compiled
         assert torch.equal(torch.get_rng_state(), rng) and all(p.grad is None for p in tr.model.parameters())
         for a, b in zip(got, want):
             assert list(a) == list(b) and len(a) >= 9
@@ -205,6 +224,7 @@ def test_row_linear_gradcheck_060_r1():
 
 def test_switches_without_their_partner_are_recorded_off_060_r1(monkeypatch):
     from uranium import train
+    from uranium.imagine_cmp import CompareTrainer
     from uranium.kernels import feed, rows
     from uranium.model.belief import BELIEF_BATCH
     from uranium.model.encoder import EMA_SPAN, ENTITY_SPLIT
@@ -227,6 +247,7 @@ def test_switches_without_their_partner_are_recorded_off_060_r1(monkeypatch):
             m.setenv(key, value)
             assert at()[gone] == off
     assert train.opt4_applied(gpu, 4, 0.5, masks=False)[feed.DROP_MASK] == "torch"
+    assert train.opt4_applied(gpu, 4, 0.5, core=False)[rows.WRITE_ROWS] == "off" and not CompareTrainer.trains_core
     monkeypatch.setenv(WGRAD_BATCH, "off")
     monkeypatch.setenv(WGRAD_SEGMENTS, "16")
     assert at()[rows.WRITE_ROWS] == "on"

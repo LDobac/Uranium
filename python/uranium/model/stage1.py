@@ -30,7 +30,6 @@ EMA_GROUP = "URANIUM_TRAIN_EMA_GROUP"
 EMA_GROUPS = ("off", "16", "32")
 STATE_FORWARD = "URANIUM_TRAIN_STATE_FORWARD"
 TERMS_ONCE = "URANIUM_TRAIN_TERMS_ONCE"
-TERMS_TOGETHER = ("off", "1", "2", "3")
 
 
 @dataclass
@@ -103,9 +102,8 @@ def state_forward() -> bool:
     return env_choice(STATE_FORWARD, ("off", "on"), "off") == "on"
 
 
-def terms_once() -> int:
-    v = env_choice(TERMS_ONCE, TERMS_TOGETHER, "off")
-    return 0 if v == "off" else int(v)
+def terms_once() -> bool:
+    return env_choice(TERMS_ONCE, ("off", "on"), "off") == "on"
 
 
 @torch.no_grad()
@@ -425,8 +423,7 @@ def _forward_pass(model: Stage1, win: Window, state: State, drop, weights: LossW
     return fn, total, parts, saved, out
 
 
-def window_terms(model: Stage1, win: Window, state: State, drop, weights: LossWeights, seg: int, cut: int, clip_of: Callable, params: list,
-                 together: int) -> tuple[dict, dict]:
+def window_terms(model: Stage1, win: Window, state: State, drop, weights: LossWeights, seg: int, cut: int, clip_of: Callable, params: list) -> tuple[dict, dict]:
     wm, t, dev = model.wm, win.steps, state.g.device
     _check_segment(model, t, seg, cut, clip_of())
     cuda = dev.type == "cuda"
@@ -436,13 +433,10 @@ def window_terms(model: Stage1, win: Window, state: State, drop, weights: LossWe
     fn, _, _, saved, _ = _forward_pass(model, win, state, drop, weights, seg, x_target, loss_counts(win.tgt, t, wm.cfg), bel_count, amp, True, True,
                                       compiled=False)
     norms, vals, names = {}, {}, None
-    held = [[torch.zeros_like(p) for p in params] for _ in range(together)]
-    first = 0
-    while names is None or first < len(names):
-        torch._foreach_zero_([b for h in held for b in h])
-        clips = [clip_of() for _ in held]
-        ds: list = [(None, None)] * together
-        hit = [False] * together
+    held = [torch.zeros_like(p) for p in params]
+    while names is None or len(norms) < len(names):
+        torch._foreach_zero_(held)
+        clip, dg, dh, hit = clip_of(), None, None, False
         for i in range(len(saved) - 1, -1, -1):
             s0, g, h, n, cpu_rng, dev_rng, draws = saved[i]
             torch.set_rng_state(cpu_rng)
@@ -453,36 +447,28 @@ def window_terms(model: Stage1, win: Window, state: State, drop, weights: LossWe
             with torch.enable_grad(), plain_chunks(), _autocast(amp):
                 _, _, terms, go, ho, _ = fn(s0, seg, weights, g, h, n, draws)
             names = names or list(terms)
-            now = names[first:first + together]
-            jobs = []
-            for j, k in enumerate(now):
-                v = terms[k]
-                vals[k] = vals.get(k, 0.0) + v.detach()
-                pairs = [(o, d) for o, d in ((v, None), (go, ds[j][0]), (ho, ds[j][1])) if o.requires_grad and (o is v or d is not None)]
-                hit[j] |= v.requires_grad
-                jobs.append(pairs)
-            del terms, go, ho
-            last = max((j for j, pairs in enumerate(jobs) if pairs), default=-1)
-            for j, pairs in enumerate(jobs):
-                dg = dh = None
-                if pairs:
-                    got = torch.autograd.grad([o for o, _ in pairs], params + ([g, h] if i else []), [d for _, d in pairs], retain_graph=j < last, allow_unused=True)
-                    with torch.no_grad():
-                        for b, x in zip(held[j], got):
-                            if x is not None:
-                                b.add_(x)
-                    if i:
-                        dg, dh = got[-2:]
-                    del got
-                if cut_at(s0, cut):
-                    dg = None
-                    if clips[j] is not None and dh is not None:
-                        dh = clips[j](dh)
-                ds[j] = dg, dh
-            del jobs, pairs, v
-        for j, k in enumerate(now):
-            norms[k] = float(sum(b.double().pow(2).sum() for b in held[j])) ** 0.5 if hit[j] else 0.0
-        first += together
+            k = names[len(norms)]
+            v = terms[k]
+            vals[k] = vals.get(k, 0.0) + v.detach()
+            hit |= v.requires_grad
+            pairs = [(o, d) for o, d in ((v, None), (go, dg), (ho, dh)) if o.requires_grad and (o is v or d is not None)]
+            del terms, go, ho, v
+            dg = dh = None
+            if pairs:
+                got = torch.autograd.grad([o for o, _ in pairs], params + ([g, h] if i else []), [d for _, d in pairs], allow_unused=True)
+                with torch.no_grad():
+                    for b, x in zip(held, got):
+                        if x is not None:
+                            b.add_(x)
+                if i:
+                    dg, dh = got[-2:]
+                del got
+            del pairs
+            if cut_at(s0, cut):
+                dg = None
+                if clip is not None and dh is not None:
+                    dh = clip(dh)
+        norms[k] = float(sum(b.double().pow(2).sum() for b in held)) ** 0.5 if hit else 0.0
     return norms, {k: float(v) for k, v in vals.items()}
 
 

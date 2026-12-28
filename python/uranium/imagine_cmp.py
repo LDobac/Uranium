@@ -138,6 +138,8 @@ def head_nll(head, s, type_mask, lab, cell):
 
 
 class CompareTrainer(train.Trainer):
+    trains_core = False
+
     def __init__(self, cfg: train.TrainCfg, items: list, device, cc: CompareCfg, sources: list, mode: str = "train", **kw):
         import torch
 

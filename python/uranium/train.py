@@ -287,7 +287,7 @@ def summary_applied(device) -> dict:
     return {MAP_SUMMARY: "host" if feed_host(device) or prefetch_on() else "device"} if host_summary() else {}
 
 
-def opt4_applied(device, lanes: int, mix: float, recompute: bool = True, masks: bool = True) -> dict:
+def opt4_applied(device, lanes: int, mix: float, recompute: bool = True, masks: bool = True, core: bool = True) -> dict:
     from uranium.kernels import feed, rows
     from uranium.device import train_parts
     from uranium.model.belief import BELIEF_BATCH, belief_batch
@@ -298,7 +298,7 @@ def opt4_applied(device, lanes: int, mix: float, recompute: bool = True, masks: 
     graph = recompute and device.type == "cuda" and train_graph() == "on"
     dense = graph and (wgrad_batch() or wgrad_segments() > 0) or device.type == "cuda" and wgrad_batch() and "core" in train_parts()
     out = {**feed.applied(device, recompute and train_graph() != "off" and entity_split() > 0 and masks), **summary_applied(device),
-           **rows.applied(device, dense and lanes <= rows.MAX_ROWS)}
+           **rows.applied(device, dense and core and lanes <= rows.MAX_ROWS)}
     if belief_batch() and not (graph and mix > 0):
         out[BELIEF_BATCH] = "off"
     if ema_span() > 1 and not ema_group():
@@ -405,6 +405,8 @@ def make_window(main: Data, la: Data | None, raw: dict, rows: np.ndarray, reach:
 
 
 class Trainer:
+    trains_core = True
+
     def __init__(self, cfg: TrainCfg, items: list, device, *, net_sizes: dict | None = None, bins: wt.Bins | None = None, pre_of=None,
                  wm_cfg=None, belief_kw: dict | None = None, inp=None, feed_opt: dict | None = None, recompute: bool = True,
                  provisional: bool = False, subset: str = ""):
@@ -446,7 +448,7 @@ class Trainer:
         from uranium.kernels import belief as belief_kernel
 
         try:
-            self.kernels = kernels.meta(self.model.net, self.device, train=True, extra={**kernels.act_only(), **opt4_applied(self.device, cfg.lanes, cfg.belief_mix, self.recompute, self.model.net.encoder.entity.mask_kernel_fits()), **belief_kernel.applied(self.model.belief, self.device, train=True)})
+            self.kernels = kernels.meta(self.model.net, self.device, train=True, extra={**kernels.act_only(), **opt4_applied(self.device, cfg.lanes, cfg.belief_mix, self.recompute, self.model.net.encoder.entity.mask_kernel_fits(), self.trains_core), **belief_kernel.applied(self.model.belief, self.device, train=True)})
         except (kernels.KernelError, ValueError):
             self.ctx.close()
             raise
@@ -751,9 +753,8 @@ class Trainer:
         from uranium.model.stage1 import terms_once, window_loss
 
         m = self.model
-        together = terms_once()
-        if together:
-            return self._terms_once(win, st, drop, together)
+        if terms_once():
+            return self._terms_once(win, st, drop)
         trunk = [p for p in list(m.net.encoder.parameters()) + list(m.net.core.parameters()) if p.requires_grad]
         cuda = self.device.type == "cuda"
         cpu_rng = torch.get_rng_state()
@@ -785,7 +786,7 @@ class Trainer:
             k += 1
         return out, vals
 
-    def _terms_once(self, win, st, drop, together: int) -> tuple:
+    def _terms_once(self, win, st, drop) -> tuple:
         import torch
 
         from uranium.model import seggraph
@@ -797,7 +798,7 @@ class Trainer:
 
         def run():
             with torch.random.fork_rng(devices=[self.device] if cuda else []), torch.autocast(self.device.type, dtype=torch.bfloat16, enabled=cuda):
-                return window_terms(m, win, st, drop, self.weights, self._run_segment(), self.cfg.g_grad_cut, self._mem_clip, trunk, together)
+                return window_terms(m, win, st, drop, self.weights, self._run_segment(), self.cfg.g_grad_cut, self._mem_clip, trunk)
 
         graphs = seggraph.current(m) if cuda else None
         return run() if graphs is None else graphs.in_pool(run)

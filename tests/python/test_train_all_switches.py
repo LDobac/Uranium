@@ -21,7 +21,7 @@ NEW = {"URANIUM_TRAIN_STATE_FORWARD": "on", "URANIUM_TRAIN_COMPILE_EMA": "on", "
        "URANIUM_TRAIN_WGRAD_SEGMENTS": "4", "URANIUM_TRAIN_KEEP_LINEAR": "on", "URANIUM_TRAIN_ENTITY_SPLIT": "2",
        "URANIUM_TRAIN_COPY_AHEAD": "on", "URANIUM_ATTN_TC": "on"}
 OPT4 = {"URANIUM_TRAIN_BELIEF_BATCH": "4", "URANIUM_DROP_MASK": "fused", "URANIUM_FEED_MAP": "fused", "URANIUM_TRAIN_MAP_SUMMARY": "host",
-        "URANIUM_TRAIN_POS_GATHER": "on", "URANIUM_STEM_PAD": "on", "URANIUM_TRAIN_EMA_SPAN": "4", "URANIUM_TRAIN_TERMS_ONCE": "2",
+        "URANIUM_TRAIN_POS_GATHER": "on", "URANIUM_STEM_PAD": "on", "URANIUM_TRAIN_EMA_SPAN": "4", "URANIUM_TRAIN_TERMS_ONCE": "on",
         "URANIUM_TRAIN_WRITE_ROWS": "on", "URANIUM_TRAIN_WGRAD_SEGMENTS": "16"}
 OPT3 = dict(NEW)
 NEW.update(OPT4)
@@ -245,6 +245,30 @@ def test_batched_belief_with_the_torch_loop_captures_later_shapes_gpu_032_r19(da
         tr.close()
     last = order[order.index("update 2"):]
     assert dropped and "capture" in last[last.index("draw"):]
+
+
+def test_first_term_check_after_the_graphs_keeps_later_captures_gpu_035_r5_032_r19(data, monkeypatch):
+    from dataclasses import replace
+
+    from uranium.model import seggraph
+
+    _switches(monkeypatch, True)
+    tr = _trainer(data, 1, 0)
+    try:
+        while tr.step < 2:
+            assert tr.train() and "grad_terms" not in tr.last
+        r = seggraph.current(tr.model)
+        assert r is not None and r.captures > 0
+        tr.cfg = replace(tr.cfg, grad_terms_every=3)
+        assert tr.train() and "grad_terms" in tr.last
+        assert seggraph.current(tr.model) is r
+        r.entries.clear()
+        before = r.captures
+        while tr.step < 5:
+            assert tr.train()
+        assert seggraph.current(tr.model) is r and r.captures > before
+    finally:
+        tr.close()
 
 
 def test_opt4_switches_match_opt3_switches_gpu_032_r19(data, monkeypatch):
