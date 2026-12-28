@@ -638,12 +638,12 @@ def _rand_state(p: ModelPolicy, b: int, gen: torch.Generator) -> State:
 def test_graph_shared_buffers_same_bits_as_own_buffers_032_r19_k563(tmp_path, monkeypatch):
     gpu_or_skip()
     monkeypatch.setenv("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
-    det = torch.are_deterministic_algorithms_enabled()
+    det, warn = torch.are_deterministic_algorithms_enabled(), torch.is_deterministic_algorithms_warn_only_enabled()
     torch.use_deterministic_algorithms(True, warn_only=True)
     try:
         _shared_vs_own(tmp_path, monkeypatch)
     finally:
-        torch.use_deterministic_algorithms(det)
+        torch.use_deterministic_algorithms(det, warn_only=warn)
 
 
 def _shared_vs_own(tmp_path, monkeypatch):
@@ -792,12 +792,12 @@ def test_graph_parts_around_packed_entities_same_as_eager_032_r19(tmp_path, monk
     if precision == "bf16" and torch.version.hip:
         pytest.skip("bf16 is the CUDA host precision (032-R8)")
     monkeypatch.setenv("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
-    det = torch.are_deterministic_algorithms_enabled()
+    det, warn = torch.are_deterministic_algorithms_enabled(), torch.is_deterministic_algorithms_warn_only_enabled()
     torch.use_deterministic_algorithms(True, warn_only=True)
     try:
         _parts_vs_eager(tmp_path, monkeypatch, share, precision)
     finally:
-        torch.use_deterministic_algorithms(det)
+        torch.use_deterministic_algorithms(det, warn_only=warn)
 
 
 def _parts_vs_eager(tmp_path, monkeypatch, share, precision):
@@ -838,7 +838,8 @@ def _parts_vs_eager(tmp_path, monkeypatch, share, precision):
 
 
 @pytest.mark.gpu
-def test_graph_parts_failure_and_batch_limit_fall_back_to_eager_032_r19(tmp_path, monkeypatch):
+@pytest.mark.parametrize("fail_at", [2, 3], ids=["warmup", "capture"])
+def test_graph_parts_failure_and_batch_limit_fall_back_to_eager_032_r19(tmp_path, monkeypatch, fail_at):
     from uranium.kernels import core as ck
     from uranium.kernels import pack
 
@@ -854,8 +855,8 @@ def test_graph_parts_failure_and_batch_limit_fall_back_to_eager_032_r19(tmp_path
     def flaky(*a, **k):
         out = real(*a, **k)
         calls.append(1)
-        if len(calls) == 2:
-            raise RuntimeError("simulated head capture failure")
+        if len(calls) == fail_at:
+            raise RuntimeError("simulated head failure")
         return out
 
     torch.cuda.manual_seed(3)
