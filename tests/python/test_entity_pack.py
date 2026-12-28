@@ -146,16 +146,16 @@ def test_entity_pack_bf16_close_to_padded_gpu_032_r19_032_r8(monkeypatch):
 
 
 @pytest.mark.gpu
-def test_entity_pack_act_runs_eager_and_matches_graph_032_r19(monkeypatch):
+def test_entity_pack_act_runs_graph_parts_and_matches_graph_032_r19(monkeypatch):
     cfg, net = gpu_net()
     n = np.array([40, 7, 63])
     obs, st = set_lengths(mk.obs(cfg, 3, 64, seed=4).to("cuda"), n), net.zero_state(3, "cuda")
     ga = GraphedAct(net, torch.device("cuda"), "f32")
     monkeypatch.setenv(pack.ENTITY_PACK, "on")
-    rows, eager = [], ga.eager
-    monkeypatch.setattr(ga, "eager", lambda o, s, t, lengths=None: rows.append((o.rows, None if lengths is None else list(lengths))) or eager(o, s, t, lengths))
+    rows, packed = [], ga._packed
+    monkeypatch.setattr(ga, "_packed", lambda o, s, t, lengths: rows.append((o.rows, list(lengths))) or packed(o, s, t, lengths))
     got = ga(obs, st, 0.0, n)
-    assert not ga.graphs and rows == [(4, [40, 7, 63, 0])] and got.state.rows == 3 == got.head_logp.shape[0]
+    assert not ga.graphs and list(ga.parts) == [(4, 64)] and not ga.eager_keys and rows == [(4, [40, 7, 63, 0])] and got.state.rows == 3 == got.head_logp.shape[0]
     monkeypatch.setenv(pack.ENTITY_PACK, "off")
     want = ga(obs, st, 0.0, n)
     assert len(ga.graphs) == 1

@@ -785,20 +785,33 @@ def test_graph_core_split_writes_due_rows_like_reference_032_r19(tmp_path, monke
 
 
 @pytest.mark.gpu
+@pytest.mark.parametrize("precision", ["f32", "bf16"])
 @pytest.mark.parametrize("share", ["off", "on"])
-def test_graph_parts_around_packed_entities_same_as_eager_032_r19(tmp_path, monkeypatch, share):
+def test_graph_parts_around_packed_entities_same_as_eager_032_r19(tmp_path, monkeypatch, share, precision):
+    gpu_or_skip()
+    if precision == "bf16" and torch.version.hip:
+        pytest.skip("bf16 is the CUDA host precision (032-R8)")
+    monkeypatch.setenv("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
+    det = torch.are_deterministic_algorithms_enabled()
+    torch.use_deterministic_algorithms(True, warn_only=True)
+    try:
+        _parts_vs_eager(tmp_path, monkeypatch, share, precision)
+    finally:
+        torch.use_deterministic_algorithms(det)
+
+
+def _parts_vs_eager(tmp_path, monkeypatch, share, precision):
     import uranium.agent.model as am
     from uranium.kernels import core as ck
     from uranium.kernels import pack
 
-    gpu_or_skip()
     monkeypatch.setattr(torch.backends.cuda.matmul, "allow_tf32", False)
     monkeypatch.setattr(torch.backends.cudnn, "allow_tf32", False)
     monkeypatch.setenv(ck.CORE_LOOP, "fused")
     monkeypatch.setenv(pack.ENTITY_PACK, "on")
     monkeypatch.setenv("URANIUM_INFER_GRAPH_SHARE", share)
     a, b = (save_ckpt(tmp_path / n, core_loop_net(s, entity={"d_model": 384, "heads": 12})) for n, s in (("a", 9), ("b", 10)))
-    p = ModelPolicy(str(a), "cuda", "f32", graph=True)
+    p = ModelPolicy(str(a), "cuda", precision, graph=True)
     assert {"URANIUM_ENTITY_PACK=on", "URANIUM_CORE_LOOP=fused"} <= set(p.kernels)
     gen = torch.Generator().manual_seed(6)
     for i, (rows, width, temp) in enumerate([(3, 64, 1.0), (16, 192, 1.0), (4, 64, 0.0), (8, 128, 1.0), (3, 64, 1.0), (16, 192, 0.0), (17, 64, 1.0), (4, 64, 1.0)]):
@@ -822,6 +835,38 @@ def test_graph_parts_around_packed_entities_same_as_eager_032_r19(tmp_path, monk
         for f in fields(State):
             torch.testing.assert_close(getattr(got[16][2], f.name), getattr(got[0][2], f.name), rtol=1e-4, atol=1e-5)
     assert not p.graphed.eager_keys and p.graphed.parts
+
+
+@pytest.mark.gpu
+def test_graph_parts_failure_and_batch_limit_fall_back_to_eager_032_r19(tmp_path, monkeypatch):
+    from uranium.kernels import core as ck
+    from uranium.kernels import pack
+
+    gpu_or_skip()
+    monkeypatch.setenv(ck.CORE_LOOP, "fused")
+    monkeypatch.setenv(pack.ENTITY_PACK, "on")
+    ckpt = str(save_ckpt(tmp_path / "a", core_loop_net(9, entity={"d_model": 384, "heads": 12})))
+    p, small = (ModelPolicy(ckpt, "cuda", "f32", graph=True, graph_max_batch=m) for m in (0, 2))
+    gen = torch.Generator().manual_seed(8)
+    obs, bank, at = _rand_obs(p, 4, 64, gen), _rand_state(p, 6, gen), torch.arange(4, device=p.device)
+    n, real, calls = obs.entity_mask.sum(1).cpu().numpy(), p.net.heads.forward, []
+
+    def flaky(*a, **k):
+        out = real(*a, **k)
+        calls.append(1)
+        if len(calls) == 2:
+            raise RuntimeError("simulated head capture failure")
+        return out
+
+    torch.cuda.manual_seed(3)
+    want = small.forward(obs, ck.Slots(bank, at), 1.0, n)
+    assert small.graphed.count() == 0 and not small.graphed.eager_keys
+    monkeypatch.setattr(p.net.heads, "forward", flaky)
+    for _ in range(2):
+        torch.cuda.manual_seed(3)
+        got = p.forward(obs, ck.Slots(bank, at), 1.0, n)
+        assert all(torch.equal(got.chosen[k], v) for k, v in want.chosen.items())
+    assert list(p.graphed.eager_keys) == [("packed", 4, 64)] and p.graphed.count() == 0
 
 
 @pytest.mark.gpu

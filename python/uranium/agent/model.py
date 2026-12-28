@@ -264,50 +264,56 @@ class GraphedAct:
     def count(self) -> int:
         return len(self.graphs) + sum(len(p.graphs()) for p in self.parts.values())
 
+    def _cast(self, fn):
+        with autocast(self.device, self.precision):
+            return fn()
+
     def _record(self, fn) -> tuple:
         rng = torch.cuda.get_rng_state(self.device)
         side = torch.cuda.Stream(self.device)
         side.wait_stream(torch.cuda.current_stream(self.device))
-        with torch.cuda.stream(side):
-            for _ in range(2):
-                fn()
-        torch.cuda.current_stream(self.device).wait_stream(side)
         graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph, pool=self.pool, capture_error_mode="thread_local"):
-            out = fn()
-        torch.cuda.set_rng_state(rng, self.device)
+        try:
+            with torch.cuda.stream(side):
+                for _ in range(2):
+                    self._cast(fn)
+            torch.cuda.current_stream(self.device).wait_stream(side)
+            with torch.cuda.graph(graph, pool=self.pool, capture_error_mode="thread_local"):
+                out = self._cast(fn)
+        finally:
+            torch.cuda.set_rng_state(rng, self.device)
         self.captures += 1
         return graph, out
 
     def _packed(self, obs: ObsBatch, state, temp: float, lengths) -> Step:
         net, enc = self.net, self.net.encoder
         key = (obs.rows, obs.entity_mask.shape[1])
-        with autocast(self.device, self.precision):
-            p = self.parts.get(key)
-            if p is None:
-                p = self.parts[key] = Parts(self._static_obs(obs))
-                p.front, (p.e_in, p.s8, p.skips) = self._record(lambda: enc.front(p.obs))
-            else:
-                obs_copy_(p.obs, obs)
-            p.front.replay()
-            e = pack.encode(net.entity, p.e_in, p.obs, lengths)
-            if p.back is None:
-                p.e = self._buffer("e", e)
-                p.back, p.enc = self._record(lambda: Encoded(*enc.back(p.e, p.obs, p.s8, p.skips)))
-            else:
-                p.e.copy_(e)
-            p.back.replay()
-            fused = core_kernel.check(net.core, self.device) == "fused"
-            s, u, state = core_kernel.step(net.core, p.enc.x, state) if fused else net.core_step(p.enc.x, state)
-            sp = net.skip(s, u)
-            if p.sp is None:
-                p.sp = self._buffer("sp", sp)
-            else:
-                p.sp.copy_(sp)
-            if temp not in p.heads:
-                p.heads[temp] = self._record(lambda: net.heads(p.sp, p.enc, p.obs, None, temp, None, dists=False))
-            graph, out = p.heads[temp]
-            graph.replay()
+        p = self.parts.get(key)
+        if p is None:
+            p = self.parts[key] = Parts(self._static_obs(obs))
+            p.front, (p.e_in, p.s8, p.skips) = self._record(lambda: enc.front(p.obs))
+        else:
+            obs_copy_(p.obs, obs)
+        p.front.replay()
+        e = self._cast(lambda: pack.encode(net.entity, p.e_in, p.obs, lengths))
+        if p.back is None:
+            p.e = self._buffer("e", e)
+            p.back, p.enc = self._record(lambda: Encoded(*enc.back(p.e, p.obs, p.s8, p.skips)))
+        else:
+            p.e.copy_(e)
+        p.back.replay()
+        fused = core_kernel.check(net.core, self.device) == "fused"
+        step = (lambda: core_kernel.step(net.core, p.enc.x, state)) if fused else (lambda: net.core_step(p.enc.x, state))
+        s, u, state = self._cast(step)
+        sp = self._cast(lambda: net.skip(s, u))
+        if p.sp is None:
+            p.sp = self._buffer("sp", sp)
+        else:
+            p.sp.copy_(sp)
+        if temp not in p.heads:
+            p.heads[temp] = self._record(lambda: net.heads(p.sp, p.enc, p.obs, None, temp, None, dists=False))
+        graph, out = p.heads[temp]
+        graph.replay()
         return Step(out["chosen"], out["logp"], state)
 
     def _capture(self, obs: ObsBatch, state: State, temp: float, split: bool, lengths=None) -> dict:
@@ -368,7 +374,7 @@ class GraphedAct:
         if packed:
             lengths = np.append(lengths, np.zeros(bp - b, np.int64))
             part = ("packed", *key[1:])
-            if bp > PARTS_MAX or part in self.eager_keys:
+            if bp > PARTS_MAX or (self.max_batch and b > self.max_batch) or part in self.eager_keys:
                 return first_rows(self.eager(obs, state, temp, lengths), b, bp)
             try:
                 return first_rows(self._packed(obs, state, float(temp), lengths), b, bp)
