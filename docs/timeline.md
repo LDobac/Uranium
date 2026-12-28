@@ -1154,4 +1154,4 @@
 - 19:46 — 정정: 12-27 중지 절차의 Linux CPU 시험 11개는 한 번에 통과한 것이 아니라 10개 통과·1개 실패 → 한 줄 수정 → 2개만 다시 통과였음. 고친 코드로 11개 전체를 다시 돌려 모두 통과 ([근거](report/experiment/2026_12_23_10_26_stage1_main.md))
 - 20:34 — 발견: CUDA에서 `URANIUM_ENTITY_PACK=on`(기본값 아님)이면 새 추론 그래프가 해제된 가중치를 읽는 버그를 반영 전 리뷰에서 찾아 고침 ([근거](report/bench/2026_12_28_20_50_infer_speed_opt2.md))
 - 21:20 — 학습 속도 4차 스위치 구현, 기본 모두 `off`([032-R19](spec/2026_10_15_22_24_032-model-architecture.md), 사용자 확인): CPU 시험 648개 통과(6개는 다른 조건에서 다시 돌려 통과), 작은 모델 GPU 시험·실제 크기 시험·속도 측정은 아직 ([근거](report/bench/2026_12_28_19_55_train_speed_opt4.md))
-- 21:25 — 추론 속도 개선 2차: act 배치 16 23.3 → 22.7 ms, belief 1개 16.9 → 15.2 ms(bc250_1), 관문 구간당 5.34 → 3.36 s, belief 64개는 약 0.3 ms 늘어남. CUDA 추론 기본값에 `URANIUM_BELIEF_LOOP`·`URANIUM_SELECT_LOOP` 켬 ([근거](report/bench/2026_12_28_20_50_infer_speed_opt2.md))
+- 22:00 — 추론 속도 개선 2차: act 배치 16 23.4 → 22.5 ms, belief 1개 16.9 → 15.2 ms(bc250_1), 관문 구간당 5.34 → 3.36 s, belief 64개는 약 0.4 ms 늘어남. CUDA 추론 기본값에 `URANIUM_BELIEF_LOOP`·`URANIUM_SELECT_LOOP` 켬 ([근거](report/bench/2026_12_28_20_50_infer_speed_opt2.md))
