@@ -697,8 +697,8 @@ def test_agent_passes_live_entity_counts_032_r19(tmp_path, monkeypatch):
     assert seen and all(n == [shape[1]] * shape[0] for shape, n in seen)
 
 
-def core_loop_net(seed):
-    return tiny(seed, summary={"x": 256}, core={"hidden": 512, "input": 256, "gru_norm": True, "gru_form": "dreamer", "inp_norm": True},
+def core_loop_net(seed, **over):
+    return tiny(seed, **over, summary={"x": 256}, core={"hidden": 512, "input": 256, "gru_norm": True, "gru_form": "dreamer", "inp_norm": True},
                 memory={"d_model": 256, "layers": 2, "heads": 4, "read_heads": 4, "ffn": 512, "tokens": 32})
 
 
@@ -782,6 +782,46 @@ def test_graph_core_split_writes_due_rows_like_reference_032_r19(tmp_path, monke
         for k, v in want.chosen.items():
             assert torch.equal(got.chosen[k], v) and torch.equal(slots.chosen[k], v), k
     assert p.graphed.captures == 3 and not p.graphed.eager_keys
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("share", ["off", "on"])
+def test_graph_parts_around_packed_entities_same_as_eager_032_r19(tmp_path, monkeypatch, share):
+    import uranium.agent.model as am
+    from uranium.kernels import core as ck
+    from uranium.kernels import pack
+
+    gpu_or_skip()
+    monkeypatch.setattr(torch.backends.cuda.matmul, "allow_tf32", False)
+    monkeypatch.setattr(torch.backends.cudnn, "allow_tf32", False)
+    monkeypatch.setenv(ck.CORE_LOOP, "fused")
+    monkeypatch.setenv(pack.ENTITY_PACK, "on")
+    monkeypatch.setenv("URANIUM_INFER_GRAPH_SHARE", share)
+    a, b = (save_ckpt(tmp_path / n, core_loop_net(s, entity={"d_model": 384, "heads": 12})) for n, s in (("a", 9), ("b", 10)))
+    p = ModelPolicy(str(a), "cuda", "f32", graph=True)
+    assert {"URANIUM_ENTITY_PACK=on", "URANIUM_CORE_LOOP=fused"} <= set(p.kernels)
+    gen = torch.Generator().manual_seed(6)
+    for i, (rows, width, temp) in enumerate([(3, 64, 1.0), (16, 192, 1.0), (4, 64, 0.0), (8, 128, 1.0), (3, 64, 1.0), (16, 192, 0.0), (17, 64, 1.0), (4, 64, 1.0)]):
+        if i == 6:
+            p.request_load(str(b))
+            p._apply_pending()
+            assert p.graphed.count() == 0
+        obs, bank = _rand_obs(p, rows, width, gen), _rand_state(p, 20, gen)
+        n = obs.entity_mask.sum(1).cpu().numpy()
+        at = torch.randperm(20, generator=gen)[:rows].to(p.device)
+        got = {}
+        for on in (16, 0):
+            monkeypatch.setattr(am, "PARTS_MAX", on)
+            torch.cuda.manual_seed(i)
+            s = p.forward(obs, ck.Slots(bank, at), temp, n)
+            mine = State(*(getattr(bank, f.name).clone() for f in fields(State)))
+            state_put_(mine, at, s.state)
+            got[on] = ({k: v.clone() for k, v in s.chosen.items()}, s.head_logp.clone(), mine, torch.cuda.get_rng_state())
+        assert all(torch.equal(got[16][0][k], got[0][0][k]) for k in got[0][0]) and torch.equal(got[16][3], got[0][3])
+        torch.testing.assert_close(got[16][1], got[0][1], rtol=1e-5, atol=1e-5)
+        for f in fields(State):
+            torch.testing.assert_close(getattr(got[16][2], f.name), getattr(got[0][2], f.name), rtol=1e-4, atol=1e-5)
+    assert not p.graphed.eager_keys and p.graphed.parts
 
 
 @pytest.mark.gpu

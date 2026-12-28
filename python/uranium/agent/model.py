@@ -23,6 +23,7 @@ from uranium.kernels import bypass, pack, small, spatial
 from uranium.model.batch import ObsBatch
 from uranium.model.config import UraniumNetConfig
 from uranium.model.core import State
+from uranium.model.encoder import Encoded
 from uranium.model.layers import load_state, no_simnorm_norm
 from uranium.model.net import UraniumNet
 from uranium.step import STEP_FRAMES
@@ -37,6 +38,7 @@ GRAPH_KEY = "URANIUM_INFER_GRAPH"
 GRAPH_MAX_KEY = "URANIUM_INFER_GRAPH_MAX_BATCH"
 GRAPH_SHARE_KEY = "URANIUM_INFER_GRAPH_SHARE"
 ENTITY_PAD = 64
+PARTS_MAX = 16
 ACT_MS_WINDOW = 10_000
 STICKY_TEXT = ("illegal memory access", "Sticky error")
 HEADS = ("action", "queued", "selected", "target_unit", "target_loc")
@@ -206,10 +208,28 @@ def first_rows(out: Step, b: int, padded: int) -> Step:
                 out.state.first(b) if isinstance(out.state, core_kernel.Writes) else out.state.index(slice(0, b)))
 
 
+@dataclass
+class Parts:
+    obs: ObsBatch
+    front: object = None
+    e_in: torch.Tensor | None = None
+    s8: torch.Tensor | None = None
+    skips: list | None = None
+    back: object = None
+    e: torch.Tensor | None = None
+    enc: Encoded | None = None
+    sp: torch.Tensor | None = None
+    heads: dict = field(default_factory=dict)
+
+    def graphs(self) -> list:
+        return [g for g in (self.front, self.back, *(g for g, _ in self.heads.values())) if g is not None]
+
+
 class GraphedAct:
     def __init__(self, net: UraniumNet, device: torch.device, precision: str, max_batch: int = 0, share: bool = True):
         self.net, self.device, self.precision, self.max_batch, self.share = net, device, precision, max_batch, share
         self.graphs: dict = {}
+        self.parts: dict = {}
         self.pool = torch.cuda.graph_pool_handle()
         self.captures = 0
         self.eager_keys: dict = {}
@@ -224,18 +244,71 @@ class GraphedAct:
     def reset(self) -> None:
         for g in self.graphs.values():
             g["graph"].reset()
+        for p in self.parts.values():
+            for g in p.graphs():
+                g.reset()
         self.graphs.clear()
+        self.parts.clear()
         self.pool = torch.cuda.graph_pool_handle()
 
+    def _buffer(self, key, t: torch.Tensor) -> torch.Tensor:
+        out = shared_view(self.inputs, key, t) if self.share else torch.empty_like(t, memory_format=torch.contiguous_format)
+        return out.copy_(t)
+
+    def _static_obs(self, obs: ObsBatch) -> ObsBatch:
+        return ObsBatch(**{f.name: self._buffer(("obs", f.name), getattr(obs, f.name)) for f in fields(ObsBatch)})
+
     def _static(self, obs: ObsBatch, state: State) -> tuple:
-        if not self.share:
-            return (ObsBatch(**{f.name: getattr(obs, f.name).clone() for f in fields(ObsBatch)}),
-                    State(*(getattr(state, f.name).clone() for f in fields(State))))
-        o = ObsBatch(**{f.name: shared_view(self.inputs, ("obs", f.name), getattr(obs, f.name)) for f in fields(ObsBatch)})
-        s = State(*(shared_view(self.inputs, ("state", f.name), getattr(state, f.name)) for f in fields(State)))
-        obs_copy_(o, obs)
-        state_copy_(s, state)
-        return o, s
+        return self._static_obs(obs), State(*(self._buffer(("state", f.name), getattr(state, f.name)) for f in fields(State)))
+
+    def count(self) -> int:
+        return len(self.graphs) + sum(len(p.graphs()) for p in self.parts.values())
+
+    def _record(self, fn) -> tuple:
+        rng = torch.cuda.get_rng_state(self.device)
+        side = torch.cuda.Stream(self.device)
+        side.wait_stream(torch.cuda.current_stream(self.device))
+        with torch.cuda.stream(side):
+            for _ in range(2):
+                fn()
+        torch.cuda.current_stream(self.device).wait_stream(side)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, pool=self.pool, capture_error_mode="thread_local"):
+            out = fn()
+        torch.cuda.set_rng_state(rng, self.device)
+        self.captures += 1
+        return graph, out
+
+    def _packed(self, obs: ObsBatch, state, temp: float, lengths) -> Step:
+        net, enc = self.net, self.net.encoder
+        key = (obs.rows, obs.entity_mask.shape[1])
+        with autocast(self.device, self.precision):
+            p = self.parts.get(key)
+            if p is None:
+                p = self.parts[key] = Parts(self._static_obs(obs))
+                p.front, (p.e_in, p.s8, p.skips) = self._record(lambda: enc.front(p.obs))
+            else:
+                obs_copy_(p.obs, obs)
+            p.front.replay()
+            e = pack.encode(net.entity, p.e_in, p.obs, lengths)
+            if p.back is None:
+                p.e = self._buffer("e", e)
+                p.back, p.enc = self._record(lambda: Encoded(*enc.back(p.e, p.obs, p.s8, p.skips)))
+            else:
+                p.e.copy_(e)
+            p.back.replay()
+            fused = core_kernel.check(net.core, self.device) == "fused"
+            s, u, state = core_kernel.step(net.core, p.enc.x, state) if fused else net.core_step(p.enc.x, state)
+            sp = net.skip(s, u)
+            if p.sp is None:
+                p.sp = self._buffer("sp", sp)
+            else:
+                p.sp.copy_(sp)
+            if temp not in p.heads:
+                p.heads[temp] = self._record(lambda: net.heads(p.sp, p.enc, p.obs, None, temp, None, dists=False))
+            graph, out = p.heads[temp]
+            graph.replay()
+        return Step(out["chosen"], out["logp"], state)
 
     def _capture(self, obs: ObsBatch, state: State, temp: float, split: bool, lengths=None) -> dict:
         g_obs, g_state = self._static(obs, state)
@@ -272,6 +345,10 @@ class GraphedAct:
         g = self.graphs.pop(key, None)
         if g is not None:
             g["graph"].reset()
+        p = self.parts.pop(key[1:], None) if key[0] == "packed" else None
+        if p is not None:
+            for g in p.graphs():
+                g.reset()
         self.eager_keys[key] = f"{type(e).__name__}: {e}"
         print(f"[agent] WARNING: graph {key} failed, eager from now on for this key ({type(e).__name__}: {e})", file=sys.stderr, flush=True)
 
@@ -289,7 +366,15 @@ class GraphedAct:
             idx = torch.cat([torch.arange(b, device=self.device), torch.zeros(bp - b, dtype=torch.long, device=self.device)])
             obs, state = obs.index(idx), state.index(idx)
         if packed:
-            return first_rows(self.eager(obs, state, temp, np.append(lengths, np.zeros(bp - b, np.int64))), b, bp)
+            lengths = np.append(lengths, np.zeros(bp - b, np.int64))
+            part = ("packed", *key[1:])
+            if bp > PARTS_MAX or part in self.eager_keys:
+                return first_rows(self.eager(obs, state, temp, lengths), b, bp)
+            try:
+                return first_rows(self._packed(obs, state, float(temp), lengths), b, bp)
+            except Exception as e:
+                self._fall_back(part, e)
+                return first_rows(self.eager(obs, state, temp, lengths), b, bp)
         split = core_kernel.check(self.net.core, self.device) == "fused"
         if split:
             state = (state if isinstance(state, core_kernel.Slots) else core_kernel.Slots(state, torch.arange(bp, device=self.device))).reads()
@@ -476,7 +561,7 @@ class ModelPolicy:
         if cuda_rng is not None:
             torch.cuda.set_rng_state(cuda_rng, self.device)
         return {"batches": sizes, "widths": widths, "temps": list(temps), "shapes": len(sizes) * len(widths) * len(temps),
-                "graphs": None if self.graphed is None else len(self.graphed.graphs), "out_of_memory": failed,
+                "graphs": None if self.graphed is None else self.graphed.count(), "out_of_memory": failed,
                 "seconds": round(time.perf_counter() - start, 3)}
 
     def serves(self, name: str) -> bool:
@@ -828,7 +913,7 @@ class ModelPolicy:
 
     def stats(self) -> dict:
         return {"batches": self.batches, "rows": self.rows, "swaps": self.swaps, "version": self.version,
-                "graphs": 0 if self.graphed is None else len(self.graphed.graphs),
+                "graphs": 0 if self.graphed is None else self.graphed.count(),
                 "graph_eager": {} if self.graphed is None else {str(k): v for k, v in self.graphed.eager_keys.items()},
                 "act_errors": self.act_errors, "act_ms": _ms(self.act_ms)}
 
