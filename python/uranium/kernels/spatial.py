@@ -1,3 +1,4 @@
+import contextlib
 import sys
 from types import MethodType
 
@@ -84,6 +85,21 @@ def _location(self, ar, s8, skips):
     for up, y in zip(self.ups[:3], (skips[2], skips[1], skips[0]), strict=True):
         x = mod.join(up(x), y.contiguous())
     return mod.tail(self.ups[3](x), self.out.weight, self.out.bias)
+
+
+@contextlib.contextmanager
+def encoders(*spatial):
+    old = [m.__dict__.get("forward") for m in spatial]
+    for m in spatial:
+        m.forward = MethodType(_forward, m)
+    try:
+        yield
+    finally:
+        for m, f in zip(spatial, old, strict=True):
+            if f is None:
+                del m.forward
+            else:
+                m.forward = f
 
 
 def install(net, device, precision: str) -> None:

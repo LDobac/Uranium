@@ -34,6 +34,7 @@ ROLL_SHAPES = (("e_self", (2, J)), ("e_priv", (2, J)), ("lat", (2, J)), ("pers_s
                ("lat_den", (J,)), ("k_self", (2, 2)), ("k_priv", (2, 2)), ("k_lat", (2, 2)))
 ENGAGE, ARRIVE = 0, 1
 ENC_ROWS = 32
+PACK_ROWS = 128
 SAMPLE_STARTS = 32
 ENTITY_FIELDS = ("entity_cat", "entity_cont", "entity_mask", "entity_cell", "entity_pos", "unit_cap", "is_building")
 
@@ -223,11 +224,13 @@ class GatePass:
         self.buf = None
         from uranium import kernels
         from uranium.device import FEED_HOST, GATE_FAST, feed_host, gate_fast
-        from uranium.kernels import belief as belief_kernel
+        from uranium.kernels import belief as belief_kernel, core as core_kernel, pack, spatial
 
+        net = self.model.net
+        self.used = {**core_kernel.applied(net.core, self.device), **pack.applied(net.encoder.entity, self.device), **spatial.applied(net, self.device, "f32")} if gate_fast() else {}
         self.host = feed_host(self.device)
         self.impl = kernels.meta(self.model.net, self.device, extra={FEED_HOST: "on" if self.host else "off", GATE_FAST: "on" if gate_fast() else "off",
-                                                                       **kernels.act_only(), **belief_kernel.applied(self.model.belief, self.device)})
+                                                                       **kernels.act_only(), **self.used, **belief_kernel.applied(self.model.belief, self.device)})
         self.hosted = None
         self.starts = self._start_keys(starts or [])
         self.branch = self._branch_keys()
@@ -415,6 +418,7 @@ class GatePass:
     def measure(self, win, rows: np.ndarray, raw: dict) -> None:
         import torch
 
+        from uranium.kernels import core as core_kernel, spatial
         from uranium.model.core import State
         from uranium.model.stage1 import ema_targets
         from uranium.model.world import target_masks
@@ -439,7 +443,8 @@ class GatePass:
         tl, tl_want = self._timeline(rows, raw, valid_np, units)
         tail = self.policy_tail
         self.ema_cache = {}
-        with torch.no_grad():
+        maps = [net.encoder.spatial, *([] if wm.ema is None else [wm.ema.enc.spatial])] if self.used.get(spatial.SPATIAL_FUSE) == "fused" else []
+        with torch.no_grad(), spatial.encoders(*maps):
             x_target = ema_targets(wm, win, T + self.reach, seg) if self.cfg.latent else None
             for s0 in range(0, T, seg):
                 s1 = s0 + seg
@@ -447,7 +452,10 @@ class GatePass:
                 enc = self._encode(obs)
                 x = enc.x.view(L, seg, -1)
                 base = net.core.refresh(st)
-                gr, uu, st, _ = net.core.seq_bank(x, st, win.first[:, s0:s1])
+                if self.used.get(core_kernel.CORE_LOOP) == "fused":
+                    gr, uu, st = core_kernel.seq(net.core, x, base, win.first[:, s0:s1])
+                else:
+                    gr, uu, st, _ = net.core.seq_bank(x, st, win.first[:, s0:s1])
                 ctx = {"s0": s0, "s1": s1, "enc": enc, "obs": obs, "gr": gr, "u": uu, "base": base, "x": x, "masks": masks, "masks_all": masks_all, "units": units, "valid": valid_np,
                        "game": game_np, "pers": pers, "rows": rows, "raw": raw, "tail": tail, "x_target": x_target}
                 self._rows(win, ctx)
@@ -728,25 +736,28 @@ class GatePass:
         import torch
 
         from uranium.device import gate_fast
+        from uranium.kernels import pack
         from uranium.model.encoder import Encoded
 
         net = self.model.net
         m = obs.entity_mask
         rows, n = m.shape
-        if not gate_fast() or rows <= ENC_ROWS:
+        packed = self.used.get(pack.ENTITY_PACK) == "on"
+        if not packed and (not gate_fast() or rows <= ENC_ROWS):
             got = net.encode(obs) if encoder is None else encoder(obs)
             return got.x if x_only else got
         last = (m.long() * torch.arange(1, n + 1, device=m.device)).amax(1)
         order = torch.argsort(last, stable=True)
         tops = last[order].cpu().numpy()
         out = None
-        for a in range(0, rows, ENC_ROWS):
-            b = min(rows, a + ENC_ROWS)
+        step = PACK_ROWS if packed else ENC_ROWS
+        for a in range(0, rows, step):
+            b = min(rows, a + step)
             idx = order[a:b]
             k = max(1, int(tops[b - 1]))
             sub = obs.index(idx)
             sub = replace(sub, **{f: getattr(sub, f)[:, :k] for f in ENTITY_FIELDS})
-            got = net.encode(sub) if encoder is None else encoder(sub)
+            got = (net.encoder if encoder is None else encoder)(sub, tops[a:b] if packed else None)
             if x_only:
                 if out is None:
                     out = got.x.new_empty((rows,) + tuple(got.x.shape[1:]))

@@ -60,6 +60,7 @@ def cmd_run(a) -> int:
     if backend == "cuda":
         alloc_default()
     udev.configure(backend)
+    udev.infer_defaults(backend)
     udev.gate_defaults(a.device)
     wm = _cfg_json(a.wm_config)
     loaded = gl.load(a.ckpt, a.device, WMConfig(**wm) if wm else None, _cfg_json(a.belief_config))

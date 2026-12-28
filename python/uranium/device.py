@@ -69,6 +69,14 @@ def configure(backend: str) -> None:
         os.environ.setdefault(k, v)
 
 
+INFER_DEFAULTS = {"cuda": {"URANIUM_BELIEF_LOOP": "fused", "URANIUM_SELECT_LOOP": "fused"}}
+
+
+def infer_defaults(backend: str, environ=None) -> dict:
+    environ = os.environ if environ is None else environ
+    return {k: environ.setdefault(k, v) for k, v in INFER_DEFAULTS.get(backend, {}).items()}
+
+
 IMPL_SWITCHES = (
     "URANIUM_LOC_ROWS", "URANIUM_LOC_OUT", "URANIUM_H2D", "URANIUM_BIAS_GRAD", "URANIUM_CONV_WGRAD", "URANIUM_LINEAR_WGRAD",
     "URANIUM_ENTITY_ATTN", "URANIUM_ADAM", "URANIUM_COMPILE", "URANIUM_COMPILE_DYNAMIC", "URANIUM_COMPILE_RNG", "URANIUM_INFER_GRAPH",

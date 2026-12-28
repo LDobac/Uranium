@@ -1,4 +1,5 @@
 import json
+import os
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -1232,8 +1233,10 @@ def test_gate_records_used_belief_kernel_060_r1(tiny, monkeypatch):
     monkeypatch.setenv("URANIUM_SMALL_LINEAR", "fused")
     monkeypatch.setenv("URANIUM_SPATIAL_FUSE", "fused")
     monkeypatch.setenv("URANIUM_BYPASS_FUSE", "fused")
+    monkeypatch.setenv("URANIUM_GATE_FAST", "on")
     p = _pass(tiny, tiny["base"] / "belief_loop")
     try:
+        assert p.used == {"URANIUM_CORE_LOOP": "torch", "URANIUM_ENTITY_PACK": "off", "URANIUM_SPATIAL_FUSE": "torch"}
         assert {"URANIUM_BYPASS_FUSE=torch", "requested:URANIUM_BYPASS_FUSE=fused", "URANIUM_SPATIAL_FUSE=torch", "requested:URANIUM_SPATIAL_FUSE=fused", "URANIUM_SMALL_LINEAR=torch", "URANIUM_CORE_LOOP=torch", "requested:URANIUM_CORE_LOOP=fused", "URANIUM_SELECT_LOOP=torch", "requested:URANIUM_SELECT_LOOP=fused", "URANIUM_ENTITY_PACK=off", "requested:URANIUM_ENTITY_PACK=on"} <= set(p.impl)
         assert "URANIUM_BELIEF_LOOP=torch" in p.impl and "requested:URANIUM_BELIEF_LOOP=fused" in p.impl
     finally:
@@ -1300,6 +1303,29 @@ def test_gate_defaults_gpu_only():
     assert gate_defaults("cuda", env)[FEED_HOST] == "off" and env[GATE_FAST] == "on"
 
 
+def test_inference_defaults_do_not_reach_training_032_r19_060_r1(monkeypatch):
+    from uranium import device
+    from uranium.agent import cli
+    from uranium.agent import model as am
+
+    keys = ("URANIUM_BELIEF_LOOP", "URANIUM_SELECT_LOOP")
+    env = {}
+    assert device.infer_defaults("cuda", env) == dict.fromkeys(keys, "fused") == env
+    assert device.infer_defaults("cuda", env := {keys[0]: "torch"})[keys[0]] == "torch" and env[keys[1]] == "fused"
+    assert device.infer_defaults("cpu", env := {}) == {} == device.infer_defaults("rocm", env) == env
+    for k in (*keys, "URANIUM_ENTITY_PACK", *device.IMPL_DEFAULTS["cuda"]):
+        monkeypatch.setenv(k, "")
+        monkeypatch.delenv(k)
+    monkeypatch.setattr(device, "alloc_guard", lambda: None)
+    monkeypatch.setattr(torch.backends.cudnn, "benchmark", torch.backends.cudnn.benchmark)
+    device.configure("cuda")
+    assert not any(k in os.environ for k in keys)
+    monkeypatch.setattr(device, "resolve", lambda backend: ("cuda", torch.device("cpu"), "bf16"))
+    monkeypatch.setattr(am, "ModelPolicy", lambda *a, **k: [os.environ.get(x) for x in (*keys, "URANIUM_ENTITY_PACK")])
+    a = SimpleNamespace(backend="auto", checkpoint="c", capacity=1, batch=1, feat_threads=1, sample="argmax", seed=0)
+    assert cli.make_model(a) == ["fused", "fused", None]
+
+
 def test_gate_run_rocm_refuses_expandable_060_r9(tmp_path, monkeypatch):
     import torch
 
@@ -1349,6 +1375,55 @@ def test_gate_gpu_switches_same_032_r19_060_r1(tiny, monkeypatch):
     _assert_same_run(ref, fast, rtol=1e-5, atol=1e-6)
     impl = json.loads((fast / "gate.json").read_text(encoding="utf-8"))["impl"]
     assert "URANIUM_FEED_HOST=on" in impl and "URANIUM_GATE_FAST=on" in impl
+
+
+@pytest.mark.gpu
+def test_gate_act_kernels_same_as_reference_gpu_032_r19_060_r1(tiny, monkeypatch):
+    from uranium import train
+    from uranium.device import FEED_HOST, GATE_FAST
+    from uranium.diag.gate import load as gl
+    from uranium.diag.gate import measure as gm
+    from uranium.model.world import WMConfig
+    from test_train_stage1 import BELIEF, TINY
+
+    if not torch.cuda.is_available():
+        pytest.skip("no GPU")
+    monkeypatch.setattr(torch.backends.cuda.matmul, "allow_tf32", False)
+    monkeypatch.setattr(torch.backends.cudnn, "allow_tf32", False)
+    sizes = {k: dict(v) for k, v in TINY.items()}
+    sizes["entity"].update(d_model=384, heads=12)
+    sizes["spatial"].update(scatter_channels=32)
+    sizes["summary"].update(x=256)
+    sizes["core"].update(hidden=512, input=256, gru_norm=True, gru_form="dreamer", inp_norm=True)
+    sizes["memory"].update(d_model=256, layers=2, heads=4, read_heads=4, ffn=512, tokens=32)
+    wm = WMConfig(action=16, sample=16)
+    tr = train.Trainer(train.TrainCfg(lanes=2, steps=32, segment=16, seed=5, game_workers=2, label_threads=2), tiny["items"], "cpu", net_sizes=sizes, wm_cfg=wm,
+                       belief_kw=BELIEF, feed_opt={"sources": tiny["sources"]}, provisional=True)
+    ckpt = tiny["base"] / "ckpt_kernels"
+    try:
+        ckpt.mkdir()
+        tr.save(ckpt)
+    finally:
+        tr.close()
+    loaded = gl.load(ckpt, "cuda", wm, BELIEF)
+    cfg = gm.GateCfg(lanes=2, steps=32, segment=16, save_every=2, label_threads=2, game_workers=2, probe_rows=PROBE_ROWS)
+    keys = {"URANIUM_CORE_LOOP": "fused", "URANIUM_ENTITY_PACK": "on", "URANIUM_SPATIAL_FUSE": "fused"}
+    monkeypatch.setenv(FEED_HOST, "on")
+    monkeypatch.setenv(GATE_FAST, "on")
+    outs = []
+    for on in (False, True):
+        for k, v in keys.items():
+            monkeypatch.setenv(k, v if on else {"fused": "torch", "on": "off"}[v])
+        outs.append(tiny["base"] / f"acts_{on}")
+        p = gm.GatePass(loaded, tiny["items"], "cuda", outs[-1], cfg, starts=tiny["starts"], feed_opt={"sources": tiny["sources"]})
+        try:
+            assert p.used == (keys if on else {})
+            assert p.run()
+        finally:
+            p.close()
+    impl = json.loads((outs[1] / "gate.json").read_text(encoding="utf-8"))["impl"]
+    assert {f"{k}={v}" for k, v in keys.items()} <= set(impl)
+    _assert_same_run(*outs, rtol=1e-4, atol=1e-5)
 
 
 def test_gate_fast_resume_same_032_r19(tiny, monkeypatch):

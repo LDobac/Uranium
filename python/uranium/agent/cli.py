@@ -14,6 +14,7 @@ def make_model(a):
 
     backend, dev, precision = device.resolve(None if a.backend == "auto" else a.backend)
     device.configure(backend)
+    device.infer_defaults(backend)
     return ModelPolicy(a.checkpoint, dev, precision, capacity=a.capacity, batch=a.batch, feat_threads=a.feat_threads, sample=a.sample,
                        seed=a.seed)
 

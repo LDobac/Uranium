@@ -110,13 +110,16 @@ class Writes:
         bank.g.index_copy_(0, at, self.g.to(bank.g.dtype))
         bank.n.index_copy_(0, at, self.n)
 
+    def fill_(self, h, k, v) -> None:
+        h[self.due, self.slot] = self.h.to(h.dtype)
+        k[self.due, :, self.slot] = self.k.to(k.dtype)
+        v[self.due, :, self.slot] = self.v.to(v.dtype)
+
     def state(self, s):
         if self.h is None:
             return type(s)(self.g.to(s.g.dtype), s.h, s.k, s.v, self.n)
         out = type(s)(self.g.to(s.g.dtype), s.h.clone(), s.k.clone(), s.v.clone(), self.n)
-        out.h[self.due, self.slot] = self.h.to(s.h.dtype)
-        out.k[self.due, :, self.slot] = self.k.to(s.k.dtype)
-        out.v[self.due, :, self.slot] = self.v.to(s.v.dtype)
+        self.fill_(out.h, out.k, out.v)
         return out
 
 
@@ -145,6 +148,25 @@ def _read_rows(core, x, s, at):
     pk, pv = (_flat(t) for t in core.pos_kv_cached())
     r, u, g = _read(core, load("core_loop"), x, _flat(s.g if at is None else s.g[at]), _flat(s.k), _flat(s.v), pk, pv, s.n, at)
     return torch.cat([g, r], 1), u, Writes(g, (s.n if at is None else s.n[at]) + 1)
+
+
+@torch.no_grad()
+def seq(core, x, s, first):
+    mod = load("core_loop")
+    pk, pv = (_flat(t) for t in core.pos_kv_cached())
+    x, g, n = _flat(x), _flat(s.g), s.n
+    h, k, v = s.h.clone(), s.k.float().clone().contiguous(), s.v.float().clone().contiguous()
+    outs, us = [], []
+    for i, due in enumerate(core.write_rows(n, first, x.shape[1])):
+        g, n = torch.where(first[:, i, None], 0.0, g), torch.where(first[:, i], 0, n)
+        r, u, g = _read(core, mod, x[:, i], g, k, v, pk, pv, n, None)
+        if due.numel():
+            due = due.to(g.device)
+            Writes(g, n, due, n[due] // core.every % core.tokens, *_write(core, mod, _flat(g[due]), k, v, pk, pv, n, due)).fill_(h, k, v)
+        outs.append(torch.cat([g, r], 1))
+        us.append(u)
+        n = n + 1
+    return torch.stack(outs, 1), torch.stack(us, 1), type(s)(g, h, k, v, n)
 
 
 @torch.no_grad()

@@ -77,6 +77,11 @@ def filled(cfg, c, n):
     return c.refresh(State(s.g, s.h, s.k, s.v, torch.tensor(n, device="cuda")))
 
 
+def seen(c, s):
+    ok = c.ages(s.n // c.every)[1]
+    return State(s.g, s.h * ok[:, :, None, None], s.k * ok[:, None, :, None], s.v * ok[:, None, :, None], s.n)
+
+
 def close(got, want):
     for f in fields(State):
         torch.testing.assert_close(getattr(got, f.name), getattr(want, f.name), rtol=1e-3, atol=2e-4, msg=lambda m, k=f.name: f"{k}: {m}")
@@ -131,6 +136,32 @@ def test_core_loop_graph_reads_then_writes_due_rows_gpu_032_r19(monkeypatch):
             assert w.due.tolist() == [i for i, v in enumerate(n) if v % 8 == 7]
             close(w.state(s), c.step(x, s)[2])
         g.reset()
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("b,t", [(8, 16), (3, 21)])
+def test_core_loop_seq_same_as_reference_with_resets_gpu_032_r19_060_r1(monkeypatch, b, t):
+    if not torch.cuda.is_available():
+        pytest.skip("no CUDA / ROCm device")
+    cfg, c = core()
+    c = c.cuda()
+    monkeypatch.setenv(ck.CORE_LOOP, "fused")
+    assert ck.check(c, "cuda") == "fused"
+    s = filled(cfg, c, [(3 + 509 * i) % 1500 for i in range(b)])
+    first = torch.rand(b, t, device="cuda") < 0.08
+    first[0], first[1, 5], first[1, 6] = False, True, True
+    x = torch.randn(b, t, cfg.summary.x, device="cuda")
+    before = [getattr(s, f.name).clone() for f in fields(State)]
+    with torch.no_grad():
+        want, u, st, _ = c.seq_bank(x, s, first)
+        got, v, nxt = ck.seq(c, x, s, first)
+        more, _, end, _ = c.seq_bank(x, st)
+        again, _, last = ck.seq(c, x, nxt, torch.zeros_like(first))
+    for a, r in ((got, want), (v, u), (again, more)):
+        torch.testing.assert_close(a, r, rtol=1e-3, atol=2e-4)
+    close(seen(c, nxt), seen(c, st))
+    close(seen(c, last), seen(c, end))
+    assert all(torch.equal(x, getattr(s, f.name)) for x, f in zip(before, fields(State), strict=True))
 
 
 @pytest.mark.gpu
