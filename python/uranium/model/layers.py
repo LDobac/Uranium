@@ -121,8 +121,10 @@ class Stem(nn.Module):
         self.conv = conv3x3(c_in, c_out)
         self.norm = group_norm(c_out)
 
-    def forward(self, x):
-        return F.relu(self.norm(self.conv(x)))
+    def forward(self, x, pad: int = 0):
+        c = self.conv
+        y = F.conv2d(x, F.pad(c.weight, (0, 0, 0, 0, 0, pad)), c.bias, c.stride, c.padding) if pad else c(x)
+        return F.relu(self.norm(y))
 
 
 class DownBlock(nn.Module):

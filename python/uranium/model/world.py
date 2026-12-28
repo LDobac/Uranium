@@ -11,7 +11,7 @@ from uranium.model.batch import ActionBatch, ObsBatch
 from uranium.model.bins import BinLayout
 from uranium.model.config import UraniumNetConfig
 from uranium.model.core import Bank, State
-from uranium.model.encoder import Encoded, Encoder
+from uranium.model.encoder import Encoded, Encoder, ema_front, ema_out, ema_rows, spanned_x
 from uranium.model.heads import ActionTable, coarse_cells, threshold_mask
 from uranium.model.layers import Mlp, call_linear, simnorm
 from uranium.model.rollout import Imaginer, chunk_call
@@ -189,6 +189,11 @@ class EmaEncoder(nn.Module):
     def grouped(self, obs: ObsBatch, n, group: int, fns=None):
         self.enc.eval()
         return self.enc.grouped_x(obs, n, group) if fns is None else self.enc.grouped_static(obs, n, group, fns)
+
+    @torch.no_grad()
+    def spanned(self, parts: list, group: int, fns=None) -> list:
+        self.enc.eval()
+        return spanned_x(self.enc, parts, group, fns or (ema_front, ema_rows, ema_out))
 
 
 class WorldModel(nn.Module):

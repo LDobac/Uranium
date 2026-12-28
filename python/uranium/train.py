@@ -41,6 +41,8 @@ ALLOC_DEFAULT = "expandable_segments:True,pinned_max_round_threshold_mb:8"
 FEED_HOST = "URANIUM_FEED_HOST"
 PAD_ENTITIES = "URANIUM_TRAIN_PAD_ENTITIES"
 PREFETCH = "URANIUM_TRAIN_PREFETCH"
+MAP_SUMMARY = "URANIUM_TRAIN_MAP_SUMMARY"
+MAP_DONE = "map_done"
 PAD_UNITS = ("off", "16", "32", "64", "128", "512")
 CUDA_TRAIN_DEFAULTS = {"URANIUM_TRAIN_COMPILE": "default", FEED_HOST: "on", "URANIUM_TRAIN_ASYNC_PUSH": "on"}
 STAGE1_CUDA_DEFAULTS = {"URANIUM_TRAIN_GRAPH": "on", PAD_ENTITIES: "64"}
@@ -227,6 +229,8 @@ class Data:
         return s.float().reshape(lanes, n, -1)
 
     def obs(self, a: int, b: int):
+        import torch
+
         from uranium.model.batch import ObsBatch
 
         n = pad_entities(max(1, int(self.rows["n_self"][:, a:b].max())))
@@ -245,7 +249,7 @@ class Data:
                         entity_cell=f("entity_cell", True).long(), entity_pos=f("entity_pos", True).float(),
                         spatial=ex["spatial"].reshape(lead, *ex["spatial"].shape[2:]), scalar=f("scalar").float(), scalar_cat=f("scalar_cat").long(),
                         type_mask=f("type_mask").bool(), unit_cap=f("unit_cap", True).bool(),
-                        loc_class_mask=ex["loc_class_mask"].reshape(lead, *ex["loc_class_mask"].shape[2:]).bool(),
+                        loc_class_mask=ex["loc_class_mask"].reshape(lead, *ex["loc_class_mask"].shape[2:]).view(torch.bool),
                         is_building=f("is_building", True).bool(), last_action_unknown=self.lau[:, a:b].reshape(lead))
 
     def actions(self, a: int, b: int):
@@ -271,6 +275,35 @@ def saved_layout(meta: dict) -> tuple:
 
 def prefetch_on() -> bool:
     return env_choice(PREFETCH, ("off", "on"), "off") == "on"
+
+
+def host_summary() -> bool:
+    return env_choice(MAP_SUMMARY, ("device", "host"), "device") == "host"
+
+
+def summary_applied(device) -> dict:
+    from uranium.device import feed_host
+
+    return {MAP_SUMMARY: "host" if feed_host(device) or prefetch_on() else "device"} if host_summary() else {}
+
+
+def opt4_applied(device, lanes: int, mix: float, recompute: bool = True, masks: bool = True) -> dict:
+    from uranium.kernels import feed, rows
+    from uranium.device import train_parts
+    from uranium.model.belief import BELIEF_BATCH, belief_batch
+    from uranium.model.encoder import EMA_SPAN, ema_span, entity_split
+    from uranium.model.stage1 import ema_group, train_graph
+    from uranium.model.wgrad import wgrad_batch, wgrad_segments
+
+    graph = recompute and device.type == "cuda" and train_graph() == "on"
+    dense = graph and (wgrad_batch() or wgrad_segments() > 0) or device.type == "cuda" and wgrad_batch() and "core" in train_parts()
+    out = {**feed.applied(device, recompute and train_graph() != "off" and entity_split() > 0 and masks), **summary_applied(device),
+           **rows.applied(device, dense and lanes <= rows.MAX_ROWS)}
+    if belief_batch() and not (graph and mix > 0):
+        out[BELIEF_BATCH] = "off"
+    if ema_span() > 1 and not ema_group():
+        out[EMA_SPAN] = "off"
+    return out
 
 
 @dataclass
@@ -413,7 +446,7 @@ class Trainer:
         from uranium.kernels import belief as belief_kernel
 
         try:
-            self.kernels = kernels.meta(self.model.net, self.device, train=True, extra={**kernels.act_only(), **belief_kernel.applied(self.model.belief, self.device, train=True)})
+            self.kernels = kernels.meta(self.model.net, self.device, train=True, extra={**kernels.act_only(), **opt4_applied(self.device, cfg.lanes, cfg.belief_mix, self.recompute, self.model.net.encoder.entity.mask_kernel_fits()), **belief_kernel.applied(self.model.belief, self.device, train=True)})
         except (kernels.KernelError, ValueError):
             self.ctx.close()
             raise
@@ -581,10 +614,10 @@ class Trainer:
             else:
                 held = la
         tally: dict = {}
-        rows, raw = self._prep(feed, c.rows, c.bc_label, la.rows if la is not None else None, tally)
+        rows, raw = self._prep(feed, c.rows, c.bc_label, la.rows if la is not None else None, tally, (c, la))
         return Ahead(held, ended, c, la, pos, rows, raw, tally)
 
-    def _prep(self, feed, main_rows: np.ndarray, bc_label: np.ndarray, la_rows: np.ndarray | None, tally: dict) -> tuple:
+    def _prep(self, feed, main_rows: np.ndarray, bc_label: np.ndarray, la_rows: np.ndarray | None, tally: dict, chunks: tuple | None = None) -> tuple:
         r = self.reach
         extra = la_rows[:, :r] if la_rows is not None else np.zeros((main_rows.shape[0], r), tf.ROW)
         rows = np.concatenate([main_rows, extra], 1)
@@ -599,7 +632,34 @@ class Trainer:
         ok = (rows["flags"] & tf.ROW_VALID) != 0
         self.cache.keep({items[int(i)].key for i in np.unique(rows["item"][ok])} | {it.key for it in nxt})
         tf.tally_rows(tally, feed, main_rows, bc_label, feed.sources)
+        if chunks is not None and chunks[0] is not None and chunks[0].compact is not None and host_summary():
+            self._host_flipped_map(chunks, rows, raw)
         return rows, raw
+
+    def _host_flipped_map(self, chunks: tuple, rows: np.ndarray, raw: dict) -> None:
+        raw[MAP_DONE] = True
+        flip = self._flipped(rows)
+        if not flip.any():
+            return
+        main, la = chunks
+        t, threads = main.rows.shape[1], self.cfg.label_threads
+        got = np.zeros((*rows.shape, self.n_map), np.float32)
+        head = flip[:, :t]
+        got[:, :t][head] = main.map_summary(head, wmlabel.MAP_BLOCKS, threads)
+        if la is not None:
+            pick = np.zeros(la.rows.shape, np.bool_)
+            pick[:, :rows.shape[1] - t] = flip[:, t:]
+            got[:, t:][flip[:, t:]] = la.map_summary(pick, wmlabel.MAP_BLOCKS, threads)
+        self._put_flipped(got[flip], flip, raw)
+
+    def _put_flipped(self, values: np.ndarray, flip: np.ndarray, raw: dict) -> None:
+        b, w = self.map_bins.bin(values, threads=self.cfg.label_threads)
+        raw["self_bin"][flip, -self.n_map:] = b
+        raw["self_w"][flip, -self.n_map:] = w
+
+    @staticmethod
+    def _flipped(rows: np.ndarray) -> np.ndarray:
+        return ((rows["flags"] & tf.ROW_VALID) != 0) & (rows["sym"] != 0)
 
     def _ahead_drop(self) -> None:
         f, self._ahead = getattr(self, "_ahead", None), None
@@ -638,7 +698,8 @@ class Trainer:
             return None
         la = self._lookahead()
         la_rows = self.held.rows if la is not None else None
-        rows, raw = self._prep(self.feed, main.rows, main.bc_label, la_rows, self.counters.setdefault("labels", {}))
+        rows, raw = self._prep(self.feed, main.rows, main.bc_label, la_rows, self.counters.setdefault("labels", {}),
+                               (main.chunk, self.held if la is not None else None))
         return self._build(main, la, rows, raw)
 
     def _finish_window(self, win, main: Data, raw: dict):
@@ -672,8 +733,8 @@ class Trainer:
     def _flipped_map(self, main: Data, la: Data | None, rows: np.ndarray, raw: dict) -> None:
         import torch
 
-        flip = ((rows["flags"] & tf.ROW_VALID) != 0) & (rows["sym"] != 0)
-        if not flip.any():
+        flip = self._flipped(rows)
+        if raw.pop(MAP_DONE, False) or not flip.any():
             return
         seg = self.cfg.segment
         parts = [main.map_summary(a, min(main.steps, a + seg)) for a in range(0, main.steps, seg)]
@@ -682,16 +743,17 @@ class Trainer:
         ms = torch.cat(parts, 1).cpu().numpy()
         full = np.zeros((rows.shape[0], rows.shape[1], self.n_map), np.float32)
         full[:, :ms.shape[1]] = ms
-        b, w = self.map_bins.bin(full[flip], threads=self.cfg.label_threads)
-        raw["self_bin"][flip, -self.n_map:] = b
-        raw["self_w"][flip, -self.n_map:] = w
+        self._put_flipped(full[flip], flip, raw)
 
     def _grad_terms(self, win, st, drop) -> dict:
         import torch
 
-        from uranium.model.stage1 import window_loss
+        from uranium.model.stage1 import terms_once, window_loss
 
         m = self.model
+        together = terms_once()
+        if together:
+            return self._terms_once(win, st, drop, together)
         trunk = [p for p in list(m.net.encoder.parameters()) + list(m.net.core.parameters()) if p.requires_grad]
         cuda = self.device.type == "cuda"
         cpu_rng = torch.get_rng_state()
@@ -723,6 +785,23 @@ class Trainer:
             k += 1
         return out, vals
 
+    def _terms_once(self, win, st, drop, together: int) -> tuple:
+        import torch
+
+        from uranium.model import seggraph
+        from uranium.model.stage1 import window_terms
+
+        m = self.model
+        cuda = self.device.type == "cuda"
+        trunk = [p for p in list(m.net.encoder.parameters()) + list(m.net.core.parameters()) if p.requires_grad]
+
+        def run():
+            with torch.random.fork_rng(devices=[self.device] if cuda else []), torch.autocast(self.device.type, dtype=torch.bfloat16, enabled=cuda):
+                return window_terms(m, win, st, drop, self.weights, self._run_segment(), self.cfg.g_grad_cut, self._mem_clip, trunk, together)
+
+        graphs = seggraph.current(m) if cuda else None
+        return run() if graphs is None else graphs.in_pool(run)
+
     def _module_names(self) -> list[str]:
         names = {id(p): n for n, p in self.model.named_parameters()}
         return [".".join(names[id(p)].split(".")[:2]) for p in self.params]
@@ -742,7 +821,7 @@ class Trainer:
         import torch
 
         from uranium.model.core import State
-        from uranium.model.stage1 import SIMNORM, simnorm_sites, train_graph, window_forward, window_loss
+        from uranium.model.stage1 import SIMNORM, simnorm_sites, terms_once, train_graph, window_forward, window_loss
 
         if self.device.type == "cuda":
             torch.cuda.reset_peak_memory_stats(self.device)
@@ -760,7 +839,7 @@ class Trainer:
         st = State(g, h, h.new_empty(0), h.new_empty(0), n)
         every = self.cfg.grad_terms_every
         check = every > 0 and (self.step == 0 or (self.step + 1) % every == 0)
-        if check and self.device.type == "cuda" and train_graph() == "on":
+        if check and self.device.type == "cuda" and train_graph() == "on" and not terms_once():
             from uranium.model import seggraph
 
             self.opt.zero_grad(set_to_none=True)

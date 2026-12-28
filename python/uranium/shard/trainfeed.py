@@ -289,6 +289,7 @@ def _bind(lib: ctypes.CDLL) -> ctypes.CDLL:
         "ur_feed_open_files": (i32, [vp, vp, vp]),
         "ur_feed_free": (None, [vp]),
         "ur_feed_map_spec": (i32, [vp]),
+        "ur_feed_map_summary": (i32, [vp, vp, vp, vp, u32, vp, vp, u64, u32, u32, vp]),
         "ur_feed_layout_count": (u32, []),
         "ur_feed_layout_get": (i32, [u32, vp]),
     }
@@ -400,6 +401,15 @@ class Chunk:
         self.static = self._view("static", int(self.head["n_static"])) if feed.opt.compact else None
         self._event = None
         self.released = False
+
+    def map_summary(self, pick: np.ndarray, blocks: int, threads: int = 1) -> np.ndarray:
+        at = np.flatnonzero(pick).astype("<u4")
+        slot = np.ascontiguousarray(self.rows["static_slot"].reshape(-1)[at])
+        out = np.zeros((at.size, feat.SPATIAL * blocks * blocks), np.float32)
+        c = self.compact
+        _check(self._feed._lib.ur_feed_map_summary(_p(c["map_bits"]), _p(c["map_count"]), _p(c["map_age"]), _p(self.static), int(self.head["n_static"]), _p(slot), _p(at),
+                                                   at.size, blocks, threads, _p(out)), "feed map summary")
+        return out
 
     def _view(self, name: str, n: int | None = None) -> np.ndarray:
         lay = self._feed.layout
@@ -727,9 +737,29 @@ def _count_table(dev):
     return t
 
 
+@cache
+def _channel_kinds() -> tuple[list, list]:
+    sp = map_spec()
+    kind, at = [0] * feat.SPATIAL, [0] * feat.SPATIAL
+    for k, name in enumerate(("static_channels", "bit_channels", "count_channels")):
+        for i, c in enumerate(sp[name].tolist()):
+            kind[c], at[c] = k, i
+    kind[sp["age_channel"]] = 3
+    return kind, at
+
+
 def expand_spatial(map_bits, map_count, map_age, static, static_slot):
     import torch
 
+    from uranium.kernels import load
+    from uranium.kernels.feed import feed_map_on
+
+    if feed_map_on(map_bits.device):
+        lead = tuple(map_bits.shape[:-2])
+        f = lambda t, k: t.reshape(-1, *t.shape[-k:]).contiguous()
+        got = load("feed_map").expand(f(map_bits, 2), f(map_count, 3), f(map_age, 2), static.contiguous(), static_slot.reshape(-1).contiguous(),
+                                      _count_table(map_bits.device), *_channel_kinds(), NO_STATIC)
+        return got.view(lead + tuple(got.shape[1:]))
     sp = map_spec()
     dev = map_bits.device
     lead = tuple(map_bits.shape[:-2])
@@ -749,6 +779,11 @@ def expand_spatial(map_bits, map_count, map_age, static, static_slot):
 
 
 def expand_loc(loc_bits):
+    from uranium.kernels import load
+    from uranium.kernels.feed import feed_map_on
+
+    if feed_map_on(loc_bits.device):
+        return load("feed_map").unpack(loc_bits.contiguous()).view(*loc_bits.shape[:-1], feat.MAP, feat.MAP)
     return unpack_bits(loc_bits)
 
 

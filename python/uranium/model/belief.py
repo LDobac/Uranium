@@ -15,10 +15,17 @@ from uranium.model.layers import FeedForward, Mlp
 
 BELIEF_SELECT = "URANIUM_BELIEF_SELECT"
 BELIEF_SELECT_MODES = ("off", "on")
+BELIEF_BATCH = "URANIUM_TRAIN_BELIEF_BATCH"
+BELIEF_BATCHES = ("off", "4", "8", "16")
 
 
 def belief_select() -> bool:
     return env_choice(BELIEF_SELECT, BELIEF_SELECT_MODES, "off") == "on"
+
+
+def belief_batch() -> int:
+    v = env_choice(BELIEF_BATCH, BELIEF_BATCHES, "off")
+    return 0 if v == "off" else int(v)
 
 
 @dataclass
@@ -276,13 +283,14 @@ class Belief(nn.Module):
         return (self.value_nll(gr, y) * m).sum() / m.sum().clamp_min(1.0)
 
     @torch.no_grad()
-    def sample(self, gr, m: int = 1, temp: float = 1.0, generator=None, generators=None):
+    def sample(self, gr, m: int = 1, temp: float = 1.0, generator=None, generators=None, noise=None):
         n = gr.shape[0]
         if generators is not None and len(generators) != n:
             raise ValueError(f"belief sample: {len(generators)} generators for {n} rows")
         rows = n * m
         if belief_kernel.check(self, gr.device) == "fused":
-            noise = self.sample_noise(rows, m, gr.device, generator, generators) if temp > 0 else None
+            if noise is None and temp > 0:
+                noise = self.sample_noise(rows, m, gr.device, generator, generators)
             return belief_kernel.sample(self, gr, m, temp, noise).view(n, m, -1)
         x0, ckv = self.start(gr.repeat_interleave(m, 0))
         ckvs = [blk.cross_kv(ckv) if ckv is not None else None for blk in self.blocks]
@@ -300,7 +308,10 @@ class Belief(nn.Module):
             if temp <= 0:
                 pick = lg.argmax(-1)
             else:
-                if generators is not None:
+                if noise is not None:
+                    bmax = lg.shape[-1]
+                    u = noise[rows * a * bmax:rows * b * bmax].view(lg.shape)
+                elif generators is not None:
                     u = torch.cat([torch.empty((m,) + tuple(lg.shape[1:]), dtype=torch.float32, device=g.device).uniform_(1e-6, 1.0 - 1e-6, generator=g)
                                    for g in generators]).to(lg.device)
                 else:
@@ -349,7 +360,8 @@ class Belief(nn.Module):
 
     def draw(self, gr, rate: float, generator=None, cache: dict | None = None):
         if cache is not None and "s" in cache:
-            rng_set(cache["rng"], generator, gr.device)
+            if "rng" in cache:
+                rng_set(cache["rng"], generator, gr.device)
             return cache["s"], cache["pick"]
         with torch.no_grad():
             s = self.normalize_bins(self.sample(gr.detach(), 1, 1.0, generator)[:, 0])
@@ -357,6 +369,21 @@ class Belief(nn.Module):
         if cache is not None:
             cache.update(s=s, pick=pick, rng=rng_get(generator, gr.device))
         return s, pick
+
+    @torch.no_grad()
+    def draw_batch(self, gr, parts: int, rate: float, seek):
+        n, bmax = gr.shape[0], max(self.layout.bins)
+        each = n // parts
+        noise = torch.empty(n * self.layout.values * bmax, dtype=torch.float32, device=gr.device)
+        picks = []
+        for i in range(parts):
+            seek(i)
+            for a, b in self.ranges:
+                size = each * (b - a) * bmax
+                at = n * a * bmax + i * size
+                noise[at:at + size].uniform_(1e-6, 1.0 - 1e-6)
+            picks.append(torch.rand(each, device=gr.device) < rate)
+        return self.normalize_bins(self.sample(gr, 1, 1.0, noise=noise)[:, 0]), torch.cat(picks)
 
     def condition(self, gr, y: BeliefTarget, rate: float, generator=None, cache: dict | None = None):
         values = self.normalize_target(y)

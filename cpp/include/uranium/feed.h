@@ -187,6 +187,8 @@ UR_API int32_t ur_feed_stats(void* h, UrFeedStats* out);
 UR_API int32_t ur_feed_open_files(void* h, uint64_t* now, uint64_t* peak);
 UR_API void ur_feed_free(void* h);
 UR_API int32_t ur_feed_map_spec(UrFeedMapSpec* out);
+UR_API int32_t ur_feed_map_summary(const uint8_t* bits, const uint8_t* count, const float* age, const uint8_t* statics, uint32_t n_static, const uint32_t* slot,
+                                   const uint32_t* rows, uint64_t n, uint32_t blocks, uint32_t threads, float* out);
 UR_API uint32_t ur_feed_layout_count(void);
 UR_API int32_t ur_feed_layout_get(uint32_t index, UrLayoutEntry* out);
 

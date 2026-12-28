@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <chrono>
 #include <condition_variable>
 #include <cstring>
@@ -65,6 +66,53 @@ struct CountTable {
 const CountTable& count_table() {
     static const CountTable t;
     return t;
+}
+
+constexpr uint32_t kSide = 128;
+static_assert(kSide * kSide == kCells);
+
+template <class F>
+void block_means(uint32_t blocks, float* out, F line) {
+    const uint32_t k = kSide / blocks;
+    for (uint32_t by = 0; by < blocks; ++by)
+        for (uint32_t bx = 0; bx < blocks; ++bx) {
+            double s = 0.0;
+            for (uint32_t y = 0; y < k; ++y) s += line((by * k + y) * kSide + bx * k, k);
+            out[by * blocks + bx] = static_cast<float>(s / static_cast<double>(k * k));
+        }
+}
+
+void bit_means(const uint8_t* plane, uint32_t blocks, float* out) {
+    block_means(blocks, out, [&](uint32_t at, uint32_t k) {
+        int s = 0;
+        for (uint32_t b = 0; b < k / 8; ++b) s += std::popcount(plane[at / 8 + b]);
+        return static_cast<double>(s);
+    });
+}
+
+void summary_row(const uint8_t* bits, const uint8_t* count, const float* age, const uint8_t* stat, size_t r, uint32_t blocks, float* out) {
+    const size_t cell = size_t(blocks) * blocks;
+    const float* table = count_table().v;
+    for (uint32_t c = 0; c < UR_FEED_STATIC_CHANNELS; ++c) {
+        float* to = out + kStaticCh[c] * cell;
+        if (stat) bit_means(stat + size_t(c) * kPlane, blocks, to);
+        else std::fill(to, to + cell, 0.0f);
+    }
+    for (uint32_t c = 0; c < UR_FEED_BIT_CHANNELS; ++c) bit_means(bits + (r * UR_FEED_BIT_CHANNELS + c) * kPlane, blocks, out + kBitCh[c] * cell);
+    for (uint32_t c = 0; c < UR_FEED_COUNT_CHANNELS; ++c) {
+        const uint8_t* p = count + (r * UR_FEED_COUNT_CHANNELS + c) * kCells;
+        block_means(blocks, out + kCountCh[c] * cell, [&](uint32_t at, uint32_t k) {
+            double s = 0.0;
+            for (uint32_t x = 0; x < k; ++x) s += static_cast<double>(table[p[at + x]]);
+            return s;
+        });
+    }
+    const float* a = age + r * kCells;
+    block_means(blocks, out + kAgeCh * cell, [&](uint32_t at, uint32_t k) {
+        double s = 0.0;
+        for (uint32_t x = 0; x < k; ++x) s += static_cast<double>(a[at + x]);
+        return s;
+    });
 }
 
 void pack_bits(const float* plane, uint32_t n, uint8_t* out, const char* what) {
@@ -1531,6 +1579,33 @@ UR_API int32_t ur_feed_map_spec(UrFeedMapSpec* out) {
     out->age_channel = kAgeCh;
     std::copy(std::begin(count_table().v), std::end(count_table().v), out->count_table);
     return 0;
+}
+
+UR_API int32_t ur_feed_map_summary(const uint8_t* bits, const uint8_t* count, const float* age, const uint8_t* statics, uint32_t n_static, const uint32_t* slot,
+                                   const uint32_t* rows, uint64_t n, uint32_t blocks, uint32_t threads, float* out) {
+    return guard([&] {
+        if (n == 0) return 0;
+        if (!bits || !count || !age || !slot || !rows || !out || (n_static && !statics) || (blocks != 4 && blocks != 8 && blocks != 16))
+            return fail(UR_FEED_ERR_ARG, "map summary: bad arguments");
+        for (uint64_t i = 0; i < n; ++i)
+            if (slot[i] != UR_FEED_NO_STATIC && slot[i] >= n_static) return fail(UR_FEED_ERR_ARG, "map summary: static slot out of range");
+        const uint32_t t = static_cast<uint32_t>(std::clamp<uint64_t>(threads, 1u, n));
+        auto run = [&](uint32_t k) {
+            for (uint64_t i = n * k / t; i < n * (k + 1) / t; ++i)
+                summary_row(bits, count, age, slot[i] == UR_FEED_NO_STATIC ? nullptr : statics + size_t(slot[i]) * UR_FEED_STATIC_CHANNELS * kPlane, rows[i], blocks,
+                            out + i * UR_FEAT_SPATIAL * blocks * blocks);
+        };
+        struct Pool {
+            std::vector<std::thread> threads;
+            ~Pool() {
+                for (std::thread& th : threads) th.join();
+            }
+        } pool;
+        pool.threads.reserve(t);
+        for (uint32_t k = 1; k < t; ++k) pool.threads.emplace_back(run, k);
+        run(0);
+        return 0;
+    });
 }
 
 UR_API uint32_t ur_feed_layout_count(void) { return static_cast<uint32_t>(sizeof(kFeedLayouts) / sizeof(kFeedLayouts[0])); }

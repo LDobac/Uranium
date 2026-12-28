@@ -6,10 +6,19 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from uranium.device import train_compiled
+from uranium.env import env_choice
 from uranium.kernels import MASKED
+from uranium.kernels.rows import write_rows
 from uranium.model.config import UraniumNetConfig
 from uranium.model.layers import GruCell, call_linear
 from uranium.model.wgrad import WgradBatch, core_outputs, grad_store, wgrad_batch
+
+
+POS_GATHER = "URANIUM_TRAIN_POS_GATHER"
+
+
+def pos_gather() -> bool:
+    return env_choice(POS_GATHER, ("off", "on"), "off") == "on"
 
 
 @dataclass
@@ -188,7 +197,13 @@ class Core(nn.Module):
         p = p * any_ok[:, None, None].to(p.dtype)
         pt = p[..., :self.tokens].to(vh.dtype)
         by_age = pt.gather(2, self.slot_of_age(wc)[:, None, :].expand(b, heads, self.tokens))
+        fold = ext is not None and pos_gather()
+        if fold:
+            pe = p[..., self.tokens].to(vh.dtype)
+            by_age = by_age.scatter_add(2, ext_age[:, None, None].expand(b, heads, 1), pe[..., None])
         out = torch.einsum("bht,bthd->bhd", pt, vh) + torch.einsum("bha,ahd->bhd", by_age, pvh)
+        if fold:
+            return (out + pe[..., None] * split_heads(ev, heads)).reshape(b, -1)
         if ext is not None:
             evh = split_heads(ev, heads)
             pe = p[..., self.tokens].to(evh.dtype)
@@ -247,7 +262,7 @@ class Core(nn.Module):
             n += 1
         return out
 
-    def step_in_block(self, x, first, g, n, alive, ext: Ext, base: State, pk, pv, rows=None, lin=call_linear):
+    def step_in_block(self, x, first, g, n, alive, ext: Ext, base: State, pk, pv, rows=None, lin=call_linear, some=None):
         if first is not None:
             g = torch.where(first[:, None], torch.zeros_like(g), g)
             n = torch.where(first, torch.zeros_like(n), n)
@@ -266,7 +281,7 @@ class Core(nn.Module):
         w_ok = valid & alive[:, None] & (slots[None] != slot[:, None])
         if rows is None:
             write = n % self.every == self.every - 1
-            nh, nk, nv = self.new_token(g, base.k, base.v, pk, pv, wc + 1, w_ok, lin)
+            nh, nk, nv = self.new_token(g, base.k, base.v, pk, pv, wc + 1, w_ok, lin if some is None else some(write))
             wm = write[:, None, None]
             ext = Ext(torch.where(wm, nh.to(ext.h.dtype), ext.h), torch.where(wm, nk.to(ext.k.dtype), ext.k), torch.where(wm, nv.to(ext.v.dtype), ext.v),
                       torch.where(write, slot, ext.slot), ext.ok | write)
@@ -329,13 +344,15 @@ class Core(nn.Module):
             wb = WgradBatch([(self.step_linears(), [b] * t), (self.write_linears(), [b] * t if sched is None else [r.numel() for r in sched])],
                             None if sinks is None else dict(zip(self.sink_linears(), sinks)),
                             None if kept is None else dict(zip(self.sink_linears(), kept)))
+        some = wb is not None and dense and write_rows()
         for t0 in range(0, t, self.every):
             alive = torch.ones_like(n, dtype=torch.bool)
             ext = self.empty_ext(s)
             cap = ext
             for i in range(t0, min(t, t0 + self.every)):
                 out, u, g, n, alive, ext = self.step_in_block(x[:, i], None if first is None else first[:, i], g, n, alive, ext, s, pk, pv,
-                                                                     None if sched is None else sched[i], call_linear if wb is None else wb.step(i))
+                                                                     None if sched is None else sched[i], call_linear if wb is None else wb.step(i),
+                                                                     wb.step_rows(i) if some else None)
                 hit = n % self.every == 0
                 cap = Ext(torch.where(hit[:, None, None], ext.h, cap.h), torch.where(hit[:, None, None], ext.k, cap.k),
                           torch.where(hit[:, None, None], ext.v, cap.v), ext.slot, cap.ok | hit)

@@ -5,12 +5,13 @@ import torch
 import torch.nn.functional as F
 
 from uranium.env import env_choice
+from uranium.kernels.rows import fits, rows_backward, rows_forward
 from uranium.model.layers import call_linear
 
 WGRAD_BATCH = "URANIUM_TRAIN_WGRAD_BATCH"
 WGRAD_BATCH_MODES = ("off", "on")
 WGRAD_SEGMENTS = "URANIUM_TRAIN_WGRAD_SEGMENTS"
-WGRAD_SEGMENTS_MODES = ("off", "1", "2", "4", "8")
+WGRAD_SEGMENTS_MODES = ("off", "1", "2", "4", "8", "16")
 KEEP_LINEAR = "URANIUM_TRAIN_KEEP_LINEAR"
 _STORE = contextvars.ContextVar("uranium_grad_store", default=None)
 _OUTS = contextvars.ContextVar("uranium_core_outputs", default=None)
@@ -74,6 +75,32 @@ class _KeptLinear(torch.autograd.Function):
         return dx, None, None, dy, x
 
 
+class _RowLinear(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x, w, b, on, sy, sx):
+        ctx.save_for_backward(x, w, on)
+        return rows_forward(x, w, b, on)
+
+    @staticmethod
+    def backward(ctx, dy):
+        x, w, on = ctx.saved_tensors
+        dx = rows_backward(dy.contiguous(), w, on) if ctx.needs_input_grad[0] else None
+        return dx, None, None, None, dy, x
+
+
+class _KeptRowLinear(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x, w, y, on, sy, sx):
+        ctx.save_for_backward(x, w, on)
+        return y.clone()
+
+    @staticmethod
+    def backward(ctx, dy):
+        x, w, on = ctx.saved_tensors
+        dx = rows_backward(dy.contiguous(), w, on) if ctx.needs_input_grad[0] else None
+        return dx, None, None, None, dy, x
+
+
 def compute_dtype(w):
     dev = w.device.type
     return torch.get_autocast_dtype(dev) if torch.is_autocast_enabled(dev) else w.dtype
@@ -98,7 +125,7 @@ class WgradBatch:
                 sy, sx = _Sink.apply(w, b, total) if given is None else given[m]
                 self.sinks[m] = (c, w.detach(), None if b is None else b.detach(), sy.split(sizes), sx.split(sizes))
 
-    def call(self, i: int, m, x):
+    def call(self, i: int, m, x, on=None):
         s = self.sinks.get(m)
         if s is None:
             return call_linear(m, x)
@@ -106,10 +133,12 @@ class WgradBatch:
             raise RuntimeError(f"{m} called twice in step {i}: its sink slice holds one call per step (032-R19)")
         self.last[m] = i
         c, w, b, ys, xs = s
+        some = on is not None and fits(w, b, x.shape[0])
         if self.kept is not None:
             n = ys[i].shape[0]
-            return _KeptLinear.apply(x.to(c), w, self.kept[m][i * n:(i + 1) * n], ys[i], xs[i])
-        y = _StepLinear.apply(x.to(c), w, b, ys[i], xs[i])
+            y = self.kept[m][i * n:(i + 1) * n]
+            return _KeptRowLinear.apply(x.to(c), w, y, on, ys[i], xs[i]) if some else _KeptLinear.apply(x.to(c), w, y, ys[i], xs[i])
+        y = _RowLinear.apply(x.to(c).contiguous(), w, b, on, ys[i], xs[i]) if some else _StepLinear.apply(x.to(c), w, b, ys[i], xs[i])
         self.made.setdefault(m, []).append(y)
         return y
 
@@ -118,6 +147,15 @@ class WgradBatch:
             return self.call(i, m, x)
 
         return lin
+
+    def step_rows(self, i: int):
+        def of(on):
+            def lin(m, x):
+                return self.call(i, m, x, on)
+
+            return lin
+
+        return of
 
 
 def sink_linear(mods: list, sinks):

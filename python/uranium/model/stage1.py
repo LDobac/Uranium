@@ -14,7 +14,7 @@ from uranium.model.batch import ActionBatch, ObsBatch
 from uranium.model.belief import Belief, BeliefConfig, BeliefTarget
 from uranium.model.config import UraniumNetConfig
 from uranium.model.core import State
-from uranium.model.encoder import ema_front, ema_out, ema_rows, entity_split, split_rows
+from uranium.model.encoder import ema_front, ema_out, ema_rows, ema_span, entity_split, split_rows
 from uranium.model.layers import simnorm_sums
 from uranium.model.net import UraniumNet
 from uranium.model.rollout import chunk_scope, plain_chunks
@@ -29,6 +29,8 @@ SIMNORM = "simnorm"
 EMA_GROUP = "URANIUM_TRAIN_EMA_GROUP"
 EMA_GROUPS = ("off", "16", "32")
 STATE_FORWARD = "URANIUM_TRAIN_STATE_FORWARD"
+TERMS_ONCE = "URANIUM_TRAIN_TERMS_ONCE"
+TERMS_TOGETHER = ("off", "1", "2", "3")
 
 
 @dataclass
@@ -101,12 +103,24 @@ def state_forward() -> bool:
     return env_choice(STATE_FORWARD, ("off", "on"), "off") == "on"
 
 
+def terms_once() -> int:
+    v = env_choice(TERMS_ONCE, TERMS_TOGETHER, "off")
+    return 0 if v == "off" else int(v)
+
+
 @torch.no_grad()
 def ema_targets(wm: WorldModel, win: Window, length: int, seg: int):
     group = ema_group() if win.n_of is not None else 0
     parts = (ema_compiled("ema_front", ema_front), ema_compiled("ema_rows", ema_rows), ema_compiled("ema_out", ema_out)) if group and win.first.is_cuda else (None,)
     fns = parts if all(p is not None for p in parts) else None
     out = []
+    span = ema_span() if group else 1
+    if span > 1:
+        ends = [(s0, min(length, s0 + seg)) for s0 in range(0, length, seg)]
+        for a in range(0, len(ends), span):
+            got = wm.ema.spanned([(win.obs_of(*e), np.asarray(win.n_of(*e)).reshape(-1)) for e in ends[a:a + span]], group, fns)
+            out += [x.view(win.lanes, s1 - s0, -1) for x, (s0, s1) in zip(got, ends[a:a + span])]
+        return torch.cat(out, 1)
     for s0 in range(0, length, seg):
         s1 = min(length, s0 + seg)
         obs = win.obs_of(s0, s1)
@@ -166,7 +180,9 @@ def _segment_body(model: Stage1, win: Window, x_target, counts: dict, bel_count,
     st = State(g, h, h.new_empty(0), h.new_empty(0), n)
     gr, u, out, bank = net.core.seq_bank(x, st, win.first[:, s0:s1], detach=False)
     if state_only:
-        if w.mix > 0 and cache is not None:
+        if cache is not None and "gr" in cache:
+            cache["gr"] = gr.reshape(rows, -1).detach()
+        elif w.mix > 0 and cache is not None:
             bel.draw(gr.reshape(rows, -1), w.mix, cache=cache)
         return None, None, None, out.g, out.h, out.n
     y = BeliefTarget(win.belief.idx[:, s0:s1].reshape(rows, -1), win.belief.frac[:, s0:s1].reshape(rows, -1), win.belief.mask[:, s0:s1].reshape(rows))
@@ -379,10 +395,16 @@ def _learn_params(graphs, model: Stage1, win: Window, state: State, drop, weight
 
 def _manual_forward(model: Stage1, win: Window, state: State, drop, weights: LossWeights, seg: int, x_target, counts: dict, bel_count, amp: list,
                     cache: bool = True, cut: int = 0, clip: MemClip | None = None):
+    late = state_forward()
+    fn, total, parts, saved, out = _forward_pass(model, win, state, drop, weights, seg, x_target, counts, bel_count, amp, cache, late)
+    return total, None if late else parts, out, partial(window_backward, fn, seg, weights, saved, amp, state.g.device, cache, cut, clip, late)
+
+
+def _forward_pass(model: Stage1, win: Window, state: State, drop, weights: LossWeights, seg: int, x_target, counts: dict, bel_count, amp: list,
+                  cache: bool, late: bool, compiled: bool = True):
     t = win.steps
     dev = state.g.device
     cuda = dev.type == "cuda"
-    late = state_forward()
     fn = partial(_segment, model, win, x_target, counts, bel_count, drop)
     g, h, n = state.g, state.h, state.n
     total, parts, saved = None, {}, []
@@ -390,7 +412,7 @@ def _manual_forward(model: Stage1, win: Window, state: State, drop, weights: Los
         draws: dict = {}
         saved.append((s0, g, h, n, torch.get_rng_state(), torch.cuda.get_rng_state(dev) if cuda else None, draws))
         with torch.enable_grad(), plain_chunks(), torch.autograd.graph.saved_tensors_hooks(_pack_nothing, _unpack_nothing), _autocast(amp, cache), \
-                encoder_compile_scope():
+                encoder_compile_scope() if compiled else contextlib.nullcontext():
             loss, p, _, g, h, n = fn(s0, seg, weights, g, h, n, draws, late)
         g, h, n = g.detach(), h.detach(), n.detach()
         if late:
@@ -400,7 +422,68 @@ def _manual_forward(model: Stage1, win: Window, state: State, drop, weights: Los
         for k, v in p.items():
             parts[k] = parts.get(k, 0.0) + v
     out = State(g, h, h.new_empty(0), h.new_empty(0), n)
-    return total, None if late else parts, out, partial(window_backward, fn, seg, weights, saved, amp, dev, cache, cut, clip, late)
+    return fn, total, parts, saved, out
+
+
+def window_terms(model: Stage1, win: Window, state: State, drop, weights: LossWeights, seg: int, cut: int, clip_of: Callable, params: list,
+                 together: int) -> tuple[dict, dict]:
+    wm, t, dev = model.wm, win.steps, state.g.device
+    _check_segment(model, t, seg, cut, clip_of())
+    cuda = dev.type == "cuda"
+    x_target = ema_targets(wm, win, t + wm.cfg.reach(), seg)
+    bel_count = win.belief.mask[:, :t].float().sum() * win.belief.idx.shape[-1]
+    amp = _amp_state(dev)
+    fn, _, _, saved, _ = _forward_pass(model, win, state, drop, weights, seg, x_target, loss_counts(win.tgt, t, wm.cfg), bel_count, amp, True, True,
+                                      compiled=False)
+    norms, vals, names = {}, {}, None
+    held = [[torch.zeros_like(p) for p in params] for _ in range(together)]
+    first = 0
+    while names is None or first < len(names):
+        torch._foreach_zero_([b for h in held for b in h])
+        clips = [clip_of() for _ in held]
+        ds: list = [(None, None)] * together
+        hit = [False] * together
+        for i in range(len(saved) - 1, -1, -1):
+            s0, g, h, n, cpu_rng, dev_rng, draws = saved[i]
+            torch.set_rng_state(cpu_rng)
+            if cuda:
+                torch.cuda.set_rng_state(dev_rng, dev)
+            if i:
+                g, h = g.detach().requires_grad_(), h.detach().requires_grad_()
+            with torch.enable_grad(), plain_chunks(), _autocast(amp):
+                _, _, terms, go, ho, _ = fn(s0, seg, weights, g, h, n, draws)
+            names = names or list(terms)
+            now = names[first:first + together]
+            jobs = []
+            for j, k in enumerate(now):
+                v = terms[k]
+                vals[k] = vals.get(k, 0.0) + v.detach()
+                pairs = [(o, d) for o, d in ((v, None), (go, ds[j][0]), (ho, ds[j][1])) if o.requires_grad and (o is v or d is not None)]
+                hit[j] |= v.requires_grad
+                jobs.append(pairs)
+            del terms, go, ho
+            last = max((j for j, pairs in enumerate(jobs) if pairs), default=-1)
+            for j, pairs in enumerate(jobs):
+                dg = dh = None
+                if pairs:
+                    got = torch.autograd.grad([o for o, _ in pairs], params + ([g, h] if i else []), [d for _, d in pairs], retain_graph=j < last, allow_unused=True)
+                    with torch.no_grad():
+                        for b, x in zip(held[j], got):
+                            if x is not None:
+                                b.add_(x)
+                    if i:
+                        dg, dh = got[-2:]
+                    del got
+                if cut_at(s0, cut):
+                    dg = None
+                    if clips[j] is not None and dh is not None:
+                        dh = clips[j](dh)
+                ds[j] = dg, dh
+            del jobs, pairs, v
+        for j, k in enumerate(now):
+            norms[k] = float(sum(b.double().pow(2).sum() for b in held[j])) ** 0.5 if hit[j] else 0.0
+        first += together
+    return norms, {k: float(v) for k, v in vals.items()}
 
 
 def window_backward(fn, seg: int, weights: LossWeights, saved: list, amp: list, dev: torch.device, cache: bool = True, cut: int = 0,

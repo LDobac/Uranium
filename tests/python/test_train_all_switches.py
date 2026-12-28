@@ -20,6 +20,12 @@ BASE = {"URANIUM_TRAIN_COMPILE": "default", "URANIUM_TRAIN_PAD_ENTITIES": "32", 
 NEW = {"URANIUM_TRAIN_STATE_FORWARD": "on", "URANIUM_TRAIN_COMPILE_EMA": "on", "URANIUM_TRAIN_BF16_WEIGHTS": "on",
        "URANIUM_TRAIN_WGRAD_SEGMENTS": "4", "URANIUM_TRAIN_KEEP_LINEAR": "on", "URANIUM_TRAIN_ENTITY_SPLIT": "2",
        "URANIUM_TRAIN_COPY_AHEAD": "on", "URANIUM_ATTN_TC": "on"}
+OPT4 = {"URANIUM_TRAIN_BELIEF_BATCH": "4", "URANIUM_DROP_MASK": "fused", "URANIUM_FEED_MAP": "fused", "URANIUM_TRAIN_MAP_SUMMARY": "host",
+        "URANIUM_TRAIN_POS_GATHER": "on", "URANIUM_STEM_PAD": "on", "URANIUM_TRAIN_EMA_SPAN": "4", "URANIUM_TRAIN_TERMS_ONCE": "2",
+        "URANIUM_TRAIN_WRITE_ROWS": "on", "URANIUM_TRAIN_WGRAD_SEGMENTS": "16"}
+OPT3 = dict(NEW)
+NEW.update(OPT4)
+OFF = {"URANIUM_DROP_MASK": "torch", "URANIUM_FEED_MAP": "torch", "URANIUM_TRAIN_MAP_SUMMARY": "device"}
 BF16_ONLY = ("URANIUM_TRAIN_BF16_WEIGHTS", "URANIUM_ATTN_TC")
 LOG = ("grad_norm", "wm", "belief", "recon", "bc", "imagine", "critic")
 AUTOCAST = torch.autocast
@@ -38,7 +44,7 @@ def _switches(monkeypatch, on: bool, fp32: bool = False) -> None:
     for k, v in BASE.items():
         monkeypatch.setenv(k, v)
     for k, v in NEW.items():
-        monkeypatch.setenv(k, v if on and not (fp32 and k in BF16_ONLY) else "off")
+        monkeypatch.setenv(k, v if on and not (fp32 and k in BF16_ONLY) else OFF.get(k, "off"))
     monkeypatch.setitem(stage1_kit.TINY["entity"], "d_model", 64)
     assert stage2_kit.TINY["entity"]["d_model"] == 64
     monkeypatch.setitem(stage1_kit.TINY["entity"], "dropout", 0.0)
@@ -193,6 +199,67 @@ def test_all_switches_match_all_off_gpu_032_r19_032_r8(data, monkeypatch, stage,
         print(f"[own weights] stage {stage} terms {terms} update {u}: on-off {_gap(a, b)}")
     assert live["graph"] == [True] * 3
     assert live["losses"] == pytest.approx(off["losses"], rel=2e-3)
+
+
+def _run_opt4(data, monkeypatch, on: bool, lead: dict | None = None) -> tuple:
+    _switches(monkeypatch, True)
+    monkeypatch.setitem(stage1_kit.TINY["entity"], "dropout", 0.1)
+    for k, v in OPT4.items():
+        monkeypatch.setenv(k, v if on else OPT3.get(k, OFF.get(k, "off")))
+    tr = _trainer(data, 1, 3)
+    logs = []
+    train = tr.train
+    monkeypatch.setattr(tr, "train", lambda: train() and (logs.append(dict(tr.last)) or True))
+    try:
+        return _follow(tr, 3, lead), logs
+    finally:
+        tr.close()
+
+
+def test_batched_belief_with_the_torch_loop_captures_later_shapes_gpu_032_r19(data, monkeypatch):
+    from uranium.kernels import belief
+    from uranium.model import seggraph
+
+    _switches(monkeypatch, True)
+    monkeypatch.setenv(belief.BELIEF_LOOP, "torch")
+    monkeypatch.setenv(belief.BELIEF_TC, "off")
+    monkeypatch.setenv("URANIUM_TRAIN_BELIEF_BATCH", "4")
+    order, draw, capture = [], seggraph.SegmentGraphs._bel_draw, seggraph.SegmentGraphs._capture_state
+    dropped = []
+
+    def drawn(self, *args):
+        draw(self, *args)
+        order.append("draw")
+        if tr.step == 2 and not dropped:
+            dropped.append(len(self.entries))
+            self.entries.clear()
+
+    monkeypatch.setattr(seggraph.SegmentGraphs, "_bel_draw", drawn)
+    monkeypatch.setattr(seggraph.SegmentGraphs, "_capture_state", lambda self, *args: order.append("capture") or capture(self, *args))
+    tr = stage1_kit.make(data, device="cuda", epochs=8, belief_mix=0.5, g_grad_cut=16, mem_grad_clip=0.001, steps=96)
+    try:
+        while tr.step < 3:
+            order.append(f"update {tr.step}")
+            assert tr.train()
+    finally:
+        tr.close()
+    last = order[order.index("update 2"):]
+    assert dropped and "capture" in last[last.index("draw"):]
+
+
+def test_opt4_switches_match_opt3_switches_gpu_032_r19(data, monkeypatch):
+    base, old = _run_opt4(data, monkeypatch, False)
+    got, new = _run_opt4(data, monkeypatch, True, base)
+    assert got["losses"] == pytest.approx(base["losses"], rel=5e-4)
+    _assert_ends(got["ends"], base["ends"], 1e-2, 1e-3)
+    for u, (a, b) in enumerate(zip(got["grads"], base["grads"]), 1):
+        print(f"[opt4 on-off] update {u}: {_gap(a, b)}")
+        assert_grads_close(a, b, 1e-2, 0.1)
+    terms = [(a["grad_terms"], b["grad_terms"]) for a, b in zip(new, old) if "grad_terms" in b]
+    assert len(terms) == 2
+    for a, b in terms:
+        print({k: (round(a[k], 5), round(b[k], 5)) for k in b})
+        assert a == pytest.approx(b, rel=2e-2)
 
 
 def test_all_switches_match_all_off_fp32_gpu_032_r19(data, monkeypatch):
