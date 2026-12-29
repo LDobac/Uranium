@@ -300,6 +300,7 @@ def opt4_applied(device, lanes: int, mix: float, recompute: bool = True, masks: 
     from uranium.device import train_parts
     from uranium.model.belief import BELIEF_BATCH, belief_batch
     from uranium.model.encoder import EMA_SPAN, ema_span, entity_split
+    from uranium.model.seggraph import GRAPH_TRIM, graph_trim
     from uranium.model.stage1 import ema_group, train_graph
     from uranium.model.wgrad import wgrad_batch, wgrad_segments
 
@@ -311,6 +312,8 @@ def opt4_applied(device, lanes: int, mix: float, recompute: bool = True, masks: 
         out[BELIEF_BATCH] = "off"
     if ema_span() > 1 and not ema_group():
         out[EMA_SPAN] = "off"
+    if graph_trim() and not graph:
+        out[GRAPH_TRIM] = "off"
     return {**out, **{k: "off" for k, used in partners(device, graph, recompute and train_graph() != "off", bc).items() if not used and os.environ.get(k, "") not in ("", "off")}}
 
 
@@ -845,11 +848,13 @@ class Trainer:
     def train(self) -> bool:
         import torch
 
+        from uranium.model import seggraph
         from uranium.model.core import State
         from uranium.model.stage1 import SIMNORM, simnorm_sites, terms_once, train_graph, window_forward, window_loss
 
         if self.device.type == "cuda":
             torch.cuda.reset_peak_memory_stats(self.device)
+        made = seggraph.graphs_made()
         t0 = time.perf_counter()
         point = self._point() if self.diag is not None else None
         win = self._window()
@@ -865,8 +870,6 @@ class Trainer:
         every = self.cfg.grad_terms_every
         check = every > 0 and (self.step == 0 or (self.step + 1) % every == 0)
         if check and self.device.type == "cuda" and train_graph() == "on" and not terms_once():
-            from uranium.model import seggraph
-
             self.opt.zero_grad(set_to_none=True)
             seggraph.release(m)
         gt, gv = self._grad_terms(win, st, drop) if check else (None, None)
@@ -953,6 +956,9 @@ class Trainer:
         if self.device.type == "cuda":
             self.last["max_alloc_gib"] = torch.cuda.max_memory_allocated(self.device) / 2**30
             self.last["max_reserved_gib"] = torch.cuda.max_memory_reserved(self.device) / 2**30
+        trimmed = seggraph.trim(self.device, made)
+        if trimmed is not None:
+            self.last["graph_trim"] = trimmed
         if self.skip_streak:
             self.last["skip_streak"] = self.skip_streak
             if self.skip_streak % SKIP_WARN == 0:

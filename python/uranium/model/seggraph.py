@@ -2,6 +2,7 @@ import contextlib
 import dataclasses
 import gc
 import os
+import time
 import weakref
 from functools import partial
 
@@ -25,7 +26,9 @@ _RUNNERS: "weakref.WeakKeyDictionary" = weakref.WeakKeyDictionary()
 HOST_STATE = "URANIUM_TRAIN_GRAPH_HOST_STATE"
 BF16_WEIGHTS = "URANIUM_TRAIN_BF16_WEIGHTS"
 COPY_AHEAD = "URANIUM_TRAIN_COPY_AHEAD"
+GRAPH_TRIM = "URANIUM_TRAIN_GRAPH_TRIM"
 AHEAD_SEGMENTS = 1
+_MADE = {"graphs": 0}
 
 
 def bf16_weights() -> bool:
@@ -34,6 +37,29 @@ def bf16_weights() -> bool:
 
 def copy_ahead() -> bool:
     return env_choice(COPY_AHEAD, ("off", "on"), "off") == "on"
+
+
+def graph_trim() -> bool:
+    return env_choice(GRAPH_TRIM, ("off", "on"), "off") == "on"
+
+
+def graphs_made() -> int:
+    return _MADE["graphs"]
+
+
+def _count_graph() -> None:
+    _MADE["graphs"] += 1
+
+
+def trim(device: torch.device, before: int) -> dict | None:
+    made = graphs_made() - before
+    if not made or not graph_trim():
+        return None
+    held = torch.cuda.memory_reserved(device)
+    t = time.perf_counter()
+    torch.cuda.empty_cache()
+    s = time.perf_counter() - t
+    return {"graphs": made, "reserved_before_gib": held / 2**30, "reserved_after_gib": torch.cuda.memory_reserved(device) / 2**30, "s": s}
 
 
 def built_with() -> tuple:
@@ -431,6 +457,7 @@ class SegmentGraphs:
                 st[k].copy_(t)
         e.fwd = graph
         self.captures += 1
+        _count_graph()
 
     def _capture_forward(self, e: _Entry, amp: list) -> None:
         torch.cuda.empty_cache()
@@ -464,6 +491,7 @@ class SegmentGraphs:
         del loss, parts, g, h, n
         e.fwd = graph
         self.captures += 1
+        _count_graph()
 
     def _backward_body(self, fn, amp: list, sink=None) -> None:
         st = self.state
@@ -515,6 +543,7 @@ class SegmentGraphs:
             st["dh"].copy_(keep[1])
         e.bwd = graph
         self.captures += 1
+        _count_graph()
 
     def _flush(self) -> None:
         if self.flush_graph is None:
@@ -523,6 +552,7 @@ class SegmentGraphs:
             with torch.cuda.graph(graph, pool=self.pool, stream=self.stream, capture_error_mode="thread_local"):
                 self.store.flush(self.grads, self.keep_n)
             self.flush_graph = graph
+            _count_graph()
         else:
             self.flush_graph.replay()
         self.store.held = 0
