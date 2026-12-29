@@ -219,7 +219,7 @@ def test_new_ema_widths_are_collected_logged_and_forgotten_on_resume_032_r19_041
     assert [r["update"] for r in back.rows if "graph_trim" in r][0] == 3 and any(s[1:] in {x[1:] for x in on.shapes if x[0] < 3} for s in back.shapes if s[0] == 3)
 
 
-@pytest.mark.parametrize("span", ["off", "4"])
+@pytest.mark.parametrize("span", ["off", "2"])
 def test_span_tensors_are_gone_when_widths_are_collected_032_r19(data, monkeypatch, span):
     from uranium.model import encoder, stage1, widths
 
@@ -227,13 +227,17 @@ def test_span_tensors_are_gone_when_widths_are_collected_032_r19(data, monkeypat
     monkeypatch.setenv(stage1.EMA_GROUP, "16")
     monkeypatch.setenv(encoder.EMA_SPAN, span)
     monkeypatch.setenv("URANIUM_TRAIN_PAD_ENTITIES", "64")
-    refs, left = [], []
+    refs, left, events, shapes = [], [], [], set()
 
     def tangled(part, fn):
         def run(enc, x, *a):
             obs = x if part == "ema_front" else a[0] if part == "ema_rows" else None
             if obs is not None:
                 refs.append(weakref.ref(obs.entity_cont))
+                key = (part, *obs.entity_mask.shape)
+                if key not in shapes:
+                    shapes.add(key)
+                    events[-1] = "new"
                 loop = [obs]
                 loop.append(loop)
             return fn(enc, x, *a)
@@ -242,6 +246,7 @@ def test_span_tensors_are_gone_when_widths_are_collected_032_r19(data, monkeypat
     def collect(device):
         before = sum(r() is not None for r in refs)
         gc.collect()
+        events.append("collect")
         left.append((before, sum(r() is not None for r in refs)))
         return {}
 
@@ -250,12 +255,17 @@ def test_span_tensors_are_gone_when_widths_are_collected_032_r19(data, monkeypat
         win = tr._window()
         monkeypatch.setattr(stage1, "ema_compiled", tangled)
         monkeypatch.setattr(widths, "collect", collect)
+        name = "grouped" if span == "off" else "spanned"
+        whole = getattr(tr.model.wm.ema, name)
+        monkeypatch.setattr(tr.model.wm.ema, name, lambda *a: events.append("old") or whole(*a))
+        n_of = lambda s0, s1: np.maximum(np.asarray(win.n_of(s0, s1)), 64 if s0 >= 32 else 1)
         gc.disable()
-        stage1.ema_targets(tr.model.wm, replace(win, first=SimpleNamespace(is_cuda=True, device=win.first.device)), win.steps + tr.reach, tr.cfg.segment)
+        stage1.ema_targets(tr.model.wm, replace(win, first=SimpleNamespace(is_cuda=True, device=win.first.device), n_of=n_of), win.steps + tr.reach, tr.cfg.segment)
     finally:
         gc.enable()
         tr.close()
     assert left and all(b > 0 and a == 0 for b, a in left)
+    assert events.count("new") >= 2 and all((after == "collect") is (now == "new") for now, after in zip(events, events[1:] + [""]))
 
 
 def test_trim_is_off_by_default_and_recorded_off_without_graphs_or_ema_compile_032_r19_060_r1(monkeypatch):
