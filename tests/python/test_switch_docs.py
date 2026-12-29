@@ -6,7 +6,7 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
 KEY = re.compile(r"URANIUM_[A-Z0-9_]+")
-REMOVED = {"URANIUM_LOC_ROWS", "URANIUM_LOC_OUT", "URANIUM_BIAS_GRAD", "URANIUM_CONV_WGRAD", "URANIUM_LINEAR_WGRAD", "URANIUM_H2D", "URANIUM_CHANNELS_LAST",
+REMOVED = {"URANIUM_LOC_OUT", "URANIUM_BIAS_GRAD", "URANIUM_CONV_WGRAD", "URANIUM_LINEAR_WGRAD", "URANIUM_H2D", "URANIUM_CHANNELS_LAST",
            "URANIUM_SPATIAL_BF16", "URANIUM_BC_PAD_ENTITIES", "URANIUM_COMPILE", "URANIUM_RL_COMPILE", "URANIUM_RL_CHANNELS_LAST", "URANIUM_ADAM"}
 NO_VALUE = {"URANIUM_INFER_GRAPH_MAX_BATCH", "URANIUM_TRAIN_COMPILE_PARTS", "URANIUM_COMPILE_DYNAMIC", "URANIUM_COMPILE_RNG"}
 GATE = {"URANIUM_GATE_FAST"}
@@ -132,8 +132,18 @@ def test_spec_names_the_stage1_defaults_032_r19():
         if v:
             said.setdefault(m[1], v[1])
     want = {k: v for k, v in train.STAGE1_CUDA_DEFAULTS.items() if k not in train.STAGE2_CUDA_DEFAULTS}
-    want |= {"URANIUM_TRAIN_TERMS_ONCE": "off", "URANIUM_TRAIN_PREFETCH": "off"}
+    want |= {"URANIUM_TRAIN_TERMS_ONCE": "off", "URANIUM_TRAIN_PREFETCH": "off", "URANIUM_LOC_ROWS": "off"}
     assert {k: said.get(k) for k in want} == want
+
+
+def test_location_rows_switch_says_the_code_default_everywhere_032_r19(reads):
+    from uranium.model.stage2 import LOC_ROW_MODES, LOC_ROWS
+
+    (default,) = reads[LOC_ROWS]
+    row = next(line for line in (ROOT / "docs/guide/commands.md").read_text(encoding="utf-8").splitlines() if line.startswith(f"| `{LOC_ROWS}` |"))
+    said = _env_example()[LOC_ROWS]
+    assert row.strip("| ").split(" | ")[-2:] == [f"`{default}`"] * 2 and said.endswith(f"({default} / {default})")
+    assert all(f"`{m}` =" in row and re.search(rf"\b{m}\b", said) for m in LOC_ROW_MODES) and "mult8" not in row + said
 
 
 def test_every_switch_is_documented_032_r19():

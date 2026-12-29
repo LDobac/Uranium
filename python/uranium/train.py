@@ -295,7 +295,7 @@ def summary_applied(device) -> dict:
     return {MAP_SUMMARY: "host" if feed_host(device) or prefetch_on() else "device"} if host_summary() else {}
 
 
-def opt4_applied(device, lanes: int, mix: float, recompute: bool = True, masks: bool = True, core: bool = True) -> dict:
+def opt4_applied(device, lanes: int, mix: float, recompute: bool = True, masks: bool = True, core: bool = True, bc: bool = False) -> dict:
     from uranium.kernels import feed, rows
     from uranium.device import train_parts
     from uranium.model.belief import BELIEF_BATCH, belief_batch
@@ -311,21 +311,22 @@ def opt4_applied(device, lanes: int, mix: float, recompute: bool = True, masks: 
         out[BELIEF_BATCH] = "off"
     if ema_span() > 1 and not ema_group():
         out[EMA_SPAN] = "off"
-    return {**out, **{k: "off" for k, used in partners(device, graph, recompute and train_graph() != "off").items() if not used and os.environ.get(k, "") not in ("", "off")}}
+    return {**out, **{k: "off" for k, used in partners(device, graph, recompute and train_graph() != "off", bc).items() if not used and os.environ.get(k, "") not in ("", "off")}}
 
 
-def partners(device, graph: bool, window: bool) -> dict:
+def partners(device, graph: bool, window: bool, bc: bool = False) -> dict:
     from uranium.device import ENCODER_PART, TRAIN_COMPILE, TRAIN_COMPILE_EMA, TRAIN_COMPILE_ENCODER, train_applied, train_parts
     from uranium.model.encoder import ENTITY_SPLIT, SPLIT_FLOOR, entity_split
     from uranium.model.seggraph import BF16_WEIGHTS, COPY_AHEAD
     from uranium.model.stage1 import STATE_FORWARD, ema_group
+    from uranium.model.stage2 import LOC_ROWS
     from uranium.model.wgrad import KEEP_LINEAR, WGRAD_SEGMENTS
 
     built = train_applied(device, True)[TRAIN_COMPILE] != "off"
     return {BF16_WEIGHTS: graph, WGRAD_SEGMENTS: graph, KEEP_LINEAR: graph, COPY_AHEAD: graph, STATE_FORWARD: window,
             TRAIN_COMPILE_ENCODER: window and built and ENCODER_PART in train_parts(),
             TRAIN_COMPILE_EMA: ema_group() > 0 and built and os.environ.get(PAD_ENTITIES, "") not in ("", "off"),
-            ENTITY_SPLIT: window, SPLIT_FLOOR: window and entity_split() > 0}
+            ENTITY_SPLIT: window, SPLIT_FLOOR: window and entity_split() > 0, LOC_ROWS: bc}
 
 
 @dataclass
@@ -428,6 +429,7 @@ def make_window(main: Data, la: Data | None, raw: dict, rows: np.ndarray, reach:
 
 class Trainer:
     trains_core = True
+    bc_loss = False
 
     def __init__(self, cfg: TrainCfg, items: list, device, *, net_sizes: dict | None = None, bins: wt.Bins | None = None, pre_of=None,
                  wm_cfg=None, belief_kw: dict | None = None, inp=None, feed_opt: dict | None = None, recompute: bool = True,
@@ -470,7 +472,7 @@ class Trainer:
         from uranium.kernels import belief as belief_kernel
 
         try:
-            self.kernels = kernels.meta(self.model.net, self.device, train=True, extra={**kernels.act_only(), **opt4_applied(self.device, cfg.lanes, cfg.belief_mix, self.recompute, self.model.net.encoder.entity.mask_kernel_fits(), self.trains_core), **belief_kernel.applied(self.model.belief, self.device, train=True)})
+            self.kernels = kernels.meta(self.model.net, self.device, train=True, extra={**kernels.act_only(), **opt4_applied(self.device, cfg.lanes, cfg.belief_mix, self.recompute, self.model.net.encoder.entity.mask_kernel_fits(), self.trains_core, self.bc_loss), **belief_kernel.applied(self.model.belief, self.device, train=True)})
         except (kernels.KernelError, ValueError):
             self.ctx.close()
             raise

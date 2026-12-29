@@ -114,7 +114,7 @@ cp -n <shared>/datasets/replays/build/maps/*.toml <URANIUM_MAPS_DIR>/     # Wind
 
 | 키 | 내용 | CUDA 호스트 | Linux ROCm 호스트 |
 |---|---|---|---|
-| `URANIUM_LOC_ROWS` | 위치 헤드 사용 행: 호스트 라벨에서, 버킷 | `pow2` | `exact` |
+| `URANIUM_LOC_ROWS` | 2단계 학습(`train2`) BC 손실의 위치 헤드를 위치를 쓰는 행만 계산: `off` = 모든 행(기준), `exact` = 쓰는 행만(`URANIUM_TRAIN_GRAPH=off`에서만, 아니면 시작 오류), `pow2` = 행 수를 2의 거듭제곱으로 올림(구간 그래프에서는 BC 행 상한의 1/4 이상, 기본안(미확정)). 1단계에서는 안 쓰임(메타 `off`). 실제 크기 속도·카드 메모리 미측정 | `off` | `off` |
 | `URANIUM_LOC_OUT` | 위치 헤드 1×1 출력 | `conv` | `mulsum` |
 | `URANIUM_BIAS_GRAD` | 거리 bias gather·표 gradient | `embedding` | `table_t` |
 | `URANIUM_CONV_WGRAD` | stem·stride-2·64채널 이하 ResBlock conv 가중치 gradient | `vendor` | `bmm` |

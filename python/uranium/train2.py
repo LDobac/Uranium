@@ -11,7 +11,7 @@ from dataclasses import asdict, dataclass, field, fields, replace
 from pathlib import Path
 
 from uranium import maps, train
-from uranium.model.stage2 import CRITIC_WEIGHT, HEAD_WEIGHTS, IMAGINE_WEIGHTS, Stage2Weights, bc_params, bind, make_stage2_window
+from uranium.model.stage2 import CRITIC_WEIGHT, HEAD_WEIGHTS, IMAGINE_WEIGHTS, Stage2Weights, bc_params, bind, loc_rows_mode, location_uses, make_stage2_window
 from uranium.shard import INDEX
 from uranium.shard import loader as ld
 from uranium.shard import trainfeed as tf
@@ -366,8 +366,11 @@ class PastTotal(RuntimeError):
 
 
 class Stage2Trainer(train.Trainer):
+    bc_loss = True
+
     def __init__(self, cfg: train.TrainCfg, items: list, device, s2: Stage2Cfg, sources: list, dagger: dict | None = None, dagger_parts: dict | None = None, **kw):
         s2.check()
+        loc_rows_mode()
         dagger = dict(dagger or {})
         if sorted(dagger) != sorted(s2.dagger_shards):
             raise ValueError(f"DAgger items given for {sorted(dagger)}, [stage2] dagger_shards {s2.dagger_shards} (041-R22 ④)")
@@ -381,6 +384,7 @@ class Stage2Trainer(train.Trainer):
             raise RuntimeError("no human BC games in the data: the all-map phase leaves the teacher sources out (041-R34)")
         super().__init__(cfg, human, device, feed_opt=opt, **kw)
         self.s2 = s2
+        self.target_kind = self.model.net.table.target_kind.cpu().numpy()
         self.sources = list(sources)
         self.all_items = list(items)
         self.phase = PHASE_ALL
@@ -406,7 +410,8 @@ class Stage2Trainer(train.Trainer):
         rows = main.rows
         valid = ((rows["flags"] & tf.ROW_VALID) != 0) & ((rows["flags"] & tf.ROW_TRAIN) != 0)
         tf.tally_obs_outside(self.counters.setdefault("labels", {}), rows, valid, self.feed.sources)
-        sw = make_stage2_window(main.bc_actions(0, main.steps), rows, valid, raw["result"][:, :main.steps], main.priv, self.s2w, self.device)
+        sw = make_stage2_window(main.bc_actions(0, main.steps), rows, valid, raw["result"][:, :main.steps], main.priv, self.s2w, self.device,
+                                location_uses(main.bc_label["action"][:, :main.steps], self.target_kind))
         win.extra = bind(sw)
         self.last_sw = sw
         return win
@@ -724,6 +729,11 @@ def main(argv: list[str] | None = None) -> int:
         except FileNotFoundError as e:
             elog(f"[train2] no bin table {e.filename}: give --bins (035 §2.1), or --provisional for smoke runs only (K463)")
             return 2
+    try:
+        loc_rows_mode()
+    except ValueError as e:
+        elog(f"[train2] {e}")
+        return 2
     configure(a.backend)
     flag = next(k for k, v in starts.items() if v is not None)
     src = None if flag == "--init" else starts[flag]

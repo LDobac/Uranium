@@ -3,15 +3,19 @@ from dataclasses import dataclass, field
 import numpy as np
 import torch
 
+from uranium.env import env_choice
 from uranium.model.batch import ActionBatch, PrivBatch
 from uranium.model.encoder import Encoded
-from uranium.model.heads import HEAD_NAMES, coarse_label
-from uranium.model.stage1 import Stage1, train_graph
+from uranium.model.heads import HEAD_NAMES, TARGET_LOC, coarse_label
+from uranium.model.stage1 import TRAIN_GRAPH, Stage1, train_graph
 
 HEAD_WEIGHTS = {"action": 1.0, "queued": 0.2, "selected": 1.0, "target_unit": 1.0, "target_loc": 1.0}
 IMAGINE_WEIGHTS = {"type": 1.0, "loc": 1.0}
 CRITIC_WEIGHT = 0.5
 RESULT_VALUE = {0: 1.0, 1: -1.0, 2: 0.0}
+LOC_ROWS = "URANIUM_LOC_ROWS"
+LOC_ROW_MODES = ("off", "exact", "pow2")
+LOC_FLOOR = 4
 
 
 @dataclass
@@ -36,6 +40,7 @@ class Stage2Window:
     critic_count: torch.Tensor
     priv_of: object
     weights: Stage2Weights
+    bc_loc: np.ndarray
     bc_n: int = 0
     segs: dict = field(default_factory=dict)
 
@@ -65,7 +70,7 @@ def critic_targets(result: np.ndarray, loss_mask: np.ndarray, valid: np.ndarray)
 
 
 def make_stage2_window(labels: ActionBatch, rows: np.ndarray, valid: np.ndarray, result: np.ndarray, priv_of, weights: Stage2Weights,
-                       device) -> Stage2Window:
+                       device, uses_loc: np.ndarray) -> Stage2Window:
     lanes, steps = valid.shape
     row, src, w, col = bc_rows(rows, rows["bc_weight"], valid)
     y, cw = critic_targets(result, rows["loss_mask"], valid)
@@ -75,7 +80,7 @@ def make_stage2_window(labels: ActionBatch, rows: np.ndarray, valid: np.ndarray,
 
     return Stage2Window(lanes, steps, labels, T(row, torch.long), T(src, torch.long), T(w, torch.float32), col,
                         torch.tensor(float(w.sum()), device=device), T(y, torch.float32), T(cw, torch.float32),
-                        torch.tensor(float(cw.sum()), device=device), priv_of, weights, int(row.size))
+                        torch.tensor(float(cw.sum()), device=device), priv_of, weights, uses_loc.reshape(-1)[row], int(row.size))
 
 
 def enc_rows(enc: Encoded, rows) -> Encoded:
@@ -97,6 +102,34 @@ def pad_cap(n: int, rows: int) -> int:
     return n if train_graph() == "off" else bc_cap(n, rows)
 
 
+def loc_rows_mode() -> str:
+    mode = env_choice(LOC_ROWS, LOC_ROW_MODES, "off")
+    if mode == "exact" and train_graph() != "off":
+        raise ValueError(f"{LOC_ROWS}=exact needs {TRAIN_GRAPH}=off: its row count changes every segment, use pow2 (032-R19)")
+    return mode
+
+
+def location_uses(action: np.ndarray, target_kind: np.ndarray) -> np.ndarray:
+    return target_kind[np.clip(action.astype(np.int64), 0, target_kind.size - 1)] == TARGET_LOC
+
+
+def _pow2(n: int) -> int:
+    return 1 << (max(1, n) - 1).bit_length()
+
+
+def location_rows(used: np.ndarray, cap: int, mode: str, fixed: bool) -> np.ndarray | None:
+    if mode == "off" or cap == 0:
+        return None
+    at = np.flatnonzero(used)
+    n = max(1, at.size)
+    if mode == "pow2":
+        n = _pow2(max(n, -(-cap // LOC_FLOOR)) if fixed else n)
+    if n >= cap:
+        return None
+    rest = np.setdiff1d(np.arange(n), at, assume_unique=True)[:n - at.size]
+    return np.concatenate([at, rest])
+
+
 def _padded(t: torch.Tensor, cap: int) -> torch.Tensor:
     return torch.cat([t, t[:1].expand(cap - t.shape[0])])
 
@@ -111,7 +144,9 @@ def segment_inputs(sw: Stage2Window, s0: int, s1: int) -> dict:
     src = sw.bc_src[a:b]
     w = sw.bc_w[a:b]
     rows = _padded((src // sw.steps) * seg + (src % sw.steps - s0), cap)
-    out = {"rows": rows, "w": torch.cat([w, w.new_zeros(cap - w.shape[0])]), "labels": sw.labels.index(_padded(sw.bc_row[a:b], cap)),
+    loc = location_rows(sw.bc_loc[a:b], cap, loc_rows_mode(), train_graph() != "off")
+    out = {"rows": rows, "loc_rows": None if loc is None else torch.from_numpy(loc).to(rows.device),
+           "w": torch.cat([w, w.new_zeros(cap - w.shape[0])]), "labels": sw.labels.index(_padded(sw.bc_row[a:b], cap)),
            "bc_count": sw.bc_count, "critic_y": sw.critic_y[:, s0:s1].reshape(-1), "critic_w": sw.critic_w[:, s0:s1].reshape(-1),
            "critic_count": sw.critic_count, "priv": sw.priv_of(s0, s1), "weights": sw.weights}
     sw.segs[(s0, s1)] = out
@@ -133,7 +168,7 @@ def segment_loss(model: Stage1, inp: dict, obs, enc, gr, u):
         den = inp["bc_count"].clamp_min(1.0)
         e = enc_rows(enc, r)
         o = obs.index(r)
-        logp = net.heads(sp[r], e, o, lab, 1.0, None)["logp"].float()
+        logp = net.heads(sp[r], e, o, lab, 1.0, None, inp["loc_rows"])["logp"].float()
         for j, h in enumerate(HEAD_NAMES):
             heads[h] = (-logp[:, j] * w).sum() / den
             bc_total = bc_total + wt.heads[h] * heads[h]
