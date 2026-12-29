@@ -19,7 +19,7 @@ from uranium.kernels.rows import write_rows
 from uranium.model.core import State, pos_gather
 from uranium.model.encoder import entity_split, stem_pad
 from uranium.model.rollout import plain_chunks
-from uranium.model.wgrad import KEEP_LINEAR, WGRAD_BATCH, CoreOutputs, GradStore, keep_linear, wgrad_batch, wgrad_segments
+from uranium.model.wgrad import KEEP_LINEAR, WGRAD_BATCH, WGRAD_SEGMENTS, CoreOutputs, GradStore, keep_linear, wgrad_batch, wgrad_segments
 
 _RUNNERS: "weakref.WeakKeyDictionary" = weakref.WeakKeyDictionary()
 HOST_STATE = "URANIUM_TRAIN_GRAPH_HOST_STATE"
@@ -187,7 +187,7 @@ class SegmentGraphs:
     def __init__(self, model, seg: int, weights, device: torch.device, late: bool = False, bf16: bool = False, keep: int = 0,
                  linear: bool = False):
         if linear and not (late and (keep or wgrad_batch())):
-            raise RuntimeError(f"{KEEP_LINEAR}=on needs URANIUM_TRAIN_STATE_FORWARD=on and {WGRAD_BATCH}=on (032-R19)")
+            raise RuntimeError(f"{KEEP_LINEAR}=on needs URANIUM_TRAIN_STATE_FORWARD=on and {WGRAD_BATCH}=on or {WGRAD_SEGMENTS} on (032-R19)")
         self.model, self.seg, self.weights, self.device, self.late, self.bf16 = model, seg, weights, device, late, bf16
         self.bel_batch = belief_batch() if weights.mix > 0 else 0
         if self.bel_batch and not late:

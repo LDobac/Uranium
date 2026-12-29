@@ -35,6 +35,12 @@ def unsupported(bel) -> str | None:
     return None
 
 
+def config_fits(cfg) -> bool:
+    from uranium.model.belief import TOKENS_GROUP
+
+    return cfg.dims()[0] == WIDTH and cfg.heads == HEADS and cfg.cond in ("cross", "prepend") and cfg.tokens == TOKENS_GROUP
+
+
 def check(bel, device) -> str:
     if requested() != "fused" or not on_gpu(device):
         return "torch"

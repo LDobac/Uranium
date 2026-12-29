@@ -258,6 +258,38 @@ def test_switches_without_their_partner_are_recorded_off_060_r1(monkeypatch):
     assert at()[rows.WRITE_ROWS] == "on" and train.opt4_applied(gpu, 4, 0.5, False)[rows.WRITE_ROWS] == "on" and at(lanes=9)[rows.WRITE_ROWS] == "off"
 
 
+def test_stage1_defaults_that_do_not_run_are_recorded_off_060_r1(monkeypatch):
+    from uranium import device, train
+    from uranium.kernels import feed, rows
+
+    monkeypatch.setattr(torch.version, "hip", None)
+    monkeypatch.setattr(device, "train_applied", lambda d, on: {device.TRAIN_COMPILE: __import__("os").environ[device.TRAIN_COMPILE] if triton else "off"})
+    monkeypatch.setattr(feed, "load", lambda name: object())
+    monkeypatch.setattr(rows, "load", lambda name: object())
+    env = {}
+    train.train_defaults(env)
+    train.stage1_defaults(env)
+    for k, v in {**env, "URANIUM_TRAIN_COMPILE_PARTS": ""}.items():
+        monkeypatch.setenv(k, v)
+
+    triton = True
+
+    def off(**change):
+        with monkeypatch.context() as m:
+            for k, v in change.items():
+                m.setenv(f"URANIUM_TRAIN_{k}", v)
+            got = train.opt4_applied(torch.device("cuda"), 4, 0.5)
+        return {k.removeprefix("URANIUM_TRAIN_") for k, v in got.items() if v == "off"}
+
+    graph = {"BF16_WEIGHTS", "WGRAD_SEGMENTS", "KEEP_LINEAR", "COPY_AHEAD", "BELIEF_BATCH"}
+    assert off() == set()
+    assert off(GRAPH="manual") == graph and off(GRAPH="off") == graph | {"STATE_FORWARD", "COMPILE_ENCODER", "ENTITY_SPLIT", "SPLIT_FLOOR"}
+    assert off(COMPILE="off") == off(PAD_ENTITIES="off") == {"COMPILE_ENCODER", "COMPILE_EMA"}
+    assert off(EMA_GROUP="off") == {"COMPILE_EMA", "EMA_SPAN"} and off(ENTITY_SPLIT="off") == {"SPLIT_FLOOR"}
+    triton = False
+    assert off() == {"COMPILE_ENCODER", "COMPILE_EMA"}
+
+
 def test_fallbacks_are_recorded_as_applied_060_r1(monkeypatch):
     from uranium import train
     from uranium.device import FEED_HOST
@@ -278,3 +310,38 @@ def test_fallbacks_are_recorded_as_applied_060_r1(monkeypatch):
     assert train.summary_applied(cpu) == {train.MAP_SUMMARY: "host"}
     monkeypatch.setattr(torch.version, "hip", "7")
     assert rows.applied(gpu) == {rows.WRITE_ROWS: "off"} and not rows.write_rows()
+
+
+@pytest.mark.parametrize("graph", ["off", "manual"])
+def test_stage1_defaults_match_the_reference_without_segment_graphs_032_r19(data, monkeypatch, graph):
+    from uranium import train
+
+    logs, grads = {}, {}
+    for on in (False, True):
+        env = {"URANIUM_TRAIN_GRAPH": graph, "URANIUM_TRAIN_PAD_ENTITIES": "64"}
+        if on:
+            train.stage1_defaults(env)
+            assert env["URANIUM_TRAIN_KEEP_LINEAR"] == "on" and env["URANIUM_TRAIN_BELIEF_BATCH"] == "4"
+        for k in train.STAGE1_CUDA_DEFAULTS:
+            monkeypatch.setenv(k, env.get(k, ""))
+        tr = make(data, belief_mix=0.5)
+        step = tr.opt.step
+
+        def keep(*a, on=on, tr=tr, step=step, **k):
+            grads.setdefault(on, {n: p.grad.clone() for n, p in tr.model.named_parameters() if p.grad is not None})
+            return step(*a, **k)
+
+        tr.opt.step = keep
+        try:
+            logs[on] = []
+            while tr.step < 2:
+                assert tr.train()
+                logs[on].append([tr.last[k] for k in ("loss", "wm", "belief", "recon", "grad_norm")])
+        finally:
+            tr.close()
+    for a, b in zip(logs[True], logs[False], strict=True):
+        assert a == pytest.approx(b, rel=1e-4)
+    assert grads[True].keys() == grads[False].keys() and grads[False]
+    top = max(float(v.norm()) for v in grads[False].values())
+    for k, v in grads[False].items():
+        assert float((grads[True][k] - v).norm()) <= 1e-3 * max(float(v.norm()), 1e-3 * top), k

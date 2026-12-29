@@ -1105,10 +1105,9 @@ def test_alloc_conf_default_only_when_unset_on_cuda_user_2026_12_12(monkeypatch,
     env = {train.ALLOC_CONF: "max_split_size_mb:512"}
     assert train.alloc_default(env) == "max_split_size_mb:512"
     missing = str(tmp_path / "none.toml")
-    monkeypatch.setenv(train.ALLOC_CONF, "unset")
-    monkeypatch.delenv(train.ALLOC_CONF)
-    for k in (*train.CUDA_TRAIN_DEFAULTS, *train.STAGE1_CUDA_DEFAULTS):
-        monkeypatch.delenv(k, raising=False)
+    for k in (*train.CUDA_TRAIN_DEFAULTS, *train.STAGE1_CUDA_DEFAULTS, train.ALLOC_CONF):
+        monkeypatch.setenv(k, "unset")
+        monkeypatch.delenv(k)
     with pytest.raises(FileNotFoundError):
         train.main(["--run", "x", "--config", missing, "--backend", "cpu"])
     assert train.ALLOC_CONF not in __import__("os").environ
@@ -1152,9 +1151,11 @@ def test_stage1_graph_defaults_only_when_unset_on_cuda_k515(monkeypatch, tmp_pat
     from uranium.model import stage1
 
     env = {}
-    assert train.stage1_defaults(env) == {"URANIUM_TRAIN_GRAPH": "on", "URANIUM_TRAIN_PAD_ENTITIES": "64"} and env == train.STAGE1_CUDA_DEFAULTS
-    env = {"URANIUM_TRAIN_GRAPH": "off", "URANIUM_TRAIN_PAD_ENTITIES": "off"}
-    assert train.stage1_defaults(env) == {"URANIUM_TRAIN_GRAPH": "off", "URANIUM_TRAIN_PAD_ENTITIES": "off"}
+    assert train.stage1_defaults(env) == env == train.STAGE1_CUDA_DEFAULTS
+    assert env["URANIUM_TRAIN_GRAPH"] == "on" and env["URANIUM_TRAIN_PAD_ENTITIES"] == "64"
+    off = {"URANIUM_TRAIN_GRAPH": "off", "URANIUM_TRAIN_PAD_ENTITIES": "off"}
+    env = dict(off)
+    assert train.stage1_defaults(env) == {**train.STAGE1_CUDA_DEFAULTS, **off}
     assert stage1.TRAIN_GRAPH in train.STAGE1_CUDA_DEFAULTS
     missing = str(tmp_path / "none.toml")
     for k in (*train.CUDA_TRAIN_DEFAULTS, *train.STAGE1_CUDA_DEFAULTS, train.ALLOC_CONF):
@@ -1167,6 +1168,83 @@ def test_stage1_graph_defaults_only_when_unset_on_cuda_k515(monkeypatch, tmp_pat
     with pytest.raises(FileNotFoundError):
         train.main(["--run", "x", "--config", missing])
     assert os.environ[stage1.TRAIN_GRAPH] == "off" and os.environ[train.PAD_ENTITIES] == "64"
+
+
+def test_stage1_speed_defaults_are_the_measured_set_032_r19():
+    from uranium import device, train
+
+    third = {"URANIUM_TRAIN_STATE_FORWARD": "on", "URANIUM_TRAIN_WGRAD_BATCH": "on", "URANIUM_TRAIN_WGRAD_SEGMENTS": "4", "URANIUM_TRAIN_KEEP_LINEAR": "on",
+             "URANIUM_TRAIN_BF16_WEIGHTS": "on", "URANIUM_TRAIN_COMPILE_ENCODER": "on", "URANIUM_TRAIN_COMPILE_EMA": "on", "URANIUM_TRAIN_EMA_GROUP": "32",
+             "URANIUM_TRAIN_ENTITY_SPLIT": "2", "URANIUM_TRAIN_SPLIT_FLOOR": "192", "URANIUM_TRAIN_COPY_AHEAD": "on", "URANIUM_BELIEF_SELECT": "on",
+             "URANIUM_ATTN_TC": "on", "URANIUM_BELIEF_LOOP": "fused", "URANIUM_BELIEF_TC": "on"}
+    fourth = {"URANIUM_TRAIN_BELIEF_BATCH": "4", "URANIUM_DROP_MASK": "fused", "URANIUM_FEED_MAP": "fused", "URANIUM_TRAIN_MAP_SUMMARY": "host",
+              "URANIUM_TRAIN_POS_GATHER": "on", "URANIUM_STEM_PAD": "on", "URANIUM_TRAIN_EMA_SPAN": "4", "URANIUM_TRAIN_WRITE_ROWS": "on"}
+    graph = {"URANIUM_TRAIN_GRAPH": "on", "URANIUM_TRAIN_PAD_ENTITIES": "64"}
+    assert train.STAGE1_CUDA_DEFAULTS == {**graph, **third, **fourth} and train.STAGE2_CUDA_DEFAULTS == graph
+    assert not {*third, *fourth, "URANIUM_TRAIN_TERMS_ONCE", train.PREFETCH} & {*train.CUDA_TRAIN_DEFAULTS, *device.IMPL_DEFAULTS["cuda"]}
+    assert not {"URANIUM_TRAIN_TERMS_ONCE", train.PREFETCH} & train.STAGE1_CUDA_DEFAULTS.keys()
+    assert device.INFER_DEFAULTS == {"cuda": {"URANIUM_BELIEF_LOOP": "fused", "URANIUM_SELECT_LOOP": "fused"}}
+
+
+def test_stage1_defaults_keep_a_full_environment_032_r19():
+    from uranium import train
+
+    env = {**train.STAGE1_CUDA_DEFAULTS, "URANIUM_TRAIN_WGRAD_SEGMENTS": "16", "URANIUM_STEM_PAD": "off", "URANIUM_DROP_MASK": "torch"}
+    before = dict(env)
+    assert train.stage1_defaults(env) == before and env == before
+
+
+@pytest.mark.parametrize("off,also", [
+    ({"URANIUM_TRAIN_STATE_FORWARD": "off"}, {"URANIUM_TRAIN_KEEP_LINEAR", "URANIUM_TRAIN_BELIEF_BATCH"}),
+    ({"URANIUM_TRAIN_STATE_FORWARD": ""}, {"URANIUM_TRAIN_KEEP_LINEAR", "URANIUM_TRAIN_BELIEF_BATCH"}),
+    ({"URANIUM_TRAIN_WGRAD_BATCH": "off", "URANIUM_TRAIN_WGRAD_SEGMENTS": "off"}, {"URANIUM_TRAIN_KEEP_LINEAR"}),
+    ({"URANIUM_TRAIN_WGRAD_BATCH": "off"}, set()),
+    ({"URANIUM_TRAIN_WGRAD_SEGMENTS": "off"}, set()),
+    ({"URANIUM_BELIEF_LOOP": "torch"}, {"URANIUM_TRAIN_BELIEF_BATCH"}),
+])
+def test_switching_one_default_off_drops_the_ones_that_need_it_032_r19(off, also):
+    from uranium import train
+
+    env = dict(off)
+    train.stage1_defaults(env)
+    assert env == {**train.STAGE1_CUDA_DEFAULTS, **dict.fromkeys(also, "off"), **off}
+    env = {**off, **{k: train.STAGE1_CUDA_DEFAULTS[k] for k in also}}
+    assert train.stage1_defaults(env) == {**train.STAGE1_CUDA_DEFAULTS, **off}
+
+
+@pytest.mark.parametrize("belief,fits", [({}, True), ({"size": "S"}, True), ({"cond": "prepend"}, True), ({"size": "L"}, False), ({"cond": "cross5"}, False),
+                                         ({"tokens": "value"}, False)])
+def test_batch_default_only_where_the_belief_kernel_runs_032_r19(belief, fits):
+    from uranium import train
+
+    env = {}
+    train.stage1_defaults(env)
+    assert train.batch_default_fits({"belief": belief}, env) is fits
+    assert env == {**train.STAGE1_CUDA_DEFAULTS, **({} if fits else {"URANIUM_TRAIN_BELIEF_BATCH": "off"})}
+
+
+@pytest.mark.parametrize("given,want", [(None, "off"), ("8", "8"), ("", "")])
+def test_train_drops_only_an_unset_batch_default_032_r19(monkeypatch, tmp_path, given, want):
+    import os
+
+    from uranium import train
+    from uranium.storage.config import StorageConfig
+
+    class Stop(Exception):
+        pass
+
+    def stop():
+        raise Stop
+
+    cfg = tmp_path / "c.toml"
+    cfg.write_text("[train]\n[data]\nroot = 'x'\n[net]\nbelief.size = 'L'\n", encoding="utf-8")
+    monkeypatch.setattr(StorageConfig, "from_env", stop)
+    monkeypatch.delenv("URANIUM_TRAIN_BELIEF_BATCH", raising=False)
+    if given is not None:
+        monkeypatch.setenv("URANIUM_TRAIN_BELIEF_BATCH", given)
+    with pytest.raises(Stop):
+        train.main(["--run", "x", "--config", str(cfg)])
+    assert os.environ["URANIUM_TRAIN_BELIEF_BATCH"] == want
 
 
 def test_graph_segment_only_with_graph_on_041_r17(monkeypatch):

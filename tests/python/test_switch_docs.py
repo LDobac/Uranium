@@ -103,6 +103,39 @@ def test_documented_cuda_defaults_match_stage1_training_032_r19(reads):
     assert not wrong, f"commands.md value, value used by stage 1 CUDA training: {wrong}"
 
 
+def _env_example() -> dict:
+    lines = (ROOT / ".env.example").read_text(encoding="utf-8").splitlines()
+    return {m[1]: lines[i - 1] for i, line in enumerate(lines) if (m := re.fullmatch(r"# (URANIUM_[A-Z0-9_]+)=", line))}
+
+
+def test_env_example_and_table_name_the_stage1_only_defaults_032_r19():
+    from uranium import train
+
+    text, said = (ROOT / "docs/guide/commands.md").read_text(encoding="utf-8"), _env_example()
+    for k, v in train.STAGE1_CUDA_DEFAULTS.items():
+        if k in train.STAGE2_CUDA_DEFAULTS:
+            continue
+        assert f"(stage-1 train on CUDA {v}, " in said[k], k
+        row = next(line for line in text.splitlines() if line.startswith(f"| `{k}` |"))
+        assert re.match(f"1단계 학습[^`]*`{v}`", row.strip("| ").split(" | ")[-2]), k
+    assert said["URANIUM_TRAIN_TERMS_ONCE"].endswith("(off)") and said["URANIUM_TRAIN_PREFETCH"].endswith("(off)")
+
+
+def test_spec_names_the_stage1_defaults_032_r19():
+    from uranium import train
+
+    lines = (ROOT / "docs/spec/2026_10_15_22_24_032-model-architecture.md").read_text(encoding="utf-8").splitlines()
+    line = next(x for x in lines if x.startswith("- 1단계 학습(`train`) 최적화 스위치"))
+    said = {}
+    for m in re.finditer(r"`(URANIUM_[A-Z0-9_]+)`\((.*?)(?=`URANIUM_[A-Z0-9_]+`\(|$)", line):
+        v = re.search(r"기본(?:은)? `([^`]+)`", m[2])
+        if v:
+            said.setdefault(m[1], v[1])
+    want = {k: v for k, v in train.STAGE1_CUDA_DEFAULTS.items() if k not in train.STAGE2_CUDA_DEFAULTS}
+    want |= {"URANIUM_TRAIN_TERMS_ONCE": "off", "URANIUM_TRAIN_PREFETCH": "off"}
+    assert {k: said.get(k) for k in want} == want
+
+
 def test_every_switch_is_documented_032_r19():
     from uranium.device import IMPL_SWITCHES
 

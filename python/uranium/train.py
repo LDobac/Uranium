@@ -45,7 +45,15 @@ MAP_SUMMARY = "URANIUM_TRAIN_MAP_SUMMARY"
 MAP_DONE = "map_done"
 PAD_UNITS = ("off", "16", "32", "64", "128", "512")
 CUDA_TRAIN_DEFAULTS = {"URANIUM_TRAIN_COMPILE": "default", FEED_HOST: "on", "URANIUM_TRAIN_ASYNC_PUSH": "on"}
-STAGE1_CUDA_DEFAULTS = {"URANIUM_TRAIN_GRAPH": "on", PAD_ENTITIES: "64"}
+STAGE1_CUDA_DEFAULTS = {
+    "URANIUM_TRAIN_GRAPH": "on", PAD_ENTITIES: "64",
+    "URANIUM_TRAIN_STATE_FORWARD": "on", "URANIUM_TRAIN_WGRAD_BATCH": "on", "URANIUM_TRAIN_WGRAD_SEGMENTS": "4", "URANIUM_TRAIN_KEEP_LINEAR": "on",
+    "URANIUM_TRAIN_BF16_WEIGHTS": "on", "URANIUM_TRAIN_COMPILE_ENCODER": "on", "URANIUM_TRAIN_COMPILE_EMA": "on", "URANIUM_TRAIN_EMA_GROUP": "32",
+    "URANIUM_TRAIN_ENTITY_SPLIT": "2", "URANIUM_TRAIN_SPLIT_FLOOR": "192", "URANIUM_TRAIN_COPY_AHEAD": "on", "URANIUM_BELIEF_SELECT": "on",
+    "URANIUM_ATTN_TC": "on", "URANIUM_BELIEF_LOOP": "fused", "URANIUM_BELIEF_TC": "on",
+    "URANIUM_TRAIN_BELIEF_BATCH": "4", "URANIUM_DROP_MASK": "fused", "URANIUM_FEED_MAP": "fused", MAP_SUMMARY: "host", "URANIUM_TRAIN_POS_GATHER": "on",
+    "URANIUM_STEM_PAD": "on", "URANIUM_TRAIN_EMA_SPAN": "4", "URANIUM_TRAIN_WRITE_ROWS": "on",
+}
 STAGE2_CUDA_DEFAULTS = {"URANIUM_TRAIN_GRAPH": "on", PAD_ENTITIES: "64"}
 
 
@@ -303,7 +311,21 @@ def opt4_applied(device, lanes: int, mix: float, recompute: bool = True, masks: 
         out[BELIEF_BATCH] = "off"
     if ema_span() > 1 and not ema_group():
         out[EMA_SPAN] = "off"
-    return out
+    return {**out, **{k: "off" for k, used in partners(device, graph, recompute and train_graph() != "off").items() if not used and os.environ.get(k, "") not in ("", "off")}}
+
+
+def partners(device, graph: bool, window: bool) -> dict:
+    from uranium.device import ENCODER_PART, TRAIN_COMPILE, TRAIN_COMPILE_EMA, TRAIN_COMPILE_ENCODER, train_applied, train_parts
+    from uranium.model.encoder import ENTITY_SPLIT, SPLIT_FLOOR, entity_split
+    from uranium.model.seggraph import BF16_WEIGHTS, COPY_AHEAD
+    from uranium.model.stage1 import STATE_FORWARD, ema_group
+    from uranium.model.wgrad import KEEP_LINEAR, WGRAD_SEGMENTS
+
+    built = train_applied(device, True)[TRAIN_COMPILE] != "off"
+    return {BF16_WEIGHTS: graph, WGRAD_SEGMENTS: graph, KEEP_LINEAR: graph, COPY_AHEAD: graph, STATE_FORWARD: window,
+            TRAIN_COMPILE_ENCODER: window and built and ENCODER_PART in train_parts(),
+            TRAIN_COMPILE_EMA: ema_group() > 0 and built and os.environ.get(PAD_ENTITIES, "") not in ("", "off"),
+            ENTITY_SPLIT: window, SPLIT_FLOOR: window and entity_split() > 0}
 
 
 @dataclass
@@ -1270,7 +1292,23 @@ def train_defaults(environ=None) -> dict:
 
 def stage1_defaults(environ=None) -> dict:
     environ = os.environ if environ is None else environ
-    return {k: environ.setdefault(k, v) for k, v in STAGE1_CUDA_DEFAULTS.items()}
+    want = {**STAGE1_CUDA_DEFAULTS, **{k: environ[k] for k in STAGE1_CUDA_DEFAULTS if k in environ}}
+    state = want["URANIUM_TRAIN_STATE_FORWARD"] == "on"
+    dense = want["URANIUM_TRAIN_WGRAD_BATCH"] == "on" or want["URANIUM_TRAIN_WGRAD_SEGMENTS"] not in ("", "off")
+    ready = {"URANIUM_TRAIN_KEEP_LINEAR": state and dense, "URANIUM_TRAIN_BELIEF_BATCH": state and want["URANIUM_BELIEF_LOOP"] == "fused"}
+    return {k: environ.setdefault(k, v if ready.get(k, True) else "off") for k, v in STAGE1_CUDA_DEFAULTS.items()}
+
+
+def batch_default_fits(net_sizes: dict | None, environ=None) -> bool:
+    from uranium.kernels.belief import config_fits
+    from uranium.model.belief import BELIEF_BATCH, BeliefConfig
+    from uranium.model.config import new_net_config
+
+    environ = os.environ if environ is None else environ
+    fits = config_fits(BeliefConfig.from_net(new_net_config(net_sizes)))
+    if not fits:
+        environ[BELIEF_BATCH] = "off"
+    return fits
 
 
 def stage2_defaults(environ=None) -> dict:
@@ -1494,6 +1532,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--data-root", type=Path, default=None, help="shared root holding the shards and split lists (default URANIUM_SHARED_DIR)")
     p.add_argument("--log", type=Path, default=None, help="append one JSON line per update (loss curve for 032-R19 comparisons)")
     a = p.parse_args(argv)
+    batch_given = "URANIUM_TRAIN_BELIEF_BATCH" in os.environ
     if a.backend == "cuda":
         alloc_default()
         train_defaults()
@@ -1507,6 +1546,8 @@ def main(argv: list[str] | None = None) -> int:
     from uranium.storage.session import TrainSession
 
     cfg, data, net_sizes = load_config(a.config)
+    if a.backend == "cuda" and not batch_given and not batch_default_fits(net_sizes):
+        elog("[train] belief shape outside the belief_loop kernel: URANIUM_TRAIN_BELIEF_BATCH default off (032-R19)")
     total = cfg.total if a.total is None else a.total
     sc = StorageConfig.from_env()
     bins = None
