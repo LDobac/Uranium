@@ -34,21 +34,23 @@ def build_dir(name: str) -> Path:
     return d
 
 
+def batch_env(bat: Path) -> dict:
+    out = subprocess.run(f'"{bat}" >nul && "%ComSpec%" /u /d /c set', shell=True, capture_output=True).stdout.decode("utf-16-le", "surrogatepass")
+    pairs = (line.partition("=") for line in out.split("\r\n"))
+    return {k: v for k, sep, v in pairs if sep and k}
+
+
 def msvc_env() -> None:
     if sys.platform != "win32" or shutil.which("cl"):
         return
     vswhere = Path(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")) / "Microsoft Visual Studio" / "Installer" / "vswhere.exe"
     if not vswhere.exists():
         return
-    root = subprocess.run([str(vswhere), "-latest", "-products", "*", "-requires", "Microsoft.VisualStudio.Component.VC.Tools.x86.x64", "-property", "installationPath"], capture_output=True, text=True).stdout.strip()
+    root = subprocess.run([str(vswhere), "-latest", "-products", "*", "-requires", "Microsoft.VisualStudio.Component.VC.Tools.x86.x64", "-property", "installationPath", "-utf8"], capture_output=True, encoding="utf-8").stdout.strip()
     bat = Path(root) / "VC" / "Auxiliary" / "Build" / "vcvars64.bat"
     if not root or not bat.exists():
         return
-    out = subprocess.run(f'"{bat}" >nul && set', shell=True, capture_output=True, text=True).stdout
-    for line in out.splitlines():
-        k, sep, v = line.partition("=")
-        if sep and k:
-            os.environ[k] = v
+    os.environ.update(batch_env(bat))
 
 
 @contextlib.contextmanager

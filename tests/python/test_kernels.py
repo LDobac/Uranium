@@ -1,4 +1,8 @@
+import ast
 import math
+import os
+import subprocess
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -206,3 +210,26 @@ def test_060_r1_fused_backward_raises_on_rocm():
     out = fused(q.requires_grad_(), k, v, bucket, table, key_ok)
     with pytest.raises(KernelError, match="HIP"):
         out.backward(dout)
+
+
+CONSOLE_CHILD = """
+import ctypes, sys
+from pathlib import Path
+k = ctypes.windll.kernel32
+assert k.SetConsoleCP(int(sys.argv[1])) and k.SetConsoleOutputCP(int(sys.argv[1]))
+from uranium.kernels import batch_env
+env = batch_env(Path(sys.argv[2]))
+assert k.GetConsoleOutputCP() == int(sys.argv[1])
+print(ascii({n: env.get(n) for n in ("URANIUM_T_KO", "URANIUM_T_SET")}))
+"""
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows console code pages")
+@pytest.mark.parametrize("page", [65001, 949, 437])
+def test_060_r1_build_env_reads_any_console_code_page(tmp_path, page):
+    bat = tmp_path / "vars.bat"
+    bat.write_bytes(b"@echo off\r\necho noise\r\nset URANIUM_T_SET=a=b c\r\n")
+    value = "\ud55c\uae00 \u00e9 \U0001f600"
+    p = subprocess.run([sys.executable, "-c", CONSOLE_CHILD, str(page), str(bat)], env={**os.environ, "URANIUM_T_KO": value}, capture_output=True, encoding="ascii", creationflags=subprocess.CREATE_NO_WINDOW, timeout=120)
+    assert p.returncode == 0, p.stderr
+    assert ast.literal_eval(p.stdout) == {"URANIUM_T_KO": value, "URANIUM_T_SET": "a=b c"}
