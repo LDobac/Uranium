@@ -35,7 +35,8 @@ def build_dir(name: str) -> Path:
 
 
 def batch_env(bat: Path) -> dict:
-    out = subprocess.run(f'"{bat}" >nul && "%ComSpec%" /u /d /c set', shell=True, capture_output=True).stdout.decode("utf-16-le", "surrogatepass")
+    cmd = os.environ.get("ComSpec", "cmd.exe")
+    out = subprocess.run(f'"{cmd}" /d /s /c ""{bat}" >nul && "{cmd}" /u /d /c set"', capture_output=True).stdout.decode("utf-16-le", "surrogatepass")
     pairs = (line.partition("=") for line in out.split("\r\n"))
     return {k: v for k, sep, v in pairs if sep and k}
 
