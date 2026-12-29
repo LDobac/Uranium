@@ -21,12 +21,12 @@ from uranium.model.core import State, pos_gather
 from uranium.model.encoder import entity_split, stem_pad
 from uranium.model.rollout import plain_chunks
 from uranium.model.wgrad import KEEP_LINEAR, WGRAD_BATCH, WGRAD_SEGMENTS, CoreOutputs, GradStore, keep_linear, wgrad_batch, wgrad_segments
+from uranium.model.widths import collect, graph_trim
 
 _RUNNERS: "weakref.WeakKeyDictionary" = weakref.WeakKeyDictionary()
 HOST_STATE = "URANIUM_TRAIN_GRAPH_HOST_STATE"
 BF16_WEIGHTS = "URANIUM_TRAIN_BF16_WEIGHTS"
 COPY_AHEAD = "URANIUM_TRAIN_COPY_AHEAD"
-GRAPH_TRIM = "URANIUM_TRAIN_GRAPH_TRIM"
 AHEAD_SEGMENTS = 1
 _MADE = {"graphs": 0}
 
@@ -39,10 +39,6 @@ def copy_ahead() -> bool:
     return env_choice(COPY_AHEAD, ("off", "on"), "off") == "on"
 
 
-def graph_trim() -> bool:
-    return env_choice(GRAPH_TRIM, ("off", "on"), "off") == "on"
-
-
 def graphs_made() -> int:
     return _MADE["graphs"]
 
@@ -51,15 +47,16 @@ def _count_graph() -> None:
     _MADE["graphs"] += 1
 
 
-def trim(device: torch.device, before: int) -> dict | None:
+def trim(device: torch.device, before: int, spans: list) -> dict | None:
     made = graphs_made() - before
-    if not made or not graph_trim():
+    if not (made or spans) or not graph_trim():
         return None
     held = torch.cuda.memory_reserved(device)
     t = time.perf_counter()
+    freed = collect(device)
     torch.cuda.empty_cache()
     s = time.perf_counter() - t
-    return {"graphs": made, "reserved_before_gib": held / 2**30, "reserved_after_gib": torch.cuda.memory_reserved(device) / 2**30, "s": s}
+    return {"graphs": made, "spans": spans, **freed, "reserved_before_gib": held / 2**30, "reserved_after_gib": torch.cuda.memory_reserved(device) / 2**30, "s": s}
 
 
 def built_with() -> tuple:

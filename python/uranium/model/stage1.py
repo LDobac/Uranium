@@ -18,6 +18,7 @@ from uranium.model.encoder import ema_front, ema_out, ema_rows, ema_span, entity
 from uranium.model.layers import simnorm_sums
 from uranium.model.net import UraniumNet
 from uranium.model.rollout import chunk_scope, plain_chunks
+from uranium.model.widths import graph_trim
 from uranium.model.world import PARTS, WMActions, WMConfig, WMTarget, WorldModel, loss_counts, wm_loss
 
 SEGMENT = 16
@@ -111,6 +112,9 @@ def ema_targets(wm: WorldModel, win: Window, length: int, seg: int):
     group = ema_group() if win.n_of is not None else 0
     parts = (ema_compiled("ema_front", ema_front), ema_compiled("ema_rows", ema_rows), ema_compiled("ema_out", ema_out)) if group and win.first.is_cuda else (None,)
     fns = parts if all(p is not None for p in parts) else None
+    widths = wm.ema.widths if fns is not None and graph_trim() else None
+    if widths is not None:
+        fns = widths.watch(fns)
     out = []
     span = ema_span() if group else 1
     if span > 1:
@@ -118,12 +122,17 @@ def ema_targets(wm: WorldModel, win: Window, length: int, seg: int):
         for a in range(0, len(ends), span):
             got = wm.ema.spanned([(win.obs_of(*e), np.asarray(win.n_of(*e)).reshape(-1)) for e in ends[a:a + span]], group, fns)
             out += [x.view(win.lanes, s1 - s0, -1) for x, (s0, s1) in zip(got, ends[a:a + span])]
+            if widths is not None:
+                widths.settle(win.first.device)
         return torch.cat(out, 1)
     for s0 in range(0, length, seg):
         s1 = min(length, s0 + seg)
         obs = win.obs_of(s0, s1)
         x = wm.ema.grouped(obs, np.asarray(win.n_of(s0, s1)).reshape(-1), group, fns) if group else wm.ema(obs)
         out.append(x.view(win.lanes, s1 - s0, -1))
+        if widths is not None:
+            del obs
+            widths.settle(win.first.device)
     return torch.cat(out, 1)
 
 

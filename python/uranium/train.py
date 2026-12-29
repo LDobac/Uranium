@@ -297,12 +297,12 @@ def summary_applied(device) -> dict:
 
 def opt4_applied(device, lanes: int, mix: float, recompute: bool = True, masks: bool = True, core: bool = True, bc: bool = False) -> dict:
     from uranium.kernels import feed, rows
-    from uranium.device import train_parts
+    from uranium.device import TRAIN_COMPILE_EMA, train_parts
     from uranium.model.belief import BELIEF_BATCH, belief_batch
     from uranium.model.encoder import EMA_SPAN, ema_span, entity_split
-    from uranium.model.seggraph import GRAPH_TRIM, graph_trim
     from uranium.model.stage1 import ema_group, train_graph
     from uranium.model.wgrad import wgrad_batch, wgrad_segments
+    from uranium.model.widths import GRAPH_TRIM, graph_trim
 
     graph = recompute and device.type == "cuda" and train_graph() == "on"
     dense = graph and (wgrad_batch() or wgrad_segments() > 0) or device.type == "cuda" and wgrad_batch() and "core" in train_parts()
@@ -312,9 +312,10 @@ def opt4_applied(device, lanes: int, mix: float, recompute: bool = True, masks: 
         out[BELIEF_BATCH] = "off"
     if ema_span() > 1 and not ema_group():
         out[EMA_SPAN] = "off"
-    if graph_trim() and not graph:
+    use = partners(device, graph, recompute and train_graph() != "off", bc)
+    if graph_trim() and not (graph or use[TRAIN_COMPILE_EMA] and os.environ.get(TRAIN_COMPILE_EMA, "") == "on"):
         out[GRAPH_TRIM] = "off"
-    return {**out, **{k: "off" for k, used in partners(device, graph, recompute and train_graph() != "off", bc).items() if not used and os.environ.get(k, "") not in ("", "off")}}
+    return {**out, **{k: "off" for k, used in use.items() if not used and os.environ.get(k, "") not in ("", "off")}}
 
 
 def partners(device, graph: bool, window: bool, bc: bool = False) -> dict:
@@ -851,6 +852,7 @@ class Trainer:
         from uranium.model import seggraph
         from uranium.model.core import State
         from uranium.model.stage1 import SIMNORM, simnorm_sites, terms_once, train_graph, window_forward, window_loss
+        from uranium.model.widths import graph_trim
 
         if self.device.type == "cuda":
             torch.cuda.reset_peak_memory_stats(self.device)
@@ -956,9 +958,11 @@ class Trainer:
         if self.device.type == "cuda":
             self.last["max_alloc_gib"] = torch.cuda.max_memory_allocated(self.device) / 2**30
             self.last["max_reserved_gib"] = torch.cuda.max_memory_reserved(self.device) / 2**30
-        trimmed = seggraph.trim(self.device, made)
+        trimmed = seggraph.trim(self.device, made, m.wm.ema.widths.take())
         if trimmed is not None:
             self.last["graph_trim"] = trimmed
+        if graph_trim() and self.device.type == "cuda":
+            self.last["end_alloc_gib"] = torch.cuda.memory_allocated(self.device) / 2**30
         if self.skip_streak:
             self.last["skip_streak"] = self.skip_streak
             if self.skip_streak % SKIP_WARN == 0:

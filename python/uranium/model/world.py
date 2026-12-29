@@ -16,6 +16,7 @@ from uranium.model.heads import ActionTable, coarse_cells, threshold_mask
 from uranium.model.layers import Mlp, call_linear, simnorm
 from uranium.model.rollout import Imaginer, chunk_call
 from uranium.model.wgrad import grad_store, sink_linear
+from uranium.model.widths import NewWidths
 
 WIN, LOSS, DRAW = 0, 1, 2
 PARTS = ("latent", "self", "priv", "event", "outcome", "terminal", "mask")
@@ -163,6 +164,7 @@ class EmaEncoder(nn.Module):
     def __init__(self, encoder: Encoder):
         super().__init__()
         self.enc = copy.deepcopy(encoder)
+        self.widths = NewWidths()
         for p in self.enc.parameters():
             p.requires_grad_(False)
         self.enc.eval()

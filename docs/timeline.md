@@ -1168,3 +1168,4 @@
 - 03:05 — 새 그래프를 만든 update 뒤 빈 카드 메모리를 돌려주는 스위치 `URANIUM_TRAIN_GRAPH_TRIM` 추가(사용자 결정 K641, 기본 `off`). 본학습이 28,636·28,841에서 예약이 늘며 느려진 일(약 9 → 16~18 s)의 대책. CPU 전체 회귀 통과, 실제 크기 GPU 확인은 안 돌림 ([근거](report/bench/2026_12_28_19_55_train_speed_opt4.md))
 - 03:58 — `URANIUM_TRAIN_GRAPH_TRIM` 실제 크기 GPU 확인 실패: 28,638~28,650 예약 12.60 GiB로 본학습과 같음(효과 없음), 작은 GPU 시험 실패. 적용 안 함, 17번째 update부터의 손실 차(최대 3.4e-2)는 판정 안 함 ([근거](report/bench/2026_12_28_19_55_train_speed_opt4.md))
 - 04:20 — 정정: 03:05의 "새 그래프" 원인은 틀림. 예약이 는 시작점은 EMA 목표 인코딩에서 재개 뒤 처음 나온 개체 폭과 일치. compile이 텐서를 붙잡는다는 설명은 추정, 해결안은 미구현 ([근거](report/bench/2026_12_28_19_55_train_speed_opt4.md))
+- 08:47 — 예약 뜀 대책 구현(사용자 결정 K643, 기본 `off`): `URANIUM_TRAIN_GRAPH_TRIM`을 재개 뒤 처음 나온 EMA 폭의 묶음 직후와 새 폭·새 그래프 update 끝에 순환 참조를 정리하는 동작으로 바꿈. CPU 시험만, GPU 확인 전 ([근거](report/bench/2026_12_28_19_55_train_speed_opt4.md))
