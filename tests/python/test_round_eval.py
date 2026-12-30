@@ -250,6 +250,42 @@ def test_050_r11_r12_round_report_020_r15_rebuilt_from_completed_games(env):
     assert main(args) == 0 and out.read_bytes() == first
 
 
+def test_020_r4_round_report_lists_quarantined_games_by_map_race_and_bot(env, capsys):
+    current, games, sessions = _stage(env, "current", True)
+    previous, _, _ = _stage(env, "previous", False)
+    jobs = plan.expand(plan.load_plan(next((current.parent / "plans").iterdir())), "")
+    circuit = plan.MAPS["circuit_breaker"]
+    cell = [j.spec.game_id for j in jobs if (j.spec.players[1].bot, j.spec.players[1].race, j.spec.map) == ("mcrave", "Zerg", circuit)]
+    assert len(cell) >= 5
+    crash = dict(outcome="Aborted", detail="launcher exit codes [None, -11]; p0:  ; p1: ")
+    held = dict(outcome="Rejected", detail=f"configuration quarantined after 3 aborts: {circuit}|Terran/bridge|Zerg/oss:mcrave")
+    change = {**{i: crash for i in cell[:3]}, **{i: held for i in cell[3:]}}
+    played = [s for s in sessions if s["game_id"] not in change]
+    score = _score(env.tmp / "score", env.sha, 0.8, 0.7)
+    prev_score = _score(env.tmp / "prev_score", env.sha, 0.75, 0.69)
+
+    def report(name, stage):
+        out = env.tmp / name
+        assert main(["round-report", "--stage", str(stage), "--prev-stage", str(previous), "--score", str(score), "--prev-score", str(prev_score),
+                     "--boot", "50", "--out", str(out), "--round", "2"]) == 0
+        return out.read_text(encoding="utf-8"), capsys.readouterr().err
+
+    md, err = report("plain.md", current)
+    assert "격리" not in md and "격리" not in err
+    _write_jsonl(current / "games.jsonl", [{**g, **change.get(g["game_id"], {})} for g in games])
+    _write_jsonl(current / "results.jsonl", played)
+    md, err = report("held.md", current)
+    n = len(cell) - 3
+    note = f"이번: 무효 가운데 격리로 안 둔 판 {n} (서킷브레이커 저그 McRave {n})"
+    assert f"무효 {1 + len(cell)}, " in md and f"- {note}\n" in md and f"WARNING: {note}" in err
+    assert f"/{299 - len(cell)}(" in next(x for x in md.splitlines() if x.startswith("| 전체 |"))
+    lines = md.splitlines()
+    assert lines.index(f"- {note}") < lines.index("## 비교 조건 (050-R9)")
+    _write_jsonl(current / "games.jsonl", [{**g, **(crash if g["game_id"] in change else {})} for g in games])
+    crashed, err = report("crashed.md", current)
+    assert "격리" not in crashed and crashed == md.replace(f"- {note}\n", "")
+
+
 def _cells(md, row):
     line = next(x for x in md.splitlines() if x.startswith(f"| {row} |"))
     return [c.strip() for c in line.strip().strip("|").split("|")]

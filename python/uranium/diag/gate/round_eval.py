@@ -1,7 +1,8 @@
 import hashlib
 import json
 import math
-from collections import defaultdict
+import sys
+from collections import Counter, defaultdict
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -9,6 +10,7 @@ from uranium.diag.gate import tables as gt
 from uranium.measure import eval_common as ec, protocol
 from uranium.runner import report
 from uranium.runner.plan import MAPS, expand, parse_plan
+from uranium.runner.run import QUARANTINED
 from uranium.runner.start_slots import start_slots
 from uranium.shard.build import is_source
 
@@ -102,6 +104,7 @@ def read_stage(stage: Path) -> Stage:
         slots = tuple(sorted(start_slots(game["seed"])))
         rows.append({"bot": BOT_NAMES[p1.bot], "race": p1.race.lower(), "map": MAP_KEYS[game["map"]],
                      "start": "diagonal" if slots in DIAGONAL_SLOTS else "adjacent",
+                     "quarantined": game["outcome"] == "Rejected" and (game.get("detail") or "").startswith(QUARANTINED),
                      "result": _result(game, sessions[game["game_id"], game["hostd_id"]], plan.matchups[job_.matchup], policy_version)})
     seeds = [j.spec.seed for j in jobs]
     backends = sorted({str(g.get("backend")) for g in games if g["outcome"] == "Finished"})
@@ -168,6 +171,15 @@ def agreement(cur: Stage, score: Path, prev: Stage | None, prev_score: Path | No
     return out
 
 
+def quarantine_note(name: str, s: Stage) -> str | None:
+    cells = Counter((g["map"], g["race"], g["bot"]) for g in s.games if g["quarantined"])
+    if not cells:
+        return None
+    maps, races = dict(gt.MAPS), dict(gt.RACES)
+    listed = ", ".join(f"{maps[m]} {races[r]} {b} {n}" for (m, r, b), n in sorted(cells.items()))
+    return f"{name}: 무효 가운데 격리로 안 둔 판 {sum(cells.values())} ({listed})"
+
+
 def _conditions(name: str, s: Stage) -> tuple:
     c = gt.tally(s.games)
     hosts = ", ".join(s.record["platforms"]) + f", host_games {s.record['host_games']}"
@@ -187,10 +199,12 @@ def markdown(cur: Stage, previous: Stage | None, stage_two: Stage | None, agree:
     refs = {prev_name: previous.games if previous else None, "단계 ② 끝": stage_two.games if stage_two else None,
             "T0 기준": T0_REF, "Checkpoint 4 기록": CP4_REF}
     rates = gt.md_table_a(gt.table_a(cur.games, refs, by_race=True), "## 표 A. 공개 봇 300판 (탐색 끔)")
+    stages = [(name, s) for name, s in (("이번", cur), (prev_name, previous), ("단계 ② 끝", stage_two)) if s is not None]
+    for note in filter(None, (quarantine_note(name, s) for name, s in stages)):
+        rates += f"- {note}\n"
+        print(f"WARNING: {note} (020-R4)", file=sys.stderr)
     cond = ["## 비교 조건 (050-R9)", "", "| 기준 | 체크포인트 | plan·seed | 실행·추론 | 호스트·동시 판 | 승률 분모 |", "|---|---|---|---|---|---|"]
-    for name, s in (("이번", cur), (prev_name, previous), ("단계 ② 끝", stage_two)):
-        if s is not None:
-            cond.append("| " + " | ".join(_conditions(name, s)) + " |")
+    cond += ["| " + " | ".join(_conditions(name, s)) + " |" for name, s in stages]
     cond += ["| " + " | ".join(r) + " |" for r in FIXED_CONDITIONS]
     lines = ["## 교사 일치율", "", f"- 고정 DAgger 검증 판 목록 `{agree['list'][len(VAL_LIST):][:16]}`, 관점 {agree['units']}, 체크포인트 `{agree['checkpoint']}`", "",
              f"| 지표 | 이번(%) | 95% 구간(%) | {prev_name} 대비 차(%p) | 차 95% 구간(%p) |",

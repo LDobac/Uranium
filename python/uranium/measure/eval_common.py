@@ -152,7 +152,13 @@ def opponent_crashes(ledger: list[dict]) -> set[int]:
         if not m:
             continue
         codes = [c.strip() for c in m.group(1).split(",")]
-        if len(codes) >= 2 and codes[0] == "Some(0)" and codes[1] != "Some(0)":
+        if len(codes) != 2:
+            continue
+        if "Some(" in m.group(1):
+            crashed = codes[0] == "Some(0)" and codes[1] != "Some(0)"
+        else:
+            crashed = codes[0] in ("None", "0") and codes[1] not in ("None", "0")
+        if crashed:
             out.add(game_key(g["game_id"]))
     return out
 

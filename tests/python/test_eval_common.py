@@ -22,6 +22,19 @@ def test_game_ids_and_opponent_crashes_050_r9():
     assert ec.opponent_crashes(ledger) == {300070, 100260, 100007}
 
 
+def test_opponent_crashes_python_exit_codes_050_r9():
+    def row(game_id, codes, outcome="Aborted"):
+        return {"game_id": game_id, "outcome": outcome, "detail": f"launcher exit codes {codes}; p0:  ; p1: "}
+
+    recorded = [row(100038, [None, -11]), row(100087, [None, -11])]
+    assert ec.opponent_crashes(recorded) == {100038, 100087}
+    assert ec.opponent_crashes([row(100001, [0, -11]), row(10100002, [0, 3221225477])]) == {100001, 100002}
+    ours = [row(100003, [-11, None]), row(100004, [-9, 0]), row(100005, [1, None])]
+    both = [row(100006, [-11, -11]), row(100007, [1, -11])]
+    neither = [row(100008, [None, None]), row(100009, [0, 0]), row(100010, [None, 0]), row(100011, [None, -11], "Finished")]
+    assert ec.opponent_crashes(ours + both + neither) == set()
+
+
 def test_model_rows_highest_attempt_050_r9():
     rows = [
         {"game_id": 100001, "model": {"scv_8m": 3}},
