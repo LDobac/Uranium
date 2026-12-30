@@ -7,6 +7,7 @@ The copy gets its final name only after every file matches the manifest. An exis
 import argparse
 import json
 import re
+import shutil
 import sys
 from pathlib import Path
 
@@ -30,6 +31,13 @@ def is_kept(checkpoint: str, shared: Path | None = None) -> bool:
     return m is not None and m.group(1) != ".." and TMP_MARK not in m.group(1)
 
 
+def run_name(parts: tuple[str, ...]) -> str:
+    k = len(parts) - 2
+    if k > 0 and parts[k] in KEPT_DIRS:
+        k -= 1
+    return parts[max(k, 0)]
+
+
 def _saved_step(d: Path) -> int | None:
     try:
         v = json.loads((d / STATE).read_bytes())
@@ -38,12 +46,19 @@ def _saved_step(d: Path) -> int | None:
     return v.get("step") if isinstance(v, dict) else None
 
 
-def _on_share(d: Path) -> bool:
+def _has_manifest(d: Path) -> bool:
     try:
         (d / MANIFEST_FILE).stat()
     except FileNotFoundError:
         return False
     return True
+
+
+def _on_share(src: Path) -> bool:
+    if _has_manifest(src):
+        return True
+    src.parent.stat()
+    return False
 
 
 def _check_existing(src: Path, dst: Path, step: int) -> None:
@@ -58,6 +73,15 @@ def _check_existing(src: Path, dst: Path, step: int) -> None:
     elog(f"[keep] {src.name} is gone from the shared drive; {dst} is intact and holds step {step}")
 
 
+def _finish(tmp: Path, dst: Path) -> None:
+    m = Manifest.read(tmp)
+    extra = sorted(set(manifest_paths(tmp)) - set(m.files))
+    if extra:
+        raise ManifestMismatch(f"{tmp} has files outside its manifest ({', '.join(extra[:5])}): delete that folder and run again")
+    m.verify_on_server(tmp)
+    share_io.replace(tmp, dst)
+
+
 def keep_gate(run_dir: Path, step: int, name: str, host: str) -> Path:
     check_name(name)
     check_name(host)
@@ -68,22 +92,26 @@ def keep_gate(run_dir: Path, step: int, name: str, host: str) -> Path:
     if dst.exists():
         _check_existing(src, dst, step)
         return dst
-    if not _on_share(src):
-        raise FileNotFoundError(f"{src} has no {MANIFEST_FILE}: pruned (061-R6) or never pushed; nothing kept")
     tmp = dst.with_name(f"{name}{TMP_MARK}{src.name}-{host}")
     try:
-        want = pull_tree(src, tmp)
-        if verify_dir(tmp).files != want.files or manifest_paths(tmp) != sorted(want.files):
-            raise ManifestMismatch(f"{tmp} does not hold exactly the files of {src}")
-        share_io.replace(tmp, dst)
+        if _on_share(src):
+            pull_tree(src, tmp)
+        elif _has_manifest(tmp):
+            elog(f"[keep] {src.name} is gone from the shared drive; finishing the complete copy {tmp}")
+        else:
+            raise FileNotFoundError(f"{src} has no {MANIFEST_FILE}")
+        _finish(tmp, dst)
     except OSError as e:
         if dst.exists():
             _check_existing(src, dst, step)
+            shutil.rmtree(tmp, ignore_errors=True)
             return dst
-        if not _on_share(src):
-            raise FileNotFoundError(f"{src} was pruned during the copy (061-R6), nothing kept; unfinished copy: {tmp}") from e
+        if not _on_share(src) and not _has_manifest(tmp):
+            left = f"; unfinished copy: {tmp}" if tmp.exists() else ""
+            raise FileNotFoundError(f"{src} is not on the shared drive: pruned (061-R6) or never pushed, nothing kept{left}") from e
         raise
     return dst
+
 
 
 def main(argv: list[str]) -> int:

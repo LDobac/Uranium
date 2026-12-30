@@ -1072,7 +1072,8 @@ def test_target_run_must_differ_from_the_all_map_run_041_r4(tmp_path):
     from uranium import train2
 
     for root in (tmp_path / "shared", tmp_path / "cache", tmp_path / "mnt" / "other_mount"):
-        for p in (root / "checkpoints" / "all" / "ckpt-9", root / "checkpoints" / "all" / "half" / "all-half1-ckpt-9"):
+        for p in (root / "checkpoints" / "all" / "ckpt-9", root / "checkpoints" / "all" / "half" / "all-half1-ckpt-9",
+                  root / "checkpoints" / "all" / "gate" / "bc-end", root / "checkpoints" / "all" / "promoted" / "x"):
             assert train2.target_run_of(p) == "all"
             with pytest.raises(ValueError, match="own --run"):
                 train2.check_target_run(p, "all")

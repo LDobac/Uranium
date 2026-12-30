@@ -174,9 +174,9 @@ def pull_tree(src: Path, dst: Path) -> Manifest:
         part = to.with_name(to.name + ".part")
         shutil.copyfile(src / rel, part)
         if sha256_file(part) != want:
-            part.unlink(missing_ok=True)
+            share_io.unlink(part, missing_ok=True)
             raise ManifestMismatch(f"{src / rel} does not match its manifest (061-R7)")
-        os.replace(part, to)
+        share_io.replace(part, to)
     m.write(dst)
     return m
 

@@ -173,3 +173,11 @@ def test_t0_tp_rl_template_050_r9():
     assert LIN["plan"]["t0_tp_rl"]["families"] == ["rl"]
 
 
+
+
+def test_050_r9_run_name_of_kept_checkpoints():
+    from uranium.measure import protocol
+
+    for p in ("ckpt-9", "gate/mix-end", "half/stage1-half1-ckpt-9", "promoted/g"):
+        assert protocol.run_of(f"checkpoints/wm-x/{p}") == "wm-x"
+    assert protocol.run_of("wm-x/ckpt-9") == "wm-x" and protocol.run_of("ckpt-9") == "ckpt-9"

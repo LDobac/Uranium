@@ -543,3 +543,66 @@ def test_061_r6_is_kept_paths(tmp_path):
         assert is_kept(p) and is_kept(str(tmp_path / p), tmp_path)
     for p in ("checkpoints/r/ckpt-5", "checkpoints/r/gate", "checkpoints/r/gate/g.tmp-ckpt-5-pc", "checkpoints/r/gate/..", "checkpoints/r/gate/g/x", "x"):
         assert not is_kept(p)
+
+
+def test_061_r6_keep_gate_finishes_a_complete_copy_after_the_source_is_pruned(tmp_path, monkeypatch):
+    run = gate_run(tmp_path)
+    real = share_io.replace
+
+    def stop_before_rename(src, dst):
+        if Path(dst).name == "g":
+            raise KeyboardInterrupt
+        real(src, dst)
+
+    monkeypatch.setattr(share_io, "replace", stop_before_rename)
+    with pytest.raises(KeyboardInterrupt):
+        keep_gate(run.shared_dir(), 1, "g", "pc-b")
+    monkeypatch.setattr(share_io, "replace", real)
+    want = Manifest.read(run.shared_dir() / ckpt_name(1)).files
+    shutil.rmtree(run.shared_dir() / ckpt_name(1))
+    assert verify_dir(keep_gate(run.shared_dir(), 1, "g", "pc-b")).files == want
+    assert os.listdir(run.shared_dir() / "gate") == ["g"]
+
+
+def test_061_r6_keep_gate_refuses_stray_files_and_reads_back_from_the_server(tmp_path, monkeypatch):
+    run = gate_run(tmp_path)
+    tmp = run.shared_dir() / "gate" / "g.tmp-ckpt-1-pc-b"
+    tmp.mkdir(parents=True)
+    (tmp / "old.bin").write_text("x")
+    with pytest.raises(ManifestMismatch, match="delete that folder"):
+        keep_gate(run.shared_dir(), 1, "g", "pc-b")
+    assert not (run.shared_dir() / "gate" / "g").exists()
+    (tmp / "old.bin").unlink()
+    real = share_io.read_uncached_with
+
+    def damaged(path, each):
+        each(b"?")
+        return real(path, each)
+
+    monkeypatch.setattr(share_io, "read_uncached_with", damaged)
+    with pytest.raises(ManifestMismatch, match="on the share"):
+        keep_gate(run.shared_dir(), 1, "g", "pc-b")
+    assert not (run.shared_dir() / "gate" / "g").exists()
+
+
+def test_061_r6_keep_gate_another_host_finished_first(tmp_path, monkeypatch):
+    run = gate_run(tmp_path)
+    real = share_io.replace
+    other = {"done": False}
+
+    def late(src, dst):
+        if Path(dst).name == "g" and not other["done"]:
+            other["done"] = True
+            keep_gate(run.shared_dir(), 1, "g", "pc-c")
+            raise PermissionError("the folder exists")
+        real(src, dst)
+
+    monkeypatch.setattr(share_io, "replace", late)
+    dst = keep_gate(run.shared_dir(), 1, "g", "pc-b")
+    assert other["done"] and verify_dir(dst) and os.listdir(run.shared_dir() / "gate") == ["g"]
+
+
+def test_061_r6_keep_gate_does_not_call_a_lost_share_pruned(tmp_path):
+    with pytest.raises(OSError) as e:
+        keep_gate(tmp_path / "away" / "checkpoints" / "run1", 1, "g", "pc-b")
+    assert "pruned" not in str(e.value)

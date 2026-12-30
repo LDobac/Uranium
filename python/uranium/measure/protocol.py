@@ -18,6 +18,7 @@ from uranium.measure import eval_common as ec
 from uranium.measure import tables
 from uranium.measure.lineage import BOT_HOST_GAMES, HOST_GAMES, RECORD, Refused, identify, load_lineage, model_sides, read_record, render
 from uranium.runner.plan import PlanError, parse_plan
+from uranium.storage.keep import run_name
 
 ROOT = ec.ROOT
 BOTS = ROOT / "config" / "protocol" / "t1_bots.toml"
@@ -88,7 +89,7 @@ def check_new_measurement(lin: dict, lineage: str, metric: str, pt: dict) -> Non
 def run_of(checkpoint: str) -> str:
     parts = [s for s in checkpoint.replace("\\", "/").split("/") if s]
     i = next((k for k, s in enumerate(parts) if s.startswith("ckpt-")), len(parts) - 1)
-    return parts[i - 1] if i > 0 else parts[-1]
+    return run_name(tuple(parts[:i + 1]))
 
 
 def no_counterpart(lineage: str, pt: dict) -> None:

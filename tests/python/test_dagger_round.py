@@ -404,3 +404,15 @@ def test_061_r6_rolling_checkpoint_warns_but_starts(tmp_path, capsys):
         err = capsys.readouterr().err
         assert rc == 0, err
         assert ("keep-gate" in err) == warned, err
+
+
+def test_061_r6_play_warns_on_a_rolling_checkpoint(tmp_path, monkeypatch, capsys):
+    (tmp_path / "shared" / "checkpoints").mkdir(parents=True)
+    monkeypatch.setenv("URANIUM_SHARED_DIR", str(tmp_path / "shared"))
+    monkeypatch.setenv("URANIUM_CACHE_DIR", str(tmp_path / "cache"))
+    monkeypatch.delenv("URANIUM_HOSTS_FILE", raising=False)
+    monkeypatch.setattr(D, "hosts_file", lambda: None)
+    for k, (ckpt, warned) in enumerate([(CKPT, True), ("checkpoints/r0/gate/mix-end", False)]):
+        assert D.main(["play", "--round", "2", "--checkpoint", ckpt, "--dir", str(tmp_path / f"r{k}")]) == 2
+        err = capsys.readouterr().err
+        assert ("keep-gate" in err) == warned and "no hosts" in err, err

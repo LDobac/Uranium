@@ -337,10 +337,9 @@ def round_fingerprint(base: str, info: dict) -> str:
 
 
 def target_run_of(target_from: Path) -> str:
-    from uranium.storage.run import HALF_DIR
+    from uranium.storage.keep import run_name
 
-    parent = Path(target_from).absolute().parent
-    return parent.parent.name if parent.name == HALF_DIR else parent.name
+    return run_name(Path(target_from).absolute().parts)
 
 
 def check_target_run(target_from: Path, run: str, flag: str = "--target-from") -> None:
