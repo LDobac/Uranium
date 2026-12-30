@@ -28,6 +28,7 @@
 | mix_t40·mix_t75 | mix | 교사 몫 | 40%·75% |
 | race_natural·race_uniform | mix | 종족 비율 | 자연·균등 |
 
+- 모든 칸 공통(단계 ① 본 학습과 같은 값): 코어 정규화(`gru_norm`·`gru_form` `dreamer`·`inp_norm`), `belief_mix` 0.5, `g_grad_cut` 16·`mem_grad_clip` 0.001(사용자 결정 2026-12-31 K647).
 - 순서: 단계 ① 끝 gate → 가중 칸 3개 → 판정 표로 가중 승자 → `cells.toml` `common.mix_world`와 `mix` 칸 `[stage2] world`를 승자 값으로 → `mix` 칸 5개 → 승자가 둘 이상 기준과 다르면 조합 칸.
 - 사용자 확인 2026-12-15(K554): 사람 부분집합 크기 = 모든 `mix` 칸 종족 묶음이 모자라지 않는 가장 작은 크기(5% 단계), 유지 = 세계 모델·belief가 단계 ① 끝 대비 구간이 0보다 위가 아님(나음 포함), 비율 기준 칸 추가, 조합 후보 = 조합 칸 + `mix` 칸 전부, 비율 칸 가중 = 가중 칸 승자. seed 20261214는 기록만.
 - 축 ② 칸(`round`)은 DAgger shard 뒤.
