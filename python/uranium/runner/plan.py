@@ -1,6 +1,8 @@
 import os
 import tomllib
+from collections import Counter
 from dataclasses import dataclass, field
+from fractions import Fraction
 from pathlib import Path
 
 from uranium.hostd.control import GameSpec, PlayerSpec
@@ -71,6 +73,7 @@ class Plan:
     branches: str | None = None
     verify_state: bool = False
     host_games: int | None = None
+    bot_host_games: dict[str, int] = field(default_factory=dict)
 
     def games(self) -> int:
         return sum(m.games for m in self.matchups)
@@ -201,6 +204,7 @@ def parse_plan(d: dict) -> Plan:
         plan.host_games = _uint(hg, "host_games")
         if plan.host_games < 1:
             raise PlanError("host_games must be at least 1 (050-R9)")
+    plan.bot_host_games = _bot_host_games(d.get("bot_host_games", {}), plan)
     if plan.verify_state and plan.branches is None:
         raise PlanError("verify_state goes with branches (020-R22 ③)")
     if plan.snapshots and plan.branches is not None:

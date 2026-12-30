@@ -17,13 +17,14 @@ from uranium.fsutil import write_durable
 from uranium.hostd import control
 from uranium.hostd.control import Message
 from uranium.runner import report
-from uranium.runner.plan import HostEntry, Job, Plan, PlanError, expand, hosts_file, load_hosts, load_plan
+from uranium.runner.plan import HostEntry, Job, Plan, PlanError, expand, hosts_file, job_bots, load_hosts, load_plan, start_order
 
 RETRY_OUTCOMES = ("Stopped",)
 QUARANTINED = "configuration quarantined"
 HOSTD_LOST = "hostd lost"
 BRIDGE_NEVER_CONNECTED = "bridge never connected"
 CAPACITY_PAUSE_S = 2.0
+FREED_WAIT_S = 0.2
 CONNECT_TIMEOUT_S = 10.0
 ATTEMPT_STRIDE = 10_000_000
 
@@ -274,6 +275,13 @@ class Shared:
         return rec
 
     def end_game(self, job: Job, rec: dict, blob: bytes | None) -> None:
+        try:
+            self._end_game(job, rec, blob)
+        finally:
+            if self.finish is None:
+                self.queue.release(job)
+
+    def _end_game(self, job: Job, rec: dict, blob: bytes | None) -> None:
         if not self.owned():
             log(f"[run] game {job.spec.game_id} {rec.get('outcome')}: record dropped, the output is no longer ours")
             return
