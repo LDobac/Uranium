@@ -42,10 +42,12 @@ def test_050_r1_r12_r18_r19_gate_oss_plan():
     assert {j.spec.players[1].race for j in jobs} == {"Terran", "Protoss", "Zerg"}
 
 
-def _lin(pin=HOST_GAMES):
+def _lin(pin=HOST_GAMES, limits=None):
     lin = lineage.load_lineage()
     if pin is not None:
         lin["plan"][GATE_OSS][lineage.HOST_GAMES] = pin
+    if limits is not None:
+        lin["plan"][GATE_OSS][lineage.BOT_HOST_GAMES] = limits
     return lin
 
 
@@ -323,3 +325,46 @@ def test_k483_val_list_and_fingerprint_ignore_folder_order():
     assert [it.key for it in back] == [it.key for it in fwd] == sorted(it.key for it in fwd) and back_tag == tag
     assert gm.items_fingerprint(list(reversed(fwd))) == gm.items_fingerprint(fwd) == gm.items_fingerprint(back)
     assert gm.items_fingerprint(fwd[1:]) != gm.items_fingerprint(fwd)
+
+
+def test_050_r9_gate_job_pins_and_records_bot_limits(env, monkeypatch, capsys):
+    plain = _gate_job(env, "plain")
+    old = json.loads((plain / lineage.RECORD).read_text(encoding="utf-8"))
+    assert old[lineage.BOT_HOST_GAMES] == {} and "bot_host_games" not in (plain / old["plans"][0]["file"]).read_text(encoding="utf-8")
+    monkeypatch.setattr(protocol, "load_lineage", lambda: _lin(limits={"mcravee": 4}))
+    with pytest.raises(SystemExit, match="no public bot 'mcravee'"):
+        _gate_job(env, "typo")
+    assert not (env.out / "typo").exists()
+    monkeypatch.setattr(protocol, "load_lineage", lambda: _lin(limits={"mcrave": 4}))
+    job = _gate_job(env, "capped")
+    rec = json.loads((job / lineage.RECORD).read_text(encoding="utf-8"))
+    p = plan.load_plan(job / rec["plans"][0]["file"])
+    assert p.bot_host_games == {"mcrave": 4} == rec[lineage.BOT_HOST_GAMES] and p.host_games == HOST_GAMES
+    assert rec["plans"][0]["conditions_sha256"] == old["plans"][0]["conditions_sha256"]
+    assert protocol.gate_job_record(job, GATE_OSS, "round")[0] == rec
+    (job / lineage.RECORD).write_text(json.dumps({**rec, lineage.BOT_HOST_GAMES: {"mcrave": 5}}), encoding="utf-8")
+    with pytest.raises(lineage.Refused, match="bot_host_games"):
+        protocol.gate_job_record(job, GATE_OSS, "round")
+    unpinned = {k: v for k, v in rec.items() if k != lineage.BOT_HOST_GAMES}
+    (job / lineage.RECORD).write_text(json.dumps(unpinned), encoding="utf-8")
+    with pytest.raises(lineage.Refused, match="bot_host_games"):
+        protocol.gate_job_record(job, GATE_OSS, "round")
+    (plain / lineage.RECORD).write_text(json.dumps({k: v for k, v in old.items() if k != lineage.BOT_HOST_GAMES}), encoding="utf-8")
+    assert protocol.gate_job_record(plain, GATE_OSS, "round")[2]["name"] == "round", "a record from before the key stays valid"
+    stage = SimpleNamespace(record={**rec, "platforms": ["linux"]}, games=[], seeds=(1, 2), backends=[])
+    assert "host_games 20, 봇별 상한 mcrave 4" in round_eval._conditions("x", stage)[4]
+    capsys.readouterr()
+
+
+def test_050_r9_bot_limits_outside_the_condition_hash_only_for_gate_plans():
+    lin = lineage.load_lineage()
+    limits = {"mcrave": 4}
+    for pid, spec in lin["plan"].items():
+        raw = lineage.check_template(lin, pid)
+        gate = lineage.is_gate(lin, pid)
+        assert lineage.conditions_sha256(raw, gate) == spec["conditions_sha256"], "plans without the key keep their hash"
+        assert (lineage.conditions_sha256({**raw, lineage.BOT_HOST_GAMES: limits}, gate) == spec["conditions_sha256"]) == gate
+    gate = tomllib.loads(lineage.render(_lin(), GATE_OSS, CKPT, "x", host_games=HOST_GAMES, bot_host_games=limits))
+    assert gate[lineage.BOT_HOST_GAMES] == limits and lineage.identify(lin, gate) == GATE_OSS
+    with pytest.raises(lineage.Refused, match="changed its conditions"):
+        lineage.render(lin, "t1_bc", CKPT, "x", bot_host_games=limits)

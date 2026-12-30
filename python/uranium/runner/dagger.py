@@ -11,6 +11,7 @@ import copy
 import hashlib
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -119,6 +120,9 @@ def split(d: dict, plan: Plan, parts: int) -> list[tuple[dict, list[int]]]:
     return out
 
 
+BARE_KEY = re.compile("[A-Za-z0-9_-]+")
+
+
 def _value(v) -> str:
     if isinstance(v, bool):
         return "true" if v else "false"
@@ -131,7 +135,7 @@ def _value(v) -> str:
     if isinstance(v, list):
         return "[" + ", ".join(_value(x) for x in v) + "]"
     if isinstance(v, dict):
-        return "{ " + ", ".join(f"{k} = {_value(x)}" for k, x in v.items()) + " }"
+        return "{ " + ", ".join(f"{k if BARE_KEY.fullmatch(k) else json.dumps(k)} = {_value(x)}" for k, x in v.items()) + " }"
     raise RoundError(f"no TOML form for {type(v).__name__}")
 
 

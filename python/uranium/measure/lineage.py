@@ -14,6 +14,7 @@ PLAN_DEFAULTS = {"seed_base": 1000, "same_seed": False, "max_frames": 86_400, "w
                  "save_replay": False, "surrender": "shadow", "surrender_chat": "gg"}
 LEGACY_KEY = "zero_last_failed"
 HOST_GAMES = "host_games"
+BOT_HOST_GAMES = "bot_host_games"
 CKPT, NAME = "@CHECKPOINT@", "@NAME@"
 
 
@@ -32,7 +33,7 @@ def model_sides(plan: dict):
 
 
 def normalize(plan: dict, gate: bool = False) -> dict:
-    drop = ("name", "matchup", HOST_GAMES) if gate else ("name", "matchup")
+    drop = ("name", "matchup", HOST_GAMES, BOT_HOST_GAMES) if gate else ("name", "matchup")
     p = {**PLAN_DEFAULTS, **{k: v for k, v in plan.items() if k not in drop}}
     if "seeds" in p:
         p.pop("seed_base")
@@ -75,8 +76,8 @@ def check_template(lin: dict, plan_id: str) -> dict:
         raise Refused(f"template {spec['template']}: name / every model checkpoint (p0 and p1) must be the placeholders")
     if LEGACY_KEY in plan:
         raise Refused(f"template {spec['template']}: `{LEGACY_KEY}` is a removed key (the old value stays in lineage.toml recorded_{LEGACY_KEY})")
-    if HOST_GAMES in plan:
-        raise Refused(f"template {spec['template']}: `{HOST_GAMES}` comes from lineage.toml (050-R9), not the template")
+    for key in (k for k in (HOST_GAMES, BOT_HOST_GAMES) if k in plan):
+        raise Refused(f"template {spec['template']}: `{key}` comes from lineage.toml (050-R9), not the template")
     h = conditions_sha256(plan)
     if h != spec["conditions_sha256"]:
         raise Refused(f"template {spec['template']} conditions {h[:12]} differ from lineage.toml {spec['conditions_sha256'][:12]}")
@@ -88,10 +89,12 @@ def check_template(lin: dict, plan_id: str) -> dict:
     return plan
 
 
-def render(lin: dict, plan_id: str, checkpoint: str, name: str, host_games: int | None = None) -> str:
+def render(lin: dict, plan_id: str, checkpoint: str, name: str, host_games: int | None = None, bot_host_games: dict | None = None) -> str:
     check_template(lin, plan_id)
     text, _ = template(lin, plan_id)
     head = f'name = "{name}"' + (f"\n{HOST_GAMES} = {int(host_games)}" if host_games is not None else "")
+    if bot_host_games:
+        head += f"\n{BOT_HOST_GAMES} = {{ " + ", ".join(f"{json.dumps(b)} = {n}" for b, n in bot_host_games.items()) + " }"
     out = text.replace(f'name = "{NAME}"', head, 1).replace(f'"{CKPT}"', f'"{checkpoint}"')
     plan = tomllib.loads(out)
     body = "\n".join(l for l in out.splitlines() if not l.lstrip().startswith("#"))
@@ -99,6 +102,8 @@ def render(lin: dict, plan_id: str, checkpoint: str, name: str, host_games: int 
         raise Refused(f"template {plan_id}: substitution of the name / checkpoint failed")
     if plan.get(HOST_GAMES) != host_games:
         raise Refused(f"template {plan_id}: {HOST_GAMES} {plan.get(HOST_GAMES)} differs from {host_games}")
+    if plan.get(BOT_HOST_GAMES, {}) != (bot_host_games or {}):
+        raise Refused(f"template {plan_id}: {BOT_HOST_GAMES} {plan.get(BOT_HOST_GAMES)} differs from {bot_host_games}")
     if conditions_sha256(plan, is_gate(lin, plan_id)) != lin["plan"][plan_id]["conditions_sha256"]:
         raise Refused(f"template {plan_id}: rendered plan changed its conditions")
     return out

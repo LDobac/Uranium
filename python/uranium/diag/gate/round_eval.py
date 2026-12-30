@@ -171,6 +171,9 @@ def agreement(cur: Stage, score: Path, prev: Stage | None, prev_score: Path | No
 def _conditions(name: str, s: Stage) -> tuple:
     c = gt.tally(s.games)
     hosts = ", ".join(s.record["platforms"]) + f", host_games {s.record['host_games']}"
+    limits = s.record.get("bot_host_games")
+    if limits:
+        hosts += ", 봇별 상한 " + "·".join(f"{b} {n}" for b, n in limits.items())
     return (name, f"`{s.record['checkpoint_id']}`", f"`{PLAN_ID}`, seed {s.seeds[0]:,}~{s.seeds[1]:,}, 붕괴 항복 끔",
             "Python 실행기, " + ", ".join(s.backends or ["—"]), hosts,
             f"유효 {c['n']}(무효 {c[gt.INVALID]} 제외, 무승부 {c[gt.DRAW] + c[gt.TIME_LIMIT]} 포함)")

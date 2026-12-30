@@ -390,3 +390,9 @@ def test_041_r22_part_plans_keep_the_limits_of_their_bots():
     assert got == [([1, 5], {"pp": 1}), ([2, 6], {"pp": 1}), ([3, 7], {"pp": 1}), ([4], {"pp": 1})]
     lone = D.build(text, 2, CKPT, 5, RANGES, check=False)[1]
     assert lone[2][1] == [3] and "bot_host_games" not in tomllib.loads(lone[2][0].decode()), "a part without the bot has no limit for it"
+
+
+def test_041_r22_bot_names_that_need_quotes_stay_valid_toml():
+    d = {"name": "x", "bot_host_games": {"pp": 1, "bot.v2": 2}, "matchup": []}
+    assert tomllib.loads(D.plan_toml(d))["bot_host_games"] == d["bot_host_games"]
+    assert "{ pp = 1, " in D.plan_toml(d)

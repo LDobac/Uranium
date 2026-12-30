@@ -603,6 +603,22 @@ def test_020_r23_bot_limit_and_order_hold_after_a_stop(tmp_path, monkeypatch):
     srv.close()
 
 
+def test_020_r23_resume_keeps_the_start_order(tmp_path, monkeypatch):
+    seen: list = []
+    hit = threading.Event()
+    srv, addr = limit_hostd(tmp_path, monkeypatch, counting_game(0.02, seen, 5, hit), 1)
+    pf, out = tmp_path / "p.toml", tmp_path / "out"
+    pf.write_text(LIMIT_PLAN, encoding="utf-8")
+    run.run_plan(pf, out, [P.HostEntry(addr)], install_signals=False, stop=hit)
+    kept, n = set(final(out)), len(seen)
+    assert 0 < len(kept) < 12
+    assert run.run_plan(pf, out, [P.HostEntry(addr)], install_signals=False) == 0
+    order = P.start_order(P.load_plan(pf))
+    assert [g for g, *_ in seen[:n]] == order[:n]
+    assert [g for g, *_ in seen[n:]] == [g for g in order if g not in kept]
+    srv.close()
+
+
 def test_020_r15_queue_counts_per_host_and_frees_on_requeue():
     pl = P.parse_plan({"name": "q", "bot_host_games": {"big": 1}, "matchup": [
         {"map": "both", "games": 3, "p0": {"kind": "oss", "name": "ub", "race": "zerg"}, "p1": {"kind": "oss", "name": "big", "race": "zerg"}}]})

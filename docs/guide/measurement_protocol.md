@@ -41,9 +41,9 @@
 
 1. 관문 job 생성. 기존 T1 300판 상대·종족·맵 구성, 평가 전용 seed 10,000,000~10,000,299, 확률 표본, 탐색·붕괴 항복 끔, 60분 상한.
    `python tools/eval/protocol.py gate-job --plan gate_oss --checkpoint <ckpt> --name <stage> --job <job>`
-   - 호스트별 동시 판 수: `lineage.toml` `[plan.gate_oss]` `host_games`(측정 뒤 고정, [020-R11](../spec/2026_10_15_22_24_020-env-orchestration.md)). 없으면 거부. plan에 그 값을 넣음(조건 해시 밖).
+   - 호스트별 동시 판 수: `lineage.toml` `[plan.gate_oss]` `host_games`(측정 뒤 고정, [020-R11](../spec/2026_10_15_22_24_020-env-orchestration.md)). 없으면 거부. plan에 그 값을 넣음(조건 해시 밖). 봇별 상한 `bot_host_games`(선택, 예 `{ mcrave = 4 }`)도 같음, 없으면 상한 없음
    - 거부: 호스트 `max_games` < `host_games`, 호스트 플랫폼 없음, 봇 해시가 `t1_bots.toml` 밖, 호스트마다 봇 빌드가 다름.
-   - `protocol.json`: 체크포인트 sha256, git 커밋, plan 내용 해시, `host_games`, 호스트·플랫폼, 봇 해시.
+   - `protocol.json`: 체크포인트 sha256, git 커밋, plan 내용 해시, `host_games`, `bot_host_games`, 호스트·플랫폼, 봇 해시.
    - `render`는 관문 plan을 거부(job은 `gate-job`만).
 2. [평가 작업][commands] 실행·재개. 완료 후 `eval-status`로 단계별 판·세션 기록 생성.
 3. 고정 DAgger 검증 판 목록(K483): 첫 DAgger shard가 생긴 뒤 한 번. 있는 목록과 다른 판이면 거부.
@@ -55,7 +55,7 @@
 5. 표 A·비교 조건·교사 일치율 표. 진행·중단 판정은 사용자. 결과 문서 위치와 이름은 [050-R4][s050].
    `python -m uranium.diag.gate round-report --round <R> --stage <job>/<stage> --score <score-dir> --prev-stage <previous-job>/<stage> --prev-score <previous-score-dir> --out <report.md>`
    - `--prev-stage`·`--prev-score` 필수(둘은 함께). 라운드 1의 기준 = 교사 섞기 끝 체크포인트(첫 라운드 판을 둔 체크포인트)로 1번 `gate-job` 300판 + 4번 같은 고정 목록 채점, 표 이름 "교사 섞기 끝"([041-R22][s041] ⑤, 사용자 결정 2026-12-13). bc250에서 라운드 1 학습과 겹쳐 돌림, 약 1~2시간(bc250 두 대 동시 20판 실측 약 1,940프레임/초, CP4 300판 554만 프레임 → 약 0.8시간, 실제 모델 act 두 배면 약 1.6시간). 라운드 2부터 기준 = 직전 라운드. 단계 ② 최종 관문 기록이 있으면 `--stage-two <job>/<stage>` 추가.
-   - 거부: `gate-job` 기록 없는 job, plan 내용·봇 해시·`host_games`·호스트가 기록과 다름, 세션 행의 체크포인트가 기록과 다름, 채점 run의 체크포인트가 그 단계와 다름, 고정 목록이 아닌 채점(검증 몫 전체·학습 몫 등), DAgger 아닌 출처, 두 채점의 판 목록이 다름.
+   - 거부: `gate-job` 기록 없는 job, plan 내용·봇 해시·`host_games`·`bot_host_games`·호스트가 기록과 다름, 세션 행의 체크포인트가 기록과 다름, 채점 run의 체크포인트가 그 단계와 다름, 고정 목록이 아닌 채점(검증 몫 전체·학습 몫 등), DAgger 아닌 출처, 두 채점의 판 목록이 다름.
    - `games.jsonl`의 Finished 판에 모델 세션 행이 없으면(게시 중 끊김·한 줄 누락) 거부, `eval-status` 다시. 보고서는 덮어쓰지 않음.
 
 - 승률 분모 = 유효 판(무승부·60분 상한 무승부 포함, 무효 제외). 2026-12-13 사용자 확인(K499). T0 기준 63/236·Checkpoint 4 기록 54/297과 같음. 무승부·시간 상한·무효 수는 표 아래.

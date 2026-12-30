@@ -16,7 +16,8 @@ from pathlib import Path
 
 from uranium.measure import eval_common as ec
 from uranium.measure import tables
-from uranium.measure.lineage import HOST_GAMES, RECORD, Refused, identify, load_lineage, model_sides, read_record, render
+from uranium.measure.lineage import BOT_HOST_GAMES, HOST_GAMES, RECORD, Refused, identify, load_lineage, model_sides, read_record, render
+from uranium.runner.plan import PlanError, parse_plan
 
 ROOT = ec.ROOT
 BOTS = ROOT / "config" / "protocol" / "t1_bots.toml"
@@ -342,6 +343,7 @@ def cmd_gate_job(a) -> None:
     lin = load_lineage()
     spec = gate_spec(lin, a.plan)
     host_games = spec.get(HOST_GAMES)
+    limits = spec.get(BOT_HOST_GAMES, {})
     if host_games is None:
         raise Refused(f"plan {a.plan}: {HOST_GAMES} is not pinned in lineage.toml (050-R9, 020-R11: measure it per gate plan, then pin)")
     git = git_state()
@@ -349,7 +351,11 @@ def cmd_gate_job(a) -> None:
         raise Refused("uncommitted protocol files (" + ", ".join(git["dirty_paths"]) + "); --allow-dirty records them in protocol.json")
     checkpoint = a.checkpoint.replace("\\", "/")
     sha = checkpoint_sha256(a.checkpoint)
-    text = render(lin, a.plan, checkpoint, a.name, host_games)
+    text = render(lin, a.plan, checkpoint, a.name, host_games, limits)
+    try:
+        parse_plan(tomllib.loads(text))
+    except PlanError as e:
+        raise Refused(f"plan {a.plan}: {e}") from None
     hosts = load_hosts(Path(a.hosts))
     small = [f"{h['addr']} (max_games {h['max_games']})" for h in hosts if "max_games" in h and int(h["max_games"]) < host_games]
     if small:
@@ -365,7 +371,7 @@ def cmd_gate_job(a) -> None:
         raise Refused("bot builds:\n  " + "\n  ".join(diff))
     d = (Path(a.out_root) if a.out_root else ec.shared_dir() / "eval") / a.job
     if a.dry_run:
-        print(f"[dry run] {d}: {a.plan} as stage {a.name}, {HOST_GAMES} {host_games}")
+        print(f"[dry run] {d}: {a.plan} as stage {a.name}, {HOST_GAMES} {host_games}, {BOT_HOST_GAMES} {limits}")
         return
     (d / "plans").mkdir(parents=True, exist_ok=False)
     f = d / "plans" / f"01-{a.plan}.toml"
@@ -377,7 +383,7 @@ def cmd_gate_job(a) -> None:
         "checkpoint": checkpoint, "checkpoint_sha256": sha, "checkpoint_id": f"{Path(checkpoint).name}@{sha[:12]}",
         "git": git, "plans": [{"plan": a.plan, "file": f"plans/{f.name}", "content_sha256": ec.file_sha256(f),
                                "conditions_sha256": spec["conditions_sha256"], "template": spec["template"]}],
-        HOST_GAMES: host_games, "hosts": [{"addr": h["addr"], "platform": h["platform"]} for h in hosts],
+        HOST_GAMES: host_games, BOT_HOST_GAMES: limits, "hosts": [{"addr": h["addr"], "platform": h["platform"]} for h in hosts],
         "platforms": sorted({h["platform"] for h in hosts}), "bot_hashes": bot_hashes,
         "created": datetime.datetime.now().astimezone().isoformat(timespec="seconds"),
     }
@@ -410,6 +416,8 @@ def gate_job_record(job: Path, plan_id: str, stage: str) -> tuple[dict, Path, di
     hg = rec.get(HOST_GAMES)
     if not isinstance(hg, int) or plan.get(HOST_GAMES) != hg:
         raise Refused(f"{job}: plan {HOST_GAMES} {plan.get(HOST_GAMES)} differs from the recorded {hg} (050-R9)")
+    if plan.get(BOT_HOST_GAMES, {}) != rec.get(BOT_HOST_GAMES, {}):
+        raise Refused(f"{job}: plan {BOT_HOST_GAMES} {plan.get(BOT_HOST_GAMES, {})} differs from the recorded {rec.get(BOT_HOST_GAMES, {})} (050-R9)")
     accepted = tomllib.loads(BOTS.read_text(encoding="utf-8"))["bot"]
     bots = oss_bots([plan])
     hashes = rec.get("bot_hashes") or {}
