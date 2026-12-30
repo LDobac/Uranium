@@ -1862,6 +1862,17 @@ def test_main_run_needs_every_choice_from_its_start_041_r26_r37_r40_k655(tmp_pat
         train2.main(["--run", "x", "--init", str(tmp_path / "old" / "ckpt-1"), *argv])
 
 
+def test_init_refuses_other_imagine_head_size_032_r28_041_r33(data, tmp_path, monkeypatch):
+    d = _stage1_ckpt(data, tmp_path / "s1")
+    monkeypatch.setitem(TINY, "heads", {**TINY["heads"], "imagine_hidden": [48]})
+    tr = make(data)
+    try:
+        with pytest.raises(RuntimeError, match="model settings differ.*heads.imagine_hidden"):
+            tr.init_weights(d)
+    finally:
+        tr.close()
+
+
 def test_rollout_loss_off_leaves_fingerprint_and_meta_041_r35_r40_k655(data):
     from uranium import train2
 
@@ -1922,6 +1933,11 @@ def test_rollout_loss_cut_reaches_only_the_imagine_head_041_r35_k655(data):
             loss, parts = _window_loss(tr, tr._window(), tr.weights)
             loss.backward()
             out[mode] = (float(loss.detach()), {k: float(v) for k, v in parts.items() if v.numel() == 1}, _grads(tr.model))
+            assert tr.train()
+            if mode == "off":
+                assert "imagine_rollout" not in tr.last
+            else:
+                assert math.isfinite(tr.last["imagine_rollout"]) and tr.last["imagine_rollout"] > 0
         finally:
             tr.close()
     (la, pa, ga), (lb, pb, gb) = out["off"], out["cut"]

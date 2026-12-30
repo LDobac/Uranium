@@ -232,6 +232,8 @@ def test_compare2_table_waits_and_no_combo_041_r37(tmp_path):
 def test_compare2_results_check_cells_start_at_stage1_end_041_r37(tmp_path, monkeypatch):
     from dataclasses import asdict
 
+    from uranium import train2
+
     plan = c2.load_plan(CELLS)
     cfg_path = ROOT / plan.by_name()["mix_t40"].config
     cfg, data, net, s2 = c2.load_cell(cfg_path)
@@ -243,7 +245,7 @@ def test_compare2_results_check_cells_start_at_stage1_end_041_r37(tmp_path, monk
         c2.Results(tmp_path, 8, 0, tag).metrics(c2.STAGE1)
     metas[c2.STAGE1]["train_stage"] = {"stage": None, "fingerprint": "f1"}
     cell = {"data": tag, "cfg": gate, "train_step": 2442, "train_config": asdict(cfg), "train_net": net,
-            "train_stage": {"stage": 2, "cell": "mix", "stage2": json.loads(json.dumps(asdict(s2))), "sources": data.sources,
+            "train_stage": {"stage": 2, "cell": "mix", "stage2": json.loads(json.dumps(train2.stage2_record(s2))), "sources": data.sources,
                             "init_from": {"fingerprint": "f1", "step": 3000}}}
     metas["mix_t40"] = cell
     for start, ok in (({"fingerprint": "f1", "step": 3000}, False), ({"fingerprint": "f0", "step": 4000}, False), ({"fingerprint": "f1", "step": 4000}, True)):
@@ -265,8 +267,10 @@ def test_compare2_gate_meta_checks_041_r37_k550(tmp_path):
     cfg, data, net, s2 = c2.load_cell(cfg_path)
     from dataclasses import asdict
 
+    from uranium import train2
+
     meta = {"train_config": asdict(cfg), "train_net": net,
-            "train_stage": {"stage": 2, "cell": "mix", "stage2": json.loads(json.dumps(asdict(s2))), "sources": list(reversed(data.sources))}}
+            "train_stage": {"stage": 2, "cell": "mix", "stage2": json.loads(json.dumps(train2.stage2_record(s2))), "sources": list(reversed(data.sources))}}
     assert c2.gate_digest(meta) == want
     meta["train_stage"]["cell"] = "bc"
     assert c2.gate_digest(meta) != want
