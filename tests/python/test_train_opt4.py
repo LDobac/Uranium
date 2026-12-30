@@ -203,6 +203,69 @@ def test_terms_in_one_forward_equal_separate_runs_035_r5_032_r19(data, monkeypat
         tr.close()
 
 
+def test_stage2_check_in_the_graph_pool_leaves_no_segment_inputs_032_r19(data, monkeypatch):
+    import gc
+    import weakref
+
+    from uranium.model import seggraph, stage1
+    from uranium.model.core import State
+
+    tr = make2(data, belief_mix=0.5, g_grad_cut=16, mem_grad_clip=0.001)
+    try:
+        win = tr._window()
+        tr.model.train()
+        g, h, n = tr._zero_state()
+        st = State(g, h, h.new_empty(0), h.new_empty(0), n)
+        drop = torch.zeros(tr.cfg.lanes, tr.cfg.steps, dtype=torch.bool)
+        segs, made = tr.last_sw.segs, []
+
+        class Pool:
+            def in_pool(self, fn):
+                assert not segs
+                out = fn()
+                made.extend(weakref.ref(v) for d in segs.values() for v in d.values() if isinstance(v, torch.Tensor) and v is not tr.last_sw.bc_count
+                            and v is not tr.last_sw.critic_count)
+                return out
+
+        monkeypatch.setenv(stage1.TERMS_ONCE, "on")
+        want = tr._grad_terms(win, st, drop)
+        assert len(segs) == tr.cfg.steps // tr.cfg.segment
+        segs.clear()
+        monkeypatch.setattr(seggraph, "current", lambda m: Pool())
+        got = tr._grad_terms(win, st, drop)
+        gc.collect()
+        assert got == want and made and not segs and all(r() is None for r in made)
+    finally:
+        tr.close()
+
+
+@pytest.mark.gpu
+def test_stage2_check_in_the_graph_pool_same_training_gpu_032_r19(data, monkeypatch):
+    if not torch.cuda.is_available() or torch.version.hip:
+        pytest.skip("CUDA training host check")
+    from uranium import train
+    from uranium.model import seggraph, stage1
+
+    monkeypatch.setenv(stage1.TRAIN_GRAPH, "on")
+    monkeypatch.setenv(train.PAD_ENTITIES, "64")
+
+    def run(once: str) -> list:
+        monkeypatch.setenv(stage1.TERMS_ONCE, once)
+        tr = make2(data, device="cuda", belief_mix=0.5, g_grad_cut=16, mem_grad_clip=0.001, grad_terms_every=2)
+        try:
+            out = []
+            for _ in range(4):
+                assert tr.train()
+                out.append((tr.last["loss"], tr.last["grad_norm"]))
+            return out
+        finally:
+            seggraph.release(tr.model)
+            tr.close()
+
+    for a, b in zip(run("on"), run("off")):
+        assert a == pytest.approx(b, rel=1e-3)
+
+
 def test_new_switches_are_logged_060_r1():
     from uranium.device import IMPL_SWITCHES
     from uranium.kernels import feed, rows

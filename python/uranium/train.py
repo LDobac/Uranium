@@ -828,8 +828,13 @@ class Trainer:
             with torch.random.fork_rng(devices=[self.device] if cuda else []), torch.autocast(self.device.type, dtype=torch.bfloat16, enabled=cuda):
                 return window_terms(m, win, st, drop, self.weights, self._run_segment(), self.cfg.g_grad_cut, self._mem_clip, trunk)
 
-        graphs = seggraph.current(m) if cuda else None
-        return run() if graphs is None else graphs.in_pool(run)
+        graphs = seggraph.current(m)
+        if graphs is None:
+            return run()
+        out = graphs.in_pool(run)
+        if win.extra is not None:
+            win.extra.forget()
+        return out
 
     def _module_names(self) -> list[str]:
         names = {id(p): n for n, p in self.model.named_parameters()}

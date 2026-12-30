@@ -207,6 +207,9 @@ class SegmentExtra:
     def inputs(self, s0: int, s1: int) -> dict:
         return segment_inputs(self.sw, s0, s1)
 
+    def forget(self) -> None:
+        self.sw.segs.clear()
+
     def __call__(self, model, s0, s1, obs, enc, gr, u, wm_out=None):
         return segment_loss(model, self.inputs(s0, s1), obs, enc, gr, u)
 
