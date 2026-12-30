@@ -95,20 +95,40 @@ class Recorder:
 
 
 class Queue:
-    def __init__(self, jobs: list[Job]):
+    def __init__(self, jobs: list[Job], bot_limits: dict[str, int] | None = None):
         self.jobs = list(jobs)
+        self.bot_limits = dict(bot_limits or {})
+        self.running: dict = {}
         self.lock = threading.Lock()
+        self.freed = threading.Condition(self.lock)
         self.stopping = threading.Event()
 
+    def _fits(self, job: Job, addr: str | None) -> bool:
+        return all(sum(1 for a, bots in self.running.values() if a == addr and b in bots) < self.bot_limits[b]
+                   for b in job_bots(job) if b in self.bot_limits)
+
     def next(self, addr: str | None = None) -> Job | None:
-        with self.lock:
-            if self.stopping.is_set() or not self.jobs:
-                return None
-            return self.jobs.pop(0)
+        with self.freed:
+            while True:
+                if self.stopping.is_set() or not self.jobs:
+                    return None
+                i = next((i for i, j in enumerate(self.jobs) if self._fits(j, addr)), None)
+                if i is not None:
+                    job = self.jobs.pop(i)
+                    self.running[job.spec.game_id] = (addr, job_bots(job))
+                    return job
+                self.freed.wait(FREED_WAIT_S)
 
     def requeue(self, job: Job) -> None:
-        with self.lock:
+        with self.freed:
             self.jobs.insert(0, job)
+            self.running.pop(job.spec.game_id, None)
+            self.freed.notify_all()
+
+    def release(self, job: Job) -> None:
+        with self.freed:
+            self.running.pop(job.spec.game_id, None)
+            self.freed.notify_all()
 
     def left(self) -> int:
         with self.lock:
@@ -498,11 +518,11 @@ def run_plan(plan_path: Path, out: Path, hosts: list[HostEntry], agent: dict | N
     jobs = expand(plan, agent_conn.addr if agent_conn is not None else "")
     for j in jobs:
         j.attempt = tries.get(j.spec.game_id, 0)
-    todo = [j for j in jobs if j.spec.game_id not in finished]
+    todo = [jobs[n - 1] for n in start_order(plan) if n not in finished]
     log(f"[run] plan `{plan.name}`: {len(jobs)} games, {len(finished)} already recorded, {len(todo)} to run")
     if agent_conn is not None:
         log(f"[run] agent {agent_conn.addr}")
-    sh = Shared(Queue(todo), Recorder(games_path), out / "replays", {}, threading.Lock(), threading.Event(), [0], agent_conn, plan.concede)
+    sh = Shared(Queue(todo, plan.bot_host_games), Recorder(games_path), out / "replays", {}, threading.Lock(), threading.Event(), [0], agent_conn, plan.concede)
     if agent_conn is not None and (agent or {}).get("control"):
         sh.results = Recorder(out / "results.jsonl")
     sh.guard = guard

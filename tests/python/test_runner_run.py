@@ -520,3 +520,108 @@ def test_020_r11_r13_remote_server_session_results_in_run_output(tmp_path, monke
     rows = report.summarize(P.load_plan(pf), run.read_records(out / "games.jsonl"), sessions)
     assert sum(r.games for r in rows.values()) == 4 and sum(r.no_session for r in rows.values()) == 0
     assert dict(router.ended) == {}
+
+
+LIMIT_PLAN = """name = "limit"
+seed_base = 900
+bot_host_games = { big = 1 }
+
+[[matchup]]
+map = "both"
+games = 5
+p0 = { kind = "oss", name = "ub", race = "protoss" }
+p1 = { kind = "oss", name = "big", race = "zerg" }
+
+[[matchup]]
+map = "both"
+games = 7
+p0 = { kind = "oss", name = "ub", race = "protoss" }
+p1 = { kind = "oss", name = "zz", race = "zerg" }
+"""
+
+
+def counting_game(delay: float, log: list, stop_after: int | None = None, hit: threading.Event | None = None):
+    lock = threading.Lock()
+    live: dict[int, bool] = {}
+
+    def play(cfg, platform, spec, stop):
+        big = any(p.bot == "big" for p in spec.players)
+        with lock:
+            live[spec.game_id] = big
+            log.append((spec.game_id % run.ATTEMPT_STRIDE, big, sum(live.values()), len(live)))
+            if stop_after is not None and len(log) >= stop_after:
+                hit.set()
+        end = time.monotonic() + delay
+        res = "Finished"
+        while time.monotonic() < end:
+            if stop():
+                res = "Stopped"
+                break
+            time.sleep(0.005)
+        with lock:
+            live.pop(spec.game_id)
+        return game.Result(spec.game_id, res, "", [0, 0], 1, None)
+
+    return play
+
+
+def limit_hostd(tmp_path: Path, monkeypatch, play, max_games: int = 3):
+    monkeypatch.setattr(sys.modules[__name__], "fake_game", lambda delay: play)
+    return start_hostd(tmp_path, 0.0, max_games)
+
+
+def test_020_r15_bot_limit_fills_other_slots_and_finishes_every_game(tmp_path, monkeypatch):
+    seen: list = []
+    srv, addr = limit_hostd(tmp_path, monkeypatch, counting_game(0.05, seen))
+    pf = tmp_path / "p.toml"
+    pf.write_text(LIMIT_PLAN, encoding="utf-8")
+    assert run.run_plan(pf, tmp_path / "out", [P.HostEntry(addr)], install_signals=False) == 0
+    f = final(tmp_path / "out")
+    assert {g: r["seed"] for g, r in f.items()} == {n: 900 + n for n in range(1, 13)}
+    assert max(b for _, _, b, _ in seen) == 1, "at most one game of the limited bot"
+    assert max(n for _, _, _, n in seen) == 3, "the other slots play the next bots"
+    assert sorted(g for g, *_ in seen) == list(range(1, 13))
+    srv.close()
+
+
+def test_020_r23_bot_limit_and_order_hold_after_a_stop(tmp_path, monkeypatch):
+    seen: list = []
+    hit = threading.Event()
+    srv, addr = limit_hostd(tmp_path, monkeypatch, counting_game(0.05, seen, 6, hit))
+    pf, out = tmp_path / "p.toml", tmp_path / "out"
+    pf.write_text(LIMIT_PLAN, encoding="utf-8")
+    run.run_plan(pf, out, [P.HostEntry(addr)], install_signals=False, stop=hit)
+    kept = {g: r for g, r in final(out).items()}
+    assert 0 < len(kept) < 12
+    n = len(seen)
+    assert run.run_plan(pf, out, [P.HostEntry(addr)], install_signals=False) == 0
+    f = final(out)
+    assert sorted(f) == list(range(1, 13)) and all(f[g] == r for g, r in kept.items())
+    again = [g for g, *_ in seen[n:]]
+    assert sorted(again) == sorted(set(range(1, 13)) - set(kept)), "no finished game is played again"
+    assert max(b for _, _, b, _ in seen) == 1
+    srv.close()
+
+
+def test_020_r15_queue_counts_per_host_and_frees_on_requeue():
+    pl = P.parse_plan({"name": "q", "bot_host_games": {"big": 1}, "matchup": [
+        {"map": "both", "games": 3, "p0": {"kind": "oss", "name": "ub", "race": "zerg"}, "p1": {"kind": "oss", "name": "big", "race": "zerg"}}]})
+    q = run.Queue(P.expand(pl, ""), pl.bot_host_games)
+    a, b = q.next("A"), q.next("B")
+    assert (a.spec.game_id, b.spec.game_id) == (1, 2)
+    got: list = []
+    t = threading.Thread(target=lambda: got.append(q.next("A")), daemon=True)
+    t.start()
+    t.join(0.4)
+    assert t.is_alive(), "waits instead of leaving the slot"
+    q.release(b)
+    t.join(0.4)
+    assert t.is_alive(), "a free place on another host does not count"
+    q.requeue(a)
+    t.join(5)
+    assert got[0].spec.game_id == 1 and q.left() == 1
+    waiting = threading.Thread(target=lambda: got.append(q.next("A")), daemon=True)
+    waiting.start()
+    q.stopping.set()
+    waiting.join(5)
+    assert got[1] is None

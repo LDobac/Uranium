@@ -109,7 +109,11 @@ def split(d: dict, plan: Plan, parts: int) -> list[tuple[dict, list[int]]]:
             if mine:
                 ms.append({**md, "games": len(mine)})
                 nums += mine
-        part = {key: v for key, v in d.items() if key not in ("matchup", "seed_base", "name")}
+        part = {key: v for key, v in d.items() if key not in ("matchup", "seed_base", "name", "bot_host_games")}
+        bots = {m[side].get("name") for m in ms for side in ("p0", "p1") if m[side].get("kind") == "oss"}
+        limits = {b: v for b, v in d.get("bot_host_games", {}).items() if b in bots}
+        if limits:
+            part["bot_host_games"] = limits
         part = {"name": f"{d['name']}-p{k}", **part, "seeds": [plan.seed_of(x) for x in nums], "matchup": ms}
         out.append((part, nums))
     return out

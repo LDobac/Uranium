@@ -1,3 +1,4 @@
+import functools
 import json
 import os
 import time
@@ -6,7 +7,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from uranium.runner import report
-from uranium.runner.plan import Plan, PlanError, load_plan
+from uranium.runner.plan import Plan, PlanError, load_plan, start_order
 from uranium.runner.run import BRIDGE_NEVER_CONNECTED, HOSTD_LOST
 from uranium.storage.config import check_name
 from uranium.storage.manifest import write_atomic
@@ -63,6 +64,10 @@ class Stage:
 
     def games(self) -> int:
         return self.plan.games()
+
+    @functools.cached_property
+    def order(self) -> list[int]:
+        return start_order(self.plan)
 
 
 @dataclass
@@ -121,7 +126,7 @@ class EvalJob:
         return cls(d, lease_id, stages, ma, d / hosts)
 
     def keys(self) -> list[tuple[int, int]]:
-        return [(si, g) for si, s in enumerate(self.stages) for g in range(1, s.games() + 1)]
+        return [(si, g) for si, s in enumerate(self.stages) for g in s.order]
 
     def sub(self, name: str) -> Path:
         return self.dir / name

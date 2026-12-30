@@ -714,3 +714,62 @@ def test_020_r22_branch_list_checked_at_start(tmp_path):
     p.write_text(text[:text.index("p0 = ")] + MODEL_A, encoding="utf-8")
     with pytest.raises(J.JobError, match="020-R22"):
         model_worker(tmp_path, d, FakeStarts())
+
+
+def _limited_job(tmp: Path, second: bool = False) -> J.EvalJob:
+    d = make_job(tmp, "127.0.0.1:1", (1, 1) if second else (1,), ("", "") if second else ("",))
+    (d / "plans" / "0.toml").write_text(
+        'name = "a"\nseed_base = 100\nhost_games = 3\nbot_host_games = { big = 1 }\n'
+        + "".join(f'\n[[matchup]]\nmap = "both"\ngames = {n}\np0 = {{ kind = "oss", name = "ub", race = "protoss" }}\np1 = {{ kind = "oss", name = "{b}", race = "zerg" }}\n'
+                  for b, n in (("big", 3), ("zz", 3))), encoding="utf-8")
+    return J.EvalJob.load(d)
+
+
+def _source(job: J.EvalJob, fl: J.Flights | None = None) -> W.LedgerSource:
+    src = W.LedgerSource(job, "h", "x")
+    src.caps = {"A": 3, "B": 3}
+    src.refresh(J.LedgerState(), fl or J.Flights())
+    return src
+
+
+def _waits(src: W.LedgerSource, addr: str):
+    got: list = []
+    t = threading.Thread(target=lambda: got.append(src.next(addr)), daemon=True)
+    t.start()
+    t.join(0.4)
+    return t, got
+
+
+def test_020_r15_eval_job_order_and_bot_limit(tmp_path):
+    job = _limited_job(tmp_path, second=True)
+    assert job.keys() == [(0, 1), (0, 4), (0, 2), (0, 5), (0, 3), (0, 6), (1, 1)]
+    src = _source(job)
+    a = [src.next("A") for _ in range(3)]
+    assert [J.key_of(j.spec.game_id) for j in a] == [(0, 1), (0, 4), (0, 5)], "the second game of the limited bot is skipped, not waited for"
+    assert [j.spec.seed for j in a] == [101, 104, 105]
+    b = src.next("B")
+    assert J.key_of(b.spec.game_id) == (0, 2), "the limit is per host"
+    src.done(a[1], "Finished", None)
+    c = src.next("A")
+    assert J.key_of(c.spec.game_id) == (0, 6)
+    src.done(a[2], "Finished", None)
+    t, got = _waits(src, "A")
+    assert t.is_alive(), "only a limited game is left in the stage: wait, no game of the next stage"
+    src.done(a[0], "Finished", None)
+    t.join(5)
+    assert J.key_of(got[0].spec.game_id) == (0, 3)
+
+
+def test_020_r15_bot_limit_counts_games_of_the_worker_before(tmp_path):
+    job = _limited_job(tmp_path)
+    src = _source(job, J.Flights(busy={(0, 1)}))
+    assert [J.key_of(src.next("A").spec.game_id) for _ in range(3)] == [(0, 4), (0, 5), (0, 6)]
+    t, got = _waits(src, "B")
+    assert t.is_alive()
+    st = J.LedgerState(done={(0, 1): J.hostd_id(0, 1, 0)})
+    src.refresh(st, J.Flights())
+    t.join(5)
+    assert J.key_of(got[0].spec.game_id) == (0, 2)
+    again = _source(job, None)
+    again.refresh(J.LedgerState(done={(0, g): J.hostd_id(0, g, 0) for g in (1, 4)}), J.Flights())
+    assert [J.key_of(k.spec.game_id) for k in (again.next("A"), again.next("A"))] == [(0, 2), (0, 5)], "a restart goes on in the same order"

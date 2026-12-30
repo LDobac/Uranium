@@ -12,7 +12,7 @@ SAMPLES = ("argmax", "stochastic")
 T0_BUILDS = {"standard": None, "zerg_rush": "zerg", "terran_drop": "terran", "protoss_dt": "protoss", "zerg_muta": "zerg",
              "terran_react": "terran", "terran_tp": "terran"}
 PLAN_KEYS = {"name", "seed_base", "same_seed", "seeds", "max_frames", "wall_timeout_s", "privileged", "save_replay", "concede", "act_log", "snapshots",
-             "branches", "verify_state", "host_games", "matchup"}
+             "branches", "verify_state", "host_games", "bot_host_games", "matchup"}
 MATCHUP_KEYS = {"map", "games", "p0", "p1", "p1_random_ratio"}
 SIDE_KEYS = {"t0": {"kind", "race", "build", "name"}, "oss": {"kind", "name", "race"}, "model": {"kind", "checkpoint", "sample", "name"}}
 U32 = 0xFFFFFFFF
@@ -208,6 +208,20 @@ def parse_plan(d: dict) -> Plan:
     return plan
 
 
+def _bot_host_games(v, plan: Plan) -> dict[str, int]:
+    if not isinstance(v, dict):
+        raise PlanError("bot_host_games must be a table of public bot name = games at once per host (020-R15 ④)")
+    bots = {s.name for m in plan.matchups for s in (m.p0, m.p1) if s.kind == "oss"}
+    out = {}
+    for name, n in v.items():
+        if name not in bots:
+            raise PlanError(f"bot_host_games: the plan has no public bot {name!r} (it has {sorted(bots)})")
+        out[name] = _uint(n, f"bot_host_games.{name}")
+        if out[name] < 1:
+            raise PlanError(f"bot_host_games.{name} must be at least 1 (020-R15 ④)")
+    return out
+
+
 def load_plan(path: Path) -> Plan:
     try:
         d = tomllib.loads(Path(path).read_text(encoding="utf-8"))
@@ -248,6 +262,24 @@ def unit_hash(i: int) -> float:
     x = ((x ^ (x >> 27)) * 0x94D049BB133111EB) & m
     x ^= x >> 31
     return (x >> 11) / float(1 << 53)
+
+
+def bot_key(m: Matchup) -> tuple:
+    s = m.p0 if m.p1.kind == "model" else m.p1
+    return (s.kind, s.name) if s.kind == "oss" else (s.kind, s.race, s.build)
+
+
+def start_order(plan: Plan) -> list[int]:
+    keys = [bot_key(m) for m in plan.matchups for _ in range(m.games)]
+    total, seen, at = Counter(keys), Counter(), []
+    for n, k in enumerate(keys, 1):
+        at.append((Fraction(2 * seen[k] + 1, 2 * total[k]), n))
+        seen[k] += 1
+    return [n for _, n in sorted(at)]
+
+
+def job_bots(job: Job) -> set[str]:
+    return {p.bot for p in job.spec.players if p.kind == "oss"}
 
 
 def expand(plan: Plan, agent_addr: str) -> list[Job]:

@@ -380,3 +380,13 @@ def test_041_r40_inference_server_ready_line_parsed(tmp_path, monkeypatch):
     assert s.proc.returncode is not None
     with pytest.raises(D.RoundError, match="did not start"):
         D.InferServer([sys.executable, "-c", "import sys; sys.exit(3)", "--listen", "x"], tmp_path / "logs" / "b.log", ready_s=30)
+
+
+def test_041_r22_part_plans_keep_the_limits_of_their_bots():
+    text = OSS.replace("host_games = 2\n", "host_games = 2\nbot_host_games = { pp = 1 }\n", 1)
+    body, parts, plan = D.build(text, 2, CKPT, 4, RANGES, check=False)
+    assert plan.bot_host_games == {"pp": 1} and b"bot_host_games" in body
+    got = [(nums, P.parse_plan(tomllib.loads(t.decode())).bot_host_games) for t, nums in parts]
+    assert got == [([1, 5], {"pp": 1}), ([2, 6], {"pp": 1}), ([3, 7], {"pp": 1}), ([4], {"pp": 1})]
+    lone = D.build(text, 2, CKPT, 5, RANGES, check=False)[1]
+    assert lone[2][1] == [3] and "bot_host_games" not in tomllib.loads(lone[2][0].decode()), "a part without the bot has no limit for it"

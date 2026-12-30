@@ -17,7 +17,7 @@ from uranium.runner import run as rn
 from uranium.runner.evaljob import (STAGE_BASE, EvalJob, Flights, JobError, LedgerState, clear_leaving, flights, hostd_id, is_failure, key_of,
                                     ledger_state, mark_leaving, model_players, pending, read_leaving, read_records, retryable, status,
                                     write_inflight, inflight_path)
-from uranium.runner.plan import PlanError, expand, load_hosts
+from uranium.runner.plan import PlanError, expand, job_bots, load_hosts
 from uranium.storage.config import StorageConfig, check_name, elog
 from uranium.storage.lock import Held, Lease, LockBusy, Lost, TakeOver, NO_TAKE_OVER, peek_lock
 from uranium.storage.manifest import write_atomic
@@ -161,15 +161,37 @@ class LedgerSource:
             return False
         return sum(1 for a in self.where.values() if a == addr) < limit
 
+    def _bots_fit(self, k, addr: str | None) -> bool:
+        limits = self.job.stages[k[0]].plan.bot_host_games
+        if not limits:
+            return True
+        there = [m for m in self.mine if self.where.get(m) == addr] + [b for b in self.busy_elsewhere if b not in self.mine]
+        return all(sum(1 for o in there if b in job_bots(self._game(o))) < limits[b] for b in job_bots(self._game(k)) if b in limits)
+
+    def _game(self, k):
+        return self.jobs[k[0]][k[1] - 1]
+
+    def _pick(self, addr: str | None):
+        if self.paused or not self.queue or not self._fits(self.queue[0], addr):
+            return None
+        stage = self.queue[0][0]
+        for k in self.queue:
+            if k[0] != stage:
+                return None
+            if self._bots_fit(k, addr):
+                return k
+        return None
+
     def next(self, addr: str | None = None):
         while True:
             with self.lock:
                 if self.stopping.is_set() or addr in self.leaving:
                     return None
-                if not self.paused and self.queue and self._fits(self.queue[0], addr):
-                    k = self.queue.popleft()
+                k = self._pick(addr)
+                if k is not None:
+                    self.queue.remove(k)
                     a = self.attempts.get(k, 0)
-                    base = self.jobs[k[0]][k[1] - 1]
+                    base = self._game(k)
                     job = replace(base, spec=replace(base.spec, game_id=(k[0] + 1) * STAGE_BASE + k[1]), attempt=a)
                     self.attempts[k] = a + 1
                     self.mine[k] = hostd_id(k[0], k[1], a)

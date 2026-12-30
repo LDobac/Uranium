@@ -158,3 +158,32 @@ def test_050_r19_pick_seeds_skips_taken(tmp_path):
     table = S.load_ranges(ROOT / "config" / "seed_ranges.toml")
     picked = S.pick_seeds("g1", 10, table, S.taken_seeds([ROOT / "config" / "plans"]))
     assert picked[0] == 30_000_000 and S.check_seeds(picked, "g1", table) == []
+
+
+MIX = {"name": "mix", "seed_base": 100, "matchup": [
+    {"map": "both", "games": 12, "p0": {"kind": "t0", "race": "terran"}, "p1": {"kind": "oss", "name": "ub", "race": "zerg"}},
+    {"map": "both", "games": 3, "p0": {"kind": "t0", "race": "terran"}, "p1": {"kind": "oss", "name": "big", "race": "zerg"}},
+    {"map": "both", "games": 3, "p0": {"kind": "t0", "race": "terran"}, "p1": {"kind": "oss", "name": "big", "race": "protoss"}},
+    {"map": "both", "games": 1, "p0": {"kind": "t0", "race": "terran"}, "p1": {"kind": "t0", "race": "zerg"}}]}
+
+
+def test_020_r15_start_order_spreads_bots_and_keeps_game_numbers():
+    pl = P.parse_plan(MIX)
+    order = P.start_order(pl)
+    assert order == [1, 13, 2, 3, 14, 4, 5, 15, 6, 19, 7, 16, 8, 9, 17, 10, 11, 18, 12] == P.start_order(P.parse_plan(MIX))
+    jobs = P.expand(pl, "x")
+    assert [j.spec.game_id for j in jobs] == list(range(1, 20)) and [j.spec.seed for j in jobs] == list(range(101, 120))
+    big = [i for i, n in enumerate(order) if "big" in P.job_bots(jobs[n - 1])]
+    assert min(b - a for a, b in zip(big, big[1:])) >= 3
+    one = P.parse_plan({**MIX, "matchup": MIX["matchup"][:1]})
+    assert P.start_order(one) == list(range(1, 13)), "one bot keeps the plan order"
+    flipped = {**MIX["matchup"][1], "p0": MIX["matchup"][1]["p1"], "p1": {"kind": "model", "checkpoint": "r/ckpt-1"}}
+    assert P.bot_key(P.parse_plan({**MIX, "matchup": [flipped]}).matchups[0]) == ("oss", "big")
+
+
+def test_020_r15_bot_host_games_key():
+    assert P.parse_plan(MIX).bot_host_games == {}
+    assert P.parse_plan({**MIX, "bot_host_games": {"big": 2}}).bot_host_games == {"big": 2}
+    for bad in ({"bigg": 2}, {"big": 0}, {"big": True}, {"big": "2"}, 3, ["big"]):
+        with pytest.raises(P.PlanError, match="bot_host_games"):
+            P.parse_plan({**MIX, "bot_host_games": bad})
