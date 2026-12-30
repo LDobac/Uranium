@@ -30,6 +30,8 @@ CP4_RACE_SHARE = {"T": 0.1495, "P": 0.4919, "Z": 0.3586}
 RACE_SHARES = ("cp4", "natural", "uniform")
 CELL_PHASE = {"bc": PHASE_ALL, "mix": PHASE_MIX, "round": PHASE_ROUND}
 CHOICES = ("world", "teacher_share", "race_share")
+IMAGINE_HEAD = "net.imagine."
+IMAGINE_SIZE = "heads.imagine_hidden"
 
 
 @dataclass
@@ -367,19 +369,22 @@ def check_target_run(target_from: Path, run: str, flag: str = "--target-from") -
         raise ValueError(f"{flag} {target_from} is in run {run}: give the {phase} its own --run (041-R4, 041-R34, 041-R22 ④)")
 
 
-def check_net(d: Path, meta: dict, tr: train.Trainer) -> None:
+def check_net(d: Path, meta: dict, tr: train.Trainer, new_head: bool = False) -> bool:
     from uranium.model.config import checkpoint_mismatch
 
     bad = checkpoint_mismatch(meta, tr.model.net.cfg, tr.net_sizes)
+    if new_head and bad and all(b.startswith(f"{IMAGINE_SIZE}:") for b in bad):
+        return True
     if bad:
         raise RuntimeError(f"{d}: model settings differ from the checkpoint ({'; '.join(bad)}): give the same [net] (032-R28 ③, 032-R31 ⑧)")
+    return False
 
 
-def stage1_meta(d: Path, tr: train.Trainer) -> dict:
+def stage1_meta(d: Path, tr: train.Trainer, new_head: bool = False) -> dict:
     meta = json.loads((d / train.STATE).read_text(encoding="utf-8"))
     if meta.get("stage", 1) != 1:
         raise RuntimeError(f"{d}: stage {meta.get('stage')} checkpoint, --init takes a stage 1 checkpoint (041-R33)")
-    check_net(d, meta, tr)
+    check_net(d, meta, tr, new_head)
     if meta.get("bins_sha256") != train.bins_digest(tr.bins):
         raise RuntimeError(f"{d}: bin table differs from the stage 1 checkpoint (035 §2.1): give its bins.json to --bins")
     cur = json.loads(json.dumps(train.model_meta(tr.model, tr.belief_kw), sort_keys=True))
@@ -387,6 +392,30 @@ def stage1_meta(d: Path, tr: train.Trainer) -> dict:
         if meta.get(k) != cur[k]:
             raise RuntimeError(f"{d}: {k} differs from this model (041-R33)")
     return meta
+
+
+def fresh_imagine_head(net, seed: int):
+    import torch
+
+    from uranium.model.heads import ImagineHead
+
+    gen = torch.default_generator
+    kept = gen.get_state()
+    try:
+        gen.manual_seed(seed)
+        return ImagineHead(net.cfg, net.table)
+    finally:
+        gen.set_state(kept)
+
+
+def load_but_imagine_head(model, path: Path, seed: int) -> None:
+    from safetensors.torch import load_file
+
+    from uranium.model.layers import load_state
+
+    state = {k: v for k, v in load_file(str(path)).items() if not k.startswith(IMAGINE_HEAD)}
+    fresh = fresh_imagine_head(model.net, seed).state_dict()
+    load_state(model, {**state, **{IMAGINE_HEAD + k: v for k, v in fresh.items()}}, path)
 
 
 class PastTotal(RuntimeError):
@@ -516,14 +545,25 @@ class Stage2Trainer(train.Trainer):
         from uranium.storage import manifest
 
         d = Path(d)
-        meta = stage1_meta(d, self)
+        meta = stage1_meta(d, self, new_head=True)
         stage1_mix(d, meta, self.cfg)
         stage1_weights(d, meta, self.cfg)
         warn_grad_limits(d, meta, self.cfg)
         model = d / train.MODEL
         sha = manifest.sha256_file(model).sha256
-        train.load_model(self.model, model)
+        new_head = check_net(d, meta, self, new_head=True)
+        if new_head:
+            load_but_imagine_head(self.model, model, self.cfg.seed)
+        else:
+            train.load_model(self.model, model)
         self.init_from = {"dir": d.name, "step": int(meta["step"]), "fingerprint": meta["fingerprint"], "checkpoint_sha256": sha}
+        if new_head:
+            from uranium.storage.config import elog
+
+            was, now = list(meta["net_config"]["heads"]["imagine_hidden"]), list(self.model.net.cfg.heads.imagine_hidden)
+            self.init_from["new_imagine_head"] = {"from": was, "to": now, "seed": self.cfg.seed}
+            elog(f"[train2] {d.name}: imagine head {was} in the checkpoint, {now} in this config: started new from seed {self.cfg.seed}, "
+                 "every other weight read from the checkpoint (041-R35)")
 
     def round_items(self, info: dict) -> tuple[list, dict]:
         names = list(info["dagger_shards"])

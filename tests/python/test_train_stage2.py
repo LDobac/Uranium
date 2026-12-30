@@ -1943,15 +1943,88 @@ def test_main_run_needs_every_choice_from_its_start_041_r26_r37_r40_k655(tmp_pat
         train2.main(["--run", "x", "--init", str(tmp_path / "old" / "ckpt-1"), *argv])
 
 
-def test_init_refuses_other_imagine_head_size_032_r28_041_r33(data, tmp_path, monkeypatch):
+def _sized(data, hidden, s2=None, **net):
+    from uranium import train, train2
+    from uranium.model.world import WMConfig
+
+    torch.set_num_threads(1)
+    sizes = {**TINY, "heads": {**TINY["heads"], "imagine_hidden": hidden}, **net}
+    cfg = train.TrainCfg(lanes=2, steps=32, segment=16, warmup=2, epochs=1, seed=5, game_workers=2, label_threads=2, grad_terms_every=0)
+    return train2.Stage2Trainer(cfg, ld.catalog([data]), "cpu", s2 or s2cfg(), ["test"], net_sizes=sizes, wm_cfg=WMConfig(action=16, sample=16),
+                                belief_kw=BELIEF, feed_opt={"sources": SOURCES}, provisional=True)
+
+
+def test_init_starts_only_a_resized_imagine_head_new_041_r35_r33_k655(data, tmp_path, capsys):
+    from safetensors.torch import load_file, save_file
+
+    from uranium import train
+    from uranium.model.heads import ImagineHead
+
     d = _stage1_ckpt(data, tmp_path / "s1")
-    monkeypatch.setitem(TINY, "heads", {**TINY["heads"], "imagine_hidden": [48]})
-    tr = make(data)
+    saved = load_file(str(d / train.MODEL))
+    same = _sized(data, [32])
     try:
-        with pytest.raises(RuntimeError, match="model settings differ.*heads.imagine_hidden"):
-            tr.init_weights(d)
+        same.init_weights(d)
+        assert all(torch.equal(v, saved[k]) for k, v in same.model.state_dict().items())
+        assert "new_imagine_head" not in same.init_from and "imagine head" not in capsys.readouterr().err
+    finally:
+        same.close()
+    tr = _sized(data, [48, 48])
+    try:
+        params = {k: id(p) for k, p in tr.model.named_parameters()}
+        rng = torch.get_rng_state()
+        tr.init_weights(d)
+        assert torch.equal(torch.get_rng_state(), rng)
+        assert "imagine head [32] in the checkpoint, [48, 48] in this config: started new from seed 5" in capsys.readouterr().err
+        assert tr.init_from["new_imagine_head"] == {"from": [32], "to": [48, 48], "seed": 5}
+        torch.manual_seed(5)
+        head = ImagineHead(tr.model.net.cfg, tr.model.net.table).state_dict()
+        got = tr.model.state_dict()
+        assert {k for k in got if k.startswith("net.imagine.")} == {f"net.imagine.{k}" for k in head}
+        assert all(torch.equal(got[f"net.imagine.{k}"], v) for k, v in head.items())
+        assert all(torch.equal(v, saved[k]) for k, v in got.items() if not k.startswith("net.imagine."))
+        assert params == {k: id(p) for k, p in tr.model.named_parameters()}
+        assert tr.train() and not tr.last["skipped"]
+        assert any(not torch.equal(v, head[k]) for k, v in tr.model.net.imagine.state_dict().items())
+        d2 = tmp_path / "s2"
+        d2.mkdir()
+        tr.save(d2)
+        want = digest(tr)
     finally:
         tr.close()
+    again = _sized(data, [48, 48])
+    try:
+        again.load(d2)
+        assert digest(again) == want
+    finally:
+        again.close()
+    other = _sized(data, [32])
+    try:
+        with pytest.raises(RuntimeError, match="041-R40|041-R33"):
+            other.load(d2)
+    finally:
+        other.close()
+    for net in ({"critic": {"hidden": 48, "layers": 1}}, {"world": {"hidden": 32, "recon_hidden": 32}}):
+        bad = _sized(data, [48, 48], **net)
+        try:
+            with pytest.raises(RuntimeError, match="model settings differ"):
+                bad.init_weights(d)
+        finally:
+            bad.close()
+    for name, change in (("missing", lambda s: s.pop("net.critic." + next(k for k in s if k.startswith("net.critic."))[11:])),
+                         ("extra", lambda s: s.update(stray=torch.zeros(1)))):
+        broken = dict(saved)
+        change(broken)
+        b = tmp_path / name
+        b.mkdir()
+        (b / train.STATE).write_bytes((d / train.STATE).read_bytes())
+        save_file(broken, str(b / train.MODEL))
+        tr = _sized(data, [48, 48])
+        try:
+            with pytest.raises(RuntimeError, match="net.critic|stray"):
+                tr.init_weights(b)
+        finally:
+            tr.close()
 
 
 def test_rollout_loss_off_leaves_fingerprint_and_meta_041_r35_r40_k655(data):
