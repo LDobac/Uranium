@@ -8,8 +8,10 @@ from pathlib import Path
 
 import pytest
 
-from uranium.storage import disk, share_io, status
+from uranium.storage import disk, manifest, share_io, status
 from uranium.storage.config import StorageConfig, check_name
+from uranium.storage.keep import is_kept, keep_gate
+from uranium.storage.keep import main as keep_main
 from uranium.storage.lock import Held, LockBusy, Lost, Unreachable, peek_lock
 from uranium.storage.manifest import Manifest, ManifestMismatch, open_dataset, pull_tree, verify_dir
 from uranium.storage.run import Deferred, LockLost, PushStage, Pushed, Run, ckpt_name
@@ -448,3 +450,96 @@ def test_heartbeat_does_not_overwrite_a_take_over_between_read_and_write_061_r5(
     assert isinstance(hb, Lost) and hb.holder.host == "pc-b"
     assert json.loads(a.path().read_bytes()) == taker
     assert not list(a.path().parent.glob("*.part"))
+
+
+def gate_run(tmp_path, steps=(1, 2)) -> Run:
+    run = Run.acquire(cfg(tmp_path, "pc-a"), "run1")
+    for step in steps:
+        d = run.stage_dir(step)
+        (d / "model.safetensors").write_text(f"weights {step}")
+        (d / "optim.safetensors").write_text(f"optim {step}")
+        (d / "train_state.json").write_text(json.dumps({"step": step}))
+        run.seal(step)
+        assert run.push(step) == Pushed()
+    return run
+
+
+def test_061_r6_keep_gate_needs_no_lock_and_repeats_only_for_the_same_checkpoint(tmp_path, monkeypatch, capsys):
+    run = gate_run(tmp_path)
+    monkeypatch.setenv("URANIUM_SHARED_DIR", str(tmp_path / "shared"))
+    monkeypatch.setenv("URANIUM_CACHE_DIR", str(tmp_path / "cache-b"))
+    monkeypatch.setenv("URANIUM_HOST_NAME", "pc-b")
+    args = ["--run", "run1", "--step", "1", "--name", "mix-end"]
+    assert keep_main(args) == 0 and run.heartbeat() == Held(), "the trainer keeps its lock"
+    path = capsys.readouterr().out.strip()
+    assert path == "checkpoints/run1/gate/mix-end" and is_kept(path)
+    dst = tmp_path / "shared" / path
+    assert verify_dir(dst).files == Manifest.read(run.shared_dir() / ckpt_name(1)).files
+    before = {p.name: p.stat().st_mtime_ns for p in dst.iterdir()}
+    assert keep_main(args) == 0 and {p.name: p.stat().st_mtime_ns for p in dst.iterdir()} == before
+    assert keep_main([*args[:3], "2", *args[4:]]) == 2 and "another checkpoint" in capsys.readouterr().err
+    shutil.rmtree(run.shared_dir() / ckpt_name(1))
+    assert keep_main(args) == 0, "the source may be pruned after the copy"
+    assert keep_main([*args[:3], "7", *args[4:]]) == 2 and "not 7" in capsys.readouterr().err
+    (dst / "model.safetensors").write_text("weights X")
+    assert keep_main(args) == 2 and "does not match" in capsys.readouterr().err
+    assert keep_main(["--run", "none", "--step", "1", "--name", "x"]) == 2
+    assert not (tmp_path / "shared" / "checkpoints" / "none").exists()
+    with pytest.raises(ValueError, match="unfinished copy"):
+        keep_gate(run.shared_dir(), 2, "a.tmp-b", "pc-b")
+
+
+def test_061_r6_keep_gate_continues_an_interrupted_copy(tmp_path, monkeypatch):
+    run = gate_run(tmp_path)
+    copied: list[str] = []
+    real = shutil.copyfile
+
+    def copy(src, dst, die=None):
+        if Path(src).name == die:
+            Path(dst).write_text("half")
+            raise KeyboardInterrupt
+        copied.append(Path(src).name)
+        return real(src, dst)
+
+    monkeypatch.setattr(manifest.shutil, "copyfile", lambda s, d: copy(s, d, "optim.safetensors"))
+    with pytest.raises(KeyboardInterrupt):
+        keep_gate(run.shared_dir(), 1, "g", "pc-b")
+    left = os.listdir(run.shared_dir() / "gate")
+    assert len(left) == 1 and not is_kept(f"checkpoints/run1/gate/{left[0]}")
+    assert not (run.shared_dir() / "gate" / left[0] / "manifest.json").exists(), "an unfinished copy has no manifest"
+    first = list(copied)
+    copied.clear()
+    monkeypatch.setattr(manifest.shutil, "copyfile", copy)
+    dst = keep_gate(run.shared_dir(), 1, "g", "pc-b")
+    assert first and not set(first) & set(copied), "finished files are not copied again"
+    assert verify_dir(dst).files == Manifest.read(run.shared_dir() / ckpt_name(1)).files
+    assert os.listdir(run.shared_dir() / "gate") == ["g"]
+
+
+@pytest.mark.parametrize("gone", ["model.safetensors", "all"])
+def test_061_r6_keep_gate_keeps_nothing_when_the_source_is_pruned_during_the_copy(tmp_path, monkeypatch, gone):
+    run = gate_run(tmp_path)
+    src = run.shared_dir() / ckpt_name(1)
+    real = shutil.copyfile
+
+    def copy(s, d):
+        if gone == "all":
+            shutil.rmtree(src, ignore_errors=True)
+        else:
+            (src / gone).unlink(missing_ok=True)
+        return real(s, d)
+
+    monkeypatch.setattr(manifest.shutil, "copyfile", copy)
+    with pytest.raises(FileNotFoundError):
+        keep_gate(run.shared_dir(), 1, "g", "pc-b")
+    assert not (run.shared_dir() / "gate" / "g").exists()
+    with pytest.raises(FileNotFoundError):
+        keep_gate(run.shared_dir(), 1, "g", "pc-b")
+    assert not (run.shared_dir() / "gate" / "g").exists()
+
+
+def test_061_r6_is_kept_paths(tmp_path):
+    for p in ("checkpoints/r/half/stage1-half1-ckpt-5", "checkpoints/r/gate/g", "checkpoints/r/promoted/x"):
+        assert is_kept(p) and is_kept(str(tmp_path / p), tmp_path)
+    for p in ("checkpoints/r/ckpt-5", "checkpoints/r/gate", "checkpoints/r/gate/g.tmp-ckpt-5-pc", "checkpoints/r/gate/..", "checkpoints/r/gate/g/x", "x"):
+        assert not is_kept(p)

@@ -769,6 +769,14 @@ def round_dir(a, cfg) -> Path:
     return cfg.shared / "dagger" / f"r{a.round}"
 
 
+def warn_rolling(checkpoint: str, cfg) -> None:
+    from uranium.storage.keep import is_kept
+
+    if not is_kept(checkpoint, cfg.shared if cfg is not None else None):
+        log(f"[dagger] WARNING: checkpoint {checkpoint} is not under half/, gate/ or promoted/ of a run: once it is pruned (061-R6) this round cannot resume; "
+            "keep it first with `python -m uranium keep-gate` (061-R6)")
+
+
 def storage():
     from uranium.storage.config import StorageConfig
 
@@ -839,6 +847,7 @@ def main(argv: list[str]) -> int:
             print(status(rd, cfg))
             return 0
         rnd = prepare(rd, a.round, a.checkpoint, a.parts, a.template, seeds.load_ranges(a.ranges))
+        warn_rolling(rnd.checkpoint, cfg)
         if a.cmd == "plan":
             print(f"{rd}: round {rnd.round}, {rnd.plan.games()} games, seeds {rnd.plan.seed_of(1)}..{rnd.plan.seed_of(rnd.plan.games())}, "
                   f"parts {[len(x) for x in rnd.parts]} (050-R19 dagger ok)")

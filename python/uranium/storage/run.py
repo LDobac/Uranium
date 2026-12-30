@@ -8,6 +8,7 @@ from pathlib import Path
 
 from uranium.storage import share_io
 from uranium.storage.config import StorageConfig, check_name, elog, probe_share
+from uranium.storage.keep import keep_gate
 from uranium.storage.lock import NO_TAKE_OVER, Held, Lease, LockInfo, Lost, TakeOver, Unreachable
 from uranium.storage.manifest import Manifest, copy_tree, pull_tree, verify_dir, write_atomic
 from uranium.storage.status import CKPT_PREFIX, ckpt_name
@@ -321,7 +322,7 @@ class Run(Lease):
         return self._publish_copy(step, "promoted", name)
 
     def keep_gate(self, step: int, gate: str) -> Path:
-        return self._publish_copy(step, "gate", gate)
+        return keep_gate(self.shared_dir(), step, gate, self.cfg.host)
 
     def keep_half(self, step: int, name: str) -> Path:
         return self._publish_copy(step, HALF_DIR, name)
