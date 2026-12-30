@@ -1198,6 +1198,23 @@ def test_stage2_loss_weights_carried_from_stage1_041_r36(data, tmp_path):
         train2.stage1_weights(d1, {}, train.TrainCfg(recon=0.25))
 
 
+def test_stage2_init_warns_when_gradient_limits_differ_041_r2(monkeypatch, capsys):
+    from types import SimpleNamespace
+
+    from uranium import train, train2
+
+    meta = {"step": 3, "fingerprint": "f", "train": {"belief_mix": 0.0, "g_grad_cut": 16, "mem_grad_clip": 0.001}}
+    monkeypatch.setattr(train2, "stage1_meta", lambda d, tr: meta)
+    monkeypatch.setattr(train, "load_model", lambda model, path: None)
+    for over, names in (({}, ["g_grad_cut", "mem_grad_clip"]), ({"g_grad_cut": 16}, ["mem_grad_clip"]), ({"g_grad_cut": 16, "mem_grad_clip": 0.001}, [])):
+        tr = SimpleNamespace(cfg=train.TrainCfg(**over), model=None)
+        train2.Stage2Trainer.init_weights(tr, "ckpt-3")
+        lines = capsys.readouterr().err.splitlines()
+        assert len(lines) == len(names) and all(x.startswith("warning: ckpt-3: stage 1 " + n) for x, n in zip(lines, names))
+        assert tr.init_from["step"] == 3
+    assert train2.stage1_grad_limits("x", {}, train.TrainCfg()) == []
+
+
 def test_stage2_data_subset_and_main_fingerprint_k203(tmp_path, monkeypatch):
     import hashlib
     from types import SimpleNamespace

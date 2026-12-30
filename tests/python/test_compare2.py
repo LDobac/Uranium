@@ -47,6 +47,15 @@ def test_compare2_cell_configs_041_r37_k549():
         assert data.subset == (plan.bc_subset if c.kind == "bc" else plan.mix_subset)
 
 
+def test_compare2_cells_train_like_stage1_032_r37_041_r2_r36():
+    want = tomllib.loads((ROOT / "config" / "compare" / "base_corenorm.toml").read_text(encoding="utf-8"))
+    for c in c2.load_plan(CELLS).cells:
+        got = tomllib.loads((ROOT / c.config).read_text(encoding="utf-8"))
+        assert got["net"] == want["net"], c.name
+        assert [got["train"][k] for k in ("g_grad_cut", "mem_grad_clip")] == [want["train"][k] for k in ("g_grad_cut", "mem_grad_clip")], c.name
+        assert got["train"]["belief_mix"] == 0.5, c.name
+
+
 def _copy(tmp_path, edit=None):
     shutil.copytree(ROOT / "config" / "compare2", tmp_path / "config" / "compare2")
     if edit:

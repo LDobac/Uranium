@@ -226,6 +226,12 @@ def stage1_weights(d: Path, meta: dict, cfg: train.TrainCfg) -> None:
                                f"(stage 1 loss weights carry over, [stage2] world multiplies them, 041-R36)")
 
 
+def stage1_grad_limits(d: Path, meta: dict, cfg: train.TrainCfg) -> list[str]:
+    saved = meta.get("train", {})
+    return [f"{Path(d).name}: stage 1 {k} {saved[k]}, this config {getattr(cfg, k)} (stage 2 trains like stage 1, 041-R2)"
+            for k in ("g_grad_cut", "mem_grad_clip") if k in saved and saved[k] != getattr(cfg, k)]
+
+
 def target_items(items: list) -> list:
     return [it for it in items if str(it.meta.get("map_family", "")) in maps.TARGET_FAMILIES]
 
@@ -486,6 +492,8 @@ class Stage2Trainer(train.Trainer):
         meta = stage1_meta(d, self)
         stage1_mix(d, meta, self.cfg)
         stage1_weights(d, meta, self.cfg)
+        for w in stage1_grad_limits(d, meta, self.cfg):
+            print(f"warning: {w}", file=sys.stderr, flush=True)
         train.load_model(self.model, d / train.MODEL)
         self.init_from = {"dir": d.name, "step": int(meta["step"]), "fingerprint": meta["fingerprint"]}
 
