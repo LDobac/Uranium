@@ -1210,9 +1210,29 @@ def test_stage2_init_warns_when_gradient_limits_differ_041_r2(monkeypatch, capsy
         tr = SimpleNamespace(cfg=train.TrainCfg(**over), model=None)
         train2.Stage2Trainer.init_weights(tr, "ckpt-3")
         lines = capsys.readouterr().err.splitlines()
-        assert len(lines) == len(names) and all(x.startswith("warning: ckpt-3: stage 1 " + n) for x, n in zip(lines, names))
+        assert len(lines) == len(names) and all(x.startswith(f"warning: ckpt-3: checkpoint {n} ") for x, n in zip(lines, names))
         assert tr.init_from["step"] == 3
-    assert train2.stage1_grad_limits("x", {}, train.TrainCfg()) == []
+    train2.warn_grad_limits("x", {}, train.TrainCfg())
+    assert capsys.readouterr().err == ""
+    train2.warn_grad_limits("x", {}, train.TrainCfg(g_grad_cut=16))
+    assert "checkpoint g_grad_cut 0, this config 16" in capsys.readouterr().err
+
+
+def test_stage2_load_warns_when_gradient_limits_differ_041_r2_r40(tmp_path, monkeypatch, capsys):
+    from types import SimpleNamespace
+
+    from uranium import train, train2
+
+    d = tmp_path / "ckpt-3"
+    d.mkdir()
+    (d / train.STATE).write_text(json.dumps({"step": 3, "stage": train2.STAGE, "phase": "all", "train": {"g_grad_cut": 16, "mem_grad_clip": 0.001}}),
+                                 encoding="utf-8")
+    monkeypatch.setattr(train.Trainer, "load", lambda self, d: None)
+    for over, n in (({}, 2), ({"g_grad_cut": 16, "mem_grad_clip": 0.001}, 0)):
+        tr = object.__new__(train2.Stage2Trainer)
+        vars(tr).update(vars(SimpleNamespace(cfg=train.TrainCfg(**over), limit=None, cell=None, phase="all", base_fp="f", fp="f")))
+        tr.load(d)
+        assert capsys.readouterr().err.count("warning: ckpt-3: checkpoint ") == n
 
 
 def test_stage2_data_subset_and_main_fingerprint_k203(tmp_path, monkeypatch):

@@ -251,12 +251,22 @@ def test_stage2_check_in_the_graph_pool_same_training_gpu_032_r19(data, monkeypa
 
     def run(once: str) -> list:
         monkeypatch.setenv(stage1.TERMS_ONCE, once)
-        tr = make2(data, device="cuda", belief_mix=0.5, g_grad_cut=16, mem_grad_clip=0.001, grad_terms_every=2)
+        tr = make2(data, device="cuda", belief_mix=0.5, g_grad_cut=16, mem_grad_clip=0.001, grad_terms_every=2, epochs=8)
+        check, pooled = tr._grad_terms, []
+
+        def watched(*a):
+            got = check(*a)
+            if once == "on" and seggraph.current(tr.model) is not None:
+                pooled.append(len(tr.last_sw.segs))
+            return got
+
+        tr._grad_terms = watched
         try:
             out = []
             for _ in range(4):
                 assert tr.train()
                 out.append((tr.last["loss"], tr.last["grad_norm"]))
+            assert once == "off" or (pooled and not any(pooled))
             return out
         finally:
             seggraph.release(tr.model)

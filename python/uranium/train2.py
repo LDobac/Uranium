@@ -226,10 +226,12 @@ def stage1_weights(d: Path, meta: dict, cfg: train.TrainCfg) -> None:
                                f"(stage 1 loss weights carry over, [stage2] world multiplies them, 041-R36)")
 
 
-def stage1_grad_limits(d: Path, meta: dict, cfg: train.TrainCfg) -> list[str]:
-    saved = meta.get("train", {})
-    return [f"{Path(d).name}: stage 1 {k} {saved[k]}, this config {getattr(cfg, k)} (stage 2 trains like stage 1, 041-R2)"
-            for k in ("g_grad_cut", "mem_grad_clip") if k in saved and saved[k] != getattr(cfg, k)]
+def warn_grad_limits(d: Path, meta: dict, cfg: train.TrainCfg) -> None:
+    saved, base = meta.get("train", {}), train.TrainCfg()
+    for k in ("g_grad_cut", "mem_grad_clip"):
+        was, now = saved.get(k, getattr(base, k)), getattr(cfg, k)
+        if was != now:
+            print(f"warning: {Path(d).name}: checkpoint {k} {was}, this config {now} (stage 2 trains like stage 1, 041-R2)", file=sys.stderr, flush=True)
 
 
 def target_items(items: list) -> list:
@@ -468,6 +470,7 @@ class Stage2Trainer(train.Trainer):
             if self.phase != PHASE_ROUND:
                 self.fp = self.base_fp
             raise
+        warn_grad_limits(d, meta, self.cfg)
 
     def extra_load(self, meta: dict) -> None:
         if meta.get("stage") != STAGE:
@@ -492,8 +495,7 @@ class Stage2Trainer(train.Trainer):
         meta = stage1_meta(d, self)
         stage1_mix(d, meta, self.cfg)
         stage1_weights(d, meta, self.cfg)
-        for w in stage1_grad_limits(d, meta, self.cfg):
-            print(f"warning: {w}", file=sys.stderr, flush=True)
+        warn_grad_limits(d, meta, self.cfg)
         train.load_model(self.model, d / train.MODEL)
         self.init_from = {"dir": d.name, "step": int(meta["step"]), "fingerprint": meta["fingerprint"]}
 
