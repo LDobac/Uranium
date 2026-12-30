@@ -13,6 +13,7 @@ import pytest
 from uranium.hostd import config, control, game, server
 from uranium.hostd.control import ControlError, GameSpec, Message, PlayerSpec
 from uranium.hostd.platform import PlatformError, PortPool, native
+from uranium.runner.run import QUARANTINED
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -259,7 +260,7 @@ def test_020_r4_capacity_and_quarantine(tmp_path):
     for _ in range(2):
         assert h.try_start(s) is None
         h.play(s)
-    assert "quarantined" in h.try_start(spec(game_id=9))
+    assert h.try_start(spec(game_id=9)).startswith(QUARANTINED)
     assert h.status()["quarantined"] == [game.config_key(s)]
 
 
