@@ -227,11 +227,13 @@ def stage1_weights(d: Path, meta: dict, cfg: train.TrainCfg) -> None:
 
 
 def warn_grad_limits(d: Path, meta: dict, cfg: train.TrainCfg) -> None:
+    from uranium.storage.config import elog
+
     saved, base = meta.get("train", {}), train.TrainCfg()
     for k in ("g_grad_cut", "mem_grad_clip"):
         was, now = saved.get(k, getattr(base, k)), getattr(cfg, k)
         if was != now:
-            print(f"warning: {Path(d).name}: checkpoint {k} {was}, this config {now} (stage 2 trains like stage 1, 041-R2)", file=sys.stderr, flush=True)
+            elog(f"[train2] warning: {Path(d).name}: checkpoint {k} {was}, this config {now} (stage 2 trains like stage 1, 041-R2)")
 
 
 def target_items(items: list) -> list:
