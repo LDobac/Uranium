@@ -44,6 +44,8 @@ def test_050_r1_r12_r18_r19_gate_oss_plan():
 
 def _lin(pin=HOST_GAMES, limits=None):
     lin = lineage.load_lineage()
+    for key in (lineage.HOST_GAMES, lineage.BOT_HOST_GAMES):
+        lin["plan"][GATE_OSS].pop(key, None)
     if pin is not None:
         lin["plan"][GATE_OSS][lineage.HOST_GAMES] = pin
     if limits is not None:
@@ -335,6 +337,11 @@ def test_050_r9_gate_job_pins_and_records_bot_limits(env, monkeypatch, capsys):
     with pytest.raises(SystemExit, match="no public bot 'mcravee'"):
         _gate_job(env, "typo")
     assert not (env.out / "typo").exists()
+    for bad in ({"mcrave": True}, {"mcrave": 0}, 4):
+        monkeypatch.setattr(protocol, "load_lineage", lambda: _lin(limits=bad))
+        with pytest.raises(SystemExit, match="bot_host_games"):
+            _gate_job(env, "typo")
+        assert not (env.out / "typo").exists()
     monkeypatch.setattr(protocol, "load_lineage", lambda: _lin(limits={"mcrave": 4}))
     job = _gate_job(env, "capped")
     rec = json.loads((job / lineage.RECORD).read_text(encoding="utf-8"))
@@ -368,3 +375,11 @@ def test_050_r9_bot_limits_outside_the_condition_hash_only_for_gate_plans():
     assert gate[lineage.BOT_HOST_GAMES] == limits and lineage.identify(lin, gate) == GATE_OSS
     with pytest.raises(lineage.Refused, match="changed its conditions"):
         lineage.render(lin, "t1_bc", CKPT, "x", bot_host_games=limits)
+
+
+def test_050_r9_template_must_not_carry_the_limits(monkeypatch):
+    lin = lineage.load_lineage()
+    text, body = lineage.template(lin, GATE_OSS)
+    monkeypatch.setattr(lineage, "template", lambda *a: (text, {**body, lineage.BOT_HOST_GAMES: {"mcrave": 4}}))
+    with pytest.raises(lineage.Refused, match="`bot_host_games` comes from lineage.toml"):
+        lineage.check_template(lin, GATE_OSS)

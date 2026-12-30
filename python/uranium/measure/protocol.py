@@ -344,6 +344,8 @@ def cmd_gate_job(a) -> None:
     spec = gate_spec(lin, a.plan)
     host_games = spec.get(HOST_GAMES)
     limits = spec.get(BOT_HOST_GAMES, {})
+    if not isinstance(limits, dict) or any(type(n) is not int or n < 1 for n in limits.values()):
+        raise Refused(f"plan {a.plan}: {BOT_HOST_GAMES} {limits!r} must be a table of integers >= 1")
     if host_games is None:
         raise Refused(f"plan {a.plan}: {HOST_GAMES} is not pinned in lineage.toml (050-R9, 020-R11: measure it per gate plan, then pin)")
     git = git_state()
