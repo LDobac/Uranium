@@ -348,7 +348,7 @@ URANIUM_BC_FEED_THREADS=2                # 공급 스레드 (이 호스트는 3�
 - 라운드 plan 초안 `config/plans/dagger_round.toml`(900판, [리포트](../report/bench/2026_12_12_16_35_dagger_concurrency.md)): 라운드 R은 `seed_base = 41,000,000 + 1,000 × R`(초안 R = 1 → seed 41,001,001~41,001,900, `plan-check --purpose dagger`), `checkpoint` = 직전 라운드 체크포인트. 이 두 값은 라운드 도구가 라운드마다 바꿔 넣음, 나머지 키는 그대로. **새 라운드 seed 기준은 이 `seed_base` 방식 하나**.
 - 관문 시점 체크포인트 보관([061-R6](../spec/2026_10_15_22_24_061-shared-storage.md)): `python -m uranium keep-gate --run <run> --step <step> --name <이름>` → 공용 `checkpoints/<run>/gate/<이름>/`, 그 경로를 출력. 단계 끝·교사 섞기 끝·라운드 끝마다 다음 단계와 판 생성 전에 돌림.
   - 학습 잠금 불필요(학습 중에도 됨). 끊기면 같은 명령으로 이어서 복사(끝난 파일은 해시 확인 뒤 건너뜀). 도중에는 `<이름>.tmp-…`이고 전부 맞아야 최종 이름.
-  - 이미 있으면 해시를 확인하고 같은 체크포인트일 때만 성공(종료 코드 0). 다르거나 원본이 정리됐으면 종료 코드 2.
+  - 이미 있으면 해시를 확인하고 같은 체크포인트일 때만 성공(종료 코드 0). 다르거나, 보관본이 없는데 원본이 정리됐으면 종료 코드 2.
 - 라운드 도구 `python -m uranium dagger-round`([041-R22](../spec/2026_10_15_22_24_041-imitation-learning.md) ①, [041-R40](../spec/2026_10_15_22_24_041-imitation-learning.md), [020-R23](../spec/2026_10_15_22_24_020-env-orchestration.md)):
   - `plan --round R --checkpoint <ckpt> [--parts 2] [--dir <폴더>]`: 라운드 plan(R 1~5, 판마다 모델 p0 stochastic·붕괴 항복·리플레이·`host_games` 확인) + seed 검사(`plan-check --purpose dagger`와 같은 표) + 몫 plan(판 번호를 번갈아 나눈 `seeds` 목록, 몫마다 추론 장비 하나). 같은 폴더에 다른 R·체크포인트·몫 수면 거부.
   - `--checkpoint`는 공용 드라이브 `checkpoints/<run>/`의 `half/`·`gate/`·`promoted/` 아래 경로만 줌(평가 job plan의 `checkpoint`, `gate-job --checkpoint`도 같음, 코드가 막지는 않음). 자동으로 생기는 것은 `half/`뿐, `gate/`는 아래 `keep-gate`로 만듦. 다른 경로면 `plan`·`play` 시작 때 경고만. `ckpt-<step>`은 기본으로 최신 5개만 남아([061-R6](../spec/2026_10_15_22_24_061-shared-storage.md)) 도중에 정리되면 로컬 사본이 있어도 추론 서버가 안 떠 재개 불가.

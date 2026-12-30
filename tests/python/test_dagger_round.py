@@ -398,12 +398,9 @@ def test_041_r22_bot_names_that_need_quotes_stay_valid_toml():
     assert "{ pp = 1, " in D.plan_toml(d)
 
 
-def test_061_r6_rolling_checkpoint_warns_but_starts(tmp_path, monkeypatch, capsys):
-    t = tmp_path / "t.toml"
-    t.write_text(OSS, encoding="utf-8")
-    monkeypatch.setattr(D, "check", lambda *a, **k: None, raising=False)
+def test_061_r6_rolling_checkpoint_warns_but_starts(tmp_path, capsys):
     for k, (ckpt, warned) in enumerate([(CKPT, True), ("checkpoints/r0/gate/mix-end", False), ("checkpoints/r0/half/stage1-half1-ckpt-7", False)]):
-        rc = D.main(["plan", "--round", "2", "--checkpoint", ckpt, "--dir", str(tmp_path / f"r{k}"), "--template", str(t)])
+        rc = D.main(["plan", "--round", "2", "--checkpoint", ckpt, "--dir", str(tmp_path / f"r{k}")])
         err = capsys.readouterr().err
         assert rc == 0, err
         assert ("keep-gate" in err) == warned, err
