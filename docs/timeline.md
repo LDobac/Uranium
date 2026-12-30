@@ -1169,3 +1169,4 @@
 - 03:58 — `URANIUM_TRAIN_GRAPH_TRIM` 실제 크기 GPU 확인 실패: 28,638~28,650 예약 12.60 GiB로 본학습과 같음(효과 없음), 작은 GPU 시험 실패. 적용 안 함, 17번째 update부터의 손실 차(최대 3.4e-2)는 판정 안 함 ([근거](report/bench/2026_12_28_19_55_train_speed_opt4.md))
 - 04:20 — 정정: 03:05의 "새 그래프" 원인은 틀림. 예약이 는 시작점은 EMA 목표 인코딩에서 재개 뒤 처음 나온 개체 폭과 일치. compile이 텐서를 붙잡는다는 설명은 추정, 해결안은 미구현 ([근거](report/bench/2026_12_28_19_55_train_speed_opt4.md))
 - 08:47 — 예약 뜀 대책 구현(사용자 결정 K643, 기본 `off`): `URANIUM_TRAIN_GRAPH_TRIM`을 재개 뒤 처음 나온 EMA 폭의 묶음 직후와 새 폭·새 그래프 update 끝에 순환 참조를 정리하는 동작으로 바꿈. CPU 시험만, GPU 확인 전 ([근거](report/bench/2026_12_28_19_55_train_speed_opt4.md))
+- 11:24 — 예약 뜀 대책 `URANIUM_TRAIN_GRAPH_TRIM` 실제 크기 GPU 확인 통과 아님, 적용 안 함. 28,638~28,650 예약 12.60 → 11.68 GiB, 평균 18.0 → 9.0 s였으나 정리 한 번 2.2~2.5 s(기준 1 s)와 앞 16 update 켬·끔 손실 차 6.3e-3(기준 2e-3, 끔 대 본학습 기록도 6.2e-3)이 기준을 어김 ([근거](report/bench/2026_12_28_19_55_train_speed_opt4.md))
