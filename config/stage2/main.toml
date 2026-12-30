@@ -1,0 +1,34 @@
+[train]
+lanes = 4
+steps = 1024
+segment = 16
+lr = 0.0003
+min_lr = 3e-06
+warmup = 1000
+total = 0
+epochs = 2
+seed = 1
+checkpoint_every = 500
+checkpoint_minutes = 60.0
+belief = 1.0
+recon = 0.5
+grad_terms_every = 2000
+keep_half = true
+g_grad_cut = 16
+mem_grad_clip = 0.001
+belief_mix = 0.5
+
+[data]
+sources = ["community", "personal", "scr_ladder", "stardata", "botgen"]
+
+[net.core]
+gru_norm = true
+gru_form = "dreamer"
+inp_norm = true
+
+[stage2]
+target_lr_scale = 0.1
+target_epochs = 1
+teacher_sources = ["botgen"]
+mix_epochs = 7
+mix_lr_scale = 0.1
