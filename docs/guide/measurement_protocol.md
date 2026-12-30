@@ -41,11 +41,15 @@
 
 1. 관문 job 생성. 기존 T1 300판 상대·종족·맵 구성, 평가 전용 seed 10,000,000~10,000,299, 확률 표본, 탐색·붕괴 항복 끔, 60분 상한.
    `python tools/eval/protocol.py gate-job --plan gate_oss --checkpoint <ckpt> --name <stage> --job <job>`
-   - 호스트별 동시 판 수: `lineage.toml` `[plan.gate_oss]` `host_games`(측정 뒤 고정, [020-R11](../spec/2026_10_15_22_24_020-env-orchestration.md)). 없으면 거부. plan에 그 값을 넣음(조건 해시 밖). 봇별 상한 `bot_host_games`(선택, 예 `{ mcrave = 4 }`)도 같음, 없으면 상한 없음
+   - 호스트별 동시 판 수: `lineage.toml` `[plan.gate_oss]` `host_games`(측정 뒤 고정, [지금까지 측정](../report/bench/2026_12_31_04_06_dagger_round_rehearsal.md), [020-R11](../spec/2026_10_15_22_24_020-env-orchestration.md)). 없으면 거부. plan에 그 값을 넣음(조건 해시 밖). 봇별 상한 `bot_host_games`(선택, 예 `{ mcrave = 4 }`)도 같음, 없으면 상한 없음
    - 거부: 호스트 `max_games` < `host_games`, 호스트 플랫폼 없음, 봇 해시가 `t1_bots.toml` 밖, 호스트마다 봇 빌드가 다름.
    - `protocol.json`: 체크포인트 sha256, git 커밋, plan 내용 해시, `host_games`, `bot_host_games`, 호스트·플랫폼, 봇 해시.
    - `render`는 관문 plan을 거부(job은 `gate-job`만).
 2. [평가 작업][commands] 실행·재개. 완료 후 `eval-status`로 단계별 판·세션 기록 생성.
+   - 첫 실제 평가: 최저 남은 메모리 확인(코디네이터 결정 K653). 연습 측정은 1단계 중간 가중치라 학습된 정책은 판 길이·유닛 수가 다를 수 있음. 권한을 쥔 장비 한 대가 모든 장비 판을 추론하므로 그 장비를 특히 확인
+     1. 게임·추론 장비마다 작업자보다 먼저: `python -m uranium dagger-round monitor --out <local/work/평가 폴더>/memory_<장비>.tsv`(2초마다, 4,096 MiB 아래면 경고. 추론 서버는 작업자가 나중에 띄우므로 `--pid` 없이)
+     2. 끝난 뒤 장비별 `mem_avail_mb` 최솟값과 시각(`ts`), 4,096 미만 표본 수, 추론을 맡은 장비를 평가 결과 문서에 기록. 그 시각 동시 판 수는 기록에 없음, 리플레이 파일 시각 − `wall_s`로 어림
+     3. 4,096 미만이 한 번이라도 있으면 다음 평가 전에 보고, 값 다시 결정. 값을 바꾸려면 새 `gate-job`(도는 job의 plan을 고치면 판은 돌지만 `round-report`가 거부)
 3. 고정 DAgger 검증 판 목록(K483): 첫 DAgger shard가 생긴 뒤 한 번. 있는 목록과 다른 판이면 거부.
    `python -m uranium.diag.gate dagger-list --folders <DAgger-shard-part> ... --out <list>`
    - DAgger 출처, BC 정답 있음, 검증 몫인 판.

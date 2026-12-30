@@ -5,6 +5,7 @@ concede = true
 max_frames = 14400
 wall_timeout_s = 7200
 host_games = 20
+bot_host_games = { mcrave = 4 }
 
 [[matchup]]
 map = "fighting_spirit"

@@ -392,6 +392,12 @@ def test_041_r22_part_plans_keep_the_limits_of_their_bots():
     assert lone[2][1] == [3] and "bot_host_games" not in tomllib.loads(lone[2][0].decode()), "a part without the bot has no limit for it"
 
 
+def test_020_r15_round_plan_limits_mcrave_k653():
+    _, parts, plan = D.build(D.TEMPLATE.read_text(encoding="utf-8"), 3, CKPT, 2, RANGES)
+    assert plan.host_games == 20 and plan.bot_host_games == {"mcrave": 4}
+    assert [P.parse_plan(tomllib.loads(text.decode())).bot_host_games for text, _ in parts] == [{"mcrave": 4}] * 2
+
+
 def test_041_r22_bot_names_that_need_quotes_stay_valid_toml():
     d = {"name": "x", "bot_host_games": {"pp": 1, "bot.v2": 2}, "matchup": []}
     assert tomllib.loads(D.plan_toml(d))["bot_host_games"] == d["bot_host_games"]
