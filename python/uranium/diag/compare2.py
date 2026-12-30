@@ -205,10 +205,10 @@ def _gate_check(meta: dict, where, data_tag: str, layout: tuple | None, policy: 
 
 
 def cell_digest(path: Path, kind: str) -> dict:
-    from uranium import train
+    from uranium import train, train2
 
     cfg, data, net, s2 = load_cell(path)
-    return {"train": train.config_digest(asdict(cfg), net), "stage2": json.loads(json.dumps(asdict(s2))), "sources": sorted(data.sources), "cell": kind}
+    return {"train": train.config_digest(asdict(cfg), net), "stage2": json.loads(json.dumps(train2.stage2_record(s2))), "sources": sorted(data.sources), "cell": kind}
 
 
 def gate_digest(meta: dict) -> dict:

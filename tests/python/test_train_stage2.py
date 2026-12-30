@@ -624,12 +624,13 @@ def _segment_args(tr, win):
     return seg, r, x_target, counts, bel_count, drop
 
 
-def test_stage2_segment_graph_inputs_same_as_window_cpu_032_r19(data, monkeypatch):
+@pytest.mark.parametrize("rollout", ["off", "cut"])
+def test_stage2_segment_graph_inputs_same_as_window_cpu_032_r19(data, monkeypatch, rollout):
     from uranium.model import seggraph, stage1, stage2
 
     monkeypatch.setenv(stage1.TRAIN_GRAPH, "manual")
 
-    tr = make(data)
+    tr = make(data, s2=s2cfg(imagine_rollout=rollout))
     try:
         win = tr._window()
         m = tr.model
@@ -653,7 +654,7 @@ def test_stage2_segment_graph_inputs_same_as_window_cpu_032_r19(data, monkeypatc
                 out.append((loss.detach(), {k: v.clone() for k, v in parts.items()}, _grads(m), go.detach(), ho.detach(), no))
             (la, pa, ga, gx, hx, nx), (lb, pb, gb, gy, hy, ny) = out
             assert torch.equal(la, lb) and torch.equal(gx, gy) and torch.equal(hx, hy) and torch.equal(nx, ny)
-            assert pa.keys() == pb.keys() and {"bc", "imagine", "critic"} <= set(pa)
+            assert pa.keys() == pb.keys() and {"bc", "imagine", "critic"} <= set(pa) and ("imagine.rollout" in pa) == (rollout != "off")
             assert all(torch.equal(v, pb[k]) for k, v in pa.items())
             assert ga.keys() == gb.keys() and all(torch.equal(v, gb[k]) for k, v in ga.items())
             assert any(k.startswith("net.heads.") for k in ga) == (nb > 0) and any(k.startswith("net.imagine.") for k in ga) == (nb > 0)
@@ -825,8 +826,8 @@ def test_stage2_resume_in_process_bit_equal_032_ac25_041_r40(data, tmp_path, mon
 
 
 @pytest.mark.gpu
-@pytest.mark.parametrize("compiled", ["off", "default"])
-def test_stage2_graph_replay_equals_eager_manual_gpu_032_r19(data, monkeypatch, compiled):
+@pytest.mark.parametrize(("compiled", "rollout"), [("off", "off"), ("default", "off"), ("default", "cut")])
+def test_stage2_graph_replay_equals_eager_manual_gpu_032_r19(data, monkeypatch, compiled, rollout):
     if not torch.cuda.is_available() or torch.version.hip:
         pytest.skip("CUDA training host check")
     import importlib.util
@@ -849,7 +850,7 @@ def test_stage2_graph_replay_equals_eager_manual_gpu_032_r19(data, monkeypatch, 
     out = {}
     for mode in ("manual", "on"):
         monkeypatch.setattr(torch, "autocast", NoCache if mode == "manual" else auto)
-        out[mode] = _graph_run(data, monkeypatch, mode, 4, "cuda")
+        out[mode] = _graph_run(data, monkeypatch, mode, 4, "cuda", s2=s2cfg(imagine_rollout=rollout))
     monkeypatch.setattr(torch, "autocast", auto)
     ref, res = out["manual"], out["on"]
     assert res[3] == "segment 16 (graph, config 16)" and ref[3] == "segment 16 (manual, config 16)"
@@ -1090,7 +1091,7 @@ def test_train2_main_refuses_target_from_in_the_same_run_041_r4(tmp_path, monkey
     from uranium import train, train2
 
     p = tmp_path / "c.toml"
-    p.write_text('[data]\nsources = ["community"]\n[stage2]\nworld = 0.25\n', encoding="utf-8")
+    p.write_text('[data]\nsources = ["community"]\n[stage2]\nworld = 0.25\nteacher_share = 0.5\nrace_share = "cp4"\n', encoding="utf-8")
     monkeypatch.setenv("URANIUM_SHARED_DIR", str(tmp_path / "shared"))
     monkeypatch.setenv("URANIUM_CACHE_DIR", str(tmp_path / "cache"))
 
@@ -1264,7 +1265,8 @@ def test_stage2_data_subset_and_main_fingerprint_k203(tmp_path, monkeypatch):
     with pytest.raises(ValueError, match="K203"):
         train2.stage2_items(train2.DataCfg2(sources=src, subset="bad.txt"), tmp_path)
     p = tmp_path / "c.toml"
-    p.write_text('[train]\nlanes = 2\n[data]\nsources = ["community", "botgen"]\nsubset = "sub.txt"\n[stage2]\nworld = 0.5\n', encoding="utf-8")
+    p.write_text('[train]\nlanes = 2\n[data]\nsources = ["community", "botgen"]\nsubset = "sub.txt"\n[stage2]\nworld = 0.5\nteacher_share = 0.5\nrace_share = "cp4"\n',
+                 encoding="utf-8")
     assert train2.load_config(p)[1].subset == "sub.txt"
     monkeypatch.setenv("URANIUM_SHARED_DIR", str(tmp_path))
     monkeypatch.setenv("URANIUM_CACHE_DIR", str(tmp_path / "cache"))
@@ -1607,7 +1609,7 @@ def test_train2_main_mix_from_checks_041_r34(tmp_path, monkeypatch, capsys):
     from uranium import train, train2
 
     p = tmp_path / "c.toml"
-    p.write_text('[data]\nsources = ["community", "botgen"]\n[stage2]\nworld = 0.25\nteacher_sources = ["botgen"]\nteacher_share = 0.5\n',
+    p.write_text('[data]\nsources = ["community", "botgen"]\n[stage2]\nworld = 0.25\nteacher_sources = ["botgen"]\nteacher_share = 0.5\nrace_share = "cp4"\n',
                  encoding="utf-8")
     monkeypatch.setenv("URANIUM_SHARED_DIR", str(tmp_path / "shared"))
     monkeypatch.setenv("URANIUM_CACHE_DIR", str(tmp_path / "cache"))
@@ -1825,3 +1827,163 @@ def test_graph_learn_params_keeps_bc_params_without_grad_032_r19():
     g = SimpleNamespace()
     SegmentGraphs.learn_params(g, [a, b, c], [b])
     assert [id(p) for p in g.params] == [id(a), id(b)] and len(g.gbuf) == 2 and g.trainable == [id(a), id(b), id(c)]
+
+
+@pytest.mark.parametrize("gone", ["world", "teacher_share", "race_share"])
+def test_main_run_needs_every_choice_from_its_start_041_r26_r37_r40_k655(tmp_path, monkeypatch, capsys, gone):
+    from uranium import device as dv
+    from uranium import train, train2
+
+    vals = {"world": "0.25", "teacher_share": "0.5", "race_share": '"cp4"'}
+    p = tmp_path / "c.toml"
+
+    def write(keys):
+        p.write_text('[data]\nsources = ["community", "botgen"]\n[stage2]\nteacher_sources = ["botgen"]\n' + "".join(f"{k} = {vals[k]}\n" for k in keys),
+                     encoding="utf-8")
+
+    monkeypatch.setenv("URANIUM_SHARED_DIR", str(tmp_path / "shared"))
+    monkeypatch.setenv("URANIUM_CACHE_DIR", str(tmp_path / "cache"))
+
+    def reached(*a, **kw):
+        raise _Reached
+
+    monkeypatch.setattr(train, "data_folders", reached)
+    monkeypatch.setattr(dv, "configure", lambda backend: None)
+    argv = ["--config", str(p), "--backend", "cpu", "--provisional"]
+    write([k for k in vals if k != gone])
+    for flag in ("--init", "--target-from", "--mix-from", "--round-from"):
+        assert train2.main(["--run", "x", flag, str(tmp_path / "old" / "ckpt-1"), *argv]) == 2
+        err = capsys.readouterr().err
+        assert f"[stage2] {gone} not written" in err and "cannot change after the all-map phase" in err
+    with pytest.raises(ValueError, match="TBD") if gone == "world" else pytest.raises(_Reached):
+        train2.main(["--run", "x", "--init", str(tmp_path / "old" / "ckpt-1"), "--cell", "bc", *argv])
+    write(vals)
+    with pytest.raises(_Reached):
+        train2.main(["--run", "x", "--init", str(tmp_path / "old" / "ckpt-1"), *argv])
+
+
+def test_rollout_loss_off_leaves_fingerprint_and_meta_041_r35_r40_k655(data):
+    from uranium import train2
+
+    off, cut = s2cfg(), s2cfg(imagine_rollout="cut")
+    assert off.imagine_rollout == "off" and "imagine_rollout" not in train2.stage2_record(off)
+    assert train2.stage2_record(cut) == {**train2.stage2_record(off), "imagine_rollout": "cut"}
+    assert train2.stage2_fingerprint("b", off, ["a"]) != train2.stage2_fingerprint("b", cut, ["a"])
+    with pytest.raises(ValueError, match="imagine_rollout"):
+        s2cfg(imagine_rollout="on").check()
+
+
+def test_rollout_loss_same_as_compare_program_041_r35_k655(data):
+    from uranium import imagine_cmp as ic
+    from uranium.model import stage2
+    from uranium.model.stage1 import LossWeights
+
+    tr = make(data, s2=s2cfg(imagine_rollout="cut"))
+    kept = {}
+    finish = tr._finish_window
+
+    def spy(win, main, raw):
+        kept["cw"] = ic.cmp_window(main, tr.device)
+        return finish(win, main, raw)
+
+    tr._finish_window = spy
+    try:
+        seen = []
+        for _ in range(3):
+            win = tr._window()
+            inner, cw = win.extra, kept["cw"]
+
+            def both(model, s0, s1, obs, enc, gr, u, wm_out=None):
+                loss, parts, terms = inner(model, s0, s1, obs, enc, gr, u, wm_out)
+                got = ic.head_states(cw, model.net, s0, s1, obs, gr, wm_out, True)
+                if got is not None:
+                    lab, cell, tm, states, _ = got
+                    per = []
+                    for s, w in states.values():
+                        t, loc = ic.head_nll(model.net.imagine, s, tm, lab, cell)
+                        per.append((((t + loc) * w).sum() / cw.bc_count.clamp_min(1.0)).detach())
+                    seen.append((float(parts["imagine"]), float(per[0] + torch.stack(per[1:]).mean()), float(parts["imagine.rollout"]), len(per)))
+                return loss, parts, terms
+
+            win.extra = both
+            _window_loss(tr, win, LossWeights(0.0, 0.0, 0.0), False)
+        assert len(seen) >= 3 and all(n == tr.model.wm.cfg.rollout for *_, n in seen) and any(r > 0 for _, _, r, _ in seen)
+        assert all(a == pytest.approx(b, rel=1e-6) for a, b, _, _ in seen)
+    finally:
+        tr.close()
+    assert ic.rollout_rows is stage2.rollout_rows
+
+
+def test_rollout_loss_cut_reaches_only_the_imagine_head_041_r35_k655(data):
+    out = {}
+    for mode in ("off", "cut"):
+        tr = make(data, s2=s2cfg(imagine_rollout=mode))
+        try:
+            loss, parts = _window_loss(tr, tr._window(), tr.weights)
+            loss.backward()
+            out[mode] = (float(loss.detach()), {k: float(v) for k, v in parts.items() if v.numel() == 1}, _grads(tr.model))
+        finally:
+            tr.close()
+    (la, pa, ga), (lb, pb, gb) = out["off"], out["cut"]
+    assert "imagine.rollout" not in pa and pb["imagine.rollout"] > 0
+    assert pb["imagine"] == pytest.approx(pa["imagine"] + pb["imagine.rollout"], rel=1e-6) and lb == pytest.approx(la + pb["imagine.rollout"], rel=1e-6)
+    assert ga.keys() == gb.keys()
+    differ = {k for k in ga if not torch.equal(ga[k], gb[k])}
+    assert differ and all(k.startswith("net.imagine.") for k in differ)
+
+
+def test_rollout_loss_graph_modes_and_resume_041_r35_r40_032_r19_k655(data, monkeypatch, tmp_path):
+    from uranium.model import stage1
+
+    s2 = s2cfg(imagine_rollout="cut")
+    off = _graph_run(data, monkeypatch, "off", 3, s2=s2)
+    man = _graph_run(data, monkeypatch, "manual", 3, s2=s2)
+    assert man[0] == pytest.approx(off[0], rel=1e-6) and man[4]["imagine"] == pytest.approx(off[4]["imagine"], rel=1e-6)
+    monkeypatch.setenv(stage1.TRAIN_GRAPH, "manual")
+    tr = make(data, s2=s2)
+    try:
+        assert tr.train()
+        d = tmp_path / "cut"
+        d.mkdir()
+        tr.save(d)
+    finally:
+        tr.close()
+    plain = make(data)
+    try:
+        with pytest.raises(RuntimeError, match="041-R40"):
+            plain.load(d)
+    finally:
+        plain.close()
+    tr = make(data, s2=s2)
+    try:
+        tr.load(d)
+        while tr.step < 3:
+            assert tr.train()
+        assert (list(tr.counters["loss"]), digest(tr)) == (man[0], man[2])
+    finally:
+        tr.close()
+
+
+def test_main_run_configs_lack_only_undecided_choices_041_r2_r37_r40_k647_k655(tmp_path):
+    import tomllib
+    from pathlib import Path
+
+    from uranium import train2
+
+    folder = Path(__file__).resolve().parents[2] / "config" / "stage2"
+    filled = {}
+    for name in ("main", "round1"):
+        text = (folder / f"{name}.toml").read_text(encoding="utf-8")
+        with pytest.raises(ValueError, match="world, teacher_share, race_share not written"):
+            train2.check_choices(folder / f"{name}.toml")
+        assert list(tomllib.loads(text))[-1] == "stage2"
+        p = tmp_path / f"{name}.toml"
+        p.write_text(text + 'world = 1.0\nteacher_share = 0.5\nrace_share = "cp4"\n', encoding="utf-8")
+        train2.check_choices(p)
+        cfg, data, net, s2 = train2.load_config(p)
+        assert (cfg.g_grad_cut, cfg.mem_grad_clip, cfg.belief_mix) == (16, 0.001, 0.5)
+        assert net == {"core": {"gru_norm": True, "gru_form": "dreamer", "inp_norm": True}} and s2.teacher_sources == ["botgen"]
+        filled[name] = (cfg, net, train2.stage2_fingerprint("b", s2, data.sources), s2)
+    assert filled["main"][:3] == filled["round1"][:3]
+    with pytest.raises(ValueError, match="round_share"):
+        filled["round1"][3].check_round()

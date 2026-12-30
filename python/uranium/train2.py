@@ -11,7 +11,7 @@ from dataclasses import asdict, dataclass, field, fields, replace
 from pathlib import Path
 
 from uranium import maps, train
-from uranium.model.stage2 import CRITIC_WEIGHT, HEAD_WEIGHTS, IMAGINE_WEIGHTS, Stage2Weights, bc_params, bind, loc_rows_mode, location_uses, make_stage2_window
+from uranium.model.stage2 import CRITIC_WEIGHT, HEAD_WEIGHTS, IMAGINE_WEIGHTS, ROLLOUT_LOSS, Stage2Weights, bc_params, bind, loc_rows_mode, location_uses, make_stage2_window
 from uranium.shard import INDEX
 from uranium.shard import loader as ld
 from uranium.shard import trainfeed as tf
@@ -29,6 +29,7 @@ MIX_WARMUP_SHARE = 0.05
 CP4_RACE_SHARE = {"T": 0.1495, "P": 0.4919, "Z": 0.3586}
 RACE_SHARES = ("cp4", "natural", "uniform")
 CELL_PHASE = {"bc": PHASE_ALL, "mix": PHASE_MIX, "round": PHASE_ROUND}
+CHOICES = ("world", "teacher_share", "race_share")
 
 
 @dataclass
@@ -46,6 +47,7 @@ class Stage2Cfg:
     race_share: str = "cp4"
     round_share: float | None = None
     dagger_shards: list = field(default_factory=list)
+    imagine_rollout: str = "off"
 
     def check(self) -> "Stage2Cfg":
         if self.world is None:
@@ -64,6 +66,9 @@ class Stage2Cfg:
             raise ValueError("[stage2] mix_epochs >= 1 (041-R14) and mix_lr_scale > 0 (041-R3)")
         if self.race_share not in RACE_SHARES:
             raise ValueError(f"[stage2] race_share must be one of {list(RACE_SHARES)} (human race ratio of the teacher mix, K283 axis 3, 041-R34)")
+        if self.imagine_rollout not in ROLLOUT_LOSS:
+            raise ValueError(f"[stage2] imagine_rollout must be one of {list(ROLLOUT_LOSS)} (imagine head loss on rolled-out states, "
+                             "cut = no gradient past the head, 041-R35 ②)")
         if self.round_share is not None and not 0.0 < self.round_share < 1.0:
             raise ValueError("[stage2] round_share must be in (0, 1) (teacher + DAgger step share of a round, 041-R26 axis 2)")
         if len(set(self.dagger_shards)) != len(self.dagger_shards):
@@ -108,6 +113,15 @@ class DataCfg2:
         if bad:
             raise ValueError(f"[data] sources {bad} not in the source table config/sources.toml (041-R32)")
         return self
+
+
+def check_choices(path: Path) -> None:
+    with open(path, "rb") as f:
+        s = tomllib.load(f).get("stage2", {})
+    missing = [k for k in CHOICES if k not in s]
+    if missing:
+        raise ValueError(f"{path}: [stage2] {', '.join(missing)} not written: a stage 2 main run needs {', '.join(CHOICES)} from its start, "
+                         "they are in the config fingerprint and cannot change after the all-map phase starts (041-R26, R37, R40)")
 
 
 def load_config(path: Path) -> tuple[train.TrainCfg, DataCfg2, dict, Stage2Cfg]:
@@ -322,8 +336,12 @@ def mix_items(items: list, teacher_sources: list, share: float, seed: int, step_
     return out, info
 
 
+def stage2_record(s2: Stage2Cfg) -> dict:
+    return {k: v for k, v in asdict(s2).items() if k != "imagine_rollout" or v != "off"}
+
+
 def stage2_fingerprint(base: str, s2: Stage2Cfg, sources: list, cell: str | None = None) -> str:
-    s = {k: v for k, v in asdict(s2).items() if k not in ROUND_KEYS}
+    s = {k: v for k, v in stage2_record(s2).items() if k not in ROUND_KEYS}
     d = {"base": base, "stage2": s, "sources": sorted(sources)}
     if cell is not None:
         d["cell"] = cell
@@ -410,7 +428,7 @@ class Stage2Trainer(train.Trainer):
         self.epoch_len = 0
         self.last_sw = None
         self.weights.world = float(s2.world)
-        self.s2w = Stage2Weights(dict(s2.heads), dict(s2.imagine), float(s2.critic))
+        self.s2w = Stage2Weights(dict(s2.heads), dict(s2.imagine), float(s2.critic), s2.imagine_rollout)
         self.cell = cell
         self.base_fp = stage2_fingerprint(self.fp, s2, self.sources, cell)
         self.fp = self.base_fp
@@ -432,6 +450,8 @@ class Stage2Trainer(train.Trainer):
 
     def extra_log(self, vals: dict) -> dict:
         out = {k: vals.get(k) for k in ("bc", "imagine", "critic")}
+        if self.s2.imagine_rollout != "off":
+            out["imagine_rollout"] = vals.get("imagine.rollout")
         out["phase"] = self.phase
         if self.cell is not None:
             out["cell"] = self.cell
@@ -440,7 +460,7 @@ class Stage2Trainer(train.Trainer):
         return out
 
     def extra_meta(self) -> dict:
-        return {"stage": STAGE, "phase": self.phase, "cell": self.cell, "stage2": asdict(self.s2), "sources": self.sources, "init_from": self.init_from,
+        return {"stage": STAGE, "phase": self.phase, "cell": self.cell, "stage2": stage2_record(self.s2), "sources": self.sources, "init_from": self.init_from,
                 "lr_scale": self.lr_scale, "phase_start": self.phase_start, "epoch_start": self.epoch_start, "target_from": self.target_from, "mix_from": self.mix_from, "mix": self.mix,
                 "round": self.round, "round_from": self.round_from}
 
@@ -728,6 +748,12 @@ def main(argv: list[str] | None = None) -> int:
     from uranium.storage.lock import NO_TAKE_OVER, TakeOver
     from uranium.storage.session import TrainSession
 
+    if a.cell is None:
+        try:
+            check_choices(a.config)
+        except ValueError as e:
+            elog(f"[train2] {e}")
+            return 2
     cfg, data, net_sizes, s2 = load_config(a.config)
     total = cfg.total if a.total is None else a.total
     sc = StorageConfig.from_env()

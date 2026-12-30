@@ -402,7 +402,7 @@ def test_train2_main_round_from_checks_041_r22(tmp_path, monkeypatch, capsys):
     from uranium import train, train2
 
     p = tmp_path / "c.toml"
-    base = '[data]\nsources = ["community", "botgen"]\n[stage2]\nworld = 0.25\nteacher_sources = ["botgen"]\nteacher_share = 0.5\ndagger_shards = ["d/r1"]\n'
+    base = '[data]\nsources = ["community", "botgen"]\n[stage2]\nworld = 0.25\nteacher_sources = ["botgen"]\nteacher_share = 0.5\nrace_share = "cp4"\ndagger_shards = ["d/r1"]\n'
     p.write_text(base, encoding="utf-8")
     monkeypatch.setenv("URANIUM_SHARED_DIR", str(tmp_path / "shared"))
     monkeypatch.setenv("URANIUM_CACHE_DIR", str(tmp_path / "cache"))
@@ -433,7 +433,7 @@ def test_train2_main_past_total_releases_lock_and_exits_2_041_r40(tmp_path, monk
     from uranium.storage import session, stop
 
     p = tmp_path / "c.toml"
-    p.write_text('[data]\nsources = ["community"]\n[stage2]\nworld = 0.25\n', encoding="utf-8")
+    p.write_text('[data]\nsources = ["community"]\n[stage2]\nworld = 0.25\nteacher_share = 0.5\nrace_share = "cp4"\n', encoding="utf-8")
     monkeypatch.setenv("URANIUM_SHARED_DIR", str(tmp_path / "shared"))
     monkeypatch.setenv("URANIUM_CACHE_DIR", str(tmp_path / "cache"))
     monkeypatch.setattr(dv, "configure", lambda backend: None)

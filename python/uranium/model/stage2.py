@@ -16,6 +16,7 @@ RESULT_VALUE = {0: 1.0, 1: -1.0, 2: 0.0}
 LOC_ROWS = "URANIUM_LOC_ROWS"
 LOC_ROW_MODES = ("off", "exact", "pow2")
 LOC_FLOOR = 4
+ROLLOUT_LOSS = ("off", "cut")
 
 
 @dataclass
@@ -23,6 +24,7 @@ class Stage2Weights:
     heads: dict
     imagine: dict
     critic: float
+    rollout: str = "off"
 
 
 @dataclass
@@ -153,7 +155,25 @@ def segment_inputs(sw: Stage2Window, s0: int, s1: int) -> dict:
     return out
 
 
-def segment_loss(model: Stage1, inp: dict, obs, enc, gr, u):
+def rollout_rows(lane, i, j: int, live):
+    p = i - (j - 1)
+    pc = p.clamp_min(0)
+    return pc, (p >= 0) & live[lane, pc].bool()
+
+
+def rollout_loss(head, rolled: dict, r, seg: int, w, den, type_mask, labels: dict, wt: dict):
+    if not rolled:
+        raise ValueError("no rolled-out states: the rolled-out imagine loss needs a world model rollout of 2 steps or more (041-R35)")
+    lane, i = r // seg, r % seg
+    per = []
+    for key, (g_j, live) in rolled.items():
+        pc, ok = rollout_rows(lane, i, int(key[1:]), live)
+        lp = head(g_j[lane, pc].detach(), type_mask, labels)["logp"].float()
+        per.append(((wt["type"] * -lp[:, 0] + wt["loc"] * -lp[:, 1]) * (w * ok.to(w.dtype))).sum() / den)
+    return torch.stack(per).mean()
+
+
+def segment_loss(model: Stage1, inp: dict, obs, enc, gr, u, wm_out=None):
     net = model.net
     wt = inp["weights"]
     rows = gr.shape[0] * gr.shape[1]
@@ -163,7 +183,7 @@ def segment_loss(model: Stage1, inp: dict, obs, enc, gr, u):
     r, w, lab = inp["rows"], inp["w"], inp["labels"]
     heads = {h: zero for h in HEAD_NAMES}
     im = {"type": zero, "loc": zero}
-    bc_total, im_total = zero, zero
+    bc_total, im_total, rolled = zero, zero, zero
     if r.shape[0] > 0:
         den = inp["bc_count"].clamp_min(1.0)
         e = enc_rows(enc, r)
@@ -173,14 +193,20 @@ def segment_loss(model: Stage1, inp: dict, obs, enc, gr, u):
             heads[h] = (-logp[:, j] * w).sum() / den
             bc_total = bc_total + wt.heads[h] * heads[h]
         cell = coarse_label(lab, net.table, o.entity_cell, net.cfg.input.map_size, net.cfg.heads.imagine_grid, o.entity_mask)
-        ilp = net.imagine(gr_f[r], o.type_mask, {"action": lab.action, "loc": cell})["logp"].float()
+        want = {"action": lab.action, "loc": cell}
+        ilp = net.imagine(gr_f[r], o.type_mask, want)["logp"].float()
         im = {"type": (-ilp[:, 0] * w).sum() / den, "loc": (-ilp[:, 1] * w).sum() / den}
         im_total = wt.imagine["type"] * im["type"] + wt.imagine["loc"] * im["loc"]
+        if wt.rollout != "off":
+            rolled = rollout_loss(net.imagine, {} if wm_out is None else wm_out["g"], r, gr.shape[1], w, den, o.type_mask, want, wt.imagine)
+            im_total = im_total + rolled
     v = net.critic(sp, PrivBatch(inp["priv"]))
     critic = (((v.float() - inp["critic_y"]) ** 2) * inp["critic_w"]).sum() / inp["critic_count"].clamp_min(1.0)
     loss = bc_total + im_total + wt.critic * critic
     parts = {"bc": bc_total.detach(), "imagine": im_total.detach(), "critic": critic.detach(), "imagine.type": im["type"].detach(),
              "imagine.loc": im["loc"].detach()}
+    if wt.rollout != "off":
+        parts["imagine.rollout"] = rolled.detach()
     for h in HEAD_NAMES:
         parts[f"bc.{h}"] = heads[h].detach()
     terms = {"bc": bc_total, "imagine": im_total, "critic": wt.critic * critic}
@@ -192,7 +218,7 @@ class StaticExtra:
         self.inp = inp
 
     def __call__(self, model, s0, s1, obs, enc, gr, u, wm_out=None):
-        return segment_loss(model, self.inp, obs, enc, gr, u)
+        return segment_loss(model, self.inp, obs, enc, gr, u, wm_out)
 
 
 class SegmentExtra:
@@ -211,7 +237,7 @@ class SegmentExtra:
         self.sw.segs.clear()
 
     def __call__(self, model, s0, s1, obs, enc, gr, u, wm_out=None):
-        return segment_loss(model, self.inputs(s0, s1), obs, enc, gr, u)
+        return segment_loss(model, self.inputs(s0, s1), obs, enc, gr, u, wm_out)
 
 
 def bind(sw: Stage2Window) -> SegmentExtra:

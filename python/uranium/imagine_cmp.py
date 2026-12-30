@@ -13,7 +13,7 @@ from pathlib import Path
 import numpy as np
 
 from uranium import train, train2
-from uranium.model.stage2 import IMAGINE_WEIGHTS, bc_rows
+from uranium.model.stage2 import IMAGINE_WEIGHTS, bc_rows, rollout_rows
 from uranium.shard import split
 from uranium.shard import trainfeed as tf
 
@@ -101,12 +101,6 @@ def cmp_window(main: train.Data, device) -> CmpWindow:
     lanes, steps = valid.shape
     return CmpWindow(lanes, steps, main.bc_actions(0, main.steps), T(row, torch.long), T(src, torch.long), T(w, torch.float32), col,
                      torch.tensor(float(w.sum()), device=device), rows["item"].reshape(-1)[row].astype(np.int64))
-
-
-def rollout_rows(lane, i, j: int, live):
-    p = i - (j - 1)
-    pc = p.clamp_min(0)
-    return pc, (p >= 0) & live[lane, pc].bool()
 
 
 def head_states(cw: CmpWindow, net, s0: int, s1: int, obs, gr, wm_out, rollout: bool):
