@@ -49,7 +49,7 @@
    - 첫 실제 평가: 최저 남은 메모리 확인(코디네이터 결정 K653). 연습 측정은 1단계 중간 가중치라 학습된 정책은 판 길이·유닛 수가 다를 수 있음. 권한을 쥔 장비 한 대가 모든 장비 판을 추론하므로 그 장비를 특히 확인
      1. 게임·추론 장비마다 작업자보다 먼저: `python -m uranium dagger-round monitor --out <local/work/평가 폴더>/memory_<장비>.tsv`(2초마다, 4,096 MiB 아래면 경고. 추론 서버는 작업자가 나중에 띄우므로 `--pid` 없이)
      2. 끝난 뒤 장비별 `mem_avail_mb` 최솟값과 시각(`ts`), 4,096 미만 표본 수, 추론을 맡은 장비를 평가 결과 문서에 기록. 그 시각 동시 판 수는 기록에 없음, 리플레이 파일 시각 − `wall_s`로 어림
-     3. 4,096 미만이 한 번이라도 있으면 다음 평가 전에 보고, 값 다시 결정. 값을 바꾸려면 새 `gate-job`(도는 job의 plan을 고치면 판은 돌지만 `round-report`가 거부)
+     3. 4,096 미만이 한 번이라도 있으면 다음 평가 전에 보고, 값 다시 결정. 값을 바꾸려면 `config/protocol/lineage.toml`을 고친 뒤 새 `gate-job`(도는 job의 plan을 고치면 판은 돌지만 `round-report`가 거부)
 3. 고정 DAgger 검증 판 목록(K483): 첫 DAgger shard가 생긴 뒤 한 번. 있는 목록과 다른 판이면 거부.
    `python -m uranium.diag.gate dagger-list --folders <DAgger-shard-part> ... --out <list>`
    - DAgger 출처, BC 정답 있음, 검증 몫인 판.
