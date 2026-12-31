@@ -226,6 +226,7 @@ def test_exact_needs_the_segment_graph_off_032_r19(data, monkeypatch, tmp_path, 
 
     monkeypatch.setenv(LOC_ROWS, "exact")
     monkeypatch.setattr(train2, "load_config", lambda p: (train.TrainCfg(), None, None, None))
+    monkeypatch.setattr(train2, "check_choices", lambda p: None)
     args = ["--run", "x", "--config", "c", "--init", str(tmp_path), "--backend", "cpu", "--provisional"]
     for graph in ("on", "manual"):
         monkeypatch.setenv("URANIUM_TRAIN_GRAPH", graph)
