@@ -1224,7 +1224,8 @@ def test_stage2_init_warns_when_gradient_limits_differ_041_r2(tmp_path, monkeypa
     d.mkdir()
     (d / train.MODEL).write_bytes(b"x")
     meta = {"step": 3, "fingerprint": "f", "train": {"belief_mix": 0.0, "g_grad_cut": 16, "mem_grad_clip": 0.001}}
-    monkeypatch.setattr(train2, "stage1_meta", lambda d, tr: meta)
+    monkeypatch.setattr(train2, "stage1_meta", lambda d, tr, new_head=False: meta)
+    monkeypatch.setattr(train2, "check_net", lambda d, meta, tr, new_head=False: False)
     monkeypatch.setattr(train, "load_model", lambda model, path: None)
     for over, names in (({}, ["g_grad_cut", "mem_grad_clip"]), ({"g_grad_cut": 16}, ["mem_grad_clip"]), ({"g_grad_cut": 16, "mem_grad_clip": 0.001}, [])):
         tr = SimpleNamespace(cfg=train.TrainCfg(**over), model=None)
@@ -2011,7 +2012,7 @@ def test_init_starts_only_a_resized_imagine_head_new_041_r35_r33_k655(data, tmp_
                 bad.init_weights(d)
         finally:
             bad.close()
-    for name, change in (("missing", lambda s: s.pop("net.critic." + next(k for k in s if k.startswith("net.critic."))[11:])),
+    for name, change in (("missing", lambda s: s.pop(next(k for k in s if k.startswith("net.value.")))),
                          ("extra", lambda s: s.update(stray=torch.zeros(1)))):
         broken = dict(saved)
         change(broken)
@@ -2021,7 +2022,7 @@ def test_init_starts_only_a_resized_imagine_head_new_041_r35_r33_k655(data, tmp_
         save_file(broken, str(b / train.MODEL))
         tr = _sized(data, [48, 48])
         try:
-            with pytest.raises(RuntimeError, match="net.critic|stray"):
+            with pytest.raises(RuntimeError, match="net.value|stray"):
                 tr.init_weights(b)
         finally:
             tr.close()
