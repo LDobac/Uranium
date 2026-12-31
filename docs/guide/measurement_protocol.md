@@ -41,7 +41,7 @@
 
 1. 관문 job 생성. 기존 T1 300판 상대·종족·맵 구성, 평가 전용 seed 10,000,000~10,000,299, 확률 표본, 탐색·붕괴 항복 끔, 60분 상한.
    `python tools/eval/protocol.py gate-job --plan gate_oss --checkpoint <ckpt> --name <stage> --job <job>`
-   - 호스트별 동시 판 수: `lineage.toml` `[plan.gate_oss]` `host_games`(측정 뒤 고정, [지금까지 측정](../report/bench/2026_12_31_04_06_dagger_round_rehearsal.md), [020-R11](../spec/2026_10_15_22_24_020-env-orchestration.md)). 없으면 거부. plan에 그 값을 넣음(조건 해시 밖). 봇별 상한 `bot_host_games`(선택, 예 `{ mcrave = 4 }`)도 같음, 없으면 상한 없음
+   - 호스트별 동시 판 수: `lineage.toml` `[plan.gate_oss]` `host_games`(16, 코디네이터 결정 K656, [측정 2.2](../report/bench/2026_12_31_04_06_dagger_round_rehearsal.md), [020-R11](../spec/2026_10_15_22_24_020-env-orchestration.md)). 없으면 거부. plan에 그 값을 넣음(조건 해시 밖). 봇별 상한 `bot_host_games`(`{ mcrave = 4 }`, K656)도 같음, 키가 없으면 상한 없음
    - 거부: 호스트 `max_games` < `host_games`, 호스트 플랫폼 없음, 봇 해시가 `t1_bots.toml` 밖, 호스트마다 봇 빌드가 다름.
    - `protocol.json`: 체크포인트 sha256, git 커밋, plan 내용 해시, `host_games`, `bot_host_games`, 호스트·플랫폼, 봇 해시.
    - `render`는 관문 plan을 거부(job은 `gate-job`만).

@@ -42,6 +42,16 @@ def test_050_r1_r12_r18_r19_gate_oss_plan():
     assert {j.spec.players[1].race for j in jobs} == {"Terran", "Protoss", "Zerg"}
 
 
+def test_050_r9_gate_oss_pins_sixteen_games_and_four_mcrave_k656(env, monkeypatch):
+    lin = lineage.load_lineage()
+    monkeypatch.setattr(protocol, "load_lineage", lambda: lin)
+    job = _gate_job(env, "pinned")
+    rec = json.loads((job / lineage.RECORD).read_text(encoding="utf-8"))
+    p = plan.load_plan(job / rec["plans"][0]["file"])
+    assert p.host_games == rec[lineage.HOST_GAMES] == 16
+    assert p.bot_host_games == rec[lineage.BOT_HOST_GAMES] == {"mcrave": 4}
+
+
 def _lin(pin=HOST_GAMES, limits=None):
     lin = lineage.load_lineage()
     for key in (lineage.HOST_GAMES, lineage.BOT_HOST_GAMES):

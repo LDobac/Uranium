@@ -197,6 +197,8 @@ games = 300
 sample = ["stochastic"]
 max_frames = 86400
 conditions_sha256 = "279bc129115bbafca1c168860b5440ca8b2710aa51a881f36e15b3a456257a82"
+host_games = 16
+bot_host_games = { mcrave = 4 }
 
 [plan.t1_bc]
 template = "config/plans/protocol/t1_bc.toml"
