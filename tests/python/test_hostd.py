@@ -318,6 +318,20 @@ def test_020_r4_failed_alert_log_still_frees_the_slot(tmp_path, monkeypatch):
     assert h.running == 0 and h.status() == {"running": [], "quarantined": [game.config_key(s)]}
 
 
+def test_020_r4_failed_log_write_does_not_stop_the_host(tmp_path, monkeypatch):
+    class Full:
+        def write(self, _):
+            raise OSError("no space left")
+
+    fake = FakeGames()
+    fake.release.set()
+    h = server.Host(cfg(tmp_path, max_games=1), None, fake)
+    s = spec()
+    assert h.try_start(s) is None
+    monkeypatch.setattr(server.sys, "stderr", Full())
+    assert h.play(s).outcome == "Finished" and h.running == 0
+
+
 def _client(port: int):
     c = socket.create_connection(("127.0.0.1", port), timeout=10)
     r = c.makefile("rb")

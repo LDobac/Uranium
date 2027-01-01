@@ -624,9 +624,23 @@ def test_020_r15_unreadable_records_are_not_taken_as_none(tmp_path, monkeypatch)
             J.read_records(job)
         with pytest.raises(J.JobError):
             J.recorded_bots(d)
+
+    def blink(_):
+        raise FileNotFoundError("share gone for a moment")
+
+    (d / "inflight").mkdir()
+    with monkeypatch.context() as m:
+        m.setattr(Path, "iterdir", blink)
+        for read in (J.read_records, J.read_inflight):
+            with pytest.raises(OSError):
+                read(job)
     d.rename(d.with_name("away"))
     with pytest.raises(OSError):
         J.read_records(job)
+    with pytest.raises(OSError):
+        J.read_inflight(job)
+    with pytest.raises(J.JobError):
+        J.recorded_bots(d)
 
 
 class FailingRecorder:

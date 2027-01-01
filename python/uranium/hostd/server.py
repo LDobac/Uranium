@@ -15,7 +15,10 @@ QUARANTINE_AFTER = 3
 
 
 def log(msg: str) -> None:
-    print(msg, file=sys.stderr, flush=True)
+    try:
+        print(msg, file=sys.stderr, flush=True)
+    except OSError:
+        pass
 
 
 class Host:
