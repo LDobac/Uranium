@@ -570,6 +570,72 @@ def test_041_r40_play_goes_on_after_a_game_that_keeps_losing_its_session(tmp_pat
 
 
 @pytest.mark.cpp
+def test_041_r40_hosts_playing_only_their_own_part_leave_the_record(tmp_path, monkeypatch):
+    for order in ([1], [2]), ([2], [1]):
+        top = tmp_path / str(order[0][0])
+        top.mkdir()
+        rnd = t0_round(top)
+        h, srv, addr = breaking_host(top, monkeypatch, breaking_game({(rnd.plan.seed_of(3), 1)}, []))
+        try:
+            assert play(cfg_of(top), rnd, order[0], addr) == 1 and not (rnd.dir / "summary.md").exists()
+            assert play(cfg_of(top, "hB"), rnd, order[1], addr) == 1
+            assert "041-R40): 1 games: g3 (part 1, 1 tries)" in (rnd.dir / "summary.md").read_text(encoding="utf-8")
+        finally:
+            srv.close()
+
+
+def test_041_r40_merge_waits_for_another_merge_and_reads_the_newest_records(tmp_path):
+    from uranium.storage.lock import NO_TAKE_OVER, Lease
+
+    rnd = t0_round(tmp_path, 1)
+    pd = D.part_dir(rnd.dir, 1)
+    rec = [{"game_id": n, "hostd_id": n, "matchup": 0 if n < 3 else 1, "seed": rnd.plan.seed_of(n), "map": "m", "outcome": "Finished"} for n in range(1, 7)]
+    ses = [{"game_id": n, "slot": s, "player_index": s, "winner": 0, "end_frame": 900, "error": 0} for n in range(1, 7) for s in range(1 if n < 3 else 2)]
+    write_lines(pd / "games.jsonl", rec)
+    write_lines(pd / "results.jsonl", ses[:-1])
+    other = Lease(cfg_of(tmp_path, "hB"), "dagger-r2-merge", NO_TAKE_OVER)
+    out: list = []
+    t = threading.Thread(target=lambda: out.append(D.merge_round(cfg_of(tmp_path), rnd, poll=0.05)), daemon=True)
+    t.start()
+    time.sleep(0.5)
+    assert t.is_alive() and not (rnd.dir / "games.jsonl").exists()
+    write_lines(pd / "results.jsonl", ses)
+    other.release()
+    t.join(20)
+    assert out and out[0]["done"] and out[0]["lost"] == [] and (rnd.dir / "DONE").exists()
+    assert not lock_path(cfg_of(tmp_path), "dagger-r2-merge").exists()
+
+
+def test_041_r40_merge_writes_nothing_after_losing_its_lock(tmp_path):
+    rnd = t0_round(tmp_path, 1)
+    with pytest.raises(D.RoundError, match="merge lock"):
+        D.merge(rnd.dir, lambda: False)
+    assert not (rnd.dir / "games.jsonl").exists() and not (rnd.dir / "DONE").exists()
+
+
+@pytest.mark.cpp
+def test_041_r40_a_part_with_another_unfinished_game_is_not_only_lost(tmp_path, monkeypatch):
+    from dataclasses import replace
+
+    rnd = t0_round(tmp_path, 1)
+    bad, cut = rnd.plan.seed_of(3), rnd.plan.seed_of(5)
+    inner = breaking_game({(bad, 1)}, [])
+
+    def one_stopped(cfg, platform, spec, stop):
+        r = inner(cfg, platform, spec, stop)
+        return replace(r, outcome="Stopped", replay=None) if spec.seed == cut else r
+
+    _, srv, addr = breaking_host(tmp_path, monkeypatch, one_stopped)
+    part, out = rnd.part_plan(1), tmp_path / "out"
+    try:
+        assert run.run_plan(part, out, [P.HostEntry(addr)], install_signals=False, redo_lost=True) == 1
+        assert {r["outcome"] for r in run.read_records(out / "games.jsonl") if r["seed"] == cut} == {"Stopped"}
+        assert run.run_plan(part, tmp_path / "plain", [P.HostEntry(addr)], install_signals=False) == 1
+    finally:
+        srv.close()
+
+
+@pytest.mark.cpp
 def test_041_r40_a_stop_request_still_stops_with_a_lost_game_left(tmp_path, monkeypatch):
     rnd = t0_round(tmp_path, 1)
     plan = rnd.plan

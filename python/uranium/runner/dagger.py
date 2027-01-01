@@ -413,7 +413,7 @@ def memory_table(rd: Path, warn_mb: int = WARN_MB) -> list[str]:
     return out
 
 
-def merge(rd: Path) -> dict:
+def merge(rd: Path, guard=None) -> dict:
     rnd = load(rd)
     plan = rnd.plan
     owner = matchup_of(plan)
@@ -447,6 +447,7 @@ def merge(rd: Path) -> dict:
                 sessions.append({**s, "game_id": run.hostd_id(nums[pg - 1], attempt), "part": k, "part_hostd_id": hid})
     dropped = set(lost.values())
     sessions = [s for s in sessions if s["game_id"] not in dropped]
+    check_guard(guard)
     for src, dst in copies:
         data = src.read_bytes()
         if not (dst.exists() and dst.read_bytes() == data):
@@ -468,9 +469,35 @@ def merge(rd: Path) -> dict:
                     + ", ".join(f"g{n} (part {games[n]['part']}, {games[n]['hostd_id'] // run.ATTEMPT_STRIDE + 1} tries)" for n in sorted(lost)))
     write_durable(rd / "summary.md", (md + "\n".join(tail + memory_table(rd)) + "\n").encode("utf-8"))
     if done:
+        check_guard(guard)
         write_durable(rd / "DONE", b"")
     return {"round": rnd.round, "games": plan.games(), "final": len(final), "missing": len(want) - len(final), "seeds_ok": seeds_ok,
             "parts_done": parts_done, "lost": sorted(lost), "done": done}
+
+
+def check_guard(guard) -> None:
+    if guard is not None and not guard():
+        raise RoundError("the merge lock was taken by another host: run merge again (061-R5)")
+
+
+def merge_round(cfg, rnd: Round, poll: float = 2.0) -> dict:
+    from uranium.storage.lock import LockBusy
+
+    while True:
+        try:
+            lease = acquire(cfg, f"dagger-r{rnd.round}-merge", False, True, poll)
+            break
+        except LockBusy as e:
+            log(f"[dagger] waiting to merge: {e}")
+            time.sleep(poll)
+    fence = Fence(lease, cfg.stale_after)
+    beat = Heartbeat(lease, cfg.heartbeat_every, fence.mark_lost)
+    try:
+        return merge(rnd.dir, fence)
+    finally:
+        beat.close()
+        if not fence.lost.is_set():
+            lease.release()
 
 
 def pid_alive(pid: int) -> bool:
@@ -698,7 +725,6 @@ def play(cfg, rnd: Round, order: list[int], o: PlayOpts) -> int:
     monitor.start()
     agent = o.agent if server is None else {"addr": server.addr, "control": server.control}
     stopped = lost = False
-    short: set[int] = set()
     try:
         for k in order:
             pd = part_dir(rd, k)
@@ -737,7 +763,6 @@ def play(cfg, rnd: Round, order: list[int], o: PlayOpts) -> int:
                 lost = True
                 break
             if rc == run.ONLY_LOST_LEFT:
-                short.add(k)
                 log(f"[dagger] part {k}: {part_state(rnd, k)}, going on with the next part (041-R40)")
             elif rc != 0:
                 stopped = True
@@ -749,19 +774,24 @@ def play(cfg, rnd: Round, order: list[int], o: PlayOpts) -> int:
         log(monitor.line())
     if lost:
         return LOST_EXIT
-    if stopped or not all(k in short or (part_dir(rd, k) / "DONE").exists() for k in range(1, len(rnd.parts) + 1)):
+    if stopped or not all(all_recorded(rnd, k) for k in range(1, len(rnd.parts) + 1)):
         log("[dagger] " + status(rd, cfg).replace("\n", "; "))
         return 130 if stopped else 1
-    result = merge(rd)
+    result = merge_round(cfg, rnd)
     log(f"[dagger] round {result['round']}: {result['final']} of {result['games']} games final, {'DONE' if result['done'] else 'not done'}"
         + (f", left out for a session lost mid-game: {result['lost']}" if result["lost"] else ""))
     return 0 if result["done"] else 1
 
 
+def all_recorded(rnd: Round, k: int) -> bool:
+    return len(run.done_games(run.read_records(part_dir(rnd.dir, k) / "games.jsonl"))) == len(rnd.parts[k - 1])
+
+
 def part_state(rnd: Round, k: int) -> str:
     nums, pd = rnd.parts[k - 1], part_dir(rnd.dir, k)
+    recorded = run.done_games(run.read_records(pd / "games.jsonl"))
     settled = run.settled_games(load_plan(rnd.part_plan(k)), pd, redo_lost=True)
-    lost = sorted(nums[g - 1] for g in run.done_games(run.read_records(pd / "games.jsonl")) - settled)
+    lost = sorted(nums[g - 1] for g in recorded - settled)
     return f"{len(settled)} of {len(nums)} final" + (f", {len(lost)} left out for a session lost mid-game: {lost}" if lost else "")
 
 
@@ -867,7 +897,7 @@ def main(argv: list[str]) -> int:
                 raise
         rd = round_dir(a, cfg)
         if a.cmd == "merge":
-            print(json.dumps(merge(rd)))
+            print(json.dumps(merge(rd) if cfg is None else merge_round(cfg, load(rd))))
             return 0
         if a.cmd == "status":
             print(status(rd, cfg))
