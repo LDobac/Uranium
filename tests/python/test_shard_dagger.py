@@ -2,6 +2,7 @@ import hashlib
 import json
 import shutil
 import threading
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -564,7 +565,7 @@ def test_061_r5_dagger_relabel_stops_between_games_when_the_lock_is_taken(tmp_pa
     monkeypatch.setattr(S, "host_ready", lambda: None)
     rd = round_dir(tmp_path, {1: "Finished", 2: "Finished", 5: "Finished"})
     root = tmp_path / "share"
-    cfg = lock_cfg(tmp_path)
+    cfg = replace(lock_cfg(tmp_path), heartbeat_every=60.0)
     monkeypatch.setattr(StorageConfig, "from_env", staticmethod(lambda: cfg))
     monkeypatch.setattr(B.PlayConfig, "from_env", staticmethod(lambda: None))
     path = lock_path(cfg, "dagger-r1-relabel")

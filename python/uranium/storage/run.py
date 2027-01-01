@@ -34,6 +34,12 @@ class LockLost:
     holder: LockInfo
 
 
+class LockTaken(Exception):
+    def __init__(self, holder: LockInfo):
+        super().__init__(f"lock taken by {holder.host} (pid {holder.pid})")
+        self.holder = holder
+
+
 PushOutcome = Pushed | Deferred | LockLost
 
 
@@ -214,34 +220,55 @@ class Run(Lease):
             raise RuntimeError(f"{local} is not sealed: {e}") from e
         try:
             self._copy_to_share(step, local, m, stage)
+        except LockTaken as e:
+            return LockLost(e.holder)
         except (OSError, ValueError, RuntimeError) as e:
             return Deferred(str(e))
         return Pushed()
 
+    def _check_mine(self) -> None:
+        held = share_io.retry_denied(self.read)
+        if not self.owns(held):
+            raise LockTaken(held)
+
     def _copy_to_share(self, step: int, local: Path, m: Manifest, stage: PushStage) -> None:
         done = self.shared_dir() / ckpt_name(step)
-        if not done.exists():
-            tmp = self.shared_dir() / self.stage_name(step)
-            if tmp.exists():
-                share_io.rmtree(tmp)
-            for rel in m.files:
-                to = tmp / rel
-                to.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copyfile(local / rel, to)
-            if stage == PushStage.COPIED:
-                return
-            m.write(tmp)
-            m.verify_on_server(tmp)
-            if stage == PushStage.MANIFESTED:
-                return
-            share_io.replace(tmp, done)
-            if stage == PushStage.RENAMED:
-                return
-        elif Manifest.read(done) != m:
-            raise RuntimeError(f"{done} already exists with other contents")
-        latest = self.latest()
-        if latest is None or latest < step:
-            self._write_latest(step)
+        tmp = self.shared_dir() / self.stage_name(step)
+        moved = False
+        try:
+            if not done.exists():
+                if tmp.exists():
+                    share_io.rmtree(tmp)
+                for rel in m.files:
+                    to = tmp / rel
+                    to.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copyfile(local / rel, to)
+                if stage == PushStage.COPIED:
+                    return
+                m.write(tmp)
+                m.verify_on_server(tmp)
+                if stage == PushStage.MANIFESTED:
+                    return
+                self._check_mine()
+                share_io.replace(tmp, done)
+                moved = True
+                if stage == PushStage.RENAMED:
+                    return
+            elif Manifest.read(done) != m:
+                raise RuntimeError(f"{done} already exists with other contents")
+            latest = self.latest()
+            if latest is None or latest < step:
+                self._check_mine()
+                self._write_latest(step)
+        except LockTaken:
+            try:
+                if moved:
+                    share_io.replace(done, tmp)
+                if tmp.exists():
+                    share_io.rmtree(tmp)
+            except OSError as e:
+                elog(f"WARNING: could not remove the stopped push {tmp if tmp.exists() else done} ({e}) (061-R11-4)")
+            raise
 
     def unpushed(self) -> list[int]:
         if self.cfg.shared_local:

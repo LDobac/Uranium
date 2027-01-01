@@ -1,6 +1,7 @@
 import json
 import os
 import threading
+import time
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
@@ -9,6 +10,10 @@ from uranium.fsutil import fsync_dir
 from uranium.storage import share_io
 from uranium.storage.config import StorageConfig, check_name, elog, now_secs
 from uranium.storage.manifest import write_atomic
+
+
+TAKE_SETTLE_S = 2.0
+TAKE_TRIES = 3
 
 
 class LockBusy(Exception):
@@ -91,6 +96,17 @@ def lock_path(cfg: StorageConfig, name: str) -> Path:
     return cfg.shared / "locks" / f"{name}.json"
 
 
+def _same(a: LockInfo, b: LockInfo) -> bool:
+    return a.host == b.host and a.pid == b.pid
+
+
+def _read_back(path: Path) -> LockInfo:
+    try:
+        return LockInfo.parse(share_io.retry_denied(path.read_bytes))
+    except (OSError, ValueError) as e:
+        raise OSError(f"reading back lock {path}: {e}") from e
+
+
 def take_lock(cfg: StorageConfig, name: str, take: TakeOver) -> tuple[LockInfo, LockInfo | None]:
     locks = cfg.shared / "locks"
     locks.mkdir(exist_ok=True)
@@ -123,14 +139,18 @@ def take_lock(cfg: StorageConfig, name: str, take: TakeOver) -> tuple[LockInfo, 
             elog(f"taking over run {name}: the lock of {held.host} (pid {held.pid}) did not change for {int(cfg.stale_after // 60)} min (061-R5, R13)")
         else:
             raise LockBusy(f"run {name}: the lock of {held.host} changed since it was seen expired; not taken (061-R5)")
-    write_atomic(path, me.pretty())
-    try:
-        now_held = LockInfo.parse(path.read_bytes())
-    except (OSError, ValueError) as e:
-        raise OSError(f"reading back lock {path}: {e}") from e
-    if not (now_held.host == me.host and now_held.pid == me.pid):
-        raise LockBusy(f"run {name}: {now_held.host} (pid {now_held.pid}) took the lock at the same moment (061-R5)")
-    return me, held
+    other = held.host != me.host
+    for left in reversed(range(TAKE_TRIES if other else 1)):
+        write_atomic(path, me.pretty())
+        now_held = _read_back(path)
+        if other and _same(now_held, me):
+            time.sleep(TAKE_SETTLE_S)
+            now_held = _read_back(path)
+        if _same(now_held, me):
+            return me, held
+        if not (left and take.kind == "force" and _same(now_held, held)):
+            raise LockBusy(f"run {name}: {now_held.host} (pid {now_held.pid}) took the lock at the same moment (061-R5)")
+        elog(f"run {name}: a heartbeat of {held.host} (pid {held.pid}) wrote over the take-over; taking it again (061-R5)")
 
 
 class Lease:

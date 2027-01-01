@@ -3,6 +3,7 @@ import os
 import shutil
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -12,7 +13,7 @@ from uranium.storage import disk, manifest, share_io, status
 from uranium.storage.config import StorageConfig, check_name
 from uranium.storage.keep import is_kept, keep_gate
 from uranium.storage.keep import main as keep_main
-from uranium.storage.lock import Held, LockBusy, Lost, Unreachable, peek_lock
+from uranium.storage.lock import Held, LockBusy, Lost, TakeOver, Unreachable, peek_lock
 from uranium.storage.manifest import Manifest, ManifestMismatch, open_dataset, pull_tree, verify_dir
 from uranium.storage.run import Deferred, LockLost, PushStage, Pushed, Run, ckpt_name
 
@@ -450,6 +451,143 @@ def test_heartbeat_does_not_overwrite_a_take_over_between_read_and_write_061_r5(
     assert isinstance(hb, Lost) and hb.holder.host == "pc-b"
     assert json.loads(a.path().read_bytes()) == taker
     assert not list(a.path().parent.glob("*.part"))
+
+
+def take_in_the_gap(monkeypatch, root: Path, take):
+    from uranium.storage import lock as lockmod
+
+    monkeypatch.setattr(lockmod, "TAKE_SETTLE_S", 0.5)
+    a = Run.acquire(cfg(root, "pc-a"), "run1")
+    take = take(a)
+    real, got = lockmod._swap, []
+
+    def taker():
+        try:
+            got.append(Run(cfg(root, "pc-b"), "run1", take))
+        except LockBusy as e:
+            got.append(e)
+
+    t = threading.Thread(target=taker)
+
+    def gap(tmp, path):
+        if not t.ident:
+            t.start()
+            end = time.monotonic() + 10
+            while peek_lock(a.cfg, "run1").host != "pc-b" and time.monotonic() < end:
+                time.sleep(0.005)
+        real(tmp, path)
+
+    monkeypatch.setattr(lockmod, "_swap", gap)
+    first = a.heartbeat()
+    t.join(20)
+    return a, first, got[0]
+
+
+def test_forced_take_over_survives_a_heartbeat_already_writing_061_r5(tmp_path, monkeypatch):
+    a, first, b = take_in_the_gap(monkeypatch, tmp_path, lambda _: TakeOver.force())
+    assert first == Held() and isinstance(b, Run)
+    assert peek_lock(a.cfg, "run1").host == "pc-b"
+    write_ckpt(a, 1)
+    write_ckpt(b, 2)
+    assert isinstance(a.push(1), LockLost) and isinstance(a.heartbeat(), Lost)
+    assert b.heartbeat() == Held() and b.push(2) == Pushed() and ckpt_names(b.shared_dir()) == ["ckpt-2"]
+
+
+def test_automatic_take_over_gives_way_to_an_owner_that_writes_again_061_r5(tmp_path, monkeypatch):
+    a, first, b = take_in_the_gap(monkeypatch, tmp_path, lambda run: TakeOver.if_unchanged(run.read()))
+    assert first == Held() and isinstance(b, LockBusy)
+    assert peek_lock(a.cfg, "run1").host == "pc-a" and a.heartbeat() == Held()
+
+
+def taken_during_push(monkeypatch, root: Path, when: str) -> tuple[Run, Run]:
+    from uranium.storage import lock as lockmod
+    from uranium.storage import run as runmod
+
+    monkeypatch.setattr(lockmod, "TAKE_SETTLE_S", 0.0)
+    a = Run.acquire(cfg(root, "pc-a"), "run1")
+    write_ckpt(a, 1)
+    assert a.push(1) == Pushed()
+    write_ckpt(a, 5)
+    got = []
+    copy, replace = shutil.copyfile, share_io.replace
+
+    def take():
+        if not got:
+            got.append(None)
+            got[0] = Run.acquire(cfg(root, "pc-b"), "run1", True)
+            assert got[0].begin().step == 1
+            assert got[0].latest() == 1
+            write_ckpt(got[0], 2)
+            assert got[0].push(2) == Pushed()
+
+    def copyfile(src, dst):
+        out = copy(src, dst)
+        if when == "copy" and "ckpt-5" in str(dst) and "pc-a" in str(dst):
+            take()
+        return out
+
+    def moved(src, dst):
+        replace(src, dst)
+        if when == "rename" and Path(dst).name == "ckpt-5":
+            take()
+
+    with monkeypatch.context() as m:
+        m.setattr(runmod.shutil, "copyfile", copyfile)
+        m.setattr(share_io, "replace", moved)
+        out = a.push(5)
+    assert isinstance(out, LockLost) and out.holder.host == "pc-b"
+    return a, got[0]
+
+
+@pytest.mark.parametrize("when", ["copy", "rename"])
+def test_push_stops_when_the_lock_is_taken_while_it_copies_061_r11(tmp_path, monkeypatch, when):
+    a, b = taken_during_push(monkeypatch, tmp_path, when)
+    assert sorted(n for n in os.listdir(b.shared_dir()) if n.startswith("ckpt")) == ["ckpt-1", "ckpt-2"]
+    assert latest_verified(b) == 2
+    verify_dir(a.cache_dir() / "ckpt-5")
+    d = b.stage_dir(5)
+    (d / "model.safetensors").write_text("weights of b")
+    b.seal(5)
+    assert b.push(5) == Pushed() and latest_verified(b) == 5
+    assert (b.shared_dir() / "ckpt-5" / "model.safetensors").read_text() == "weights of b"
+
+
+@pytest.mark.parametrize("left", ["some files", PushStage.COPIED, PushStage.MANIFESTED])
+def test_half_copied_checkpoint_is_not_seen_and_the_next_push_replaces_it_061_r11(tmp_path, monkeypatch, left):
+    from uranium.storage import lock as lockmod
+    from uranium.storage import run as runmod
+
+    monkeypatch.setattr(lockmod, "TAKE_SETTLE_S", 0.0)
+    a = Run.acquire(cfg(tmp_path, "pc-a"), "run1")
+    write_ckpt(a, 1)
+    assert a.push(1) == Pushed()
+    write_ckpt(a, 5)
+    if left == "some files":
+        copy, n = shutil.copyfile, []
+
+        def broken(src, dst):
+            n.append(dst)
+            if len(n) == 2:
+                Path(dst).write_bytes(b"half")
+                raise OSError("share gone")
+            return copy(src, dst)
+
+        with monkeypatch.context() as m:
+            m.setattr(runmod.shutil, "copyfile", broken)
+            assert isinstance(a.push(5), Deferred)
+    else:
+        a.push(5, left)
+    tmp = a.shared_dir() / a.stage_name(5)
+    assert tmp.is_dir() and not (a.shared_dir() / "ckpt-5").exists()
+    assert runmod.ckpt_steps(a.shared_dir()) == [1] and a.unpushed() == [5] and latest_verified(a) == 1
+    (tmp / "stray").write_text("not in the manifest")
+    other = Run.acquire(cfg(tmp_path, "pc-b"), "run1", True)
+    assert other.begin().step == 1
+    other.release()
+    a = Run.acquire(cfg(tmp_path, "pc-a"), "run1")
+    a.lineage = runmod.read_lineage(a.cache_dir() / "ckpt-5")
+    assert a.push(5) == Pushed() and latest_verified(a) == 5
+    assert not tmp.exists() and not (a.shared_dir() / "ckpt-5" / "stray").exists()
 
 
 def gate_run(tmp_path, steps=(1, 2)) -> Run:
