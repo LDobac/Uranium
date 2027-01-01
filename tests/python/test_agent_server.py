@@ -10,7 +10,7 @@ import pytest
 from uranium import proto
 from uranium import transport as tr
 from uranium.agent import server as sv
-from uranium.agent.policies import RandomPolicy, act_msg
+from uranium.agent.policies import RandomPolicy, act_msg
 from uranium.fsutil import torn_file
 
 pytestmark = pytest.mark.cpp

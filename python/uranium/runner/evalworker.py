@@ -604,6 +604,9 @@ class EvalWorker:
                     source.ready = ready
                 source.refresh(st, fl)
                 source.write_inflight()
+                while not source.loaded and source.is_open():
+                    self._sleep(self.tick * 2)
+                    source.write_inflight()
                 self._run_hosts(source, sh)
         finally:
             quit_.set()
@@ -818,6 +821,23 @@ class EvalWorker:
                 said = running
             time.sleep(5)
 
+    def _close_inflight(self) -> None:
+        left = read_earlier(self.job, self.cfg.host)
+        if left:
+            try:
+                used = ledger_state(read_records(self.job), None).attempts
+            except (OSError, ValueError, JobError) as e:
+                elog(f"[eval] ledger unreadable ({e}); all game numbers of this worker stay in the in-flight file")
+                used = {}
+            left = {k: i for k, i in left.items() if split_id(i)[0] >= used.get(k, 0)}
+        if left:
+            write_inflight(self.job, self.cfg.host, [], list(left.values()))
+            return
+        try:
+            inflight_path(self.job, self.cfg.host).unlink()
+        except FileNotFoundError:
+            pass
+
     def close(self) -> None:
         self.closed.set()
         self.stop_models()
@@ -825,10 +845,7 @@ class EvalWorker:
             self._mark_leaving()
         self.release("worker stops")
         attempt(clear_yield, self.cfg, self.job.lease_id)
-        try:
-            inflight_path(self.job, self.cfg.host).unlink()
-        except FileNotFoundError:
-            pass
+        self._close_inflight()
         if self.agent is not None:
             self.agent.close()
 

@@ -967,3 +967,33 @@ def test_020_r15_earlier_game_numbers_survive_a_restart_that_never_replays(tmp_p
     src.refresh(J.LedgerState(attempts={(0, 1): 1, (0, 2): 3}), J.Flights())
     src.write_inflight()
     assert json.loads(J.inflight_path(job, "h").read_text(encoding="utf-8"))["earlier"] == []
+
+
+@pytest.mark.parametrize("stop_at", ["waiting", "model"])
+def test_020_r15_cut_game_number_survives_a_worker_that_closes_before_replaying(tmp_path, stop_at):
+    seen: list = []
+    srv, addr = capture_hostd(tmp_path, seen)
+    d = model_job(tmp_path, addr)
+    cut = J.hostd_id(0, 2, 0)
+    (d / "inflight").mkdir()
+    (d / "inflight" / "h1.json").write_text(json.dumps({"host": "h1", "pid": 1, "time": 1, "games": [cut]}), encoding="utf-8")
+    first = model_worker(tmp_path, d, FakeStarts(fail={"r/ckpt-1", "r/ckpt-2"}))
+    path = J.inflight_path(first.job, first.cfg.host)
+    if path.name != "h1.json":
+        (d / "inflight" / "h1.json").rename(path)
+        path.write_text(path.read_text(encoding="utf-8").replace('"h1"', json.dumps(first.cfg.host)), encoding="utf-8")
+    if stop_at == "model":
+        assert first.wait_lease() == "lease" and first.dispatch() != "done"
+    first.close()
+    f = json.loads(path.read_text(encoding="utf-8"))
+    assert f["games"] == [] and f["earlier"] == [cut] and seen == []
+    w = model_worker(tmp_path, d, FakeStarts())
+    try:
+        while w.wait_lease() == "lease" and w.dispatch() == W.NEXT_CHECKPOINT:
+            pass
+    finally:
+        w.close()
+        srv.close()
+    ids = [s.game_id for s in seen]
+    assert cut not in ids and J.hostd_id(0, 2, 1) in ids and len(set(ids)) == len(ids)
+    assert not path.exists(), "nothing is left once every number is in the ledger"
