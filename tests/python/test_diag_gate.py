@@ -930,6 +930,16 @@ def test_k483_dagger_list_and_gate_run_val_list_050_r11(tiny, capsys):
     capsys.readouterr()
     assert run(out, first, later) == 0 and "does not say whether it was scored with map precompute" in capsys.readouterr().err
     state.write_text(kept, encoding="utf-8")
+    for known in (False, None):
+        part = tiny["base"] / f"dagger_part_{known}"
+        assert run(part, first, later, "--max-windows", "1") == 0
+        meta = json.loads((part / gm.STATE).read_text(encoding="utf-8"))
+        assert not meta["done"]
+        if known is None:
+            del meta["map_input"]
+            (part / gm.STATE).write_text(json.dumps(meta), encoding="utf-8")
+        assert run(part, first, later) == 0
+        assert gr.Run(part).meta["map_input"] is known
     swapped = tiny["base"] / "dagger_score_swapped"
     assert run(swapped, later, first) == 0
     assert gr.Run(swapped).meta["items"] == score.meta["items"] == gm.items_fingerprint(round_eval.fixed_val_items(

@@ -1916,7 +1916,7 @@ def test_train_main_fixed_exclude_list_041_r40_031(data, tmp_path, monkeypatch, 
         for file in (train.MODEL, train.OPTIM, train.LANES):
             assert (ckpt_dir(a, step) / file).read_bytes() == (ckpt_dir(b, step) / file).read_bytes()
 
-    assert cli("plain", 2) == 2 and not ckpt_dir("plain", 2).exists() and not (tmp_path / "locks" / "plain.lock").exists()
+    assert cli("plain", 2) == 2 and not ckpt_dir("plain", 2).exists() and not (tmp_path / "locks" / "plain.json").exists()
     err = capsys.readouterr().err
     assert "not started: 1 of 2 maps of the training games (1 games)" in err and "Missing map" in err
     with monkeypatch.context() as m:
@@ -1950,8 +1950,8 @@ def test_train_main_fixed_exclude_list_041_r40_031(data, tmp_path, monkeypatch, 
     monkeypatch.setenv(maps.MAPS_DIR_KEY, "")
     with pytest.raises(ValueError, match=maps.MAPS_DIR_KEY):
         cli("left", 1, "gone.txt")
-    assert cli("left", 1) == 2 and maps.MAPS_DIR_KEY in capsys.readouterr().err and not (tmp_path / "checkpoints" / "left" / "ckpt-1").exists()
-    assert not (tmp_path / "checkpoints" / "left").exists()
+    assert cli("plain_cut", 3) == 2 and maps.MAPS_DIR_KEY in capsys.readouterr().err and not ckpt_dir("plain_cut", 3).exists()
+    assert cli("left", 1) == 2 and maps.MAPS_DIR_KEY in capsys.readouterr().err and not ckpt_dir("left", 1).exists()
 
 
 def test_exclude_covers_dagger_games_and_names_failing_maps_041_r22_031(tmp_path, monkeypatch, capsys):

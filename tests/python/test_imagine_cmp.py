@@ -388,6 +388,42 @@ def _cell_cfg(tmp_path, monkeypatch, toml: str, total=None, units=None, kws=None
     return seen[0]
 
 
+def test_compare_train_passes_the_map_start_check_031(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from uranium import device as dv
+    from uranium import imagine_cmp as ic
+    from uranium.storage import session, stop
+
+    p = tmp_path / "c.toml"
+    p.write_text('[train]\nlanes = 4\nsteps = 1024\nwarmup = 1000\n[data]\nsources = ["community"]\n', encoding="utf-8")
+    monkeypatch.setenv("URANIUM_SHARED_DIR", str(tmp_path / "shared"))
+    monkeypatch.setenv("URANIUM_CACHE_DIR", str(tmp_path / "cache"))
+    monkeypatch.setattr(ic, "_items", lambda *a: ([], None))
+    monkeypatch.setattr(ic.train, "map_pre_of", lambda: None)
+    monkeypatch.setattr(ic.train, "missing_precompute", lambda items, pre_of: ("no maps", ["map 1"]))
+    monkeypatch.setattr(stop, "install_stop_handler", lambda *a: None)
+    monkeypatch.setattr(dv, "configure", lambda backend: None)
+    monkeypatch.setattr(ic, "CompareTrainer", lambda *a, **kw: SimpleNamespace(
+        init_weights=lambda d: None, init_trained=lambda d: None, train=lambda: True, close=lambda: None, kernels={}, bins=SimpleNamespace(source="x")))
+    got = {}
+
+    class Session:
+        def __init__(self, *a, start_check, **kw):
+            self.check = start_check
+
+        def train(self, tr):
+            got[mode] = self.check and self.check(True)
+            return 0
+
+    monkeypatch.setattr(session, "TrainSession", Session)
+    for mode in ("train", "eval"):
+        a = SimpleNamespace(backend="cpu", config=p, bins=None, provisional=True, total=None, data_root=tmp_path / "shared", run="r", init=None,
+                            take_over=False, log=None, **{"from": None})
+        assert ic._run(a, mode) == 0
+    assert "no maps: map 1" in got["train"] and got["eval"] is None
+
+
 def test_compare_run_applies_cell_warmup_and_warns_041_r37(tmp_path, monkeypatch, capsys):
     base = '[train]\nlanes = 4\nsteps = 1024\nwarmup = 1000\n[data]\nsources = ["community"]\n'
     assert _cell_cfg(tmp_path, monkeypatch, base).warmup == 123

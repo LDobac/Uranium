@@ -440,7 +440,8 @@ def test_train2_main_past_total_releases_lock_and_exits_2_041_r40(tmp_path, monk
     monkeypatch.setattr(stop, "install_stop_handler", lambda tag: None)
     monkeypatch.setattr(train, "map_pre_of", lambda: None)
     monkeypatch.setattr(train2, "stage2_items", lambda data, root: ([], None))
-    log = []
+    log, checks = [], []
+    monkeypatch.setattr(train, "missing_precompute", lambda items, pre_of: ("no maps", ["map 1"]))
 
     class Tr:
         def __init__(self, *a, **kw):
@@ -463,8 +464,9 @@ def test_train2_main_past_total_releases_lock_and_exits_2_041_r40(tmp_path, monk
             log.append("closed")
 
     class Session:
-        def __init__(self, *a, **kw):
+        def __init__(self, *a, start_check, **kw):
             self.run = None
+            checks.append(start_check(True))
 
         def train(self, tr):
             self.run = SimpleNamespace(release=lambda: log.append("released"))
@@ -479,4 +481,4 @@ def test_train2_main_past_total_releases_lock_and_exits_2_041_r40(tmp_path, monk
     assert log == [("limit", 5), "released", "closed"]
     log.clear()
     assert train2.main([*argv, "--total", "0"]) == 0
-    assert log == [("limit", None), "closed"]
+    assert log == [("limit", None), "closed"] and len(checks) == 2 and all("no maps: map 1" in c for c in checks)

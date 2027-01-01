@@ -79,7 +79,7 @@ def table_a(games: list[dict], refs: dict[str, object], *, by_race: bool = False
         rows.append(row)
     tot = tally(games)
     return {"rows": rows, "refs": list(refs), "draw": tot[DRAW], "time_limit": tot[TIME_LIMIT], "invalid": tot[INVALID],
-            "void": dict(sorted(Counter(g["void"] for g in games if g["result"] == INVALID and g.get("void")).items())),
+            "void": dict(sorted(Counter(g.get("void") or "이유 안 적힘" for g in games if g["result"] == INVALID).items())),
             "unknown_start": sum(1 for g in games if g.get("start") not in dict(STARTS))}
 
 

@@ -1460,10 +1460,12 @@ def start_check(tag: str, c, items: list, pre_of, dagger: dict | None = None):
         missing = None if c.exclude else missing_precompute(left, pre_of)
         if missing is None:
             return None
+        head, names = missing
+        if not names:
+            return refusal(missing)
         if fresh:
             return refusal(missing) + "; list those games in [data] exclude or add the precompute"
-        head, names = missing
-        elog(f"[{tag}] WARNING: {head}; this run started without [data] exclude, so it goes on" + (": " + "; ".join(names) if names else ""))
+        elog(f"[{tag}] WARNING: {head}; resumed without a [data] exclude list, so it goes on: " + "; ".join(names))
         return None
 
     return check
