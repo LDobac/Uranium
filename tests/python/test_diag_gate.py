@@ -609,6 +609,71 @@ def test_gate_compare_needs_same_start_points_050_r11(tiny, ref_run):
         assert json.dumps(got) == want and got["diff"]["①-9"]["model.m32"]["crps"]["diff"] == 0.0
 
 
+def _quality_by_hand(z, y, hidden, m, events):
+    from uranium.diag.gate import measure as gm
+
+    got = {k: [] for k in ("cover", "expect", "calib", "crps", "brier")}
+    for r in range(y.shape[0]):
+        for c in range(y.shape[1]):
+            if not hidden[r, c]:
+                continue
+            s = [float(z[r, k, c]) for k in range(m)]
+            t, extra = float(y[r, c]), float(z[r, gm.SAMPLES - 1, c])
+            cover, expect = float(min(s) <= t <= max(s)), float(min(s) <= extra <= max(s))
+            got["cover"].append(cover)
+            got["expect"].append(expect)
+            got["calib"].append(cover - expect)
+            if c >= y.shape[1] - events:
+                got["brier"].append((sum(s) / m - t) ** 2)
+            else:
+                got["crps"].append(sum(abs(v - t) for v in s) / m - sum(abs(v - u) for v in s for u in s) / (2 * m * m))
+    return {k: sum(v) / len(v) for k, v in got.items()}
+
+
+def test_belief_quality_matches_hand_count_036_ac4():
+    from uranium.diag.gate import measure as gm
+    from uranium.diag.gate import report as gr
+
+    rng = np.random.default_rng(11)
+    events, plain, rows = len(gr.EVENTS), 4, 3
+    z = rng.integers(4, 8, (rows, gm.SAMPLES, plain + events))
+    z[:, :4, :plain] = np.arange(4, 8)[None, :, None]
+    z[:, :, plain:] = rng.integers(0, 2, (rows, gm.SAMPLES, events))
+    z[:, gm.SAMPLES - 1, 0] = (5, 9, 7)
+    y_idx = np.zeros((rows, plain + events), np.int64)
+    y_frac = np.zeros((rows, plain + events), np.float32)
+    y_idx[:, :plain] = [[5, 7, 9, 60], [4, 7, 2, 60], [6, 4, 8, 60]]
+    y_frac[0, 0], y_frac[2, 2] = 0.25, 0.5
+    y_idx[:, plain] = 1
+    y_idx[:, plain + 2] = 1 - z[:, :gm.M_BIG, plain + 2].mean(1).round().astype(np.int64)
+    hidden = np.zeros((rows, plain + events), bool)
+    hidden[:, :3] = hidden[:, plain:plain + 2] = True
+    hidden[1, 1] = False
+
+    def quality(mask):
+        st = {"unit": np.array([0, 0, 1]), "set_group": np.zeros((rows, len(gm.SETS)), np.int64), "z": z, "y_idx": y_idx, "y_frac": y_frac, "hidden": mask}
+        return gr.belief_quality(SimpleNamespace(part={"starts": st}.__getitem__, out="fake"), np.ones((5, 2)), np.ones(2, bool))
+
+    seen = hidden.copy()
+    seen[:, 3] = seen[:, plain + 2] = True
+    got, leaked = quality(hidden), quality(seen)
+    for m in (gm.M_BIG, gm.M_SMALL):
+        for mask, out in ((hidden, got), (seen, leaked)):
+            want = _quality_by_hand(z, y_idx + y_frac.astype(np.float64), mask, m, events)
+            for k, v in want.items():
+                assert out[f"model.m{m}"][k]["value"] == pytest.approx(v, abs=1e-12), (m, k)
+            assert out[f"model.m{m}"]["hidden_cells"] == mask.sum()
+        for k in ("cover", "expect", "calib", "crps", "brier"):
+            assert got[f"model.m{m}"][k]["value"] != pytest.approx(leaked[f"model.m{m}"][k]["value"], abs=1e-6), (m, k)
+
+
+@pytest.mark.parametrize("m", [4, 32])
+def test_range_cover_expected_share_uniform_036_ac4(m):
+    rng = np.random.default_rng(12)
+    _, expect = gs.range_cover(rng.random((20000, m, 1)), rng.random((20000, 1)), rng.random((20000, 1)))
+    assert expect.mean() == pytest.approx((m - 1) / (m + 1), abs=0.015)
+
+
 def test_gate_branch_predictions_join(tiny, ref_run):
     from uranium.diag.gate import report as gr
 
