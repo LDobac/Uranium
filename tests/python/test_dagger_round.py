@@ -1334,3 +1334,180 @@ def test_041_r40_a_received_record_that_vanished_is_not_a_broken_try(tmp_path, t
     assert r["gave_up"] == ([3] if gave else []) and r["no_record"] == ([] if gave else [3]) and r["done"] == bool(gave)
     _, left, got = run.lost_games(D.load_plan(rnd.part_plan(1)), pd, True)
     assert left == {3: run.RECORD_MISSING} and got == ({3: gave} if gave else {})
+
+
+def many_round(tmp_path: Path, total: int, gave: int) -> D.Round:
+    t = tmp_path / "many.toml"
+    t.write_text(OSS.split("[[matchup]]")[0] + f"""[[matchup]]
+map = "fighting_spirit"
+games = {total}
+p0 = {{ kind = "oss", name = "ub", race = "terran" }}
+p1 = {{ kind = "oss", name = "zz", race = "zerg" }}
+""", encoding="utf-8")
+    rnd = D.prepare(tmp_path / "round", 2, CKPT, 2, t, check=False)
+    for k, nums in enumerate(rnd.parts, 1):
+        pd = D.part_dir(rnd.dir, k)
+        (pd / "replays").mkdir()
+        rows = []
+        for g, n in enumerate(nums, 1):
+            for a in range(4 if n <= gave else 1):
+                rows.append({"game_id": g, "hostd_id": run.hostd_id(g, a), "matchup": 0, "seed": rnd.plan.seed_of(n), "map": "m", "outcome": "Finished",
+                             "replay": None if n <= gave else f"g{g}.rep"})
+            if n > gave:
+                (pd / "replays" / f"g{g}.rep").write_bytes(b"rep")
+        write_lines(pd / "games.jsonl", rows)
+    return rnd
+
+
+@pytest.mark.parametrize("total,gave,limit", [(900, 8, 9), (900, 9, 9), (900, 10, 9), (99, 1, 1), (99, 2, 1), (20, 0, 1), (199, 2, 1), (200, 2, 2)])
+def test_041_r40_more_given_up_games_than_one_percent_do_not_finish_the_round(tmp_path, total, gave, limit):
+    rnd = many_round(tmp_path, total, gave)
+    r = D.merge(rnd.dir)
+    assert r["give_up_limit"] == limit and r["gave_up"] == list(range(1, gave + 1)) and r["final"] == total - gave and r["missing"] == 0
+    fits = gave <= limit
+    assert (r["done"], r["over_limit"], (rnd.dir / "DONE").exists(), (rnd.dir / D.REDO).exists()) == (fits, not fits, fits, not fits)
+    if not fits:
+        owed = [run.owed_games({n: [GONE] * 4 for n in range(1, len(nums) + 1)}, D.part_redo(rnd, k)) for k, nums in enumerate(rnd.parts, 1)]
+        assert sorted(rnd.parts[k][g - 1] for k in (0, 1) for g in owed[k]) == r["gave_up"] and all(owed)
+        with pytest.raises(D.RoundError, match=f"{gave} of {total} games given up, at most {limit} may be"):
+            D.refuse_over_limit(r)
+
+
+def test_041_r40_over_the_limit_is_an_error_with_the_reasons(tmp_path, monkeypatch, capsys):
+    rnd = t0_round(tmp_path, 1)
+    rd = rnd.dir
+    write_recorded(rnd, {2: ["lost"] * 4, 3: ["lost", "lost", "lost", "no replay"], 4: ["no record"] * 4, 5: ["lost"] * 4})
+
+    def none():
+        raise RuntimeError("no shared drive")
+
+    monkeypatch.setattr(D, "storage", none)
+    said = "session lost 2, replay missing 1, decision record missing 1"
+    for _ in range(2):
+        assert D.main(["merge", "--round", "2", "--dir", str(rd)]) == 2
+        out = capsys.readouterr()
+        assert "4 of 6 games given up, at most 1 may be" in out.err and said in out.err and json.loads(out.out)["gave_up"] == [2, 3, 4, 5]
+        md = (rd / "summary.md").read_text(encoding="utf-8")
+        assert "more than the limit of 1, not DONE" in md and said in md and not (rd / "DONE").exists()
+        assert json.loads((rd / D.REDO).read_text(encoding="utf-8")) == {"2": 4, "3": 4, "4": 4, "5": 4}
+    assert "4 given up: [2, 3, 4, 5], to be played once more: [2, 3, 4, 5]" in D.status(rd)
+
+
+@pytest.mark.parametrize("cut", [False, True])
+def test_041_r40_each_given_up_game_is_played_once_more_before_the_round_ends(tmp_path, cut):
+    rnd = t0_round(tmp_path, 1)
+    rd, part = rnd.dir, D.load_plan(rnd.part_plan(1))
+    bad = ["lost"] * 4
+
+    def left(tries):
+        pd = write_tries(rnd, tries)
+        (pd / "DONE").write_bytes(b"")
+        got = set(range(1, 7)) - run.settled_games(part, pd, True, rnd.recorded, D.part_redo(rnd, 1))
+        assert D.part_done(rnd, 1) == (not got)
+        return got
+
+    assert left({3: bad, 4: bad}) == set()
+    assert D.merge(rd)["over_limit"] and left({3: bad, 4: bad}) == {3, 4}
+    if cut:
+        for tries in ({3: bad + ["ok"], 4: bad}, {3: bad + ["ok"], 4: bad + ["Stopped: x"]},
+                      {3: bad + ["ok"], 4: bad + ["Stopped: x", "Aborted: hostd lost: timed out"]}):
+            assert left(tries) == {4}
+            r = D.merge(rd)
+            assert r["gave_up"] == [4] and not r["over_limit"] and not r["done"] and not (rd / "DONE").exists()
+            assert "1 still to be played once more, the limit is 1" in (rd / "summary.md").read_text(encoding="utf-8")
+    tries = {3: bad + ["ok"], 4: bad + (["Stopped: x", "Aborted: hostd lost: timed out"] if cut else []) + ["lost"]}
+    assert left(tries) == set()
+    r = D.merge(rd)
+    assert r["done"] and (rd / "DONE").exists() and r["gave_up"] == [4] and r["final"] == 5
+    assert jsonl(rd / "games.jsonl")[3]["gave_up"] == [LOST] * 5 and (rd / "replays" / "g3.rep").exists()
+
+
+def test_041_r40_games_still_over_the_limit_are_played_once_per_play(tmp_path):
+    rnd = t0_round(tmp_path, 1)
+    for n in (4, 5, 6):
+        write_tries(rnd, {3: ["lost"] * n, 4: ["lost"] * n})
+        assert D.merge(rnd.dir)["over_limit"]
+        assert D.redo_games(rnd.dir) == {3: n, 4: n}
+
+
+def test_041_r40_a_done_round_is_not_measured_against_the_limit(tmp_path, monkeypatch):
+    rnd = t0_round(tmp_path, 1)
+    rd = rnd.dir
+    write_tries(rnd, {3: ["lost"] * 4, 4: ["lost"] * 4})
+    with monkeypatch.context() as m:
+        m.setattr(D, "give_up_limit", lambda games: 6)
+        assert D.merge(rd)["done"]
+    before, state = (rd / "games.jsonl").read_bytes(), D.status(rd)
+    r = D.merge(rd)
+    assert r["done"] and not r["over_limit"] and r["gave_up"] == [3, 4] and not (rd / D.REDO).exists()
+    assert (rd / "games.jsonl").read_bytes() == before and D.status(rd) == state
+    assert play(cfg_of(tmp_path), rnd, [1], "127.0.0.1:1") == 0
+
+
+@pytest.mark.cpp
+@pytest.mark.parametrize("split", [False, True])
+def test_041_r40_play_ends_over_the_limit_and_finishes_after_the_cause_is_fixed(tmp_path, monkeypatch, split):
+    rnd = t0_round(tmp_path)
+    rd, plan = rnd.dir, rnd.plan
+    s3, s4 = plan.seed_of(3), plan.seed_of(4)
+    assert 3 in rnd.parts[0] and 4 in rnd.parts[1]
+    played: list = []
+    h, srv, addr = breaking_host(tmp_path, monkeypatch, breaking_game({(s3, 1), (s4, 1)}, played))
+    cfg = cfg_of(tmp_path)
+    try:
+        for _ in range(3):
+            assert play(cfg, rnd, [1, 2], addr) == 1
+        with pytest.raises(D.RoundError, match="2 of 6 games given up, at most 1 may be \\(session lost 2, replay missing 0, decision record missing 0\\)"):
+            play(cfg, rnd, [1, 2], addr)
+        assert not (rd / "DONE").exists() and len(played) == 4 + 2 * 4
+        h.run_game = breaking_game({(s4, 1)}, played)
+        n = len(played)
+        if split:
+            assert play(cfg, rnd, [1], addr) == 1 and not (rd / "DONE").exists() and [s for s, _ in played[n:]] == [s3]
+            assert play(cfg_of(tmp_path, "hB"), rnd, [2], addr) == 0
+        else:
+            assert play(cfg, rnd, [1, 2], addr) == 0
+        assert sorted(s for s, _ in played[n:]) == sorted([s3, s4]) and (rd / "DONE").exists()
+        games = {g["game_id"]: g for g in jsonl(rd / "games.jsonl")}
+        assert [x for x, g in games.items() if g["outcome"] != "Finished"] == [4] and games[4]["gave_up"] == [LOST] * 5
+        assert (rd / "replays" / "g3.rep").read_bytes() == f"rep{run.hostd_id(2, 4)}".encode()
+        n = len(played)
+        assert play(cfg, rnd, [1, 2], addr) == 0 and len(played) == n
+    finally:
+        srv.close()
+
+
+@pytest.mark.cpp
+@pytest.mark.parametrize("call,error,counts", [("connected", ConnectionResetError, False), ("results", TimeoutError, False),
+                                               ("connected", RuntimeError, True)])
+def test_041_r40_tries_cut_by_a_dead_inference_server_do_not_count(tmp_path, monkeypatch, call, error, counts):
+    from uranium.runner import agent as ag
+
+    rnd = t0_round(tmp_path, 1)
+    rd, seed = rnd.dir, rnd.plan.seed_of(3)
+    played: list = []
+    h, srv, addr = breaking_host(tmp_path, monkeypatch, breaking_game({(seed, 1)}, played))
+    cfg = cfg_of(tmp_path)
+
+    def gone(self, game_id, want):
+        raise error("inference server gone")
+
+    try:
+        with monkeypatch.context() as m:
+            m.setattr(ag.LocalAgent, call, gone)
+            plain = tmp_path / "plain"
+            assert run.run_plan(rnd.part_plan(1), plain, [P.HostEntry(addr)], install_signals=False) == 0
+            assert not any(run.AGENT_GONE in r for r in run.read_records(plain / "games.jsonl"))
+            for i in range(5):
+                assert play(cfg, rnd, [1], addr) == (0 if counts and i >= 3 else 1)
+        rows = [r for r in run.read_records(D.part_dir(rd, 1) / "games.jsonl") if r["seed"] == seed]
+        if counts:
+            assert len(rows) == 4 and not any(run.AGENT_GONE in r for r in rows) and D.merge(rd)["gave_up"] == [3]
+            return
+        assert len(rows) == 5 and all(r[run.AGENT_GONE] is True for r in rows) and not (rd / "DONE").exists()
+        assert D.merge(rd)["gave_up"] == [] and D.merge(rd)["lost"] == [3]
+        for i in range(4):
+            assert play(cfg, rnd, [1], addr) == (1 if i < 3 else 0)
+        assert D.merge(rd)["gave_up"] == [3] and jsonl(rd / "games.jsonl")[2]["gave_up"] == [LOST] * 4
+    finally:
+        srv.close()

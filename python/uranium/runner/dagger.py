@@ -3,9 +3,10 @@
 plan: round R plan from config/plans/dagger_round.toml (seed_base 41,000,000 + 1,000 x R, model checkpoint), seed check (050-R19), split into parts.
 play: runs parts on this inference host (own hostd + inference server), one part at a time under a shared drive lock (061-R5), per-game resume (020-R23),
   a finished game that lost an agent session mid-game or has no replay or decision record is left out and the next part starts; the next play plays it again,
-  3 times at most, then the round ends without it (041-R40).
+  3 times at most, then the round ends without it; more such games than 1% of the round (at least 1) end in an error instead,
+  and the next play plays each of them once more (041-R40).
 merge: part records into the round folder (games.jsonl, results.jsonl, replays, summary.md, games with a lost session, no replay or no decision record left out, DONE when every game
-  has a final record or was given up after its 3 more tries).
+  has a final record or was given up after its 3 more tries, redo.json when too many were given up).
 monitor: inference host memory samples (MemAvailable, GPU, inference server RSS), warning under 4 GiB (041-R22 ①).
 """
 
@@ -42,6 +43,8 @@ SAMPLE_S = 2.0
 WARN_EVERY_S = 60.0
 INFER_READY_S = 900.0
 INFO = "round.json"
+REDO = "redo.json"
+GIVE_UP_PERCENT = 1
 LOST_EXIT = 3
 MERGE_WAIT_STALES = 3
 
@@ -481,6 +484,9 @@ def merge(rd: Path, guard=None) -> dict:
                         copies.append((pd / "records" / src, rd / "records" / dst))
                     elif not merged:
                         raise RoundError(f"part {k} game {pg}: the sessions name a decision record but {pd / 'records' / src} is missing (048-R6)")
+    limit, redo = give_up_limit(plan.games()), {} if merged else redo_games(rd)
+    owed = run.owed_games(gave, redo)
+    over = not merged and len(gave) > limit
     dropped = {*lost.values(), *no_replay.values(), *no_record.values()}
     sessions = [s for s in sessions if s["game_id"] not in dropped]
     check_guard(guard)
@@ -497,7 +503,7 @@ def merge(rd: Path, guard=None) -> dict:
     final = sorted(n for n, r in games.items() if run.is_final(r) and n not in {*lost, *no_replay, *no_record, *gave})
     want = list(range(1, plan.games() + 1))
     seeds_ok = sorted(games[n]["seed"] for n in [*final, *gave]) == sorted(plan.all_seeds())
-    done = sorted([*final, *gave]) == want and seeds_ok
+    done = sorted([*final, *gave]) == want and seeds_ok and not owed and not over
     parts_done = [k for k in range(1, len(rnd.parts) + 1) if (part_dir(rd, k) / "DONE").exists()]
     tail = ["", f"- round {rnd.round}: {len(final)} of {plan.games()} games final, parts done {parts_done} of {len(rnd.parts)}, "
             f"checkpoint `{rnd.checkpoint}`, seeds {plan.seed_of(1)}..{plan.seed_of(plan.games())}"]
@@ -507,14 +513,48 @@ def merge(rd: Path, guard=None) -> dict:
                         + ", ".join(f"g{n} (part {games[n]['part']}, {games[n]['hostd_id'] // run.ATTEMPT_STRIDE + 1} tries)" for n in sorted(out)))
     if gave:
         why = lambda n: ", ".join(f"{w} x{gave[n].count(w)}" for w in sorted(set(gave[n])))
-        tail.append(f"- given up after {run.LOST_REDOS} more tries (left out for good, 041-R40): {len(gave)} games: "
-                    + ", ".join(f"g{n} (part {games[n]['part']}, {why(n)})" for n in sorted(gave)))
+        then = f"more than the limit of {limit}, not DONE, the next play plays each once more" if over else \
+            f"{len(owed)} still to be played once more, the limit is {limit}" if owed else "left out for good"
+        tail.append(f"- given up after {run.LOST_REDOS} more tries ({then}, 041-R40): {len(gave)} games: "
+                    + ", ".join(f"g{n} (part {games[n]['part']}, {why(n)})" for n in sorted(gave)) + f"; by last reason: {by_reason(gave)}")
     write_durable(rd / "summary.md", (md + "\n".join(tail + memory_table(rd)) + "\n").encode("utf-8"))
+    if over and not owed:
+        check_guard(guard)
+        write_durable(rd / REDO, (json.dumps({str(n): len(gave[n]) for n in sorted(gave)}) + "\n").encode("utf-8"))
     if done:
         check_guard(guard)
         write_durable(rd / "DONE", b"")
     return {"round": rnd.round, "games": plan.games(), "final": len(final), "missing": len(want) - len(final) - len(gave), "seeds_ok": seeds_ok,
-            "parts_done": parts_done, "lost": sorted(lost), "no_replay": sorted(no_replay), "no_record": sorted(no_record), "gave_up": sorted(gave), "done": done}
+            "parts_done": parts_done, "lost": sorted(lost), "no_replay": sorted(no_replay), "no_record": sorted(no_record), "gave_up": sorted(gave),
+            "give_up_limit": limit, "gave_up_by_reason": by_reason(gave), "over_limit": over, "done": done}
+
+
+def give_up_limit(games: int) -> int:
+    return max(1, games * GIVE_UP_PERCENT // 100)
+
+
+def by_reason(gave: dict[int, list[str]]) -> str:
+    last = [why[-1] for why in gave.values()]
+    return ", ".join(f"{w} {last.count(w)}" for w in (run.SESSION_LOST, run.REPLAY_MISSING, run.RECORD_MISSING))
+
+
+def redo_games(rd: Path) -> dict[int, int]:
+    try:
+        return {int(n): c for n, c in json.loads((rd / REDO).read_text(encoding="utf-8")).items()}
+    except FileNotFoundError:
+        return {}
+
+
+def part_redo(rnd: Round, k: int) -> dict[int, int]:
+    redo = redo_games(rnd.dir)
+    return {g: redo[n] for g, n in enumerate(rnd.parts[k - 1], 1) if n in redo}
+
+
+def refuse_over_limit(r: dict) -> None:
+    if r["over_limit"]:
+        raise RoundError(f"round {r['round']} is not DONE: {len(r['gave_up'])} of {r['games']} games given up, at most {r['give_up_limit']} may be "
+                         f"({r['gave_up_by_reason']}); fix the cause and run `dagger-round play` again, it keeps the finished games and plays each given up "
+                         "game once more (041-R40)")
 
 
 def given_up_games(rd: Path) -> dict[int, list[str]]:
@@ -799,7 +839,7 @@ def play(cfg, rnd: Round, order: list[int], o: PlayOpts) -> int:
                 log(f"[dagger] round {rnd.round} part {k} on {cfg.host}: {len(rnd.parts[k - 1])} games, out {pd}")
                 try:
                     rc = run.run_plan(rnd.part_plan(k), pd, o.hosts, agent, install_signals=o.install_signals, guard=fence, stop=fence.stop,
-                                      redo_lost=True, recorded=rnd.recorded)
+                                      redo_lost=True, recorded=rnd.recorded, redo=part_redo(rnd, k))
                 finally:
                     beat.close()
                     monitor.part = "-"
@@ -835,6 +875,7 @@ def play(cfg, rnd: Round, order: list[int], o: PlayOpts) -> int:
         + (f", left out without a replay: {result['no_replay']}" if result["no_replay"] else "")
         + (f", left out without a decision record: {result['no_record']}" if result["no_record"] else "")
         + (f", given up: {result['gave_up']}" if result["gave_up"] else ""))
+    refuse_over_limit(result)
     return 0 if result["done"] else 1
 
 
@@ -842,7 +883,7 @@ def part_done(rnd: Round, k: int) -> bool:
     pd = part_dir(rnd.dir, k)
     if not (pd / "DONE").exists():
         return False
-    return (rnd.dir / "DONE").exists() or len(run.settled_games(load_plan(rnd.part_plan(k)), pd, True, rnd.recorded)) == len(rnd.parts[k - 1])
+    return (rnd.dir / "DONE").exists() or len(run.settled_games(load_plan(rnd.part_plan(k)), pd, True, rnd.recorded, part_redo(rnd, k))) == len(rnd.parts[k - 1])
 
 
 def all_recorded(rnd: Round, k: int) -> bool:
@@ -856,6 +897,7 @@ def part_state(rnd: Round, k: int) -> str:
         done, why, gave = run.lost_games(load_plan(rnd.part_plan(k)), pd, rnd.recorded)
         merged = (rnd.dir / "DONE").exists()
         held = given_up_games(rnd.dir) if merged else {}
+        redo = {} if merged else part_redo(rnd, k)
     except OSError as e:
         return f"records unreadable: {e}"
     if merged:
@@ -867,7 +909,9 @@ def part_state(rnd: Round, k: int) -> str:
                          (run.RECORD_MISSING, "without a decision record")):
         out = sorted(nums[g - 1] for g, w in why.items() if w == reason)
         text += f", {len(out)} left out {said}: {out}" if out else ""
-    return text + (f", {len(gave)} given up: {sorted(nums[g - 1] for g in gave)}" if gave else "")
+    text += f", {len(gave)} given up: {sorted(nums[g - 1] for g in gave)}" if gave else ""
+    owed = sorted(nums[g - 1] for g in run.owed_games(gave, redo))
+    return text + (f", to be played once more: {owed}" if owed else "")
 
 
 def lock_state(cfg, rnd: Round, k: int) -> str:
@@ -972,7 +1016,9 @@ def main(argv: list[str]) -> int:
                 raise
         rd = round_dir(a, cfg)
         if a.cmd == "merge":
-            print(json.dumps(merge(rd) if cfg is None else merge_round(cfg, load(rd))))
+            result = merge(rd) if cfg is None else merge_round(cfg, load(rd))
+            print(json.dumps(result))
+            refuse_over_limit(result)
             return 0
         if a.cmd == "status":
             print(status(rd, cfg))

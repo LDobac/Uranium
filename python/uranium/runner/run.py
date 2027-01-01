@@ -28,6 +28,7 @@ REPLAY_MISSING = "replay missing"
 RECORD_MISSING = "decision record missing"
 ONLY_LOST_LEFT = 4
 LOST_REDOS = 3
+AGENT_GONE = "agent_gone"
 CAPACITY_PAUSE_S = 2.0
 FREED_WAIT_S = 0.2
 CONNECT_TIMEOUT_S = 10.0
@@ -167,6 +168,8 @@ def broken_try(plan: Plan, record: dict, ended: dict[int, int], replays: Path, m
 
 
 def counted_try(plan: Plan, record: dict, ended: dict[int, int], replays: Path, missing: dict[int, bool]) -> str | None:
+    if record.get(AGENT_GONE):
+        return None
     why = broken_try(plan, record, ended, replays, missing)
     hid = record.get("hostd_id", record["game_id"])
     if why == REPLAY_MISSING and record.get("replay"):
@@ -196,11 +199,15 @@ def lost_games(plan: Plan, out: Path, recorded: bool = False) -> tuple[set[int],
     return done_games(records), left, given_up(plan, records, ended, replays, missing)
 
 
-def settled_games(plan: Plan, out: Path, redo_lost: bool, recorded: bool = False) -> set[int]:
+def owed_games(gave: dict[int, list[str]], redo: dict[int, int]) -> set[int]:
+    return {g for g, why in gave.items() if len(why) <= redo.get(g, 0)}
+
+
+def settled_games(plan: Plan, out: Path, redo_lost: bool, recorded: bool = False, redo: dict[int, int] | None = None) -> set[int]:
     if not redo_lost:
         return done_games(read_records(out / "games.jsonl"))
     done, left, gave = lost_games(plan, out, recorded)
-    return (done - left.keys()) | gave.keys()
+    return (done - left.keys()) | (gave.keys() - owed_games(gave, redo or {}))
 
 
 class Recorder:
@@ -411,6 +418,7 @@ class Shared:
     agents_of: object = None
     agent_lost: list = field(default_factory=list)
     replay_per_try: bool = False
+    agent_gone: set = field(default_factory=set)
     records_at: object = None
 
     def policy(self, job: Job, index: int):
@@ -579,6 +587,8 @@ def play(conn: HostConn, addr: str, oss_ids: dict[str, str], sh: Shared, g: _Gam
                 counts.append(agent.connected(hid, len(idx)))
             except (OSError, RuntimeError, ValueError) as e:
                 log(f"[run] agent session count for game {gid} failed: {e}")
+                if isinstance(e, OSError):
+                    sh.agent_gone.add(hid)
                 counts.append(None)
         got = None if None in counts else sum(counts)
         lost = never_connected(got, len(want)) if got is not None and outcome == "Finished" else None
@@ -588,6 +598,8 @@ def play(conn: HostConn, addr: str, oss_ids: dict[str, str], sh: Shared, g: _Gam
     rec = sh.record(job, addr, outcome, detail, int(m.body.get("wall_s", 0)), oss_ids)
     if missing:
         rec["session_results_missing"] = missing
+    if sh.replay_per_try and hid in sh.agent_gone:
+        rec[AGENT_GONE] = True
     g.end(rec, m.blob)
     with sh.lock:
         sh.done[0] += 1
@@ -626,6 +638,8 @@ def session_results(sh: Shared, agent, hid: int, gid: int, got: int) -> int:
         recs = agent.results(hid, got)
     except (OSError, RuntimeError, ValueError) as e:
         log(f"[run] agent session results for game {gid} failed: {e}")
+        if isinstance(e, OSError):
+            sh.agent_gone.add(hid)
         recs = None
     remote = sh.results is not None and getattr(agent, "remote", True)
     if not (remote or recs) or not sh.owned():
@@ -717,13 +731,13 @@ def halt(sh: Shared) -> None:
 
 def run_plan(plan_path: Path, out: Path, hosts: list[HostEntry], agent: dict | None = None, install_signals: bool = True, guard=None,
              stop: threading.Event | None = None, tag: dict | None = None, redo_lost: bool = False,
-             recorded: bool = False) -> int:
+             recorded: bool = False, redo: dict[int, int] | None = None) -> int:
     plan = load_plan(plan_path)
     prepare_out(plan_path, out)
     needs_agent = any(m.p0.kind != "oss" or m.p1.kind != "oss" for m in plan.matchups)
     games_path = out / "games.jsonl"
     records = read_records(games_path)
-    finished = settled_games(plan, out, redo_lost, recorded)
+    finished = settled_games(plan, out, redo_lost, recorded, redo)
     tries = attempts(records)
     jobs = expand(plan, "")
     branch = None
@@ -818,7 +832,7 @@ def run_plan(plan_path: Path, out: Path, hosts: list[HostEntry], agent: dict | N
     missing = sum(int(r.get("session_results_missing") or 0) for r in last.values())
     if missing:
         log(f"[run] {missing} session results missing (020-R13)")
-    settled = settled_games(plan, out, redo_lost, recorded)
+    settled = settled_games(plan, out, redo_lost, recorded, redo)
     left = len(jobs) - len(settled)
     log(f"[run] {left} games without a final record" if left else "[run] all games recorded")
     if redo_lost and left and len(done_games(read_records(games_path)) | settled) == len(jobs) and not sh.queue.stopping.is_set():
