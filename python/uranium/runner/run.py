@@ -52,10 +52,12 @@ def is_final(rec: dict) -> bool:
 
 
 def read_records(path: Path) -> list[dict]:
-    if not path.is_file():
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except FileNotFoundError:
         return []
     out = []
-    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+    for line in text.splitlines():
         try:
             r = json.loads(line)
         except ValueError:

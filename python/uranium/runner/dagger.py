@@ -813,7 +813,10 @@ def all_recorded(rnd: Round, k: int) -> bool:
 
 def part_state(rnd: Round, k: int) -> str:
     nums, pd = rnd.parts[k - 1], part_dir(rnd.dir, k)
-    done, why = run.done_games(run.read_records(pd / "games.jsonl")), run.left_out(load_plan(rnd.part_plan(k)), pd)
+    try:
+        done, why = run.done_games(run.read_records(pd / "games.jsonl")), run.left_out(load_plan(rnd.part_plan(k)), pd)
+    except OSError as e:
+        return f"records unreadable: {e}"
     if (rnd.dir / "DONE").exists():
         why = {g: w for g, w in why.items() if w != run.REPLAY_MISSING}
     text = f"{len(done - why.keys())} of {len(nums)} final"

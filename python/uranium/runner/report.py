@@ -22,10 +22,12 @@ def wilson(wins: int, n: int) -> tuple[float, float]:
 
 
 def lines(path: Path) -> list[dict]:
-    if not path.is_file():
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except FileNotFoundError:
         return []
     out = []
-    for ln in path.read_text(encoding="utf-8", errors="replace").splitlines():
+    for ln in text.splitlines():
         try:
             v = json.loads(ln)
         except ValueError:

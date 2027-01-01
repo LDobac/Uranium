@@ -856,7 +856,7 @@ def finished_round(tmp_path: Path) -> D.Round:
 
 
 def drive_outage(monkeypatch, name: str, good_reads: int) -> None:
-    real_stat, real_read = os.stat, Path.read_bytes
+    real_stat, real_read, real_text = os.stat, Path.read_bytes, Path.read_text
     left = [good_reads]
 
     def stat(path, *a, **kw):
@@ -871,8 +871,14 @@ def drive_outage(monkeypatch, name: str, good_reads: int) -> None:
             raise OSError(5, "drive gone")
         return real_read(self)
 
+    def text(self, *a, **kw):
+        if self.name == name:
+            raise OSError(5, "drive gone")
+        return real_text(self, *a, **kw)
+
     monkeypatch.setattr(os, "stat", stat)
     monkeypatch.setattr(Path, "read_bytes", read)
+    monkeypatch.setattr(Path, "read_text", text)
 
 
 def test_020_r23_unreadable_replay_is_an_error_not_a_missing_replay(tmp_path, monkeypatch):
@@ -931,5 +937,31 @@ def test_041_r40_a_done_part_with_a_left_out_game_is_played_again(tmp_path, monk
         (p1 / "replays" / f"g2-a{tries}.rep").unlink()
         n = len(played)
         assert play(cfg, rnd, [1, 2], addr) == 0 and len(played) == n, "a DONE round is not checked again"
+    finally:
+        srv.close()
+
+
+@pytest.mark.cpp
+@pytest.mark.parametrize("name", ["games.jsonl", "results.jsonl"])
+def test_020_r23_unreadable_records_play_no_finished_game_again(tmp_path, monkeypatch, name):
+    rnd = t0_round(tmp_path, 1)
+    plan, part, out = rnd.plan, rnd.part_plan(1), D.part_dir(rnd.dir, 1)
+    played: list = []
+    _, srv, addr = breaking_host(tmp_path, monkeypatch, breaking_game(set(), played))
+    hosts = [P.HostEntry(addr)]
+    again = lambda: run.run_plan(part, out, hosts, install_signals=False, redo_lost=True)
+    try:
+        assert again() == 0 and sorted(s for s, _ in played) == plan.all_seeds(), "no record files: every game is played"
+        (out / "DONE").write_bytes(b"")
+        before = [(out / f).read_bytes() for f in ("games.jsonl", "results.jsonl")]
+        with monkeypatch.context() as m:
+            drive_outage(m, name, 0)
+            for ask in (again, lambda: play(cfg_of(tmp_path), rnd, [1], addr), lambda: D.merge(rnd.dir)):
+                with pytest.raises(OSError, match="drive gone"):
+                    ask()
+            assert "part 1: records unreadable: " in D.status(rnd.dir)
+        assert len(played) == 6 and not (rnd.dir / "games.jsonl").exists()
+        assert [(out / f).read_bytes() for f in ("games.jsonl", "results.jsonl")] == before
+        assert play(cfg_of(tmp_path), rnd, [1], addr) == 0 and (rnd.dir / "DONE").exists() and len(played) == 6
     finally:
         srv.close()
