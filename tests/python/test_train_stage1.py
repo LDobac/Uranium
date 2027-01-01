@@ -431,6 +431,54 @@ def test_test_share_never_trained_k234_k321(tmp_path):
         train.train_items([d], root, train.read_subset(train.DataCfg(subset="bad.txt"), root))
 
 
+def _train_root(tmp_path):
+    from uranium import train
+    from uranium.shard import split
+    from uranium.shard.hashlist import write_hash_list
+
+    root = tmp_path / "root"
+    (root / split.HASHES).mkdir(parents=True)
+    (root / split.HASHES / split.HALF_ROUND_SEED.name).write_text("7\n")
+    for name in (split.TEST_ONLY_GAMES, split.TEST_ONLY_PROBE_TRUNKS, split.TEST_ONLY_B1_TRUNKS):
+        write_hash_list(root / name, [])
+    for g in range(1, 9):
+        _write_game(root / "shards" / "part_0", g)
+    (root / "shards" / "part_1").mkdir()
+    return root, train.data_folders(train.DataCfg(root="shards"), root)
+
+
+def test_part_without_readable_index_refused_041_r13(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    from uranium import train
+    from uranium.shard import INDEX
+
+    root, folders = _train_root(tmp_path)
+    assert [d.name for d in folders] == ["part_0", "part_1"]
+    with pytest.raises(FileNotFoundError, match="part_1"):
+        train.train_items(folders, root)
+    real = Path.stat
+
+    def broken(self, **kw):
+        if self.name == INDEX and self.parent.name == "part_0":
+            raise OSError(5, "Input/output error")
+        return real(self, **kw)
+
+    monkeypatch.setattr(Path, "stat", broken)
+    with pytest.raises(FileNotFoundError, match="part_0.*Input/output error"):
+        train.train_items(folders[:1], root)
+
+
+def test_part_with_empty_index_accepted_041_r13(tmp_path):
+    from uranium import train
+    from uranium.shard import INDEX_VERSION, INDEX, index_header
+
+    root, folders = _train_root(tmp_path)
+    (folders[1] / INDEX).write_bytes(index_header(INDEX_VERSION))
+    got = train.train_items(folders, root)
+    assert got and [it.key for it in got] == [it.key for it in train.train_items(folders[:1], root)]
+
+
 def test_belief_mix_range_and_fingerprint_r5_k260_k203():
     import hashlib
     import json

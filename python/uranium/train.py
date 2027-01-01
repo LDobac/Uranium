@@ -1364,8 +1364,16 @@ def load_model(model, path: Path) -> None:
 
 
 def train_items(folders: list[Path], shared_root: Path, subset: frozenset[str] | None = None) -> list:
-    from uranium.shard import split
+    from uranium.shard import INDEX, split
 
+    bad = []
+    for d in folders:
+        try:
+            (Path(d) / INDEX).stat()
+        except OSError as e:
+            bad.append(f"{d} ({type(e).__name__}: {e.strerror})")
+    if bad:
+        raise FileNotFoundError(f"{len(bad)} data folders without a readable {INDEX}, not started (041-R13): {'; '.join(bad)}")
     rules = split.load_rules(shared_root)
     out = [it for it in ld.catalog(folders) if split.share(it.meta, rules) == split.TRAIN]
     if subset is None:
