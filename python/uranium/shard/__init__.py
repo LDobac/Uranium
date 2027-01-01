@@ -578,7 +578,7 @@ def _rewrite_meta(folder: Path, f: BundleFolder, fn) -> int:
 class Reader:
     def __init__(self, folder: Path):
         self.folder = Path(folder)
-        self.entries, _ = read_index(self.folder)
+        self.entries, self.valid = read_index(self.folder)
 
     def _read(self, name: str, off: int, n: int) -> bytes:
         with open(self.folder / name, "rb") as f:

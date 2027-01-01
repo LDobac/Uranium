@@ -10,7 +10,7 @@ import numpy as np
 from uranium import cpp
 from uranium.step import STEP_FRAMES
 
-from . import GRID, MID, Entry, Reader, ShardError, last_stored_frame, needs_mid, train_steps
+from . import GRID, INDEX, MID, Entry, Reader, ShardError, last_stored_frame, needs_mid, train_steps
 
 PREFETCH_KEY = "URANIUM_BC_PREFETCH"
 DEFAULT_PREFETCH = 2
@@ -114,6 +114,8 @@ def catalog(folders: Iterable[Path]) -> list[Item]:
     for folder in folders:
         folder = Path(folder)
         r = Reader(folder)
+        if not r.valid or r.valid != (folder / INDEX).stat().st_size:
+            raise ShardError(f"{folder}: {INDEX} missing, unreadable, empty or cut short (048-R8)")
         for e in r.entries:
             if e.key in seen:
                 raise ShardError(f"{e.key[0]} p{e.key[1]}: in {seen[e.key]} and {folder}")

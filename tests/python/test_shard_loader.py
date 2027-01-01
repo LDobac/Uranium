@@ -107,6 +107,32 @@ def test_resume_from_saved_position_041_r40(data):
         assert rest == full[cut:]
 
 
+@pytest.mark.parametrize("how", ["missing", "unseen", "zero", "short_head", "cut_tail", "bad_last_crc"])
+def test_catalog_refuses_index_not_read_whole_048_r8(tmp_path, monkeypatch, how):
+    _write(tmp_path / "a", [(1, 40)])
+    _write(tmp_path / "b", [(2, 40), (3, 7)])
+    idx = tmp_path / "b" / sh.INDEX
+    raw = idx.read_bytes()
+    if how == "missing":
+        idx.unlink()
+    elif how == "unseen":
+        real = type(idx).is_file
+        monkeypatch.setattr(type(idx), "is_file", lambda self, **kw: self != idx and real(self, **kw))
+        assert idx.stat().st_size == len(raw)
+    else:
+        idx.write_bytes({"zero": b"", "short_head": raw[:5], "cut_tail": raw[:-3], "bad_last_crc": raw[:-1] + bytes([raw[-1] ^ 1])}[how])
+    with pytest.raises(sh.ShardError, match="index.bin missing, unreadable, empty or cut short") as e:
+        ld.catalog([tmp_path / "a", tmp_path / "b"])
+    assert str(tmp_path / "b") in str(e.value)
+
+
+def test_catalog_accepts_empty_part_048_r8(tmp_path):
+    want = _write(tmp_path / "a", [(1, 40), (2, 7)])
+    (tmp_path / "b").mkdir()
+    (tmp_path / "b" / sh.INDEX).write_bytes(sh.index_header(sh.INDEX_VERSION))
+    assert {it.key for it in ld.catalog([tmp_path / "a", tmp_path / "b"])} == set(want)
+
+
 @pytest.mark.parametrize("lanes", [1, 2])
 def test_resume_when_game_ends_at_batch_end_041_r40(tmp_path, lanes):
     _write(tmp_path / "e", [(7, 200), (8, 200), (9, 400)])
