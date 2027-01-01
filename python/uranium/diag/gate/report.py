@@ -401,6 +401,8 @@ def compare_full(a: Run, b: Run, keep=None, value_mask=None, baseline=None, n_bo
                  ridge: dict | None = None, baseline_ref=None, start_set: str = "all") -> dict:
     if a.keys() != b.keys():
         raise ValueError("paired comparison needs the same units in the same order (same data set)")
+    if min(int(r.meta.get("starts", 0)) for r in (a, b)) > 0 and a.meta.get("starts_sha256") != b.meta.get("starts_sha256"):
+        raise ValueError(f"{a.out}, {b.out}: start points differ (same --starts file needed, ①-9)")
     if (baseline is None) != (baseline_ref is None):
         raise ValueError("give the ①-9 baseline for both runs (each from its own start rows) or for neither")
     ra = report(a, keep, value_mask, baseline, n_boot, seed, ridge, start_set)

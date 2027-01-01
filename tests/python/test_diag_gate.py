@@ -590,6 +590,25 @@ def test_gate_report_half_round_k321_k333_050_r11_050_r3(tiny, ref_run, train_st
     json.dumps(cmp, allow_nan=True)
 
 
+def test_gate_compare_needs_same_start_points_050_r11(tiny, ref_run):
+    from uranium.diag.gate import report as gr
+
+    def run(**meta):
+        r = gr.Run(ref_run)
+        r.meta = {k: v for k, v in {**r.meta, **meta}.items() if v is not None}
+        return r
+
+    a = run()
+    assert a.meta["starts"] > 0 and a.meta["starts_sha256"]
+    for cur, ref in ((a, run(starts_sha256="0" * 64)), (a, run(starts_sha256=None)), (run(starts_sha256=None), a)):
+        with pytest.raises(ValueError, match="start points differ"):
+            gr.compare_full(cur, ref, n_boot=20)
+    want = json.dumps(gr.compare_full(a, a, n_boot=20))
+    for cur, ref in ((a, run()), (run(starts_sha256=None), run(starts_sha256=None)), (a, run(starts=0, starts_sha256="0" * 64))):
+        got = gr.compare_full(cur, ref, n_boot=20)
+        assert json.dumps(got) == want and got["diff"]["①-9"]["model.m32"]["crps"]["diff"] == 0.0
+
+
 def test_gate_branch_predictions_join(tiny, ref_run):
     from uranium.diag.gate import report as gr
 
