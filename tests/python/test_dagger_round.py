@@ -1231,6 +1231,15 @@ def test_041_r40_a_game_without_its_decision_record_is_played_again(tmp_path):
     assert D.merge(rd)["done"] and (rd / "games.jsonl").read_bytes() == before
 
 
+def test_041_r40_a_record_file_gone_before_the_merge_is_a_missing_record(tmp_path):
+    rnd = t0_round(tmp_path, 1)
+    pd = write_recorded(rnd, {})
+    (pd / "records" / "g4-p0.urd").unlink()
+    assert run.settled_games(D.load_plan(rnd.part_plan(1)), pd, True, True) == {1, 2, 3, 5, 6}
+    r = D.merge(rnd.dir)
+    assert r["no_record"] == [4] and r["final"] == 5 and not r["done"]
+
+
 def test_041_r40_a_round_planned_without_decision_records_keeps_its_games(tmp_path):
     rnd = t0_round(tmp_path, 1)
     info = json.loads((rnd.dir / D.INFO).read_text(encoding="utf-8"))
@@ -1239,3 +1248,43 @@ def test_041_r40_a_round_planned_without_decision_records_keeps_its_games(tmp_pa
     write_recorded(rnd, {3: ["no record"]})
     again = t0_round(tmp_path, 1)
     assert not again.recorded and D.merge(rnd.dir)["done"]
+
+
+@pytest.mark.cpp
+def test_041_r40_play_repeats_a_game_whose_record_was_not_written(tmp_path, monkeypatch):
+    from uranium import decisions
+    from test_runner_run import SpecTag
+
+    rnd = t0_round(tmp_path)
+    rd, plan = rnd.dir, rnd.plan
+    played: list = []
+    _, srv, addr = breaking_host(tmp_path, monkeypatch, breaking_game(set(), played))
+    real_end, real_write = SpecTag.end, run.write_durable
+    monkeypatch.setattr(run, "KEEP_PAUSE_S", 0.0)
+
+    def end(self, game, result):
+        out = real_end(self, game, result) or {}
+        if result.player_index != 0:
+            return out
+        blob = f"record {game.game_id}".encode()
+        return {**out, "policy": "model", decisions.KEY: decisions.info(blob, 1), decisions.BLOB_KEY: blob}
+
+    def write(path, data):
+        if path.name == "g2-p0.urd" and path.parent.parent.name == "p1":
+            raise OSError("drive gone")
+        real_write(path, data)
+
+    monkeypatch.setattr(SpecTag, "end", end)
+    monkeypatch.setattr(run, "write_durable", write)
+    cfg, p1 = cfg_of(tmp_path), D.part_dir(rd, 1)
+    try:
+        assert play(cfg, rnd, [2, 1], addr) != 0
+        assert (D.part_dir(rd, 2) / "DONE").exists() and not (p1 / "DONE").exists() and not (rd / "DONE").exists()
+        assert D.merge(rd)["no_record"] == [3]
+        first = len(played)
+        assert play(cfg, rnd, [1, 2], addr) == 0
+        assert played[first:] == [(plan.seed_of(3), run.hostd_id(2, 1))]
+        assert (rd / "DONE").exists() and decisions.Records(rd).missing(range(1, 7)) == []
+        assert decisions.Records(rd).read(3) == f"record {run.hostd_id(2, 1)}".encode()
+    finally:
+        srv.close()

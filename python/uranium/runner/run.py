@@ -131,10 +131,17 @@ def mark_no_replay(plan: Plan, record: dict, replays: Path) -> bool:
     return True
 
 
-def unrecorded(sessions: list[dict]) -> set[int]:
-    from uranium.decisions import KEY
+def unrecorded(sessions: list[dict], folder: Path) -> set[int]:
+    from uranium.decisions import KEY, file_name
 
-    return {s["game_id"] for s in sessions if s.get("policy") == "model" and KEY not in s}
+    def kept(s: dict) -> bool:
+        attempt, game = divmod(s["game_id"], ATTEMPT_STRIDE)
+        try:
+            return KEY in s and (folder / file_name(game, attempt, int(s["player_index"]))).stat().st_size > 0
+        except FileNotFoundError:
+            return False
+
+    return {s["game_id"] for s in sessions if s.get("policy") == "model" and not kept(s)}
 
 
 def mark_no_record(record: dict, missing: set[int]) -> bool:
@@ -172,7 +179,7 @@ def given_up(plan: Plan, records: list[dict], ended: dict[int, int], replays: Pa
 def lost_games(plan: Plan, out: Path, recorded: bool = False) -> tuple[set[int], dict[int, str], dict[int, list[str]]]:
     records, replays = read_records(out / "games.jsonl"), out / "replays"
     sessions = last_attempt_sessions(report.lines(out / "results.jsonl"))
-    ended, missing = ended_sessions(sessions), unrecorded(sessions) if recorded else set()
+    ended, missing = ended_sessions(sessions), unrecorded(sessions, out / "records") if recorded else set()
     left = {g: why for g, r in latest(records).items() if (why := broken_try(plan, r, ended, replays, missing)) is not None}
     return done_games(records), left, given_up(plan, records, ended, replays, missing)
 

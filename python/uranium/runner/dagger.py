@@ -438,7 +438,7 @@ def merge(rd: Path, guard=None) -> dict:
         part_records = run.read_records(pd / "games.jsonl")
         part_sessions = [s for s in report.lines(pd / "results.jsonl") if isinstance(s.get("game_id"), int)]
         last = run.last_attempt_sessions(part_sessions)
-        ended, missing = run.ended_sessions(last), run.unrecorded(last) if rnd.recorded and not merged else set()
+        ended, missing = run.ended_sessions(last), run.unrecorded(last, pd / "records") if rnd.recorded and not merged else set()
         broken = {g: held[n] for g, n in enumerate(nums, 1) if n in held} if merged else run.given_up(part_plan, part_records, ended, pd / "replays", missing)
         for pg, r in sorted(run.latest(part_records).items()):
             if not 1 <= pg <= len(nums):

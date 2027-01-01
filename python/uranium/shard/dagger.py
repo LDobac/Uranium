@@ -222,7 +222,10 @@ def parts_record(rd: Path, parts: int) -> dict:
 def has_records(rd: Path) -> bool:
     from uranium.runner import dagger as rounds
 
-    return rounds.load(rd).recorded
+    recorded = rounds.load(rd).recorded
+    if not recorded and (rd / "records").is_dir():
+        log(f"[dagger-shard] WARNING: {rd} was planned without decision records: built from the replay commands, its records/ is not used (048-R6)")
+    return recorded
 
 
 def build_part(rd: Path, root: Path, work: Path, part: int, parts: int, check_rate: float | None = None, guard=None) -> int:
