@@ -29,6 +29,8 @@ ONLY_LOST_LEFT = 4
 CAPACITY_PAUSE_S = 2.0
 FREED_WAIT_S = 0.2
 CONNECT_TIMEOUT_S = 10.0
+HOSTD_PING_S = 60.0
+HOSTD_SILENT_S = 600.0
 ATTEMPT_STRIDE = 10_000_000
 
 
@@ -205,14 +207,17 @@ class HostConn:
     def __init__(self, addr: str):
         host, _, port = addr.rpartition(":")
         self.sock = socket.create_connection((host.strip("[]"), int(port)), timeout=CONNECT_TIMEOUT_S)
-        self.sock.settimeout(None)
         self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-        self.rfile = self.sock.makefile("rb")
+        self.rfile = self.sock.makefile("rb", buffering=0)
         self.wlock = threading.Lock()
-        self.send(Message("hello", {"control_version": control.CONTROL_VERSION}))
-        m = self.recv()
-        if m.kind != "hello":
-            raise RunError(f"hostd {addr}: {m.kind} {m.body}")
+        try:
+            self.send(Message("hello", {"control_version": control.CONTROL_VERSION}))
+            m = self.recv()
+            if m.kind != "hello":
+                raise RunError(f"hostd {addr}: {m.kind} {m.body}")
+        except BaseException:
+            self.close()
+            raise
 
     def send(self, m: Message) -> None:
         data = control.encode(m)
@@ -222,8 +227,31 @@ class HostConn:
     def recv(self) -> Message:
         return control.read_message(self.rfile.read)
 
+    def wait_finished(self, game_id: int, wall_timeout_s: float) -> Message:
+        end = time.monotonic() + wall_timeout_s + HOSTD_SILENT_S
+        silent = 0.0
+        while True:
+            self.sock.settimeout(HOSTD_PING_S)
+            try:
+                self.sock.recv(1, socket.MSG_PEEK)
+            except TimeoutError:
+                silent += HOSTD_PING_S
+                if silent >= HOSTD_SILENT_S:
+                    raise TimeoutError(f"no answer for {HOSTD_SILENT_S:g} s") from None
+                if time.monotonic() >= end:
+                    raise TimeoutError(f"no game result {HOSTD_SILENT_S:g} s after its wall clock limit of {wall_timeout_s} s") from None
+                self.send(Message("status"))
+                continue
+            self.sock.settimeout(HOSTD_SILENT_S)
+            m = self.recv()
+            silent = 0.0
+            if m.kind == "finished" and m.body.get("game_id") == game_id:
+                self.sock.settimeout(CONNECT_TIMEOUT_S)
+                return m
+
     def close(self) -> None:
         try:
+            self.rfile.close()
             self.sock.close()
         except OSError:
             pass
@@ -430,9 +458,24 @@ def play(conn: HostConn, addr: str, oss_ids: dict[str, str], sh: Shared, g: _Gam
         sh.agent_lost.append(str(e))
         sh.queue.stopping.set()
         return False
+    gid = job.spec.game_id
+
+    def lost(e: Exception) -> bool:
+        with sh.lock:
+            sh.inflight.pop(gid, None)
+        for agent, _ in agents:
+            drop_sessions(sh, agent, hid, gid)
+        g.end(sh.record(job, addr, "Aborted", f"{HOSTD_LOST}: {e}", 0, oss_ids), None)
+        log(f"[run] game {gid} Aborted: hostd {addr} lost")
+        return False
+
     try:
         conn.send(Message("start_game", {"spec": replace(job.spec, game_id=hid).to_json()}))
         m = conn.recv()
+        while m.kind == "status":
+            m = conn.recv()
+    except TimeoutError as e:
+        return lost(e)
     except (OSError, EOFError, control.ControlError) as e:
         g.requeue()
         log(f"[run] hostd {addr} lost: {e}")
@@ -449,24 +492,14 @@ def play(conn: HostConn, addr: str, oss_ids: dict[str, str], sh: Shared, g: _Gam
         g.requeue()
         log(f"[run] hostd {addr}: unexpected {m.kind}")
         return False
-    gid = job.spec.game_id
     with sh.lock:
         sh.inflight[gid] = (conn, hid)
-    if sh.hard_stop.is_set():
-        conn.send(Message("stop_game", {"game_id": hid}))
-    while True:
-        try:
-            m = conn.recv()
-        except (OSError, EOFError, control.ControlError) as e:
-            with sh.lock:
-                sh.inflight.pop(gid, None)
-            for agent, _ in agents:
-                drop_sessions(sh, agent, hid, gid)
-            g.end(sh.record(job, addr, "Aborted", f"{HOSTD_LOST}: {e}", 0, oss_ids), None)
-            log(f"[run] game {gid} Aborted: hostd {addr} lost")
-            return False
-        if m.kind == "finished" and m.body.get("game_id") == hid:
-            break
+    try:
+        if sh.hard_stop.is_set():
+            conn.send(Message("stop_game", {"game_id": hid}))
+        m = conn.wait_finished(hid, job.spec.wall_timeout_s)
+    except (OSError, EOFError, control.ControlError) as e:
+        return lost(e)
     with sh.lock:
         sh.inflight.pop(gid, None)
     outcome = m.body.get("outcome", "Aborted")

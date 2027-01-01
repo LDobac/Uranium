@@ -641,3 +641,185 @@ def test_020_r15_queue_counts_per_host_and_frees_on_requeue():
     q.stopping.set()
     waiting.join(5)
     assert got[1] is None
+
+
+class StuckHostd:
+    def __init__(self, tmp_path: Path, play, at: str | None = None, max_games: int = 1):
+        self.gate = threading.Event()
+        self.conns = []
+        cfg = Config(listen="127.0.0.1:0", bwapi_dir=tmp_path, bridge_lib=tmp_path, data_dir=tmp_path, maps_dir=tmp_path, max_games=max_games,
+                     work_dir=tmp_path / "w", oss_bots_dir=None)
+        host, me = server.Host(cfg, None, play), self
+
+        class Conn(server.Connection):
+            began = False
+
+            def handle(self, m):
+                if m.kind == at:
+                    me.gate.wait(60)
+                return super().handle(m)
+
+            def send(self, m):
+                if at == "mute" and m.kind == "finished":
+                    return
+                if at == "game" and self.began:
+                    me.gate.wait(60)
+                self.began |= m.kind == "started"
+                super().send(m)
+
+        self.srv = server.listen("127.0.0.1:0")
+        self.addr = f"127.0.0.1:{self.srv.getsockname()[1]}"
+
+        def accept():
+            while True:
+                try:
+                    sock, _ = self.srv.accept()
+                except OSError:
+                    return
+                c = Conn(host, sock)
+                self.conns.append(threading.Thread(target=c.serve, daemon=True))
+                self.conns[-1].start()
+
+        threading.Thread(target=accept, daemon=True).start()
+
+    def close(self):
+        self.gate.set()
+        self.srv.close()
+
+
+def short_waits(monkeypatch):
+    monkeypatch.setattr(run, "CONNECT_TIMEOUT_S", 1.0)
+    monkeypatch.setattr(run, "HOSTD_PING_S", 0.1, raising=False)
+    monkeypatch.setattr(run, "HOSTD_SILENT_S", 0.6, raising=False)
+
+
+def within(seconds: float, fn):
+    got = []
+    t = threading.Thread(target=lambda: got.append(fn()), daemon=True)
+    t.start()
+    t.join(seconds)
+    assert got, f"still waiting after {seconds} s"
+    return got[0]
+
+
+def small_plan(tmp_path: Path, games: int, head: str = "") -> Path:
+    pf = tmp_path / "small.toml"
+    pf.write_text(PLAN.split("[[matchup]]")[0] + head + "\n[[matchup]]" + PLAN.split("[[matchup]]")[1].replace("games = 6", f"games = {games}"), encoding="utf-8")
+    return pf
+
+
+def test_020_r23_hostd_that_never_answers_the_handshake_is_skipped(tmp_path, monkeypatch):
+    short_waits(monkeypatch)
+    bad = StuckHostd(tmp_path / "a", fake_game(0.01), "hello")
+    srv, good = start_hostd(tmp_path / "b", 0.01)
+    try:
+        hosts = [P.HostEntry(bad.addr), P.HostEntry(good)]
+        assert within(30, lambda: run.run_plan(small_plan(tmp_path, 4), tmp_path / "out", hosts, install_signals=False)) == 0
+        assert {r["host"] for r in final(tmp_path / "out").values()} == {good}
+    finally:
+        bad.close()
+        srv.close()
+
+
+@pytest.mark.parametrize("at, said", [("start_game", "hostd lost: timed out"), ("game", "hostd lost: no answer for 0.6 s"),
+                                      ("mute", "hostd lost: no game result 0.6 s after its wall clock limit of 1 s")])
+def test_020_r15_r23_silent_hostd_game_is_lost_and_played_again_with_its_seed(tmp_path, monkeypatch, at, said):
+    short_waits(monkeypatch)
+    bad = StuckHostd(tmp_path / "a", fake_game(0.01), at)
+    srv, good = start_hostd(tmp_path / "b", 0.01)
+    pf, out = small_plan(tmp_path, 3, "wall_timeout_s = 1\n"), tmp_path / "out"
+    try:
+        assert within(30, lambda: run.run_plan(pf, out, [P.HostEntry(bad.addr)], install_signals=False)) == 1
+        first = run.read_records(out / "games.jsonl")
+        assert [(r["outcome"], r["detail"]) for r in first] == [("Aborted", said)] and not run.is_final(first[0])
+        bad.gate.set()
+        assert within(30, lambda: run.run_plan(pf, out, [P.HostEntry(good)], install_signals=False)) == 0
+        recs = run.read_records(out / "games.jsonl")
+        again = [r for r in recs if r["game_id"] == first[0]["game_id"]]
+        assert [r["seed"] for r in again] == [first[0]["seed"]] * 2 and [r["hostd_id"] // run.ATTEMPT_STRIDE for r in again] == [0, 1]
+        assert sorted(r["seed"] for r in recs if run.is_final(r)) == [501, 502, 503]
+    finally:
+        bad.close()
+        srv.close()
+
+
+def test_020_r3_long_games_on_a_live_hostd_are_not_cut(tmp_path, monkeypatch):
+    short_waits(monkeypatch)
+    srv, addr = start_hostd(tmp_path, 1.5, max_games=1)
+    try:
+        assert within(60, lambda: run.run_plan(small_plan(tmp_path, 3), tmp_path / "out", [P.HostEntry(addr)], install_signals=False)) == 0
+        assert [r["outcome"] for r in run.read_records(tmp_path / "out" / "games.jsonl")] == ["Finished"] * 3
+    finally:
+        srv.close()
+
+
+def test_020_r1_late_status_answer_is_not_read_as_the_next_start_answer(tmp_path, monkeypatch):
+    srv, addr = start_hostd(tmp_path, 0.01, max_games=1)
+    real = run.HostConn.wait_finished
+
+    def wait(self, *a):
+        m = real(self, *a)
+        self.send(run.Message("status"))
+        return m
+
+    monkeypatch.setattr(run.HostConn, "wait_finished", wait)
+    try:
+        assert within(30, lambda: run.run_plan(small_plan(tmp_path, 3), tmp_path / "out", [P.HostEntry(addr)], install_signals=False)) == 0
+        assert len(run.read_records(tmp_path / "out" / "games.jsonl")) == 3
+    finally:
+        srv.close()
+
+
+@pytest.mark.cpp
+def test_020_r23_late_result_of_a_lost_try_is_not_counted(tmp_path, monkeypatch):
+    from test_agent_server import _bridge
+
+    from uranium.runner import agent as ag
+
+    short_waits(monkeypatch)
+    real = ag.LocalAgent.__init__
+    monkeypatch.setattr(ag.LocalAgent, "__init__", lambda self, listen, results, public=None, policies=None:
+                        real(self, "127.0.0.1:0", results, None, {"t0": SpecTag()}))
+    out = tmp_path / "out"
+    late = threading.Event()
+    wait_for = {"lost": True}
+
+    def bridge(spec):
+        _bridge(spec.players[0].agent_addr, spec.game_id, 0, 3, {})
+        return game.Result(spec.game_id, "Finished", "", [0, 0], 1, f"rep{spec.game_id}".encode())
+
+    def old_play(cfg, platform, spec, stop):
+        bad.gate.wait(60)
+        r = bridge(spec)
+        late.set()
+        return r
+
+    def good_play(cfg, platform, spec, stop):
+        end = time.monotonic() + 30
+        while wait_for["lost"] and time.monotonic() < end and not any("hostd lost" in (r["detail"] or "") for r in run.read_records(out / "games.jsonl")):
+            time.sleep(0.02)
+        bad.gate.set()
+        late.wait(30)
+        return bridge(spec)
+
+    bad = StuckHostd(tmp_path / "a", old_play, "game")
+    good = StuckHostd(tmp_path / "b", good_play)
+    pf = tmp_path / "p.toml"
+    pf.write_text(T0_PLAN.replace("games = 4", "games = 2").replace("seed_base = 700", "seed_base = 700\nsave_replay = true"), encoding="utf-8")
+    try:
+        assert within(60, lambda: run.run_plan(pf, out, [P.HostEntry(bad.addr), P.HostEntry(good.addr)], install_signals=False)) == 1
+        lost = next(r for r in run.read_records(out / "games.jsonl") if r["outcome"] == "Aborted")
+        n = lost["game_id"]
+        assert late.is_set() and n in [s["game_id"] for s in report.lines(out / "results.jsonl")], "the lost try did end and report its session"
+        assert sorted(final(out)) == [3 - n] and not (out / "replays" / f"g{n}.rep").exists()
+        wait_for["lost"] = False
+        assert within(60, lambda: run.run_plan(pf, out, [P.HostEntry(good.addr)], install_signals=False)) == 0
+        recs = run.read_records(out / "games.jsonl")
+        assert sorted(r["game_id"] for r in recs if run.is_final(r)) == [1, 2] and len(recs) == 3
+        assert (out / "replays" / f"g{n}.rep").read_bytes() == f"rep{run.hostd_id(n, 1)}".encode()
+        pl = P.load_plan(pf)
+        row, = report.summarize(pl, recs, report.lines(out / "results.jsonl")).values()
+        assert row.games == 2 and len(row.minutes) == 2 and row.disagree == 0
+    finally:
+        bad.close()
+        good.close()

@@ -773,3 +773,42 @@ def test_020_r15_bot_limit_counts_games_of_the_worker_before(tmp_path):
     again = _source(job, None)
     again.refresh(J.LedgerState(done={(0, g): J.hostd_id(0, g, 0) for g in (1, 4)}), J.Flights())
     assert [J.key_of(k.spec.game_id) for k in (again.next("A"), again.next("A"))] == [(0, 2), (0, 5)], "a restart goes on in the same order"
+
+
+@pytest.mark.parametrize("at", ["start_game", "game"])
+def test_020_r15_silent_hostd_game_goes_to_another_host_in_the_same_job(tmp_path, monkeypatch, at):
+    from test_runner_run import StuckHostd, fake_game, short_waits, within
+
+    short_waits(monkeypatch)
+    bad = StuckHostd(tmp_path / "a", fake_game(0.01), at)
+    srv, good = start_hostd(tmp_path / "b", 0.05)
+    d = make_job(tmp_path, bad.addr, games=(4, 2))
+    (d / "hosts.toml").write_text(f'[[host]]\naddr = "{bad.addr}"\n\n[[host]]\naddr = "{good}"\n', encoding="utf-8")
+    real = run.capabilities
+    asked = []
+
+    def once(addr):
+        asked.append(addr)
+        if addr == bad.addr and asked.count(addr) > 1:
+            raise OSError("down")
+        return real(addr)
+
+    monkeypatch.setattr(run, "capabilities", once)
+    w = worker(tmp_path, d, "hA")
+    try:
+        assert w.wait_lease() == "lease"
+        assert within(60, w.dispatch) == "done"
+        recs = J.read_records(w.job)
+        lost = [r.line for r in recs if "hostd lost" in (r.line.get("detail") or "")]
+        assert len(lost) == 1 and lost[0]["retry"] is True and lost[0]["host"] == bad.addr
+        ends = [r.line for r in recs if not r.line.get("retry")]
+        assert sorted(r["seed"] for r in ends) == [101, 102, 103, 104, 201, 202] and {r["host"] for r in ends} == {good}
+        before = len(recs)
+        bad.gate.set()
+        for t in bad.conns:
+            t.join(10)
+        assert len(J.read_records(w.job)) == before
+    finally:
+        bad.close()
+        w.close()
+        srv.close()
