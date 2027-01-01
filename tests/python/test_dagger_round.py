@@ -1,3 +1,4 @@
+import hashlib
 import json
 import os
 import subprocess
@@ -1018,3 +1019,169 @@ def test_048_r6_records_of_left_out_games_stay_out_of_the_round(tmp_path):
     assert D.merge(rd)["lost"] == []
     assert sorted(p.name for p in (rd / "records").iterdir()) == ["g1-p0.urd", "g2-a1-p0.urd"]
     assert decisions.Records(rd).read(2) == b"record 2 1"
+
+
+def write_tries(rnd: D.Round, tries: dict[int, list[str]]) -> Path:
+    pd = D.part_dir(rnd.dir, 1)
+    (pd / "replays").mkdir(exist_ok=True)
+    games, sessions = [], []
+    for n in range(1, 7):
+        for a, what in enumerate(tries.get(n, ["ok"])):
+            hid, name = run.hostd_id(n, a), run.replay_name(n, a)
+            outcome, _, detail = what.partition(": ") if ": " in what else ("Finished", "", None)
+            played = outcome == "Finished"
+            kept = played and what not in ("no replay", "both")
+            games.append({"game_id": n, "hostd_id": hid, "matchup": 0 if n < 3 else 1, "seed": rnd.plan.seed_of(n), "map": "m", "outcome": outcome,
+                          "detail": detail, **({"replay": name if kept else None} if played else {})})
+            if kept:
+                (pd / "replays" / name).write_bytes(f"rep{hid}".encode())
+            sessions += [{"game_id": hid, "slot": s, "player_index": s, "winner": 0, "error": 0,
+                          "end_frame": None if s == 0 and what in ("lost", "both") or not played else 900} for s in range(1 if n < 3 else 2)]
+    write_lines(pd / "games.jsonl", games)
+    write_lines(pd / "results.jsonl", sessions)
+    return pd
+
+
+LOST, GONE = run.SESSION_LOST, run.REPLAY_MISSING
+
+
+@pytest.mark.parametrize("tries,why", [
+    (["lost"] * 4, [LOST] * 4),
+    (["no replay"] * 4, [GONE] * 4),
+    (["lost", "no replay", "both", "no replay"], [LOST, GONE, LOST, GONE]),
+    (["lost"] * 3, None),
+    (["lost", "no replay", "lost", "ok"], None),
+    (["lost"] * 3 + ["Stopped: x"], None),
+    (["lost"] * 3 + ["Aborted: hostd lost: timed out"], None),
+    (["Aborted: bridge never connected (0 of 1 sessions)"] * 5, None),
+    (["Rejected: configuration quarantined"] * 5, None),
+    (["Stopped: x", "lost", "Aborted: hostd lost: timed out", "no replay", "Stopped: x", "lost", "lost"], [LOST, GONE, LOST, LOST]),
+    (["lost"] * 4 + ["Aborted: hostd lost: timed out"], [LOST] * 4),
+    (["lost"] * 5 + ["ok"], None),
+])
+def test_041_r40_only_broken_tries_count_to_giving_a_game_up(tmp_path, tries, why):
+    rnd = t0_round(tmp_path, 1)
+    rd = rnd.dir
+    pd = write_tries(rnd, {3: tries})
+    _, _, gave = run.lost_games(D.load_plan(rnd.part_plan(1)), pd)
+    assert gave == ({3: why} if why else {})
+    settled = why is not None or tries[-1] == "ok"
+    assert D.part_done(rnd, 1) is False
+    (pd / "DONE").write_bytes(b"")
+    assert D.part_done(rnd, 1) == settled
+    r = D.merge(rd)
+    assert (r["done"], (rd / "DONE").exists(), r["missing"]) == (settled, settled, 0 if settled else 1)
+    assert r["gave_up"] == ([3] if why else []) and r["final"] == (6 if tries[-1] == "ok" else 5)
+    if why:
+        assert r["lost"] == r["no_replay"] == [] and D.all_recorded(rnd, 1)
+        g3 = jsonl(rd / "games.jsonl")[2]
+        assert (g3["outcome"], g3["no_result"], g3["gave_up"]) == ("Aborted", why[-1], why)
+        assert not (rd / "replays" / "g3.rep").exists() and not any(s["part_hostd_id"] % run.ATTEMPT_STRIDE == 3 for s in jsonl(rd / "results.jsonl"))
+
+
+def test_041_r40_a_given_up_game_does_not_finish_a_round_with_another_game_missing(tmp_path):
+    rnd = t0_round(tmp_path, 1)
+    for other in ("Stopped: x", "Aborted: hostd lost: timed out", "lost"):
+        write_tries(rnd, {3: ["lost"] * 4, 5: [other]})
+        r = D.merge(rnd.dir)
+        assert r["gave_up"] == [3] and r["missing"] == 1 and not r["done"] and not (rnd.dir / "DONE").exists()
+    pd = D.part_dir(rnd.dir, 1)
+    write_lines(pd / "games.jsonl", [g for g in run.read_records(pd / "games.jsonl") if g["game_id"] != 5])
+    assert not D.merge(rnd.dir)["done"]
+
+
+def test_041_r40_an_unreadable_replay_of_an_earlier_try_is_not_a_broken_try(tmp_path, monkeypatch):
+    rnd = t0_round(tmp_path, 1)
+    pd = write_tries(rnd, {3: ["ok", "no replay", "no replay", "no replay"]})
+    with monkeypatch.context() as m:
+        drive_outage(m, "g3.rep", 0)
+        for ask in (lambda: run.settled_games(rnd.plan, pd, redo_lost=True), lambda: D.merge(rnd.dir)):
+            with pytest.raises(OSError, match="drive gone"):
+                ask()
+    assert not (rnd.dir / "games.jsonl").exists()
+    assert D.merge(rnd.dir)["gave_up"] == []
+
+
+def test_041_r40_a_done_round_keeps_its_given_up_games(tmp_path):
+    rnd = t0_round(tmp_path, 1)
+    rd = rnd.dir
+    pd = write_tries(rnd, {3: ["lost", "no replay", "lost", "no replay"], 4: ["lost", "lost", "lost", "ok"]})
+    assert D.merge(rd)["done"]
+    files = [rd / f for f in ("games.jsonl", "results.jsonl", "summary.md")]
+    before, state = [f.read_bytes() for f in files], D.status(rd)
+    assert "5 of 6 final, 1 given up: [3]" in state
+    for f in (pd / "replays").iterdir():
+        f.unlink()
+    r = D.merge(rd)
+    assert r["done"] and r["final"] == 5 and r["gave_up"] == [3]
+    assert [f.read_bytes() for f in files] == before and D.status(rd) == state
+
+
+def test_041_r40_merge_cut_before_done_gives_the_same_round(tmp_path, monkeypatch):
+    rnd = t0_round(tmp_path, 1)
+    rd = rnd.dir
+    write_tries(rnd, {3: ["lost"] * 4})
+    real = D.write_durable
+
+    def cut(path, data):
+        if path.name == "DONE":
+            raise KeyboardInterrupt
+        real(path, data)
+
+    with monkeypatch.context() as m:
+        m.setattr(D, "write_durable", cut)
+        with pytest.raises(KeyboardInterrupt):
+            D.merge(rd)
+    files = [rd / f for f in ("games.jsonl", "results.jsonl", "summary.md")]
+    before = [f.read_bytes() for f in files]
+    assert not (rd / "DONE").exists()
+    assert D.merge(rd)["done"] and (rd / "DONE").exists() and [f.read_bytes() for f in files] == before
+
+
+@pytest.mark.cpp
+@pytest.mark.parametrize("cut", [False, True])
+def test_041_r40_a_game_broken_four_times_is_given_up_and_the_round_ends(tmp_path, monkeypatch, capsys, cut):
+    from dataclasses import replace
+
+    from uranium.replay import header as rheader
+    from uranium.shard import dagger as S
+    from uranium.shard import teacher as T
+
+    rnd = t0_round(tmp_path)
+    rd, plan = rnd.dir, rnd.plan
+    p1, seed = D.part_dir(rd, 1), plan.seed_of(3)
+    played: list = []
+    broken = breaking_game({(seed, 1)}, played)
+    h, srv, addr = breaking_host(tmp_path, monkeypatch, broken)
+    cfg = cfg_of(tmp_path)
+    try:
+        for _ in range(3):
+            assert play(cfg, rnd, [1, 2], addr) == 1 and not (rd / "DONE").exists()
+        if cut:
+            h.run_game = lambda *a: replace(broken(*a), outcome="Stopped", replay=None)
+            assert play(cfg, rnd, [1, 2], addr) == 130 and not (rd / "DONE").exists()
+            h.run_game = broken
+            (p1 / "replays" / "g2-a4.rep").write_bytes(b"replay saved, play killed before the record")
+            with open(p1 / "results.jsonl", "a", encoding="utf-8") as f:
+                f.write(json.dumps({"game_id": run.hostd_id(2, 4), "slot": 0, "player_index": 0, "end_frame": None, "error": 0, "routed_ns": 1}) + "\n")
+        capsys.readouterr()
+        assert play(cfg, rnd, [1, 2], addr) == 0
+        assert "5 of 6 games final, DONE, given up: [3]" in "".join(capsys.readouterr())
+        assert (p1 / "DONE").exists() and (rd / "DONE").exists() and len([p for p in played if p[0] == seed]) == 4 + cut
+        n = len(played)
+        assert play(cfg, rnd, [1, 2], addr) == 0 and len(played) == n
+    finally:
+        srv.close()
+    games = {g["game_id"]: g for g in jsonl(rd / "games.jsonl")}
+    assert {g: (x["outcome"], x.get("gave_up")) for g, x in games.items()} == {
+        **{g: ("Finished", None) for g in (1, 2, 4, 5, 6)}, 3: ("Aborted", [LOST] * 4)}
+    assert sorted(p.name for p in (rd / "replays").iterdir()) == [f"g{g}.rep" for g in (1, 2, 4, 5, 6)]
+    md = (rd / "summary.md").read_text(encoding="utf-8")
+    assert "given up after 3 more tries (left out for good, 041-R40): 1 games: g3 (part 1, session lost x4)" in md and "played again by" not in md
+    assert "part 1: 2 of 3 final, 1 given up: [3], DONE" in D.status(rd)
+    monkeypatch.setattr(T, "scan_bytes", lambda data: {"sha256": hashlib.sha256(data).hexdigest(), "frames": 900, "players": [
+        {"id": 0, "race": rheader.RACE_TERRAN, "name": b"p0-t0".hex()}, {"id": 1, "race": rheader.RACE_ZERG, "name": b"p1-zz".hex()}]})
+    got = S.write_list(rd, tmp_path)
+    assert got["games"] == 6 and got["kept"] == 5 and len(S.list_keys(rd)) == 5
+    assert "g3.rep" not in (rd / S.LIST).read_text(encoding="utf-8")
+    assert [(x["game_id"], x["why"]) for x in jsonl(rd / S.DECISIONS) if not x["keep"]] == [(3, "outcome Aborted keeps no replay (020-R15)")]
