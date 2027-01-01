@@ -68,6 +68,7 @@ class Plan:
     mix_base: str
     cells: list = field(default_factory=list)
     mix_world: float | None = None
+    exclude: str = ""
 
     def by_name(self) -> dict:
         return {c.name: c for c in self.cells}
@@ -99,6 +100,7 @@ def load_plan(path: Path) -> Plan:
                 str(c.pop("bc_subset")), str(c.pop("mix_subset")), str(c.pop("val_list")), str(c.pop("bc_base")), str(c.pop("mix_base")), cells)
     mw = c.pop("mix_world", None)
     plan.mix_world = None if mw is None else float(mw)
+    plan.exclude = str(c.pop("exclude", ""))
     if c:
         raise ValueError(f"{path}: unknown keys {sorted(c)} in [common]")
     if not plan.val_list:
@@ -165,6 +167,8 @@ def check_cell_config(plan: Plan, cell: Cell, root: Path) -> list[str]:
         bad.append("epochs set: a cell ends at total updates (041-R37)")
     if data.subset != plan.subset_of(cell.kind):
         bad.append(f"[data] subset {data.subset!r}, the {cell.kind} cells train on {plan.subset_of(cell.kind)!r} (041-R37)")
+    if data.exclude != plan.exclude:
+        bad.append(f"[data] exclude {data.exclude!r} != common.exclude {plan.exclude!r}: every cell leaves out the same games (041-R37)")
     if sorted(data.sources) != sorted(plan.sources):
         bad.append(f"[data] sources {data.sources} != common.sources {plan.sources}")
     if sorted(s2.teacher_sources) != sorted(plan.teacher_sources):
@@ -205,11 +209,12 @@ def _gate_check(meta: dict, where, data_tag: str, layout: tuple | None, policy: 
         raise ValueError(f"{where}: a stage 2 cell pass needs the BC rows: gate run --policy (041-R37)")
 
 
-def cell_digest(path: Path, kind: str) -> dict:
+def cell_digest(path: Path, kind: str, exclude: str = "") -> dict:
     from uranium import train, train2
 
     cfg, data, net, s2 = load_cell(path)
-    return {"train": train.config_digest(asdict(cfg), net), "stage2": json.loads(json.dumps(train2.stage2_record(s2))), "sources": sorted(data.sources), "cell": kind}
+    return {"train": train.config_digest(asdict(cfg), net), "stage2": json.loads(json.dumps(train2.stage2_record(s2))), "sources": sorted(data.sources), "cell": kind,
+            "exclude": exclude}
 
 
 def gate_digest(meta: dict) -> dict:
@@ -219,7 +224,7 @@ def gate_digest(meta: dict) -> dict:
     if ts is None or meta.get("train_config") is None:
         raise ValueError("the gate pass does not record the checkpoint stage 2 config: run gate again with this code (041-R37)")
     return {"train": train.config_digest(meta["train_config"], meta.get("train_net") or {}), "stage2": ts.get("stage2"),
-            "sources": sorted(ts.get("sources") or []), "cell": ts.get("cell")}
+            "sources": sorted(ts.get("sources") or []), "cell": ts.get("cell"), "exclude": ts.get("exclude") or ""}
 
 
 def run_metrics(run, w: np.ndarray) -> dict:
@@ -233,8 +238,9 @@ def run_metrics(run, w: np.ndarray) -> dict:
 
 
 class Results:
-    def __init__(self, root: Path, n_boot: int, seed: int, data_tag: str):
+    def __init__(self, root: Path, n_boot: int, seed: int, data_tag: str, exclude: str = ""):
         self.root = Path(root)
+        self.exclude = exclude
         self.n_boot, self.seed, self.data_tag = n_boot, seed, data_tag
         self.layout = None
         self.keys = None
@@ -399,7 +405,7 @@ def build_table(plan: Plan, cfg_root: Path, res: Results) -> dict:
     cells = sorted(plan.cells, key=lambda c: c.order)
     for c in cells:
         cfg, _, _, _ = load_cell(cfg_root / c.config)
-        res.expect[c.name] = {"update": cfg.total, "digest": cell_digest(cfg_root / c.config, c.kind), "config": c.config}
+        res.expect[c.name] = {"update": cfg.total, "digest": cell_digest(cfg_root / c.config, c.kind, res.exclude), "config": c.config}
     stage1 = res.metrics(STAGE1)
     rows = {c.name: _cell_row(plan, c, cfg_root, res, stage1) for c in cells if c.kind == "bc"}
     groups = {}
@@ -440,7 +446,7 @@ def build_table(plan: Plan, cfg_root: Path, res: Results) -> dict:
                     raise ValueError(f"{path}: not the combo of the current winners {axes} (compare2 combine --table again)")
                 cc = Cell(COMBO, str(path.resolve()), "mix", COMBO, max(c.order for c in cells) + 1, note="+".join(axes))
                 cfg, _, _, _ = load_cell(path)
-                res.expect[COMBO] = {"update": cfg.total, "digest": cell_digest(path, "mix"), "config": str(path)}
+                res.expect[COMBO] = {"update": cfg.total, "digest": cell_digest(path, "mix", res.exclude), "config": str(path)}
                 rows[COMBO] = _cell_row(plan, cc, cfg_root, res, stage1)
                 if res.metrics(COMBO) is None:
                     due.append({"cell": COMBO, "why": f"train2 --init <stage 1 end> --cell mix --config {path}, gate run --policy --val-list into {COMBO}/{GATE_END}"})
@@ -516,12 +522,13 @@ def markdown(t: dict) -> str:
 
 
 def table_main(a) -> int:
+    from uranium import train
     from uranium.diag.gate import round_eval
     from uranium.shard.hashlist import read_hash_list
 
     plan = load_plan(a.cells)
     tag = round_eval.list_tag(read_hash_list(_shared_path(plan.val_list, a.data_root)))
-    res = Results(a.root, a.boot, a.seed, tag)
+    res = Results(a.root, a.boot, a.seed, tag, train.subset_digest(read_exclude(plan, a.data_root)))
     t = build_table(plan, a.cfg_root, res)
     text = json.dumps(t, indent=1, default=float)
     if a.out_json:
@@ -562,6 +569,12 @@ def _shared_path(p: str, data_root: Path | None) -> Path:
 
         data_root = StorageConfig.from_env().shared
     return Path(data_root) / path
+
+
+def read_exclude(plan: Plan, data_root: Path | None) -> frozenset[str] | None:
+    from uranium.shard.hashlist import read_hash_list
+
+    return read_hash_list(_shared_path(plan.exclude, data_root)) if plan.exclude else None
 
 
 def bc_need(items: list, plan_cells: list, teacher_sources: list, step_frames: int) -> float:
@@ -641,6 +654,11 @@ def subset_main(a) -> int:
         extra["data"] = round_eval.fixed_val_items(every, rules, frozenset(units))[1]
     else:
         train_share = [it for it in every if split.share(it.meta, rules) == split.TRAIN]
+        gone = read_exclude(plan, root)
+        if gone is not None:
+            n = len(train_share)
+            train_share = [it for it in train_share if split.unit_of(it.meta) not in gone]
+            extra["exclude"] = {"list": plan.exclude, "views": n - len(train_share)}
         human = [it for it in train_share if src(it) in set(plan.human_sources())]
         if a.kind == "bc":
             base = plan.by_name()[plan.bc_base]

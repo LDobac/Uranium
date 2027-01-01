@@ -467,4 +467,16 @@ def test_compare_run_passes_subset_digest_k203(tmp_path, monkeypatch):
     _cell_cfg(tmp_path, monkeypatch, base, units=frozenset({"u2", "u1"}), kws=kws)
     assert kws[0]["subset"] == train.subset_digest(frozenset({"u1", "u2"})) != ""
     _cell_cfg(tmp_path, monkeypatch, base, kws=kws)
-    assert kws[1]["subset"] == ""
+    assert kws[1]["subset"] == "" == kws[1]["exclude"]
+
+
+def test_compare_run_uses_exclude_list_041_r40(tmp_path, monkeypatch, capsys):
+    from uranium import maps, train
+    from uranium.shard.hashlist import write_hash_list
+
+    (tmp_path / "shared").mkdir()
+    write_hash_list(tmp_path / "shared" / "gone.txt", ["a" * 64])
+    monkeypatch.setenv(maps.MAPS_DIR_KEY, str(tmp_path))
+    kws = []
+    _cell_cfg(tmp_path, monkeypatch, '[train]\nlanes = 4\nsteps = 1024\n[data]\nsources = ["community"]\nexclude = "gone.txt"\n', kws=kws)
+    assert kws[0]["exclude"] == train.subset_digest(frozenset(["a" * 64])) and "exclude gone.txt: 0 games" in capsys.readouterr().err

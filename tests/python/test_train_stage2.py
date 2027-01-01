@@ -47,7 +47,7 @@ def s2cfg(**over):
     return train2.Stage2Cfg(**kw)
 
 
-def make(data, s2=None, sources=("test",), dagger=None, device="cpu", **over):
+def make(data, s2=None, sources=("test",), dagger=None, device="cpu", exclude="", **over):
     from uranium import train, train2
     from uranium.model.world import WMConfig
 
@@ -57,7 +57,7 @@ def make(data, s2=None, sources=("test",), dagger=None, device="cpu", **over):
     cfg = train.TrainCfg(**kw)
     items = ld.catalog([data])
     return train2.Stage2Trainer(cfg, items, device, s2 or s2cfg(), list(sources), dagger=dagger, net_sizes=TINY, wm_cfg=WMConfig(action=16, sample=16),
-                                belief_kw=BELIEF, feed_opt={"sources": SOURCES}, provisional=True)
+                                belief_kw=BELIEF, feed_opt={"sources": SOURCES}, provisional=True, exclude=exclude)
 
 
 def digest(tr) -> str:
@@ -1303,6 +1303,69 @@ def test_stage2_data_subset_and_main_fingerprint_k203(tmp_path, monkeypatch):
         train2.main(["--run", "x", "--config", str(p), "--init", str(tmp_path / "s1"), "--backend", "cpu", "--provisional",
                      "--data-root", str(tmp_path)])
     assert seen["units"] == frozenset(sha[:3]) and seen["subset"] == train.subset_digest(frozenset(sha[:3])) != ""
+
+
+def test_stage2_exclude_list_resume_and_main_041_r40(data, tmp_path, monkeypatch, capsys):
+    import hashlib
+    from types import SimpleNamespace
+
+    from uranium import maps, train, train2
+    from uranium.shard.hashlist import write_hash_list
+    from uranium.storage import stop
+
+    tr = make(data, exclude="x" * 64)
+    d = tmp_path / "s2"
+    d.mkdir()
+    try:
+        assert tr.train()
+        tr.save(d)
+    finally:
+        tr.close()
+    for other in ("", "y" * 64, "x" * 64):
+        tr = make(data, exclude=other)
+        try:
+            if other == "x" * 64:
+                tr.load(d)
+                assert tr.step == 1
+            else:
+                with pytest.raises(RuntimeError, match="041-R40"):
+                    tr.load(d)
+        finally:
+            tr.close()
+    sha = [hashlib.sha256(bytes([g])).hexdigest() for g in range(4)]
+    games = [SimpleNamespace(key=(h, 0), meta={"src": s, "rep_sha256": h, "map_hash": h, "map_title": f"map {i}"})
+             for i, (s, h) in enumerate(zip(["community", "community", "botgen", "botgen"], sha))]
+    monkeypatch.setattr(train, "data_folders", lambda c, r: [])
+    monkeypatch.setattr(train, "train_items", lambda folders, root, sub=None: [g for g in games if sub is None or g.meta["rep_sha256"] in sub])
+    write_hash_list(tmp_path / "sub.txt", sha[:3])
+    write_hash_list(tmp_path / "gone.txt", [sha[0], "b" * 64])
+    p = tmp_path / "c.toml"
+    p.write_text('[data]\nsources = ["community", "botgen"]\nsubset = "sub.txt"\nexclude = "gone.txt"\n[stage2]\nworld = 0.5\nteacher_share = 0.5\n'
+                 'race_share = "cp4"\n', encoding="utf-8")
+    monkeypatch.setenv("URANIUM_SHARED_DIR", str(tmp_path))
+    monkeypatch.setenv("URANIUM_CACHE_DIR", str(tmp_path / "cache"))
+    monkeypatch.setenv(maps.MAPS_DIR_KEY, str(tmp_path))
+    seen = {}
+
+    class Stop(Exception):
+        pass
+
+    def fake(cfg, items, *a, **k):
+        seen.update(k, items=items)
+        raise Stop
+
+    monkeypatch.setattr(train2, "Stage2Trainer", fake)
+    monkeypatch.setattr(stop, "install_stop_handler", lambda tag: None)
+    argv = ["--run", "x", "--config", str(p), "--init", str(tmp_path / "s1"), "--backend", "cpu", "--provisional", "--data-root", str(tmp_path)]
+    monkeypatch.setattr(train, "map_pre_of", lambda: lambda meta: None if meta["map_title"] == "map 0" else object())
+    with pytest.raises(Stop):
+        train2.main(argv)
+    assert seen["items"] == games[1:3] and seen["exclude"] == train.subset_digest(frozenset([sha[0], "b" * 64]))
+    assert seen["subset"] == train.subset_digest(frozenset(sha[:3]))
+    seen.clear()
+    monkeypatch.setattr(train, "map_pre_of", lambda: lambda meta: None if meta["map_title"] == "map 2" else object())
+    assert train2.main(argv) == 2 and not seen
+    assert "map 2" in capsys.readouterr().err
 
 
 def test_stage2_lr_schedule_new_warmup_and_decay_places_041_r3_k506_k507():

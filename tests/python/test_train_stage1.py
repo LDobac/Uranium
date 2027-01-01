@@ -443,10 +443,10 @@ def test_belief_mix_range_and_fingerprint_r5_k260_k203():
     old = hashlib.sha256(json.dumps({"train": d, "net": {}, "bins": {}}, sort_keys=True).encode()).hexdigest()
     assert train.fingerprint(c, {}, {}) == old
     assert train.fingerprint(train.TrainCfg(belief_mix=0.5), {}, {}) != old
-    assert train.subset_digest(None) == "" and train.fingerprint(c, {}, {}, train.subset_digest(None)) == old
+    assert train.subset_digest(None) == "" and train.fingerprint(c, {}, {}, train.subset_digest(None)) == old == train.fingerprint(c, {}, {}, "", "")
     a, b = train.subset_digest(frozenset({"u1", "u2"})), train.subset_digest(frozenset({"u2", "u1"}))
     assert a == b and a != train.subset_digest(frozenset({"u1"}))
-    assert len({old, train.fingerprint(c, {}, {}, a), train.fingerprint(c, {}, {}, train.subset_digest(frozenset({"u1"})))}) == 3
+    assert len({old, train.fingerprint(c, {}, {}, a), train.fingerprint(c, {}, {}, "", a), train.fingerprint(c, {}, {}, train.subset_digest(frozenset({"u1"})))}) == 4
     for bad in (-0.1, 1.5):
         with pytest.raises(ValueError, match="belief_mix"):
             train.Trainer(train.TrainCfg(belief_mix=bad), [], "cpu", provisional=True)
@@ -1863,6 +1863,113 @@ def test_train_main_passes_subset_to_fingerprint_k203(tmp_path, monkeypatch):
         train.main(["--run", "x", "--config", str(cfg), "--backend", "cpu", "--provisional", "--data-root", str(tmp_path)])
     assert seen["units"] == frozenset(units)
     assert seen["subset"] == train.subset_digest(frozenset(units)) != ""
+
+
+def test_train_main_fixed_exclude_list_041_r40_031(data, tmp_path, monkeypatch, capsys):
+    from dataclasses import replace
+    from functools import partial
+
+    from uranium import device, feat, maps, train
+    from uranium.model.world import WMConfig
+    from uranium.shard import split
+    from uranium.shard.hashlist import write_hash_list
+    from uranium.storage import stop
+
+    items = ld.catalog([data])
+    missing = "a" * 64
+    items[0] = replace(items[0], meta={**items[0].meta, "map_hash": missing, "map_title": "Missing map"})
+    folder = tmp_path / "maps"
+    folder.mkdir()
+    good = folder / f"{items[1].meta['map_hash']}.toml"
+    feat.write_precompute(good, feat.Precompute())
+    write_hash_list(tmp_path / "gone.txt", [split.unit_of(items[0].meta), "b" * 64])
+    write_hash_list(tmp_path / "other.txt", [split.unit_of(items[0].meta)])
+    write_hash_list(tmp_path / "short.txt", ["b" * 64])
+    monkeypatch.setenv(maps.MAPS_DIR_KEY, str(folder))
+    monkeypatch.setenv("URANIUM_SHARED_DIR", str(tmp_path))
+    monkeypatch.setenv("URANIUM_SHARED_LOCAL", "1")
+    monkeypatch.setenv("URANIUM_CACHE_DIR", str(tmp_path / "cache"))
+    monkeypatch.setenv("URANIUM_TRAIN_ASYNC_PUSH", "off")
+    (tmp_path / "checkpoints").mkdir()
+    monkeypatch.setattr(device, "configure", lambda *_: None)
+    monkeypatch.setattr(stop, "install_stop_handler", lambda *_: None)
+    monkeypatch.setattr(stop, "_state", None)
+    torch.set_num_threads(1)
+    cfg = train.TrainCfg(lanes=2, steps=32, segment=16, epochs=2, seed=5, game_workers=1, label_threads=1, grad_terms_every=0, keep_half=False)
+    monkeypatch.setattr(train, "Trainer", partial(train.Trainer, wm_cfg=WMConfig(action=16, sample=16), belief_kw=BELIEF, feed_opt={"sources": SOURCES}))
+    monkeypatch.setattr(train, "train_items", lambda *_: items)
+    monkeypatch.setattr(train, "data_folders", lambda *_: [])
+
+    def ckpt_dir(name, step):
+        return tmp_path / "checkpoints" / name / f"ckpt-{step}"
+
+    def state(name, step):
+        return json.loads((ckpt_dir(name, step) / train.STATE).read_text(encoding="utf-8"))
+
+    def cli(name, step, exclude=""):
+        monkeypatch.setattr(train, "load_config", lambda *_: (cfg, train.DataCfg(exclude=exclude), TINY))
+        return train.main(["--backend", "cpu", "--provisional", "--config", "unused.toml", "--run", name, "--total", str(step)])
+
+    def same(a, b, step):
+        x, y = state(a, step), state(b, step)
+        assert x["fingerprint"] == y["fingerprint"] and x["feed"] == y["feed"] and x["counters"] == y["counters"]
+        for file in (train.MODEL, train.OPTIM, train.LANES):
+            assert (ckpt_dir(a, step) / file).read_bytes() == (ckpt_dir(b, step) / file).read_bytes()
+
+    assert cli("plain", 2) == 0 and cli("plain_cut", 1) == 0 and cli("plain_cut", 2) == 0
+    same("plain", "plain_cut", 2)
+    assert "exclude" not in state("plain", 2) and "left out" not in capsys.readouterr().err
+    assert cli("gone", 2, "gone.txt") == 0 and cli("gone_cut", 1, "gone.txt") == 0
+    assert "exclude gone.txt: 1 games (1 views) left out, 2 units listed" in capsys.readouterr().err
+    for bad in ("", "other.txt"):
+        with pytest.raises(RuntimeError, match="041-R40"):
+            cli("gone_cut", 2, bad)
+    with pytest.raises(RuntimeError, match="041-R40"):
+        cli("plain_cut", 3, "gone.txt")
+    assert cli("gone_cut", 2, "gone.txt") == 0
+    same("gone", "gone_cut", 2)
+    want = train.subset_digest(frozenset([split.unit_of(items[0].meta), "b" * 64]))
+    assert state("gone", 2)["exclude"] == want and state("gone", 2)["feed"]["fingerprint"] != state("plain", 2)["feed"]["fingerprint"]
+    with pytest.raises(ValueError, match=r"1 of 2 maps.*Missing map"):
+        cli("left", 1, "short.txt")
+    good.unlink()
+    good.mkdir()
+    with pytest.raises(ValueError, match=f"1 of 1 maps.*{items[1].meta['map_hash']}"):
+        cli("left", 1, "gone.txt")
+    with pytest.raises(FileNotFoundError):
+        cli("left", 1, "absent.txt")
+    monkeypatch.setenv(maps.MAPS_DIR_KEY, "")
+    with pytest.raises(ValueError, match=maps.MAPS_DIR_KEY):
+        cli("left", 1, "gone.txt")
+    assert not (tmp_path / "checkpoints" / "left").exists()
+
+
+def test_exclude_covers_dagger_games_and_names_failing_maps_041_r22_031(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from uranium import maps, train
+    from uranium.shard.hashlist import write_hash_list
+
+    def game(c, view=0, m="1"):
+        return SimpleNamespace(key=(c * 64, view), meta={"rep_sha256": c * 64, "map_hash": m * 64, "map_title": f"map {m}"})
+
+    monkeypatch.setenv(maps.MAPS_DIR_KEY, str(tmp_path))
+    write_hash_list(tmp_path / "x.txt", ["a" * 64, "c" * 64])
+    items = [game("a"), game("a", 1), game("b")]
+    dagger = {"r1": [game("c", m="2"), game("d")]}
+    c = train.DataCfg(exclude="x.txt")
+
+    def pre_of(meta):
+        if meta["map_hash"] == "2" * 64:
+            raise OSError("share gone")
+        return object()
+
+    kept, rounds, sha = train.exclude_games("t", c, tmp_path, items, pre_of, dagger)
+    assert kept == items[2:] and rounds == {"r1": dagger["r1"][1:]} and sha == train.subset_digest(frozenset(["a" * 64, "c" * 64]))
+    dagger["r1"].append(game("e", m="2"))
+    with pytest.raises(ValueError, match="map 2.*share gone"):
+        train.exclude_games("t", c, tmp_path, items, pre_of, dagger)
+    assert train.exclude_games("t", train.DataCfg(), tmp_path, items, None, dagger) == (items, dagger, "")
 
 
 def test_manual_recompute_reuses_belief_draw_r5_k260_032_r19(data, monkeypatch):

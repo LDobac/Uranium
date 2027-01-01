@@ -286,6 +286,31 @@ def test_compare2_only_verified_cells_can_win_041_r37(tmp_path):
     assert out["groups"]["world"]["winner"] is None and "승자 없음, 뺀 칸(시작 가중치 확인 불가) w025, w050, w100" in c2.markdown(out)
 
 
+def test_compare2_cells_share_one_exclude_list_041_r37(tmp_path):
+    from dataclasses import asdict
+
+    from uranium import train2
+
+    plan = _copy(tmp_path, ("mix_t40", "[data]", '[data]\nexclude = "gone.txt"'))
+    bad = {k: v["problems"] for k, v in c2.check_plan(plan, tmp_path).items() if v["problems"]}
+    assert list(bad) == ["mix_t40"] and any("common.exclude" in p for p in bad["mix_t40"])
+    p = tmp_path / c2.CELLS
+    p.write_text(p.read_text(encoding="utf-8").replace("[common]", '[common]\nexclude = "gone.txt"', 1), encoding="utf-8")
+    for c in plan.cells:
+        f = tmp_path / c.config
+        text = f.read_text(encoding="utf-8")
+        f.write_text(text if "exclude" in text else text.replace("[data]", '[data]\nexclude = "gone.txt"', 1), encoding="utf-8")
+    plan = c2.load_plan(p)
+    assert plan.exclude == "gone.txt" and not any(v["problems"] for v in c2.check_plan(plan, tmp_path).values())
+    path = tmp_path / plan.by_name()["mix_t40"].config
+    cfg, data, net, s2 = c2.load_cell(path)
+    meta = {"train_config": asdict(cfg), "train_net": net, "train_stage": {
+        "stage": 2, "cell": "mix", "stage2": json.loads(json.dumps(train2.stage2_record(s2))), "sources": data.sources, "exclude": None}}
+    assert c2.gate_digest(meta) == c2.cell_digest(path, "mix") != c2.cell_digest(path, "mix", "d" * 64)
+    meta["train_stage"]["exclude"] = "d" * 64
+    assert c2.gate_digest(meta) == c2.cell_digest(path, "mix", "d" * 64)
+
+
 def test_compare2_gate_meta_checks_041_r37_k550(tmp_path):
     plan = c2.load_plan(CELLS)
     cfg_path = ROOT / plan.by_name()["mix_t40"].config
@@ -393,8 +418,8 @@ def test_compare2_subset_main_kinds_041_r37_k550(tmp_path):
     n = items[0].steps(STEP_FRAMES)
     assert n > 0 and {"train", "val"} <= set(share.values())
 
-    def run(kind, out, steps=0, force=False):
-        a = SimpleNamespace(cells=CELLS, kind=kind, seed=3, out=Path(out), steps=steps, cfg_root=ROOT, data_root=root, shard_root=None,
+    def run(kind, out, steps=0, force=False, cells=CELLS):
+        a = SimpleNamespace(cells=cells, kind=kind, seed=3, out=Path(out), steps=steps, cfg_root=ROOT, data_root=root, shard_root=None,
                             folders=[str(folder)], step_frames=0, force=force)
         return c2.subset_main(a)
 
@@ -415,3 +440,10 @@ def test_compare2_subset_main_kinds_041_r37_k550(tmp_path):
     assert teacher and teacher <= m and m - teacher
     assert all(share[h] == "train" and src[h] in ("community", "scr_ladder", "botgen") for h in m)
     assert all(fam[h] == "fighting_spirit" for h in m - teacher)
+    gone = [sorted(b)[0], sorted(m - teacher)[0], sorted(teacher)[0], sorted(v)[0]]
+    sp.write_hash_list(root / "gone.txt", gone)
+    cells = tmp_path / "cells.toml"
+    cells.write_text(CELLS.read_text(encoding="utf-8").replace("[common]", '[common]\nexclude = "gone.txt"', 1), encoding="utf-8")
+    assert run("bc", "b2.txt", steps=n * 30, cells=cells) == 0 and run("mix", "m2.txt", cells=cells) == 0
+    assert not (sp.read_hash_list(root / "b2.txt") | sp.read_hash_list(root / "m2.txt")) & set(gone)
+    assert run("val", "v2.txt", steps=n * 3, cells=cells) == 0 and sp.read_hash_list(root / "v2.txt") == v

@@ -480,9 +480,12 @@ def _run(a, mode: str) -> int:
     root = a.data_root or sc.shared
     items, units = _items(a, data, root, mode)
     elog(f"[{tag}] {len(items)} games of sources {data.sources} from {data.root}")
+    pre_of, exclude = train.map_pre_of(), ""
+    if mode == "train":
+        items, _, exclude = train.exclude_games(tag, data, root, items, pre_of)
     stop.install_stop_handler(STAGE)
-    tr = CompareTrainer(cfg, items, torch.device(a.backend), cc, data.sources, mode, net_sizes=net_sizes, bins=bins, pre_of=train.map_pre_of(),
-                        provisional=a.provisional, subset=train.subset_digest(units))
+    tr = CompareTrainer(cfg, items, torch.device(a.backend), cc, data.sources, mode, net_sizes=net_sizes, bins=bins, pre_of=pre_of,
+                        provisional=a.provisional, subset=train.subset_digest(units), exclude=exclude)
     if mode == "train":
         tr.init_weights(a.init)
     else:

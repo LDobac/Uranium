@@ -102,6 +102,7 @@ class DataCfg2:
     parts: list = field(default_factory=list)
     sources: list = field(default_factory=list)
     subset: str = ""
+    exclude: str = ""
 
     def check(self) -> "DataCfg2":
         if not self.sources:
@@ -793,9 +794,11 @@ def main(argv: list[str] | None = None) -> int:
     root = a.data_root or sc.shared
     items, units = stage2_items(data, root)
     elog(f"[train2] {len(items)} train-share games of sources {data.sources} from {data.root}{f' (subset {data.subset})' if data.subset else ''}")
+    pre_of = train.map_pre_of()
     try:
         dagger = dagger_items(s2.dagger_shards, root)
         parts = dagger_parts(s2.dagger_shards, root)
+        items, dagger, exclude = train.exclude_games("train2", data, root, items, pre_of, dagger)
     except (FileNotFoundError, ValueError, KeyError) as e:
         elog(f"[train2] {e}")
         return 2
@@ -803,7 +806,7 @@ def main(argv: list[str] | None = None) -> int:
         elog(f"[train2] DAgger train-share games {json.dumps({k: len(v) for k, v in dagger.items()})}")
     stop.install_stop_handler("train2")
     tr = Stage2Trainer(cfg, items, torch.device(a.backend), s2, data.sources, dagger=dagger, dagger_parts=parts, net_sizes=net_sizes, bins=bins,
-                       pre_of=train.map_pre_of(), provisional=a.provisional, subset=train.subset_digest(units), cell=a.cell)
+                       pre_of=pre_of, provisional=a.provisional, subset=train.subset_digest(units), exclude=exclude, cell=a.cell)
     try:
         if a.init is not None:
             tr.init_weights(a.init)

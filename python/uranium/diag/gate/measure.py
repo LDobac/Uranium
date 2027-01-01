@@ -17,7 +17,7 @@ from uranium.shard import wmtargets as wt
 
 VERSION = 7
 STATE = "gate.json"
-TRAIN_STAGE_KEYS = ("stage", "phase", "cell", "stage2", "sources", "init_from", "fingerprint")
+TRAIN_STAGE_KEYS = ("stage", "phase", "cell", "stage2", "sources", "init_from", "fingerprint", "exclude")
 LANES = "lanes"
 ACC = "acc"
 PARTS = ("rows", "starts", "branch", "probe", "timeline")

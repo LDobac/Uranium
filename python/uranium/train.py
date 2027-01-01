@@ -93,6 +93,7 @@ class DataCfg:
     root: str = "datasets/replays/shards/s048_v1"
     parts: list = field(default_factory=list)
     subset: str = ""
+    exclude: str = ""
 
 
 FINGERPRINT_SKIP = ("total", "epochs", "checkpoint_every", "checkpoint_minutes", "label_threads", "game_workers", "decay_start", "decay_updates",
@@ -104,6 +105,7 @@ SKIP_NORM = 1e3
 SKIP_WARN = 5
 DIAG_MAX = 20
 DIAG_RESERVE = 2
+SHOW_MAPS = 20
 DIAG_PART = re.compile(r"skip-\d{8}\.part")
 
 
@@ -153,10 +155,12 @@ def config_digest(train_cfg: dict, net: dict) -> str:
     return hashlib.sha256(json.dumps({"train": fingerprint_train(train_cfg), "net": net}, sort_keys=True).encode()).hexdigest()
 
 
-def fingerprint(c: TrainCfg, net: dict, bins: dict, subset: str = "") -> str:
+def fingerprint(c: TrainCfg, net: dict, bins: dict, subset: str = "", exclude: str = "") -> str:
     blob = {"train": fingerprint_train(asdict(c)), "net": net, "bins": bins}
     if subset:
         blob["subset"] = subset
+    if exclude:
+        blob["exclude"] = exclude
     return hashlib.sha256(json.dumps(blob, sort_keys=True).encode()).hexdigest()
 
 
@@ -437,7 +441,7 @@ class Trainer:
 
     def __init__(self, cfg: TrainCfg, items: list, device, *, net_sizes: dict | None = None, bins: wt.Bins | None = None, pre_of=None,
                  wm_cfg=None, belief_kw: dict | None = None, inp=None, feed_opt: dict | None = None, recompute: bool = True,
-                 provisional: bool = False, subset: str = ""):
+                 provisional: bool = False, subset: str = "", exclude: str = ""):
         import torch
 
         from uranium.device import feed_host
@@ -515,7 +519,8 @@ class Trainer:
         self.ended = False
         self.cache = wt.GameCache(self.ctx, pre_of, workers=cfg.game_workers)
         self.lanes_of = None
-        self.fp = fingerprint(cfg, self.net_sizes, self.bins.to_dict(), subset)
+        self.exclude = exclude
+        self.fp = fingerprint(cfg, self.net_sizes, self.bins.to_dict(), subset, exclude)
         self.last = {}
         self.diag: Path | None = None
         self.diag_model: Path | None = None
@@ -1070,7 +1075,7 @@ class Trainer:
                 "precision": "bf16-mixed" if self.device.type == "cuda" else "f32", "recompute": self._recompute_meta(),
                 "optimizer_groups": groups, "drop_gen": rng_json(drop_state), "rng": rng_to_json(rng),
                 **model_meta(self.model, self.belief_kw), "bins_sha256": bins_digest(self.bins), "kernels": self.kernels,
-                **self.extra_meta()}
+                **({"exclude": self.exclude} if self.exclude else {}), **self.extra_meta()}
 
     def save(self, d: Path) -> None:
         from safetensors.torch import save_file
@@ -1412,6 +1417,51 @@ def map_pre_of():
     return pre_of
 
 
+def check_precompute(items: list, pre_of) -> None:
+    from uranium import maps
+
+    d = maps.maps_dir()
+    if d is None:
+        raise ValueError(f"[data] exclude needs {maps.MAPS_DIR_KEY}: every remaining map must have its precompute (031)")
+    bad: dict = {}
+    seen = set()
+    for it in items:
+        h = str(it.meta["map_hash"])
+        if h in seen:
+            continue
+        seen.add(h)
+        try:
+            why = None if pre_of(it.meta) is not None else "no readable precompute"
+        except Exception as e:
+            why = f"{type(e).__name__}: {e}"
+        if why:
+            bad[h] = f"{it.meta.get('map_title') or it.meta['game_info']['map_name']} ({h}: {why})"
+    if bad:
+        raise ValueError(f"{len(bad)} of {len(seen)} maps of the games left after [data] exclude have no map precompute in {d} (031): "
+                         + "; ".join(list(bad.values())[:SHOW_MAPS]) + (" ..." if len(bad) > SHOW_MAPS else ""))
+
+
+def exclude_games(tag: str, c, shared_root: Path, items: list, pre_of, dagger: dict | None = None) -> tuple[list, dict, str]:
+    from uranium.shard import split
+    from uranium.storage.config import elog
+
+    dagger = dagger or {}
+    units = read_subset(DataCfg(subset=c.exclude), shared_root)
+    if units is None:
+        return items, dagger, ""
+
+    def keep(its: list) -> list:
+        return [it for it in its if split.unit_of(it.meta) not in units]
+
+    kept, rounds = keep(items), {k: keep(v) for k, v in dagger.items()}
+    before = [it.key for its in (items, *dagger.values()) for it in its]
+    left = [it for its in (kept, *rounds.values()) for it in its]
+    games = len({k[0] for k in before} - {it.key[0] for it in left})
+    elog(f"[{tag}] exclude {c.exclude}: {games} games ({len(before) - len(left)} views) left out, {len(units)} units listed")
+    check_precompute(left, pre_of)
+    return kept, rounds, subset_digest(units)
+
+
 def label_line(tr) -> dict:
     by = tr.counters.get("labels", {})
     return {"checkpoint": tr.step, "labels": tf.tally_total(by), "labels_by_source": by}
@@ -1583,9 +1633,11 @@ def main(argv: list[str] | None = None) -> int:
     units = read_subset(data, root)
     items = train_items(data_folders(data, root), root, units)
     elog(f"[train] {len(items)} train-share games from {data.root}{f' (subset {data.subset})' if data.subset else ''}")
+    pre_of = map_pre_of()
+    items, _, exclude = exclude_games("train", data, root, items, pre_of)
     stop.install_stop_handler("train")
-    tr = Trainer(cfg, items, torch.device(a.backend), net_sizes=net_sizes, bins=bins, pre_of=map_pre_of(), provisional=a.provisional,
-                 subset=subset_digest(units))
+    tr = Trainer(cfg, items, torch.device(a.backend), net_sizes=net_sizes, bins=bins, pre_of=pre_of, provisional=a.provisional,
+                 subset=subset_digest(units), exclude=exclude)
     inner = tr.train
 
     def logged() -> bool:
