@@ -131,7 +131,7 @@ def mark_no_replay(plan: Plan, record: dict, replays: Path) -> bool:
     return True
 
 
-def unrecorded(sessions: list[dict], folder: Path) -> set[int]:
+def unrecorded(sessions: list[dict], folder: Path) -> dict[int, bool]:
     from uranium.decisions import KEY, file_name
 
     def kept(s: dict) -> bool:
@@ -141,10 +141,14 @@ def unrecorded(sessions: list[dict], folder: Path) -> set[int]:
         except FileNotFoundError:
             return False
 
-    return {s["game_id"] for s in sessions if s.get("policy") == "model" and not kept(s)}
+    out: dict[int, bool] = {}
+    for s in sessions:
+        if s.get("policy") == "model" and not kept(s):
+            out[s["game_id"]] = out.get(s["game_id"], True) and KEY in s
+    return out
 
 
-def mark_no_record(record: dict, missing: set[int]) -> bool:
+def mark_no_record(record: dict, missing: dict[int, bool]) -> bool:
     if record.get("outcome") != "Finished" or record.get("hostd_id", record["game_id"]) not in missing:
         return False
     record["hostd_outcome"] = record["outcome"]
@@ -157,20 +161,28 @@ def last_attempt_sessions(sessions: list[dict]) -> list[dict]:
     return [s for ss in report.latest_sessions(sessions).values() for s in ss]
 
 
-def broken_try(plan: Plan, record: dict, ended: dict[int, int], replays: Path, missing: set[int]) -> str | None:
+def broken_try(plan: Plan, record: dict, ended: dict[int, int], replays: Path, missing: dict[int, bool]) -> str | None:
     r = dict(record)
     return r["no_result"] if mark_lost(plan, r, ended) or mark_no_replay(plan, r, replays) or mark_no_record(r, missing) else None
 
 
-def given_up(plan: Plan, records: list[dict], ended: dict[int, int], replays: Path, missing: set[int]) -> dict[int, list[str]]:
+def counted_try(plan: Plan, record: dict, ended: dict[int, int], replays: Path, missing: dict[int, bool]) -> str | None:
+    why = broken_try(plan, record, ended, replays, missing)
+    hid = record.get("hostd_id", record["game_id"])
+    if why == REPLAY_MISSING and record.get("replay"):
+        why = RECORD_MISSING if hid in missing else None
+    return None if why == RECORD_MISSING and missing[hid] else why
+
+
+def given_up(plan: Plan, records: list[dict], ended: dict[int, int], replays: Path, missing: dict[int, bool]) -> dict[int, list[str]]:
     tries: dict[int, list[dict]] = {}
     for r in records:
         tries.setdefault(r["game_id"], []).append(r)
     out = {}
     for g, rs in tries.items():
-        if len(rs) <= LOST_REDOS or (is_final(rs[-1]) and broken_try(plan, rs[-1], ended, replays, missing) is None):
+        if len(rs) <= LOST_REDOS or (is_final(rs[-1]) and counted_try(plan, rs[-1], ended, replays, missing) is None):
             continue
-        why = [w for r in rs if (w := broken_try(plan, r, ended, replays, missing)) is not None]
+        why = [w for r in rs if (w := counted_try(plan, r, ended, replays, missing)) is not None]
         if len(why) > LOST_REDOS:
             out[g] = why
     return out
@@ -179,7 +191,7 @@ def given_up(plan: Plan, records: list[dict], ended: dict[int, int], replays: Pa
 def lost_games(plan: Plan, out: Path, recorded: bool = False) -> tuple[set[int], dict[int, str], dict[int, list[str]]]:
     records, replays = read_records(out / "games.jsonl"), out / "replays"
     sessions = last_attempt_sessions(report.lines(out / "results.jsonl"))
-    ended, missing = ended_sessions(sessions), unrecorded(sessions, out / "records") if recorded else set()
+    ended, missing = ended_sessions(sessions), unrecorded(sessions, out / "records") if recorded else {}
     left = {g: why for g, r in latest(records).items() if (why := broken_try(plan, r, ended, replays, missing)) is not None}
     return done_games(records), left, given_up(plan, records, ended, replays, missing)
 

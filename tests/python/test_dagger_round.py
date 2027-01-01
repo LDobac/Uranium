@@ -1288,3 +1288,49 @@ def test_041_r40_play_repeats_a_game_whose_record_was_not_written(tmp_path, monk
         assert decisions.Records(rd).read(3) == f"record {run.hostd_id(2, 1)}".encode()
     finally:
         srv.close()
+
+
+@pytest.mark.parametrize("tries,gone", [(["lost"] * 3 + ["ok"], 3), (["ok"] + ["lost"] * 3, 0), (["lost"] * 4 + ["ok"], 4)])
+def test_041_r40_a_recorded_replay_that_vanished_is_not_a_broken_try(tmp_path, tries, gone):
+    rnd = t0_round(tmp_path, 1)
+    rd = rnd.dir
+    pd = write_tries(rnd, {3: tries})
+    (pd / "DONE").write_bytes(b"")
+    (pd / "replays" / run.replay_name(3, gone)).unlink()
+    r = D.merge(rd)
+    assert r["gave_up"] == [] and sorted(r["lost"] + r["no_replay"]) == [3] and r["missing"] == 1
+    assert not r["done"] and not (rd / "DONE").exists() and not D.part_done(rnd, 1)
+    assert run.settled_games(D.load_plan(rnd.part_plan(1)), pd, redo_lost=True) == {1, 2, 4, 5, 6}
+
+
+def test_041_r40_a_done_round_without_its_games_file_is_not_merged_again(tmp_path):
+    rnd = t0_round(tmp_path, 1)
+    rd = rnd.dir
+    write_tries(rnd, {3: ["lost", "lost", "lost", "no replay"]})
+    assert D.merge(rd)["gave_up"] == [3]
+    games = (rd / "games.jsonl").read_bytes()
+    (rd / "games.jsonl").unlink()
+    with pytest.raises(D.RoundError, match="remove the round DONE and run `dagger-round merge` again"):
+        D.merge(rd)
+    assert not (rd / "games.jsonl").exists()
+    (rd / "DONE").unlink()
+    assert D.merge(rd)["done"] and (rd / "games.jsonl").read_bytes() == games
+
+
+@pytest.mark.parametrize("tries,gone,gave", [
+    (["lost"] * 3 + ["ok"], [3], None),
+    (["ok"] * 4, [0, 1, 2, 3], None),
+    (["no record"] * 3 + ["ok"], [3], None),
+    (["no record"] * 4, [], [run.RECORD_MISSING] * 4),
+])
+def test_041_r40_a_received_record_that_vanished_is_not_a_broken_try(tmp_path, tries, gone, gave):
+    from uranium import decisions
+
+    rnd = t0_round(tmp_path, 1)
+    pd = write_recorded(rnd, {3: tries})
+    for a in gone:
+        (pd / "records" / decisions.file_name(3, a, 0)).unlink()
+    r = D.merge(rnd.dir)
+    assert r["gave_up"] == ([3] if gave else []) and r["no_record"] == ([] if gave else [3]) and r["done"] == bool(gave)
+    _, left, got = run.lost_games(D.load_plan(rnd.part_plan(1)), pd, True)
+    assert left == {3: run.RECORD_MISSING} and got == ({3: gave} if gave else {})
