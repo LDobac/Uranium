@@ -518,7 +518,8 @@ def _round_result(rd, d):
     tr = make_round(rd)
     try:
         tr.load(d)
-        return {"step": tr.step, "loss": list(tr.counters["loss"]), "digest": digest(tr), "phase": tr.phase, "phase_start": tr.phase_start,
+        return {"step": tr.step, "epoch": tr.epoch, "counters": tr.counters, "digest": digest(tr), "drop": tr.drop_gen.get_state().tolist(),
+                "mix": tr.mix, "phase": tr.phase, "phase_start": tr.phase_start,
                 "epoch_start": tr.epoch_start, "lr_scale": tr.lr_scale, "round": tr.round, "round_from": tr.round_from, "fp": tr.fp, "ended": tr.ended}
     finally:
         tr.close()
