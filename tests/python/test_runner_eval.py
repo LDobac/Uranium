@@ -603,6 +603,32 @@ def test_020_r15_merge_marks_lost_sessions(tmp_path):
     assert [(r["game_id"], r["hostd_id"]) for r in res] == [(1, 100001)]
 
 
+def test_020_r15_unreadable_records_are_not_taken_as_none(tmp_path, monkeypatch):
+    d = make_job(tmp_path, "127.0.0.1:1", (2,), ("",))
+    job = J.EvalJob.load(d)
+    assert J.read_records(job) == [] and J.recorded_bots(d) == {}
+    (d / "games").mkdir()
+    (d / "games" / "h.jsonl").write_text(json.dumps({"game_id": 100001, "hostd_id": 100001, "outcome": "Finished", "stage": "a"}) + "\n", encoding="utf-8")
+    (d / J.JOB_RECORD).write_text('{"bot_hashes": {"h:1": {"ub": "a"}}}', encoding="utf-8")
+    with monkeypatch.context() as m:
+        m.setattr(Path, "is_file", lambda _: False)
+        assert [r.id for r in J.read_records(job)] == [100001]
+        assert J.recorded_bots(d) == {"h:1": {"ub": "a"}}
+
+    def gone(*_, **__):
+        raise OSError("share gone")
+
+    with monkeypatch.context() as m:
+        m.setattr(Path, "read_text", gone)
+        with pytest.raises(OSError):
+            J.read_records(job)
+        with pytest.raises(J.JobError):
+            J.recorded_bots(d)
+    d.rename(d.with_name("away"))
+    with pytest.raises(OSError):
+        J.read_records(job)
+
+
 class FailingRecorder:
     def write(self, rec):
         raise OSError("share gone")

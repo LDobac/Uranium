@@ -155,8 +155,9 @@ def _jsonl(path: Path) -> list[dict]:
 
 def read_dir_lines(d: Path) -> list[dict]:
     try:
-        files = sorted(p for p in d.iterdir() if p.suffix == ".jsonl" and p.is_file())
+        files = sorted(p for p in d.iterdir() if p.suffix == ".jsonl")
     except FileNotFoundError:
+        d.parent.stat()
         return []
     out = []
     for f in files:
@@ -329,11 +330,11 @@ def clear_leaving(job: EvalJob, addr: str) -> None:
 
 def recorded_bots(d: Path) -> dict[str, dict[str, str]]:
     f = Path(d) / JOB_RECORD
-    if not f.is_file():
-        return {}
     try:
         hashes = json.loads(f.read_text(encoding="utf-8")).get("bot_hashes") or {}
         return {addr: dict(bots) for addr, bots in hashes.items()}
+    except FileNotFoundError:
+        return {}
     except (OSError, ValueError, TypeError, AttributeError) as e:
         raise JobError(f"{f}: {e}") from None
 
