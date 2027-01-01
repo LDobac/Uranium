@@ -454,10 +454,13 @@ def merge(rd: Path, guard=None) -> dict:
             attempt, pg = divmod(hid, run.ATTEMPT_STRIDE)
             if 1 <= pg <= len(nums):
                 sessions.append({**s, "game_id": run.hostd_id(nums[pg - 1], attempt), "part": k, "part_hostd_id": hid})
-                if decisions.KEY in s:
-                    src, dst = (decisions.file_name(g, attempt, int(s["player_index"])) for g in (pg, nums[pg - 1]))
-                    if not merged or (pd / "records" / src).exists():
+                n = nums[pg - 1]
+                if decisions.KEY in s and n in games and n not in lost and n not in no_replay and games[n]["hostd_id"] == run.hostd_id(n, attempt):
+                    src, dst = (decisions.file_name(g, attempt, int(s["player_index"])) for g in (pg, n))
+                    if (pd / "records" / src).exists():
                         copies.append((pd / "records" / src, rd / "records" / dst))
+                    elif not merged:
+                        raise RoundError(f"part {k} game {pg}: the sessions name a decision record but {pd / 'records' / src} is missing (048-R6)")
     dropped = {*lost.values(), *no_replay.values()}
     sessions = [s for s in sessions if s["game_id"] not in dropped]
     check_guard(guard)

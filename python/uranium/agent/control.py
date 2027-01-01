@@ -55,8 +55,11 @@ def handle(router: Router, line: bytes) -> dict:
         if op == "sessions":
             return {"ok": True, "sessions": router.sessions(int(req["game_id"]), bool(req.get("pop", True)))}
         if op == "results":
-            return {"ok": True, "results": blob_as(router.results(int(req["game_id"]), bool(req.get("pop", True))),
-                                                    lambda b: base64.b64encode(b).decode("ascii"))}
+            pop = bool(req.get("pop", True))
+            rows = router.results(int(req["game_id"]), pop)
+            if not pop:
+                return {"ok": True, "results": [{k: v for k, v in r.items() if k != decisions.BLOB_KEY} for r in rows]}
+            return {"ok": True, "results": blob_as(rows, lambda b: base64.b64encode(b).decode("ascii"))}
         if op in ("load", "model"):
             model = router.policies.get("model")
             if model is None:

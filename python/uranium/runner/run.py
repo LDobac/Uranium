@@ -32,6 +32,8 @@ CONNECT_TIMEOUT_S = 10.0
 HOSTD_PING_S = 60.0
 HOSTD_SILENT_S = 600.0
 ATTEMPT_STRIDE = 10_000_000
+KEEP_TRIES = 4
+KEEP_PAUSE_S = 0.5
 
 
 class RunError(RuntimeError):
@@ -541,11 +543,22 @@ def keep_record(sh: Shared, row: dict, hid: int, gid: int) -> None:
 
     blob = row.pop(decisions.BLOB_KEY, None)
     if blob is None:
+        if row.pop(decisions.KEY, None) is not None:
+            log(f"[run] WARNING: game {gid}: the agent no longer had the decision record (048-R6)")
         return
     folder, game = sh.records_at(gid) if sh.records_at is not None else (sh.replays.parent / "records", gid)
     name = decisions.file_name(game, hid // ATTEMPT_STRIDE, int(row["player_index"]))
-    folder.mkdir(parents=True, exist_ok=True)
-    write_durable(folder / name, blob)
+    for i in range(KEEP_TRIES):
+        try:
+            folder.mkdir(parents=True, exist_ok=True)
+            write_durable(folder / name, blob)
+            return
+        except OSError as e:
+            log(f"[run] could not write the decision record {name} ({e}), try {i + 1} of {KEEP_TRIES}")
+            if i + 1 < KEEP_TRIES:
+                time.sleep(KEEP_PAUSE_S * (i + 1))
+    row.pop(decisions.KEY, None)
+    log(f"[run] WARNING: game {gid} has no decision record: it was not written (048-R6)")
 
 
 def session_results(sh: Shared, agent, hid: int, gid: int, got: int) -> int:
