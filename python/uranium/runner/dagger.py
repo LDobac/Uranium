@@ -446,7 +446,7 @@ def merge(rd: Path, guard=None) -> dict:
             if "replay" in r:
                 games[n]["part_replay"] = games[n].pop("replay")
             src = run.replay_file(pd / "replays", r)
-            if run.is_final(r) and r.get("outcome") == "Finished" and src is not None and src.exists():
+            if run.is_final(r) and r.get("outcome") == "Finished" and src is not None and (not merged or src.exists()):
                 copies.append((src, rd / "replays" / f"g{n}.rep"))
         for s in part_sessions:
             hid = s["game_id"]
@@ -731,7 +731,7 @@ class PlayOpts:
 def play(cfg, rnd: Round, order: list[int], o: PlayOpts) -> int:
     rd = rnd.dir
     server: InferServer | None = None
-    if o.agent is None and any(not (part_dir(rd, k) / "DONE").exists() for k in order):
+    if o.agent is None and any(not part_done(rnd, k) for k in order):
         server = InferServer(infer_cmd(rnd.checkpoint, o.infer.get("listen", "127.0.0.1:7791"), o.infer.get("control", "127.0.0.1:7792"),
                                        o.infer.get("backend", "auto"), rnd.plan.host_games or 16),
                              rd / "logs" / f"{cfg.host}-infer-{time.strftime('%Y%m%d_%H%M%S')}.log")
@@ -744,7 +744,7 @@ def play(cfg, rnd: Round, order: list[int], o: PlayOpts) -> int:
     try:
         for k in order:
             pd = part_dir(rd, k)
-            if (pd / "DONE").exists():
+            if part_done(rnd, k):
                 log(f"[dagger] part {k} done")
                 continue
             from uranium.storage.lock import LockBusy
@@ -756,7 +756,7 @@ def play(cfg, rnd: Round, order: list[int], o: PlayOpts) -> int:
                 continue
             fence = Fence(lease, cfg.stale_after)
             try:
-                if (pd / "DONE").exists():
+                if part_done(rnd, k):
                     continue
                 beat = Heartbeat(lease, cfg.heartbeat_every, fence.mark_lost)
                 monitor.part = f"p{k}"
@@ -798,6 +798,13 @@ def play(cfg, rnd: Round, order: list[int], o: PlayOpts) -> int:
         + (f", left out for a session lost mid-game: {result['lost']}" if result["lost"] else "")
         + (f", left out without a replay: {result['no_replay']}" if result["no_replay"] else ""))
     return 0 if result["done"] else 1
+
+
+def part_done(rnd: Round, k: int) -> bool:
+    pd = part_dir(rnd.dir, k)
+    if not (pd / "DONE").exists():
+        return False
+    return (rnd.dir / "DONE").exists() or len(run.settled_games(load_plan(rnd.part_plan(k)), pd, redo_lost=True)) == len(rnd.parts[k - 1])
 
 
 def all_recorded(rnd: Round, k: int) -> bool:

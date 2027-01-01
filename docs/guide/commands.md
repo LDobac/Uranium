@@ -357,7 +357,7 @@ URANIUM_BC_FEED_THREADS=2                # 공급 스레드 (이 호스트는 3�
   - 판 시작 전·판 기록 쓰기 직전마다 잠금 소유자(장비·pid·잠금 시작 시각)를 대조 → 다른 소유자를 읽으면 새 판을 받지 않고 진행 중 판을 멈추며 그 판 기록·session·summary·`DONE`을 쓰지 않고 끝남(종료 코드 3). 잠금을 못 읽으면 쓰기를 붙잡고 재시도(기록 버리지 않음), 10분(`stale_after`) 넘게 못 읽으면 같은 종료 코드 3(다른 장비가 넘겨받을 수 있음).
   - 실제 라운드 전 점검: 공용 드라이브 `dagger/` 폴더(맨 위가 쓰기 막혀 있으면 미리 만듦), 두 대 hostd 최대 판 ≥ `host_games`, 체크포인트 manifest.
   - 메모리 감시: `play` 중 2초마다 `<폴더>/memory/<장비>.tsv`(MemAvailable·GPU 남은 메모리(nvidia-smi 있을 때)·VRAM·GTT 사용·추론 서버 RSS), 4,096 MiB 아래면 경고(1분에 한 번), 끝에 최솟값. 따로 `dagger-round monitor --out <tsv> [--pid <추론 서버>]`.
-  - `merge`·`status --round R [--dir]`: 몫 기록 → 라운드 `games.jsonl`(라운드 판 번호, `part`·`part_game_id`)·`results.jsonl`·`replays/g<판>.rep`·`summary.md`(장비별 메모리 표), 모든 판 최종 기록·seed 집합 같으면 `DONE`.
+  - `merge`·`status --round R [--dir]`: 몫 기록 → 라운드 `games.jsonl`(라운드 판 번호, `part`·`part_game_id`)·`results.jsonl`·`replays/g<판>.rep`(몫 쪽 이름은 `part_replay`, 다시 둔 판은 `g<n>-a<시도>.rep`)·`summary.md`(장비별 메모리 표), 모든 판 최종 기록·seed 집합 같으면 `DONE`. 그 전에는 몫 `DONE`이 있어도 끊기거나 리플레이 없는 판을 다음 `play`가 다시 둠.
   - 폴더 기본값 `<URANIUM_SHARED_DIR>/dagger/r<R>/`([061](../spec/2026_10_15_22_24_061-shared-storage.md) 구조). 공용 드라이브 맨 위가 쓰기 막혀 있으면 `dagger/`를 한 번 만들어 둠.
 - 자기 판 shard `python -m uranium.shard.dagger`([041-R22](../spec/2026_10_15_22_24_041-imitation-learning.md) ②, [048](../spec/2026_12_05_08_06_048-six-frame-shard.md) Interfaces, 라운드 `DONE` 뒤, CPU 장비, 단계마다 공용 잠금 `locks/dagger-r<R>-{list,relabel,shard-p<i>}.json`):
   - `list --round R`: Finished·리플레이 있는 판의 모델 관점(players[0]) → `dagger/r<R>/shard_list.tsv`(출처 `dagger`, 시간 상한 = plan `max_frames`, 교사 = 상대 종족, plan 열 = 라운드 `plan.toml`), 판마다 고른/뺀 이유 `shard_list.jsonl`. 다시 돌려도 같은 목록(다르면 거부).
@@ -910,7 +910,7 @@ setsid nohup <venv python> -m uranium worker --queue <shared>/queue/bc.toml \
   - 원격 `pkill -f`는 SSH 명령 자신도 죽임 → hostd pid를 기록해 `kill <pid>`(python 프로세스라 이름 일괄 종료 금지).
 - 학습 호스트: `config/hosts.toml`(git 미추적, 형식 `config/hosts.example.toml`)에 로컬·원격 hostd. `.env` `URANIUM_HOSTS_FILE`, `URANIUM_AGENT_LISTEN=0.0.0.0:7600`, `URANIUM_AGENT_PUBLIC_ADDR=<원격에서 닿는 주소>:7600`(로컬 게임도 이 주소).
   - Windows는 들어오는 TCP 7600 방화벽 허용(관리자): `New-NetFirewallRule -DisplayName 'Uranium agent' -Direction Inbound -Action Allow -Protocol TCP -LocalPort 7600 -Program <python> -Profile Any`.
-- 응답 없는 hostd는 경고 후 제외, 도중 끊긴 hostd 게임은 Aborted([020-R4](../spec/2026_10_15_22_24_020-env-orchestration.md)). 호스트를 바꾸려면 run 정지 → hosts 파일 수정 → 재시작. `eval-worker`는 hosts 파일을 1분마다 다시 읽음.
+- 응답 없는 hostd는 경고 후 제외, 도중 끊기거나 10분 무응답인 hostd의 판은 Aborted(`hostd lost`), 같은 seed로 다시 둠([020-R4](../spec/2026_10_15_22_24_020-env-orchestration.md)). 호스트를 바꾸려면 run 정지 → hosts 파일 수정 → 재시작. `eval-worker`는 hosts 파일을 1분마다 다시 읽음.
 
 ## 15. 문제 해결
 - **PC가 꺼져 잠금이 남음**: 같은 PC에서 다시 띄우면 이어 감. 다른 PC 작업자는 heartbeat 10분 정지를 보고 자동 인수.

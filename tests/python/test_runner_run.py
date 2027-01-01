@@ -644,7 +644,7 @@ def test_020_r15_queue_counts_per_host_and_frees_on_requeue():
 
 
 class StuckHostd:
-    def __init__(self, tmp_path: Path, play, at: str | None = None, max_games: int = 1):
+    def __init__(self, tmp_path: Path, play, at: str | None = None, max_games: int = 1, pause: float = 60):
         self.gate = threading.Event()
         self.conns = []
         cfg = Config(listen="127.0.0.1:0", bwapi_dir=tmp_path, bridge_lib=tmp_path, data_dir=tmp_path, maps_dir=tmp_path, max_games=max_games,
@@ -656,7 +656,7 @@ class StuckHostd:
 
             def handle(self, m):
                 if m.kind == at:
-                    me.gate.wait(60)
+                    me.gate.wait(pause)
                 return super().handle(m)
 
             def send(self, m):
@@ -741,6 +741,18 @@ def test_020_r15_r23_silent_hostd_game_is_lost_and_played_again_with_its_seed(tm
     finally:
         bad.close()
         srv.close()
+
+
+@pytest.mark.parametrize("at", ["list_capabilities", "start_game"])
+def test_020_r3_hostd_that_answers_after_the_connect_limit_keeps_its_games(tmp_path, monkeypatch, at):
+    monkeypatch.setattr(run, "CONNECT_TIMEOUT_S", 0.5)
+    slow = StuckHostd(tmp_path / "a", fake_game(0.01), at, pause=1.5)
+    try:
+        assert within(60, lambda: run.run_plan(small_plan(tmp_path, 3), tmp_path / "out", [P.HostEntry(slow.addr)], install_signals=False)) == 0
+        recs = run.read_records(tmp_path / "out" / "games.jsonl")
+        assert [(r["outcome"], r["hostd_id"]) for r in recs] == [("Finished", n) for n in (1, 2, 3)]
+    finally:
+        slow.close()
 
 
 def test_020_r3_long_games_on_a_live_hostd_are_not_cut(tmp_path, monkeypatch):

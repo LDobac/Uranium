@@ -842,3 +842,94 @@ def test_041_r40_merge_uses_the_replay_of_the_last_try_only(tmp_path, monkeypatc
         assert [p for p in played if p[0] == seed] == [(seed, run.hostd_id(3, a)) for a in range(3)]
     finally:
         srv.close()
+
+
+def finished_round(tmp_path: Path) -> D.Round:
+    rnd = oss_round(tmp_path, 1)
+    pd = D.part_dir(rnd.dir, 1)
+    write_lines(pd / "games.jsonl", [{"game_id": n, "hostd_id": n, "matchup": 0 if n < 4 else 1, "seed": rnd.plan.seed_of(n), "map": "m", "outcome": "Finished",
+                                      "replay": f"g{n}.rep"} for n in range(1, 8)])
+    (pd / "replays").mkdir()
+    for n in range(1, 8):
+        (pd / "replays" / f"g{n}.rep").write_bytes(b"rep")
+    return rnd
+
+
+def drive_outage(monkeypatch, name: str, good_reads: int) -> None:
+    real_stat, real_read = os.stat, Path.read_bytes
+    left = [good_reads]
+
+    def stat(path, *a, **kw):
+        if str(path).endswith(name):
+            if left[0] <= 0:
+                raise OSError(5, "drive gone")
+            left[0] -= 1
+        return real_stat(path, *a, **kw)
+
+    def read(self):
+        if self.name == name:
+            raise OSError(5, "drive gone")
+        return real_read(self)
+
+    monkeypatch.setattr(os, "stat", stat)
+    monkeypatch.setattr(Path, "read_bytes", read)
+
+
+def test_020_r23_unreadable_replay_is_an_error_not_a_missing_replay(tmp_path, monkeypatch):
+    rnd = finished_round(tmp_path)
+    pd = D.part_dir(rnd.dir, 1)
+    (pd / "DONE").write_bytes(b"")
+    before = (pd / "games.jsonl").read_bytes()
+    with monkeypatch.context() as m:
+        drive_outage(m, "g3.rep", 0)
+        for ask in (lambda: run.settled_games(rnd.plan, pd, redo_lost=True), lambda: D.merge(rnd.dir),
+                    lambda: play(cfg_of(tmp_path), rnd, [1], "127.0.0.1:1")):
+            with pytest.raises(OSError, match="drive gone"):
+                ask()
+    assert (pd / "games.jsonl").read_bytes() == before and not (rnd.dir / "games.jsonl").exists()
+    assert D.merge(rnd.dir)["done"]
+
+
+def test_041_r40_merge_does_not_skip_a_replay_it_cannot_copy(tmp_path, monkeypatch):
+    rnd = finished_round(tmp_path)
+    with monkeypatch.context() as m:
+        drive_outage(m, "g3.rep", 2)
+        with pytest.raises(OSError, match="drive gone"):
+            D.merge(rnd.dir)
+    assert not (rnd.dir / "DONE").exists() and not (rnd.dir / "games.jsonl").exists()
+    assert D.merge(rnd.dir)["done"] and (rnd.dir / "replays" / "g3.rep").read_bytes() == b"rep"
+
+
+@pytest.mark.cpp
+@pytest.mark.parametrize("why", ["replay gone", "replay empty", "session lost", "hostd lost"])
+def test_041_r40_a_done_part_with_a_left_out_game_is_played_again(tmp_path, monkeypatch, why):
+    rnd = t0_round(tmp_path)
+    rd, plan = rnd.dir, rnd.plan
+    played: list = []
+    seed = plan.seed_of(3)
+    h, srv, addr = breaking_host(tmp_path, monkeypatch, breaking_game({(seed, 1)} if why == "session lost" else set(), played))
+    cfg, p1 = cfg_of(tmp_path), D.part_dir(rd, 1)
+    try:
+        assert play(cfg, rnd, [1], addr) == 1 and (p1 / "DONE").exists() == (why != "session lost")
+        (p1 / "DONE").write_bytes(b"")
+        if why == "replay empty":
+            (p1 / "replays" / "g2.rep").write_bytes(b"")
+        elif why != "session lost":
+            (p1 / "replays" / "g2.rep").unlink()
+        tries = 1
+        if why == "hostd lost":
+            rec = run.latest(run.read_records(p1 / "games.jsonl"))[2]
+            with open(p1 / "games.jsonl", "a", encoding="utf-8") as f:
+                f.write(json.dumps({**rec, "hostd_id": run.hostd_id(2, 1), "outcome": "Aborted", "detail": "hostd lost: timed out"}) + "\n")
+            tries = 2
+        h.run_game = breaking_game(set(), played)
+        first = len(played)
+        assert play(cfg, rnd, [1, 2], addr) == 0 and (rd / "DONE").exists()
+        part1 = {plan.seed_of(n) for n in rnd.parts[0]}
+        assert [p for p in played[first:] if p[0] in part1] == [(seed, run.hostd_id(2, tries))], "only the left out game, same seed, next try"
+        assert (rd / "replays" / "g3.rep").read_bytes() == f"rep{run.hostd_id(2, tries)}".encode()
+        (p1 / "replays" / f"g2-a{tries}.rep").unlink()
+        n = len(played)
+        assert play(cfg, rnd, [1, 2], addr) == 0 and len(played) == n, "a DONE round is not checked again"
+    finally:
+        srv.close()

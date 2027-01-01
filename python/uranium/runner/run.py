@@ -114,8 +114,11 @@ def mark_no_replay(plan: Plan, record: dict, replays: Path) -> bool:
     if not plan.save_replay or record.get("outcome") != "Finished":
         return False
     f = replay_file(replays, record)
-    if f is not None and f.is_file() and f.stat().st_size > 0:
-        return False
+    try:
+        if f is not None and f.stat().st_size > 0:
+            return False
+    except FileNotFoundError:
+        pass
     record["hostd_outcome"] = record["outcome"]
     record["outcome"] = "Aborted"
     record["no_result"] = REPLAY_MISSING
@@ -215,6 +218,7 @@ class HostConn:
             m = self.recv()
             if m.kind != "hello":
                 raise RunError(f"hostd {addr}: {m.kind} {m.body}")
+            self.sock.settimeout(HOSTD_SILENT_S)
         except BaseException:
             self.close()
             raise
@@ -246,7 +250,6 @@ class HostConn:
             m = self.recv()
             silent = 0.0
             if m.kind == "finished" and m.body.get("game_id") == game_id:
-                self.sock.settimeout(CONNECT_TIMEOUT_S)
                 return m
 
     def close(self) -> None:
