@@ -10,7 +10,7 @@ import numpy as np
 from uranium import cpp, feat, label, maps
 from uranium.step import STEP_FRAMES
 
-from . import CMD, EVENT, GRID, MID, TEACHER, ShardError, needs_mid
+from . import CMD, EVENT, GRID, MID, RECORD, TEACHER, ShardError, needs_mid
 from .feed import ENEMY, SELF, enemy_race_masked, game_info_msg
 from .loader import ALIGN, Item, _Buffers, bc_cutoff_frame, bc_excluded, branch_first_step, lanes_of
 
@@ -59,8 +59,8 @@ ROW = np.dtype([("item", "<u8"), ("step", "<u4"), ("frame", "<u4"), ("obs_step",
 CONFIG = np.dtype([(n, "<u4") for n in ("lanes", "steps", "step_frames", "n_buffers", "prepass_threads", "ahead", "flags", "n_cap", "read_tries",
                                         "retry_ms")] +
                   [("buffer_bytes", "<u8"), ("offset", "<u8", (FIELDS,)), ("row_bytes", "<u8", (FIELDS,))], align=True)
-ITEM = np.dtype([(n, "<u8") for n in ("id", "cmd_off", "cmd_len", "event_off", "event_len", "bundle_at", "teacher_off", "teacher_len")] +
-                [(n, "<u4") for n in ("lane", "grid_file", "mid_file", "cmd_file", "event_file", "teacher_file", "n_grid", "n_steps", "n_bundles")],
+ITEM = np.dtype([(n, "<u8") for n in ("id", "cmd_off", "cmd_len", "event_off", "event_len", "bundle_at", "teacher_off", "teacher_len", "record_off", "record_len")] +
+                [(n, "<u4") for n in ("lane", "grid_file", "mid_file", "cmd_file", "event_file", "teacher_file", "record_file", "n_grid", "n_steps", "n_bundles")],
                 align=True)
 GAME = np.dtype([("game_info", "<u8"), ("game_info_len", "<u8"), ("enemy_game_info", "<u8"), ("enemy_game_info_len", "<u8"), ("pre", "<u8"),
                  ("map_family", "<i4"), ("cutoff_frame", "<u4"), ("first_step", "<u4"),
@@ -263,6 +263,7 @@ def fingerprint(items: list[Item], step_frames: int) -> str:
     h = hashlib.sha256()
     for it in items:
         t = f":t{it.entry.teacher[1]}" if it.entry.teacher[1] else ""
+        t += f":r{it.entry.record[1]}" if it.entry.record[1] else ""
         h.update(f"{it.key[0]}:{it.key[1]}:{it.entry.n_steps}:{it.steps(step_frames)}{t}\n".encode())
     return h.hexdigest()
 
@@ -555,6 +556,7 @@ class TrainFeed:
             r["cmd_file"], r["cmd_off"], r["cmd_len"] = fid(it.folder / CMD), e.cmd[0], e.cmd[1]
             r["event_file"], r["event_off"], r["event_len"] = fid(it.folder / EVENT), e.event[0], e.event[1]
             r["teacher_file"], r["teacher_off"], r["teacher_len"] = (fid(it.folder / TEACHER), *e.teacher) if e.teacher[1] else (NO_FILE, 0, 0)
+            r["record_file"], r["record_off"], r["record_len"] = (fid(it.folder / RECORD), *e.record) if e.record[1] else (NO_FILE, 0, 0)
             for b in e.bundles:
                 words += [b.first_step, b.n_steps, b.grid_off, b.grid_len, b.mid_off, b.mid_len]
             at += 6 * len(e.bundles)

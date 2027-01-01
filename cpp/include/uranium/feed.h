@@ -116,12 +116,15 @@ typedef struct UrFeedItem {
     uint64_t bundle_at;
     uint64_t teacher_off;
     uint64_t teacher_len;
+    uint64_t record_off;
+    uint64_t record_len;
     uint32_t lane;
     uint32_t grid_file;
     uint32_t mid_file;
     uint32_t cmd_file;
     uint32_t event_file;
     uint32_t teacher_file;
+    uint32_t record_file;
     uint32_t n_grid;
     uint32_t n_steps;
     uint32_t n_bundles;

@@ -177,6 +177,7 @@ struct Item {
     uint32_t cmd_file = 0;
     uint32_t event_file = 0;
     uint32_t teacher_file = UR_FEED_NO_FILE;
+    uint32_t record_file = UR_FEED_NO_FILE;
     uint32_t n_grid = 0;
     uint32_t n_steps = 0;
     uint64_t cmd_off = 0;
@@ -185,6 +186,8 @@ struct Item {
     uint64_t event_len = 0;
     uint64_t teacher_off = 0;
     uint64_t teacher_len = 0;
+    uint64_t record_off = 0;
+    uint64_t record_len = 0;
     std::vector<BundleRef> bundles;
 };
 
@@ -749,6 +752,8 @@ public:
                 return fail(UR_FEED_ERR_ARG, "mid file needed exactly when the step length is not a multiple of the grid");
             if (q.teacher_len ? q.teacher_file >= files_.size() : q.teacher_file != UR_FEED_NO_FILE)
                 return fail(UR_FEED_ERR_ARG, "teacher file needed exactly when the item has a teacher column (048-R7)");
+            if (q.record_len ? q.record_file >= files_.size() : q.record_file != UR_FEED_NO_FILE)
+                return fail(UR_FEED_ERR_ARG, "record file needed exactly when the item has a decision record (048-R6)");
             if (q.bundle_at + 6 * uint64_t(q.n_bundles) > n_words) return fail(UR_FEED_ERR_ARG, "bundle words out of range");
             uint64_t lo = q.n_grid ? (uint64_t(ur::shard::kGridFrames) * (q.n_grid - 1)) / c_.step_frames + 1 : 0;
             uint64_t hi = q.n_grid ? (uint64_t(ur::shard::kGridFrames) * (q.n_grid - 1) + (mid ? ur::shard::kGridFrames - 2 : 0)) / c_.step_frames + 1 : 0;
@@ -769,6 +774,9 @@ public:
             it.teacher_file = q.teacher_file;
             it.teacher_off = q.teacher_off;
             it.teacher_len = q.teacher_len;
+            it.record_file = q.record_file;
+            it.record_off = q.record_off;
+            it.record_len = q.record_len;
             uint32_t next = 0;
             for (uint32_t b = 0; b < q.n_bundles; ++b) {
                 const uint64_t* r = refs + q.bundle_at + 6 * uint64_t(b);
@@ -1442,7 +1450,7 @@ const UrLayoutEntry kFeedLayouts[] = {
     UR_LAYOUT(UrFeedHead, chunk), UR_LAYOUT(UrFeedHead, lanes), UR_LAYOUT(UrFeedHead, steps), UR_LAYOUT(UrFeedHead, valid_rows), UR_LAYOUT(UrFeedHead, n_static),
     UR_LAYOUT(UrFeedRow, item), UR_LAYOUT(UrFeedRow, step), UR_LAYOUT(UrFeedRow, frame), UR_LAYOUT(UrFeedRow, obs_step), UR_LAYOUT(UrFeedRow, flags), UR_LAYOUT(UrFeedRow, loss_mask), UR_LAYOUT(UrFeedRow, n_self), UR_LAYOUT(UrFeedRow, n_enemy), UR_LAYOUT(UrFeedRow, source), UR_LAYOUT(UrFeedRow, map_w), UR_LAYOUT(UrFeedRow, map_h), UR_LAYOUT(UrFeedRow, bc_weight), UR_LAYOUT(UrFeedRow, last_action_unknown), UR_LAYOUT(UrFeedRow, enemy_last_action_unknown), UR_LAYOUT(UrFeedRow, sym), UR_LAYOUT(UrFeedRow, static_slot), UR_LAYOUT(UrFeedRow, bc_obs_step),
     UR_LAYOUT(UrFeedConfig, lanes), UR_LAYOUT(UrFeedConfig, steps), UR_LAYOUT(UrFeedConfig, step_frames), UR_LAYOUT(UrFeedConfig, n_buffers), UR_LAYOUT(UrFeedConfig, prepass_threads), UR_LAYOUT(UrFeedConfig, ahead), UR_LAYOUT(UrFeedConfig, flags), UR_LAYOUT(UrFeedConfig, n_cap), UR_LAYOUT(UrFeedConfig, read_tries), UR_LAYOUT(UrFeedConfig, retry_ms), UR_LAYOUT(UrFeedConfig, buffer_bytes), UR_LAYOUT(UrFeedConfig, offset), UR_LAYOUT(UrFeedConfig, row_bytes),
-    UR_LAYOUT(UrFeedItem, id), UR_LAYOUT(UrFeedItem, cmd_off), UR_LAYOUT(UrFeedItem, cmd_len), UR_LAYOUT(UrFeedItem, event_off), UR_LAYOUT(UrFeedItem, event_len), UR_LAYOUT(UrFeedItem, bundle_at), UR_LAYOUT(UrFeedItem, teacher_off), UR_LAYOUT(UrFeedItem, teacher_len), UR_LAYOUT(UrFeedItem, lane), UR_LAYOUT(UrFeedItem, grid_file), UR_LAYOUT(UrFeedItem, mid_file), UR_LAYOUT(UrFeedItem, cmd_file), UR_LAYOUT(UrFeedItem, event_file), UR_LAYOUT(UrFeedItem, teacher_file), UR_LAYOUT(UrFeedItem, n_grid), UR_LAYOUT(UrFeedItem, n_steps), UR_LAYOUT(UrFeedItem, n_bundles),
+    UR_LAYOUT(UrFeedItem, id), UR_LAYOUT(UrFeedItem, cmd_off), UR_LAYOUT(UrFeedItem, cmd_len), UR_LAYOUT(UrFeedItem, event_off), UR_LAYOUT(UrFeedItem, event_len), UR_LAYOUT(UrFeedItem, bundle_at), UR_LAYOUT(UrFeedItem, teacher_off), UR_LAYOUT(UrFeedItem, teacher_len), UR_LAYOUT(UrFeedItem, record_off), UR_LAYOUT(UrFeedItem, record_len), UR_LAYOUT(UrFeedItem, lane), UR_LAYOUT(UrFeedItem, grid_file), UR_LAYOUT(UrFeedItem, mid_file), UR_LAYOUT(UrFeedItem, cmd_file), UR_LAYOUT(UrFeedItem, event_file), UR_LAYOUT(UrFeedItem, teacher_file), UR_LAYOUT(UrFeedItem, record_file), UR_LAYOUT(UrFeedItem, n_grid), UR_LAYOUT(UrFeedItem, n_steps), UR_LAYOUT(UrFeedItem, n_bundles),
     UR_LAYOUT(UrFeedGame, game_info), UR_LAYOUT(UrFeedGame, game_info_len), UR_LAYOUT(UrFeedGame, enemy_game_info), UR_LAYOUT(UrFeedGame, enemy_game_info_len), UR_LAYOUT(UrFeedGame, pre), UR_LAYOUT(UrFeedGame, map_family), UR_LAYOUT(UrFeedGame, cutoff_frame), UR_LAYOUT(UrFeedGame, first_step), UR_LAYOUT(UrFeedGame, loss_mask), UR_LAYOUT(UrFeedGame, source), UR_LAYOUT(UrFeedGame, race_masked), UR_LAYOUT(UrFeedGame, bc_excluded), UR_LAYOUT(UrFeedGame, invalid), UR_LAYOUT(UrFeedGame, unknown_all), UR_LAYOUT(UrFeedGame, sym), UR_LAYOUT(UrFeedGame, reserved), UR_LAYOUT(UrFeedGame, unknown_threshold), UR_LAYOUT(UrFeedGame, unknown_key),
     UR_LAYOUT(UrFeedStats, chunks), UR_LAYOUT(UrFeedStats, rows), UR_LAYOUT(UrFeedStats, items), UR_LAYOUT(UrFeedStats, prepass_items), UR_LAYOUT(UrFeedStats, prepass_steps), UR_LAYOUT(UrFeedStats, catch_up_steps), UR_LAYOUT(UrFeedStats, lane_game_wait_ns), UR_LAYOUT(UrFeedStats, lane_buffer_wait_ns), UR_LAYOUT(UrFeedStats, consumer_wait_ns), UR_LAYOUT(UrFeedStats, read_retries),
     UR_LAYOUT(UrFeedMapSpec, static_channels), UR_LAYOUT(UrFeedMapSpec, bit_channels), UR_LAYOUT(UrFeedMapSpec, count_channels), UR_LAYOUT(UrFeedMapSpec, age_channel), UR_LAYOUT(UrFeedMapSpec, reserved), UR_LAYOUT(UrFeedMapSpec, count_table),
