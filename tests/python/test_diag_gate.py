@@ -863,7 +863,7 @@ def test_policy_refuses_window_without_bc_labels_048_r7():
         gm.GatePass._policy(SimpleNamespace(), SimpleNamespace(bc_labels_of=None, labels_of=lambda a, b: None), {})
 
 
-def test_k483_dagger_list_and_gate_run_val_list_050_r11(tiny):
+def test_k483_dagger_list_and_gate_run_val_list_050_r11(tiny, capsys):
     from uranium.diag.gate import measure as gm
     from uranium.diag.gate import report as gr
     from uranium.diag.gate import round_eval
@@ -927,7 +927,8 @@ def test_k483_dagger_list_and_gate_run_val_list_050_r11(tiny):
     with pytest.raises(RuntimeError, match="with map precompute"):
         run(out, first, later)
     state.write_text(json.dumps({k: v for k, v in score.meta.items() if k != "map_input"}), encoding="utf-8")
-    assert run(out, first, later) == 0
+    capsys.readouterr()
+    assert run(out, first, later) == 0 and "does not say whether it was scored with map precompute" in capsys.readouterr().err
     state.write_text(kept, encoding="utf-8")
     swapped = tiny["base"] / "dagger_score_swapped"
     assert run(swapped, later, first) == 0

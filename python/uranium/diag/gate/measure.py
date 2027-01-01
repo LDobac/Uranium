@@ -1108,7 +1108,11 @@ class GatePass:
             raise RuntimeError(f"{p}: start list differs from the saved run, resume refused")
         if "impl" in meta and list(meta["impl"]) != list(self.impl):
             raise RuntimeError(f"{p}: implementation switches {meta['impl']} differ from this run's {self.impl}, resume refused (032-R19)")
-        if "map_input" in meta and meta["map_input"] != (self.pre_of is not None):
+        if "map_input" not in meta:
+            from uranium.storage.config import elog
+
+            elog(f"[gate] {p}: the saved run does not say whether it was scored with map precompute; resumed {'with' if self.pre_of is not None else 'without'} it, not compared")
+        elif meta["map_input"] != (self.pre_of is not None):
             raise RuntimeError(f"{p}: the saved run was scored {'with' if meta['map_input'] else 'without'} map precompute (--no-maps), resume refused (031)")
         self.windows, self.parts, self.snap, self.done = int(meta["windows"]), int(meta["parts"]), int(meta["snap"]), bool(meta["done"])
         for name in PARTS:
