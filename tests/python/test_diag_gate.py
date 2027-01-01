@@ -167,7 +167,7 @@ def test_table_a_counts_050_r12():
     assert (tcb["won"], tcb["n"]) == (0, 1)
     assert (t["draw"], t["invalid"]) == (1, 1)
     md = gt.md_table_a(t)
-    assert "3/6(50.0)" in md and "무효 1" in md
+    assert "3/6(50.0)" in md and "무효 1" in md and "- 무효 이유: 이유 안 적힘 1" in md
     zzz = gt.BOT_LABEL["ZZZKBot"]
     t2 = gt.table_a(games, {"cp4": {"전체": (54, 297), "ZZZKBot": (10, 50)}})
     zr = next(r for r in t2["rows"] if r["row"] == zzz)
