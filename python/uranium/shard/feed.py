@@ -4,7 +4,7 @@ from pathlib import Path
 
 import numpy as np
 
-from uranium import cpp, feat, label, maps, proto
+from uranium import cpp, decisions, feat, label, maps, proto
 from uranium import step as step_len
 from uranium.step import STEP_FRAMES
 
@@ -191,8 +191,12 @@ class ViewFeed:
         bc = None
         if blob is not None:
             bc, _ = label.teacher_steps(fe, blob, self.n_steps, self.cutoff, self.step_frames)
+        rec = self.reader.record(self.item.entry)
+        if rec is not None:
+            bc = labels if bc is None else bc
+            labels = decisions.Record(rec).label_steps(self.n_steps, self.step_frames)
         validity = label.Validity()
-        return fe, label.Labeler(fe, labels, validity, self.step_frames, bc), validity, counts
+        return fe, label.Labeler(fe, labels, validity, self.step_frames, bc, rec is not None), validity, counts
 
     def _invalid_excluded(self) -> bool:
         fe, labeler, validity, _ = self._start()

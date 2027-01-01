@@ -264,7 +264,7 @@ class Validity:
 
 class Labeler:
     def __init__(self, fe: "feat.Features", labels: np.ndarray, validity: "Validity | None" = None, step_frames: int = STEP_FRAMES,
-                 bc_labels: np.ndarray | None = None):
+                 bc_labels: np.ndarray | None = None, recorded: bool = False):
         self.fe = fe
         self.step_frames = step_len.check(step_frames)
         self.labels = np.ascontiguousarray(np.asarray(labels, STEP).reshape(-1))
@@ -272,6 +272,7 @@ class Labeler:
         if self.bc_labels is not None and self.bc_labels.size != self.labels.size:
             raise LabelError("teacher label steps must equal record label steps (048-R7)")
         self.validity = validity
+        self.recorded = recorded
         self.step = 0
         self.bc: tuple["feat.Obs", np.ndarray] | None = None
         self._ring = [(fe.obs(), None) for _ in range(MAX_DEFER + 1)]
@@ -302,7 +303,12 @@ class Labeler:
             bs = self.bc_labels[st]
             bsrc = int(bs["obs_step"])
             bh = resolve(self.fe, self.obs_of(bsrc), bs, self._ring[bsrc % (MAX_DEFER + 1)][1], self.step_frames)
-        record(self.fe, h)
+        if not self.recorded:
+            record(self.fe, h)
+        elif int(s["kind"]) == KIND_UNKNOWN_ONLY:
+            self.fe.record_unknown()
+        else:
+            self.fe.record(int(s["action"]), s["sel"][:int(s["n_sel"])])
         if self.validity is not None:
             self.validity.add(bs, bh)
         self.bc = (self.obs_of(bsrc), bh)

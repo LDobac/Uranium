@@ -38,6 +38,7 @@ struct Fail {
 };
 
 constexpr uint32_t kRing = UR_LABEL_MAX_DEFER + 1;
+constexpr uint32_t kRecordVersion = 1;
 constexpr int SELF = 0;
 constexpr int ENEMY = 1;
 constexpr size_t kKeepFiles = 2;
@@ -430,6 +431,12 @@ public:
             if (r < 0) throw Fail{UR_FEED_ERR_LABEL, who_ + ": teacher label steps " + std::to_string(r) + " (048-R7)"};
             teacher_ = true;
         }
+        split_ = teacher_;
+        if (it_.record_len) {
+            if (!teacher_) bc_labels_ = labels_;
+            split_ = recorded_ = true;
+            load_record();
+        }
     }
 
     uint32_t next() const { return next_; }
@@ -460,13 +467,21 @@ public:
         UrLabelHost h{};
         resolve(s, ls, h, "label");
         UrLabelHost th{};
-        const UrLabelStep& bs = teacher_ ? bc_labels_[s] : ls;
-        if (teacher_) resolve(s, bs, th, "teacher label");
-        const bool unk = g_->action_unknown(s);
-        r = unk ? ur_feat_record_unknown(w_.fe[SELF]) : ur_feat_record(w_.fe[SELF], h.record_action, h.n_acting ? h.acting : nullptr, h.n_acting);
+        const UrLabelStep& bs = split_ ? bc_labels_[s] : ls;
+        if (split_) resolve(s, bs, th, "teacher label");
+        const bool unk = g_->action_unknown(s) || (recorded_ && ls.kind == UR_LABEL_KIND_UNKNOWN_ONLY);
+        const uint32_t* acting = h.n_acting ? h.acting : nullptr;
+        uint32_t n_acting = h.n_acting;
+        uint32_t chosen[UR_LABEL_MAX_GROUP];
+        if (recorded_) {
+            std::copy(ls.sel, ls.sel + ls.n_sel, chosen);
+            acting = ls.n_sel ? chosen : nullptr;
+            n_acting = ls.n_sel;
+        }
+        r = unk ? ur_feat_record_unknown(w_.fe[SELF]) : ur_feat_record(w_.fe[SELF], h.record_action, acting, n_acting);
         if (r != UR_FEAT_OK) throw Fail{UR_FEED_ERR_FEAT, who_ + ": record " + std::to_string(r)};
         if (unknown) *unknown = unk;
-        r = ur_label_tally(&validity_, &bs, teacher_ ? &th : &h);
+        r = ur_label_tally(&validity_, &bs, split_ ? &th : &h);
         if (r < 0) throw Fail{UR_FEED_ERR_LABEL, who_ + ": tally " + std::to_string(r)};
         if (enemy_) {
             const std::vector<uint8_t>& m = raw_frame(*o[ENEMY], ENEMY, lo, frame);
@@ -485,7 +500,7 @@ public:
         }
         if (host) *host = h;
         if (obs_step) *obs_step = src;
-        if (bc) *bc = teacher_ ? th : h;
+        if (bc) *bc = split_ ? th : h;
         if (bc_obs_step) *bc_obs_step = bs.obs_step;
         ++next_;
     }
@@ -529,6 +544,54 @@ private:
         if (total != out.sel.size()) throw Fail{UR_FEED_ERR_FORMAT, who + ": c.sel length does not match c.n_sel"};
         out.tile.resize(n);
         for (size_t i = 0; i < n; ++i) out.tile[i] = std::find(tile_ops.begin(), tile_ops.end(), out.op[i]) != tile_ops.end() ? 1 : 0;
+    }
+
+    void load_record() {
+        w_.files->read(it_.record_file, it_.record_off, it_.record_len, w_.blob, false);
+        std::vector<ur::shard::Column> cols;
+        std::string err;
+        const std::string who = who_ + " decision record";
+        if (!ur::shard::unpack(w_.blob.data(), w_.blob.size(), cols, &err)) throw Fail{UR_FEED_ERR_FORMAT, who + " " + err};
+        const auto head = col_as<uint32_t>(cols, "r.head", who);
+        const auto frame = col_as<uint32_t>(cols, "r.frame", who);
+        const auto action = col_as<uint16_t>(cols, "r.action", who);
+        const auto queued = col_as<uint8_t>(cols, "r.queued", who);
+        const auto n_sel = col_as<uint8_t>(cols, "r.n_sel", who);
+        const auto sel = col_as<int32_t>(cols, "r.sel", who);
+        const auto target = col_as<int32_t>(cols, "r.target", who);
+        const auto loc = col_as<int32_t>(cols, "r.loc", who);
+        const size_t n = frame.size();
+        if (head.size() != 2 || head[0] != kRecordVersion || head[1] != sf_)
+            throw Fail{UR_FEED_ERR_FORMAT, who + ": version or step length differs (048-R6)"};
+        if (action.size() != n || queued.size() != n || n_sel.size() != n || target.size() != n || loc.size() != n)
+            throw Fail{UR_FEED_ERR_FORMAT, who + ": columns differ in length (048-R6)"};
+        for (uint32_t s = 0; s < labels_.size(); ++s) {
+            UrLabelStep& ls = labels_[s] = UrLabelStep{};
+            ls.kind = UR_LABEL_KIND_UNKNOWN_ONLY;
+            ls.target_unit = ls.target_tile = -1;
+            ls.obs_step = s;
+        }
+        size_t at = 0;
+        uint32_t last = 0;
+        for (size_t i = 0; i < n; ++i) {
+            if (frame[i] <= last || (frame[i] - 1) % sf_ || n_sel[i] > UR_LABEL_MAX_GROUP || at + n_sel[i] > sel.size())
+                throw Fail{UR_FEED_ERR_FORMAT, who + ": bad decision row " + std::to_string(i) + " (048-R6)"};
+            last = frame[i];
+            const uint32_t s = (frame[i] - 1) / sf_;
+            if (s < it_.n_steps) {
+                UrLabelStep& ls = labels_[s];
+                ls.kind = action[i] ? UR_LABEL_KIND_CMD : UR_LABEL_KIND_NOOP;
+                ls.action = action[i];
+                ls.queued = queued[i];
+                ls.n_sel = n_sel[i];
+                ls.n_raw = 1;
+                ls.target_unit = target[i];
+                if (loc[i] >= 0) ls.target_tile = (loc[i] / int32_t(UR_FEAT_MAP)) << 16 | loc[i] % int32_t(UR_FEAT_MAP);
+                std::copy(sel.begin() + at, sel.begin() + at + n_sel[i], ls.sel);
+            }
+            at += n_sel[i];
+        }
+        if (at != sel.size()) throw Fail{UR_FEED_ERR_FORMAT, who + ": r.sel length does not match r.n_sel (048-R6)"};
     }
 
     void load_events() {
@@ -649,6 +712,8 @@ private:
     std::vector<UrLabelStep> labels_;
     std::vector<UrLabelStep> bc_labels_;
     bool teacher_ = false;
+    bool split_ = false;
+    bool recorded_ = false;
     std::vector<ur::shard::Obs> dec_[2];
     uint32_t bundle_ = UINT32_MAX;
     size_t at_ = 0;
