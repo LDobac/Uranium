@@ -271,6 +271,13 @@ def test_compare2_results_check_cells_start_at_stage1_end_041_r37(tmp_path, monk
             assert row["init_check"] == status
             table = {"rows": [row], "groups": {}, "due": []}
             assert ("확인 불가" in c2.markdown(table)) == (status == "unverified")
+    del metas[c2.STAGE1]
+    res = c2.Results(tmp_path, 8, 0, tag)
+    res.expect["mix_t40"] = {"update": 2442, "digest": c2.gate_digest(cell), "config": str(cfg_path)}
+    assert res.metrics(c2.STAGE1) is None and res.metrics("mix_t40") is None
+    row = c2._cell_row(plan, plan.by_name()["mix_t40"], ROOT, res, None)
+    assert "init_check" not in row and "확인 불가" not in c2.markdown({"rows": [row], "groups": {}, "due": []})
+    assert c2.choose(["mix_t40"], {"mix_t40": row}, res)["winner"] is None
 
 
 def test_compare2_only_verified_cells_can_win_041_r37(tmp_path):
@@ -284,6 +291,12 @@ def test_compare2_only_verified_cells_can_win_041_r37(tmp_path):
     res.init_checks.update(dict.fromkeys(("w050", "w100"), "unverified"))
     out = c2.build_table(plan, ROOT, res)
     assert out["groups"]["world"]["winner"] is None and "승자 없음, 뺀 칸(시작 가중치 확인 불가) w025, w050, w100" in c2.markdown(out)
+    early = _mixed(tmp_path / "m", 0.5)
+    with pytest.raises(ValueError, match="name a winner.*not verified, cannot win: w025, w050, w100"):
+        c2.build_table(early, tmp_path / "m", res)
+    res.init_checks.update(w100="verified")
+    with pytest.raises(ValueError, match="weight winner w100.*not verified, cannot win: w025, w050"):
+        c2.build_table(early, tmp_path / "m", res)
 
 
 def test_compare2_cells_share_one_exclude_list_041_r37(tmp_path):

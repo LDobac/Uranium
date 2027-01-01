@@ -220,7 +220,7 @@ def tiny(tmp_path_factory):
     torch.set_num_threads(2)
     cfg = train.TrainCfg(lanes=2, steps=32, segment=16, warmup=2, epochs=3, seed=5, game_workers=2, label_threads=2)
     wm = WMConfig(action=16, sample=16)
-    tr = train.Trainer(cfg, items, "cpu", net_sizes=TINY, wm_cfg=wm, belief_kw=BELIEF, feed_opt={"sources": SOURCES}, provisional=True)
+    tr = train.Trainer(cfg, items, "cpu", net_sizes=TINY, wm_cfg=wm, belief_kw=BELIEF, feed_opt={"sources": SOURCES}, provisional=True, exclude="e" * 64)
     try:
         for _ in range(2):
             assert tr.train()
@@ -1157,6 +1157,7 @@ def test_compare_metrics_and_mid_from_gate_runs_k258_k497_k521_k529_k533_k534(ti
     meta = json.loads((cond_runs["truth"] / gm.STATE).read_text(encoding="utf-8"))
     assert meta["data"] == _ctag(tiny) and meta["train_step"] == 2 and cmp.train_step_of(meta) == 2
     assert meta["train_config"] == tiny["loaded"].meta["train"] and meta["train_net"] == tiny["loaded"].meta["net"]
+    assert meta["train_stage"]["exclude"] == "e" * 64
     m = cmp.run_metrics(gr.Run(cond_runs["latent"]), w)
     assert set(m) == {"explicit", "explicit_all", "game_values", "event", "outcome", "belief", "recon", "latent"}
     assert "latent" not in cmp.run_metrics(gr.Run(cond_runs["truth"]), w)

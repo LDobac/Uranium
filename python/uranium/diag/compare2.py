@@ -287,7 +287,7 @@ class Results:
                     raise ValueError(f"{path}: init_from.checkpoint_sha256 {sha} differs from the {STAGE1} pass "
                                      f"{self.stage1_sha256} (041-R37)")
                 self.init_checks[name] = "verified"
-            else:
+            elif self.stage1 is not None:
                 self.init_checks[name] = "unverified"
         if not meta.get("done"):
             return None
@@ -366,11 +366,13 @@ def mix_wait(plan: Plan, world: dict | None, cfg_root: Path) -> str | None:
     if plan.mix_world is None:
         return WAIT_WORLD
     win = (world or {}).get("winner")
+    unsure = (world or {}).get("unverified")
+    note = f"; starting weights not verified, cannot win: {', '.join(unsure)}" if unsure else ""
     if win is None:
-        raise ValueError(f"common.mix_world {plan.mix_world} set before the weight cells name a winner: leave it unset until they do (041-R37)")
+        raise ValueError(f"common.mix_world {plan.mix_world} set before the weight cells name a winner: leave it unset until they do (041-R37){note}")
     w = effective(cfg_root / plan.by_name()[win].config)["stage2.world"]
     if w != plan.mix_world:
-        raise ValueError(f"common.mix_world {plan.mix_world} is not the [stage2] world {w} of the weight winner {win} (041-R37)")
+        raise ValueError(f"common.mix_world {plan.mix_world} is not the [stage2] world {w} of the weight winner {win} (041-R37){note}")
     for c in plan.cells:
         if c.kind in MIX_KINDS:
             cw = effective(cfg_root / c.config)["stage2.world"]
