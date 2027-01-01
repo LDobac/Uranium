@@ -183,7 +183,7 @@ def check_starts_data(data_tag: str, starts_data: str) -> None:
 
 class GatePass:
     def __init__(self, loaded, items: list, device, out: Path, cfg: GateCfg | None = None, starts: list | None = None, pre_of=None,
-                 feed_opt: dict | None = None, data_tag: str = ""):
+                 feed_opt: dict | None = None, data_tag: str = "", missing_maps: dict | None = None):
         import torch
 
         self.starts_data = starts_data_of(starts or [])
@@ -201,6 +201,7 @@ class GatePass:
         self.feed_opt = dict(feed_opt or {})
         self.pre_of = pre_of
         self.map_input: bool | None = pre_of is not None
+        self.missing_maps = missing_maps
         self.data_tag = data_tag
         m = self.model
         self.reach = m.wm.cfg.reach()
@@ -1082,7 +1083,7 @@ class GatePass:
                 "train_stage": {k: self.loaded.meta.get(k) for k in TRAIN_STAGE_KEYS},
                 "items": items_fingerprint(self.items), "n_units": self.n_units, "windows": self.windows, "parts": self.parts, "snap": self.snap, "done": self.done,
                 "ended": self.ended and self.held is None, "feed": fs, "cfg": asdict(self.cfg), "starts": len(self.starts), "starts_sha256": starts_hash(self.starts), "starts_data": self.starts_data, "probe": len(self.probe), "step_frames": self._step_frames(),
-                "device": str(self.device), "precision": "f32", "impl": self.impl, "map_input": self.map_input, "distances": [int(k) for k in self.model.wm.cfg.distances], "units": self.units_info(), "unit_class": [[k[0], int(k[1]), v] for k, v in self.unit_class.items()],
+                "device": str(self.device), "precision": "f32", "impl": self.impl, "map_input": self.map_input, "missing_maps": self.missing_maps, "distances": [int(k) for k in self.model.wm.cfg.distances], "units": self.units_info(), "unit_class": [[k[0], int(k[1]), v] for k, v in self.unit_class.items()],
                 "labels": self.labels, "wall_s": time.time() - self.started_at}
         _atomic(self.out / STATE, lambda p: p.write_text(json.dumps(meta), encoding="utf-8"))
         self._drop_snaps()
@@ -1116,6 +1117,10 @@ class GatePass:
             elog(f"[gate] {p}: the saved run does not say whether it was scored with map precompute; resumed {'with' if self.pre_of is not None else 'without'} it, not compared")
         elif meta["map_input"] != self.map_input:
             raise RuntimeError(f"{p}: the saved run was scored {'with' if meta['map_input'] else 'without'} map precompute (--no-maps), resume refused (031)")
+        if meta.get("missing_maps") is None:
+            self.missing_maps = None
+        elif meta["missing_maps"] != self.missing_maps:
+            raise RuntimeError(f"{p}: the saved run had {meta['missing_maps']['games']} games without map precompute, now {(self.missing_maps or {}).get('games')} or other maps, resume refused (031)")
         self.windows, self.parts, self.snap, self.done = int(meta["windows"]), int(meta["parts"]), int(meta["snap"]), bool(meta["done"])
         for name in PARTS:
             for f in sorted((self.out / name).glob(f"{name}_*.npz")) if (self.out / name).exists() else ():

@@ -1918,14 +1918,14 @@ def test_train_main_fixed_exclude_list_041_r40_031(data, tmp_path, monkeypatch, 
 
     assert cli("plain", 2) == 2 and not ckpt_dir("plain", 2).exists() and not (tmp_path / "locks" / "plain.json").exists()
     err = capsys.readouterr().err
-    assert "not started: 1 of 2 maps of the training games (1 games)" in err and "Missing map" in err
+    assert "not started: 1 of 2 maps of the games (1 games)" in err and "Missing map" in err
     with monkeypatch.context() as m:
         m.setattr(train, "missing_precompute", lambda *_: None)
         assert cli("plain", 2) == 0 and cli("plain_cut", 1) == 0
     assert "Missing map" not in capsys.readouterr().err
     assert cli("plain_cut", 2) == 0
     err = capsys.readouterr().err
-    assert "WARNING: 1 of 2 maps of the training games (1 games)" in err and "so it goes on: Missing map" in err
+    assert "WARNING: 1 of 2 maps of the games (1 games)" in err and "so it goes on: Missing map" in err
     same("plain", "plain_cut", 2)
     assert "exclude" not in state("plain", 2) and "left out" not in err
     assert cli("gone", 2, "gone.txt") == 0 and cli("gone_cut", 1, "gone.txt") == 0
@@ -1983,7 +1983,7 @@ def test_exclude_covers_dagger_games_and_names_failing_maps_041_r22_031(tmp_path
     listed, plain = train.start_check("t", c, items, pre_of, dagger), train.start_check("t", train.DataCfg(), items, pre_of, dagger)
     assert listed(True) is None and listed(False) is None
     capsys.readouterr()
-    assert "1 of 2 maps of the training games (2 games)" in plain(True) and "map 2" in plain(True)
+    assert "1 of 2 maps of the games (2 games)" in plain(True) and "map 2" in plain(True)
     assert capsys.readouterr().err == "" and plain(False) is None
     assert "(2 games)" in (err := capsys.readouterr().err) and "map 2" in err
     assert train.start_check("t", train.DataCfg(), items, pre_of)(True) is None

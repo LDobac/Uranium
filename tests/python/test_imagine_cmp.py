@@ -401,7 +401,7 @@ def test_compare_train_passes_the_map_start_check_031(tmp_path, monkeypatch):
     monkeypatch.setenv("URANIUM_CACHE_DIR", str(tmp_path / "cache"))
     monkeypatch.setattr(ic, "_items", lambda *a: ([], None))
     monkeypatch.setattr(ic.train, "map_pre_of", lambda: None)
-    monkeypatch.setattr(ic.train, "missing_precompute", lambda items, pre_of: ("no maps", ["map 1"]))
+    monkeypatch.setattr(ic.train, "missing_precompute", lambda items, pre_of: ic.train.MissingMaps(1, "no maps", ["map 1"]))
     monkeypatch.setattr(stop, "install_stop_handler", lambda *a: None)
     monkeypatch.setattr(dv, "configure", lambda backend: None)
     monkeypatch.setattr(ic, "CompareTrainer", lambda *a, **kw: SimpleNamespace(

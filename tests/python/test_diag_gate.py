@@ -952,6 +952,47 @@ def test_k483_dagger_list_and_gate_run_val_list_050_r11(tiny, capsys):
         run(tiny["base"] / "dagger_missing", later)
 
 
+def test_gate_run_refuses_missing_maps_unless_counted_031(tiny, tmp_path, monkeypatch):
+    from uranium import maps
+    from uranium.diag.gate import measure as gm
+    from uranium.diag.gate import report as gr
+    from uranium.diag.gate.__main__ import main
+
+    data = tiny["base"] / "data"
+    games = {it.key[0]: it for it in ld.catalog([data])}
+    listed = tmp_path / "two.txt"
+    listed.write_text("\n".join(sorted(games)[:2]) + "\n", encoding="utf-8")
+    shared = {str(games[g].meta["map_hash"]) for g in sorted(games)[:2]}
+    title = games[sorted(games)[0]].meta
+    title = title.get("map_title") or title["game_info"]["map_name"]
+    folder = tmp_path / "maps"
+    folder.mkdir()
+    monkeypatch.setenv(maps.MAPS_DIR_KEY, str(folder))
+    out = tmp_path / "run"
+
+    def run(*extra):
+        return main(["run", "--ckpt", str(tiny["base"] / "ckpt"), "--out", str(out), "--list", str(listed), "--lanes", "2", "--steps", "32",
+                     "--segment", "16", "--folders", str(data), *extra])
+
+    for extra in ((), ("--missing-maps", "1"), ("--missing-maps", "3")):
+        with pytest.raises(ValueError, match=r"\(2 games\) have no map precompute") as e:
+            run(*extra)
+        assert title in str(e.value) and "games without map precompute 2" in str(e.value)
+    with pytest.raises(ValueError, match="exclusive"):
+        run("--no-maps", "--missing-maps", "2")
+    monkeypatch.setenv(maps.MAPS_DIR_KEY, "")
+    with pytest.raises(ValueError, match=maps.MAPS_DIR_KEY):
+        run()
+    monkeypatch.setenv(maps.MAPS_DIR_KEY, str(folder))
+    assert not out.exists() and run("--missing-maps", "2") == 0
+    score = gr.Run(out)
+    got = gr.report(score, n_boot=8)["missing_maps"]
+    assert score.meta["map_input"] is True and got["games"] == 2 and len(got["maps"]) == len(shared) and all(title in x for x in got["maps"][:1])
+    (out / gm.STATE).write_text(json.dumps({**score.meta, "missing_maps": {"games": 1, "maps": got["maps"]}}), encoding="utf-8")
+    with pytest.raises(RuntimeError, match="had 1 games without map precompute, now 2"):
+        run("--missing-maps", "2")
+
+
 def test_k521_compare_val_subset_through_gate_to_judge(tiny, capsys):
     import shutil
 

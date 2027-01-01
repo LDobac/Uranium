@@ -443,7 +443,7 @@ def test_train2_main_past_total_releases_lock_and_exits_2_041_r40(tmp_path, monk
     monkeypatch.setattr(train2, "dagger_items", lambda shards, root: {"r1": ["dagger game"]})
     monkeypatch.setattr(train2, "dagger_parts", lambda shards, root: {})
     log, checks = [], []
-    monkeypatch.setattr(train, "missing_precompute", lambda items, pre_of: ("no maps", ["map 1"]) if items == ["dagger game"] else None)
+    monkeypatch.setattr(train, "missing_precompute", lambda items, pre_of: train.MissingMaps(1, "no maps", ["map 1"]) if items == ["dagger game"] else None)
 
     class Tr:
         def __init__(self, *a, **kw):

@@ -46,6 +46,22 @@ def _cfg_json(path):
     return json.loads(Path(path).read_text(encoding="utf-8")) if path else None
 
 
+def _maps(a, items: list):
+    if a.no_maps:
+        if a.missing_maps is not None:
+            raise ValueError("--no-maps and --missing-maps are exclusive")
+        return None, None
+    from uranium import train
+
+    pre_of = train.map_pre_of()
+    missing = train.missing_precompute(items, pre_of)
+    games = missing.games if missing is not None else 0
+    if games != (a.missing_maps or 0):
+        raise ValueError((train.refusal(missing) if missing is not None else "every map of the games has its precompute (031)")
+                         + f"; --missing-maps {a.missing_maps if a.missing_maps is not None else 'not given'}, games without map precompute {games}")
+    return pre_of, {"games": games, "maps": missing.names if missing is not None else []}
+
+
 def cmd_run(a) -> int:
     import torch
 
@@ -65,10 +81,7 @@ def cmd_run(a) -> int:
     wm = _cfg_json(a.wm_config)
     loaded = gl.load(a.ckpt, a.device, WMConfig(**wm) if wm else None, _cfg_json(a.belief_config))
     items, tag = _items(a)
-    pre_of = None
-    if not a.no_maps:
-        from uranium import train
-        pre_of = train.map_pre_of()
+    pre_of, missing = _maps(a, items)
     cfg = gm.GateCfg(lanes=a.lanes, steps=a.steps, segment=a.segment, save_every=a.save_every, seed=a.seed, probe_rows=a.probe_rows, policy=a.policy,
                      cond=a.cond, latent=a.latent)
     starts = gst.read(a.starts) if a.starts else []
@@ -77,7 +90,7 @@ def cmd_run(a) -> int:
         from uranium.shard import trainfeed
 
         feed_opt = {"sources": trainfeed.SOURCE_TABLE + tuple(a.extra_sources)}
-    p = gm.GatePass(loaded, items, a.device, a.out, cfg, starts=starts, pre_of=pre_of, feed_opt=feed_opt, data_tag=tag)
+    p = gm.GatePass(loaded, items, a.device, a.out, cfg, starts=starts, pre_of=pre_of, feed_opt=feed_opt, data_tag=tag, missing_maps=missing)
     p.resume()
     from uranium.storage import stop
 
@@ -346,7 +359,8 @@ def main(argv=None) -> int:
     p.add_argument("--save-every", type=int, default=8)
     p.add_argument("--seed", type=int, default=1)
     p.add_argument("--max-windows", type=int)
-    p.add_argument("--no-maps", action="store_true")
+    p.add_argument("--no-maps", action="store_true", help="score without map input; recorded in the result")
+    p.add_argument("--missing-maps", type=int, help="go on although exactly this many games have no map precompute (031)")
     p.add_argument("--extra-sources", nargs="*", help="source names added to the feed source table (test data)")
     p.add_argument("--policy", action="store_true", help="also run the policy heads with the data labels: BC NLL and greedy action agreement, type only and type + target + position (stage ② half round, ②-6)")
     p.add_argument("--cond", choices=("truth", "sample"), default="truth",

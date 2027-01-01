@@ -14,6 +14,7 @@ import time
 import tomllib
 from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
+from typing import NamedTuple
 
 import numpy as np
 
@@ -1417,14 +1418,20 @@ def map_pre_of():
     return pre_of
 
 
-def missing_precompute(items: list, pre_of) -> tuple[str, list[str]] | None:
+class MissingMaps(NamedTuple):
+    games: int
+    head: str
+    names: list[str]
+
+
+def missing_precompute(items: list, pre_of) -> MissingMaps | None:
     from uranium import maps
 
     if not items:
         return None
     d = maps.maps_dir()
     if d is None:
-        return f"{maps.MAPS_DIR_KEY} is not set: every map of the training games must have its precompute (031)", []
+        return MissingMaps(len({it.key[0] for it in items}), f"{maps.MAPS_DIR_KEY} is not set: every map of the games must have its precompute (031)", [])
     bad: dict = {}
     good = set()
     games = set()
@@ -1443,11 +1450,11 @@ def missing_precompute(items: list, pre_of) -> tuple[str, list[str]] | None:
             games.add(it.key[0])
     if not bad:
         return None
-    return f"{len(bad)} of {len(good) + len(bad)} maps of the training games ({len(games)} games) have no map precompute in {d} (031)", list(bad.values())
+    return MissingMaps(len(games), f"{len(bad)} of {len(good) + len(bad)} maps of the games ({len(games)} games) have no map precompute in {d} (031)", list(bad.values()))
 
 
-def refusal(missing: tuple[str, list[str]]) -> str:
-    head, names = missing
+def refusal(missing: MissingMaps) -> str:
+    _, head, names = missing
     return head + (": " + "; ".join(names[:SHOW_MAPS]) if names else "") + (" ..." if len(names) > SHOW_MAPS else "")
 
 
@@ -1460,7 +1467,7 @@ def start_check(tag: str, c, items: list, pre_of, dagger: dict | None = None):
         missing = None if c.exclude else missing_precompute(left, pre_of)
         if missing is None:
             return None
-        head, names = missing
+        _, head, names = missing
         if not names:
             return refusal(missing)
         if fresh:
