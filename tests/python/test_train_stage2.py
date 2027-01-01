@@ -2019,6 +2019,7 @@ def test_init_starts_only_a_resized_imagine_head_new_041_r35_r33_k655(data, tmp_
         b = tmp_path / name
         b.mkdir()
         (b / train.STATE).write_bytes((d / train.STATE).read_bytes())
+        (b / train.OPTIM).write_bytes((d / train.OPTIM).read_bytes())
         save_file(broken, str(b / train.MODEL))
         tr = _sized(data, [48, 48])
         try:
@@ -2026,6 +2027,39 @@ def test_init_starts_only_a_resized_imagine_head_new_041_r35_r33_k655(data, tmp_
                 tr.init_weights(b)
         finally:
             tr.close()
+
+
+def test_init_resizes_only_an_untrained_imagine_head_032_r28(data, tmp_path):
+    from safetensors.torch import load_file, save_file
+
+    from uranium import train, train2
+
+    d = _stage1_ckpt(data, tmp_path / "s1")
+    meta = json.loads((d / train.STATE).read_text(encoding="utf-8"))
+    state = load_file(str(d / train.OPTIM))
+    name = "net.imagine.type_out.bias"
+    assert name in {n for g in meta["optimizer_groups"] for n in g["params"]} and not any(k.startswith("net.imagine.") for k in state)
+    train2.check_untrained_imagine_head(d, meta)
+    save_file({**state, f"{name}.exp_avg": torch.zeros(3)}, str(d / train.OPTIM))
+    tr = _sized(data, [48, 48])
+    try:
+        before = {k: v.clone() for k, v in tr.model.state_dict().items()}
+        with pytest.raises(RuntimeError, match="imagine head was trained"):
+            tr.init_weights(d)
+        assert all(torch.equal(v, before[k]) for k, v in tr.model.state_dict().items())
+    finally:
+        tr.close()
+    same = _sized(data, [32])
+    try:
+        same.init_weights(d)
+    finally:
+        same.close()
+    (d / train.OPTIM).unlink()
+    with pytest.raises(RuntimeError, match="cannot tell"):
+        train2.check_untrained_imagine_head(d, meta)
+    save_file(state, str(d / train.OPTIM))
+    with pytest.raises(RuntimeError, match="cannot tell"):
+        train2.check_untrained_imagine_head(d, {**meta, "optimizer_groups": []})
 
 
 def test_rollout_loss_off_leaves_fingerprint_and_meta_041_r35_r40_k655(data):

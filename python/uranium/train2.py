@@ -394,6 +394,21 @@ def stage1_meta(d: Path, tr: train.Trainer, new_head: bool = False) -> dict:
     return meta
 
 
+def check_untrained_imagine_head(d: Path, meta: dict) -> None:
+    from safetensors import safe_open
+
+    listed = {n for g in meta.get("optimizer_groups") or [] for n in g["params"] if n.startswith(IMAGINE_HEAD)}
+    path = d / train.OPTIM
+    if not listed or not path.is_file():
+        raise RuntimeError(f"{d}: cannot tell whether its imagine head was trained (optimizer state missing or without the head): "
+                           "give the same imagine_hidden as stage 1 (032-R28 ③)")
+    with safe_open(str(path), framework="pt") as f:
+        stepped = sorted(k for k in f.keys() if k.startswith(IMAGINE_HEAD))
+    if stepped:
+        raise RuntimeError(f"{d}: its imagine head was trained (optimizer state {stepped[0]}): only an untrained head may change size, "
+                           "give the same imagine_hidden as stage 1 (032-R28 ③)")
+
+
 def fresh_imagine_head(net, seed: int):
     import torch
 
@@ -553,6 +568,7 @@ class Stage2Trainer(train.Trainer):
         sha = manifest.sha256_file(model).sha256
         new_head = check_net(d, meta, self, new_head=True)
         if new_head:
+            check_untrained_imagine_head(d, meta)
             load_but_imagine_head(self.model, model, self.cfg.seed)
         else:
             train.load_model(self.model, model)
@@ -563,7 +579,7 @@ class Stage2Trainer(train.Trainer):
             was, now = list(meta["net_config"]["heads"]["imagine_hidden"]), list(self.model.net.cfg.heads.imagine_hidden)
             self.init_from["new_imagine_head"] = {"from": was, "to": now, "seed": self.cfg.seed}
             elog(f"[train2] {d.name}: imagine head {was} in the checkpoint, {now} in this config: started new from seed {self.cfg.seed}, "
-                 "every other weight read from the checkpoint (041-R35)")
+                 "every other weight read from the checkpoint (032-R28 ③, 041-R35)")
 
     def round_items(self, info: dict) -> tuple[list, dict]:
         names = list(info["dagger_shards"])
