@@ -88,7 +88,6 @@ def test_table_rules_035_s2_1(tmp_path):
 
 @pytest.mark.cpp
 def test_bin_table_matches_cpp_rules():
-    pytest.importorskip("uranium.wmlabel")
     t = {"reps": {"r": bs.log_reps(100)}, "priv": {"mode": ["reps", "int"], "n_bins": [64, 5], "reps": ["r", ""]}}
     tb = bs.bin_table(t, "priv")
     r = t["reps"]["r"]
