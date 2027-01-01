@@ -11,6 +11,7 @@ from uranium.agent.sessionlog import SessionLog
 
 FINISH_S = 8.0
 QUEUE_BYTES = 256 << 20
+GROUP = 256
 START, FRAMES, FINISH = 0, 1, 2
 
 
@@ -123,6 +124,7 @@ class Recorder:
         self.lost: dict[int, tuple[str, bool]] = {}
         self.fed = [0]
         self.put = 0
+        self.held: list[tuple[int, bytes, bytes | None]] = []
 
     def _spawn(self) -> None:
         root = str(Path(__file__).resolve().parents[2])
@@ -130,7 +132,7 @@ class Recorder:
         env = {**os.environ, "PYTHONPATH": root if not path else root + os.pathsep + path}
         self.proc = subprocess.Popen([sys.executable, "-m", "uranium.agent.recorder"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=env)
         self.out, self.back = queue.SimpleQueue(), queue.SimpleQueue()
-        self.fed, self.put = [0], 0
+        self.fed, self.put, self.held = [0], 0, []
         threading.Thread(target=_feed, args=(self.out, self.proc.stdin, self.fed), daemon=True).start()
         threading.Thread(target=_collect, args=(self.proc.stdout, self.back), daemon=True).start()
 
@@ -146,6 +148,7 @@ class Recorder:
                 self.proc = None
                 self.lost[session] = ("session recorder did not start", metrics)
                 return
+        self._flush()
         self.sessions[session] = metrics
         self.out.put((START, (session, game_id, slot, me, info, metrics)))
 
@@ -155,11 +158,17 @@ class Recorder:
             return
         if self.proc.poll() is not None:
             return self._drop("session recorder stopped")
-        item = (FRAMES, rows)
-        self.put += _size(item)
+        self.held += rows
+        self.put += _size((FRAMES, rows))
         if self.put - self.fed[0] > QUEUE_BYTES:
             return self._drop("session recorder too slow")
-        self.out.put(item)
+        if len(self.held) >= GROUP:
+            self._flush()
+
+    def _flush(self) -> None:
+        if self.held:
+            self.out.put((FRAMES, self.held))
+            self.held = []
 
     def _drop(self, why: str) -> None:
         print(f"[agent] WARNING: {why}; records of {len(self.sessions)} live sessions miss counts and metrics", file=sys.stderr, flush=True)
@@ -169,6 +178,7 @@ class Recorder:
     def finish(self, session: int, final: bytes | None) -> tuple[dict, list[str], dict | None]:
         if session not in self.sessions:
             return failure(*self.lost.pop(session, ("session recorder not running", False)))
+        self._flush()
         self.out.put((FINISH, (session, final)))
         try:
             got = self.back.get(timeout=FINISH_S)
