@@ -355,7 +355,7 @@ def report(run: Run, keep=None, value_mask=None, baseline=None, n_boot: int = gs
     w = gs.boot_weights(len(run.units), n_boot, seed)
     mask = unit_mask(run, keep)
     out = {"run": str(run.out), "checkpoint_sha256": run.meta["checkpoint_sha256"], "data": run.meta["data"], "units": int(mask.sum()),
-           "boot": n_boot, "boot_seed": seed}
+           "map_input": run.meta.get("map_input"), "boot": n_boot, "boot_seed": seed}
     by = run.meta.get("labels", {})
     out["labels"] = {"total": tally_total(by), "by_source": by}
     out.update(unit_stats(run, w, mask))

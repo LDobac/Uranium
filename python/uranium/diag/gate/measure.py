@@ -1081,7 +1081,7 @@ class GatePass:
                 "train_stage": {k: self.loaded.meta.get(k) for k in TRAIN_STAGE_KEYS},
                 "items": items_fingerprint(self.items), "n_units": self.n_units, "windows": self.windows, "parts": self.parts, "snap": self.snap, "done": self.done,
                 "ended": self.ended and self.held is None, "feed": fs, "cfg": asdict(self.cfg), "starts": len(self.starts), "starts_sha256": starts_hash(self.starts), "starts_data": self.starts_data, "probe": len(self.probe), "step_frames": self._step_frames(),
-                "device": str(self.device), "precision": "f32", "impl": self.impl, "distances": [int(k) for k in self.model.wm.cfg.distances], "units": self.units_info(), "unit_class": [[k[0], int(k[1]), v] for k, v in self.unit_class.items()],
+                "device": str(self.device), "precision": "f32", "impl": self.impl, "map_input": self.pre_of is not None, "distances": [int(k) for k in self.model.wm.cfg.distances], "units": self.units_info(), "unit_class": [[k[0], int(k[1]), v] for k, v in self.unit_class.items()],
                 "labels": self.labels, "wall_s": time.time() - self.started_at}
         _atomic(self.out / STATE, lambda p: p.write_text(json.dumps(meta), encoding="utf-8"))
         self._drop_snaps()
@@ -1108,6 +1108,8 @@ class GatePass:
             raise RuntimeError(f"{p}: start list differs from the saved run, resume refused")
         if "impl" in meta and list(meta["impl"]) != list(self.impl):
             raise RuntimeError(f"{p}: implementation switches {meta['impl']} differ from this run's {self.impl}, resume refused (032-R19)")
+        if "map_input" in meta and meta["map_input"] != (self.pre_of is not None):
+            raise RuntimeError(f"{p}: the saved run was scored {'with' if meta['map_input'] else 'without'} map precompute (--no-maps), resume refused (031)")
         self.windows, self.parts, self.snap, self.done = int(meta["windows"]), int(meta["parts"]), int(meta["snap"]), bool(meta["done"])
         for name in PARTS:
             for f in sorted((self.out / name).glob(f"{name}_*.npz")) if (self.out / name).exists() else ():

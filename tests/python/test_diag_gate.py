@@ -920,6 +920,15 @@ def test_k483_dagger_list_and_gate_run_val_list_050_r11(tiny):
     assert score.meta["data"] == round_eval.list_tag(want) and score.meta["cfg"]["policy"]
     assert {u["rep"] for u in score.units} == want and {u["src"] for u in score.units} == {"dagger"}
     assert score.acc["bc_cnt"].sum() > 0 and score.acc["bc_no_obs"].sum() == 0
+    assert score.meta["map_input"] is False and gr.report(score, n_boot=8)["map_input"] is False
+    state = out / gm.STATE
+    kept = state.read_text(encoding="utf-8")
+    state.write_text(json.dumps({**score.meta, "map_input": True}), encoding="utf-8")
+    with pytest.raises(RuntimeError, match="with map precompute"):
+        run(out, first, later)
+    state.write_text(json.dumps({k: v for k, v in score.meta.items() if k != "map_input"}), encoding="utf-8")
+    assert run(out, first, later) == 0
+    state.write_text(kept, encoding="utf-8")
     swapped = tiny["base"] / "dagger_score_swapped"
     assert run(swapped, later, first) == 0
     assert gr.Run(swapped).meta["items"] == score.meta["items"] == gm.items_fingerprint(round_eval.fixed_val_items(
