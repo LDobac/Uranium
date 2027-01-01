@@ -138,6 +138,9 @@ def test_041_r40_merge_maps_part_games_sessions_and_replays(tmp_path):
     md = (rd / "summary.md").read_text(encoding="utf-8")
     assert "| hA | 2 | 3900 | - | 2300 | 1 |" in md and "6 of 7 games final" in md
     write_lines(p2 / "games.jsonl", [rec(1, 2, "Finished"), rec(2, 4, "Finished"), rec(3, 6, "Finished")])
+    r = D.merge(rd)
+    assert r["no_replay"] == [6] and r["final"] == 6 and not r["done"]
+    (p2 / "replays" / "g3.rep").write_bytes(b"p2-3")
     for k in (1, 2):
         (D.part_dir(rd, k) / "DONE").write_bytes(b"")
     r = D.merge(rd)
@@ -169,6 +172,8 @@ def test_041_r40_play_parts_merge_and_resume_on_another_host(tmp_path):
         kept = run.read_records(D.part_dir(cut.dir, 1) / "games.jsonl")
         p2 = D.part_dir(cut.dir, 2)
         first = [g for g in run.read_records(full.dir / "parts" / "p2" / "games.jsonl") if g["game_id"] == 1]
+        (p2 / "replays").mkdir()
+        (p2 / "replays" / "g1.rep").write_bytes((full.dir / "parts" / "p2" / "replays" / "g1.rep").read_bytes())
         write_lines(p2 / "games.jsonl", first + [{**first[0], "game_id": 2, "seed": cut.plan.seed_of(4), "outcome": "Stopped"}])
         dead = LockInfo("hB", 1, 1, 1)
         lock_path(cfg_a, D.lock_name(2, 2)).write_bytes(dead.pretty())
@@ -503,7 +508,7 @@ def test_041_r40_merge_leaves_out_finished_games_with_a_lost_session(tmp_path, m
     assert "lost mid-game" not in (rd / "summary.md").read_text(encoding="utf-8")
 
 
-def breaking_game(broken: set[tuple[int, int]], played: list):
+def breaking_game(broken: set[tuple[int, int]], played: list, blank: dict[int, bytes | None] | None = None):
     from test_agent_server import _bridge
     from uranium.hostd import game
 
@@ -513,7 +518,8 @@ def breaking_game(broken: set[tuple[int, int]], played: list):
         for i, p in enumerate(spec.players):
             if p.kind == "bridge":
                 _bridge(p.agent_addr, spec.game_id, i, 3, out, end=(spec.seed, i) not in broken)
-        return game.Result(spec.game_id, "Finished", "", [0, 0], 1, f"rep{spec.game_id}".encode() if spec.save_replay else None)
+        rep = (blank or {}).get(spec.seed, f"rep{spec.game_id}".encode())
+        return game.Result(spec.game_id, "Finished", "", [0, 0], 1, rep if spec.save_replay else None)
 
     return play_game
 
@@ -593,6 +599,9 @@ def test_041_r40_merge_waits_for_another_merge_and_reads_the_newest_records(tmp_
     ses = [{"game_id": n, "slot": s, "player_index": s, "winner": 0, "end_frame": 900, "error": 0} for n in range(1, 7) for s in range(1 if n < 3 else 2)]
     write_lines(pd / "games.jsonl", rec)
     write_lines(pd / "results.jsonl", ses[:-1])
+    (pd / "replays").mkdir()
+    for n in range(1, 7):
+        (pd / "replays" / f"g{n}.rep").write_bytes(b"rep")
     other = Lease(cfg_of(tmp_path, "hB"), "dagger-r2-merge", NO_TAKE_OVER)
     out: list = []
     t = threading.Thread(target=lambda: out.append(D.merge_round(cfg_of(tmp_path), rnd, poll=0.05)), daemon=True)
@@ -750,5 +759,86 @@ def test_041_r40_play_repeats_a_finished_game_with_one_broken_session(tmp_path, 
         assert run.run_plan(rnd.part_plan(1), out, [P.HostEntry(addr)], install_signals=False) == 0
         n = len(played)
         assert run.run_plan(rnd.part_plan(1), out, [P.HostEntry(addr)], install_signals=False) == 0 and len(played) == n
+    finally:
+        srv.close()
+
+
+def test_041_r40_finished_games_without_a_replay_are_played_again(tmp_path, monkeypatch, capsys):
+    rnd = oss_round(tmp_path)
+    rd, plan = rnd.dir, rnd.plan
+    played: list = []
+    blank = {plan.seed_of(3): None, plan.seed_of(5): b""}
+    h, srv, addr = breaking_host(tmp_path, monkeypatch, breaking_game(set(), played, blank))
+    cfg = cfg_of(tmp_path)
+    p1 = D.part_dir(rd, 1)
+    try:
+        for tries in (1, 2):
+            assert play(cfg, rnd, [1, 2], addr) == 1
+            assert not (p1 / "DONE").exists() and (D.part_dir(rd, 2) / "DONE").exists() and not (rd / "DONE").exists()
+            assert f"finished without a replay (left out, played again by the next play, 041-R40): 2 games: g3 (part 1, {tries} tries), g5" in \
+                (rd / "summary.md").read_text(encoding="utf-8")
+            assert "part 1: 2 of 4 final, 2 left out without a replay: [3, 5]" in "".join(capsys.readouterr())
+            got = {g["game_id"]: (g["outcome"], g.get("no_result")) for g in jsonl(rd / "games.jsonl")}
+            assert [n for n, v in got.items() if v == ("Aborted", "replay missing")] == [3, 5]
+        first = len(played)
+        h.run_game = breaking_game(set(), played)
+        assert play(cfg, rnd, [1, 2], addr) == 0 and (rd / "DONE").exists()
+        assert sorted(played[first:]) == [(plan.seed_of(3), run.hostd_id(2, 2)), (plan.seed_of(5), run.hostd_id(3, 2))]
+        assert sorted(g["seed"] for g in jsonl(rd / "games.jsonl")) == plan.all_seeds()
+        assert (rd / "replays" / "g3.rep").read_bytes() == f"rep{run.hostd_id(2, 2)}".encode()
+        assert {g["part_replay"] for g in jsonl(rd / "games.jsonl") if g["game_id"] in (3, 5)} == {"g2-a2.rep", "g3-a2.rep"}
+    finally:
+        srv.close()
+
+
+def test_041_r40_replays_not_asked_for_or_rounds_already_done_stay_done(tmp_path, monkeypatch):
+    rnd = oss_round(tmp_path, 1)
+    rd, plan = rnd.dir, rnd.plan
+    played: list = []
+    _, srv, addr = breaking_host(tmp_path, monkeypatch, breaking_game(set(), played, {s: None for s in plan.all_seeds()}))
+    hosts = [P.HostEntry(addr)]
+    bare = tmp_path / "bare.toml"
+    bare.write_text(OSS.replace("save_replay = true\n", ""), encoding="utf-8")
+    try:
+        assert run.run_plan(bare, tmp_path / "bare", hosts, install_signals=False, redo_lost=True) == 0
+        assert run.run_plan(rnd.part_plan(1), tmp_path / "plain", hosts, install_signals=False) == 0
+        assert not any("replay" in r for d in ("bare", "plain") for r in run.read_records(tmp_path / d / "games.jsonl"))
+    finally:
+        srv.close()
+    pd = D.part_dir(rd, 1)
+    write_lines(pd / "games.jsonl", run.read_records(tmp_path / "plain" / "games.jsonl"))
+    assert D.merge(rd)["final"] == 0 and not (rd / "DONE").exists()
+    (rd / "DONE").write_bytes(b"")
+    r = D.merge(rd)
+    assert r["done"] and r["final"] == 7 and r["no_replay"] == []
+    assert {g["outcome"] for g in jsonl(rd / "games.jsonl")} == {"Finished"} and "part 1: 7 of 7 final" in D.status(rd)
+
+
+@pytest.mark.cpp
+@pytest.mark.parametrize("cut", [False, True])
+def test_041_r40_merge_uses_the_replay_of_the_last_try_only(tmp_path, monkeypatch, cut):
+    rnd = t0_round(tmp_path, 1)
+    rd, plan = rnd.dir, rnd.plan
+    played: list = []
+    seed = plan.seed_of(3)
+    h, srv, addr = breaking_host(tmp_path, monkeypatch, breaking_game({(seed, 1)}, played))
+    cfg = cfg_of(tmp_path)
+    reps = D.part_dir(rd, 1) / "replays"
+    try:
+        assert play(cfg, rnd, [1], addr) == 1 and (reps / "g3.rep").read_bytes() == b"rep3"
+        if cut:
+            (reps / "g3-a1.rep").write_bytes(b"replay saved, play killed before the record")
+            assert D.merge(rd)["lost"] == [3] and not (rd / "replays" / "g3.rep").exists()
+        h.run_game = breaking_game(set(), played, {seed: None})
+        assert play(cfg, rnd, [1], addr) == 1
+        assert not (rd / "DONE").exists() and not (rd / "replays" / "g3.rep").exists()
+        r = D.merge(rd)
+        assert r["final"] == 5 and r["no_replay"] == [3] and r["lost"] == []
+        h.run_game = breaking_game(set(), played)
+        assert play(cfg, rnd, [1], addr) == 0 and (rd / "DONE").exists()
+        assert (rd / "replays" / "g3.rep").read_bytes() == f"rep{run.hostd_id(3, 2)}".encode()
+        assert (reps / "g3.rep").read_bytes() == b"rep3", "the replay of the lost try stays"
+        assert [r.get("replay") for r in run.read_records(D.part_dir(rd, 1) / "games.jsonl") if r["game_id"] == 3] == ["g3.rep", None, "g3-a2.rep"]
+        assert [p for p in played if p[0] == seed] == [(seed, run.hostd_id(3, a)) for a in range(3)]
     finally:
         srv.close()

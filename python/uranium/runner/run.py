@@ -24,6 +24,7 @@ QUARANTINED = "configuration quarantined"
 HOSTD_LOST = "hostd lost"
 BRIDGE_NEVER_CONNECTED = "bridge never connected"
 SESSION_LOST = "session lost"
+REPLAY_MISSING = "replay missing"
 ONLY_LOST_LEFT = 4
 CAPACITY_PAUSE_S = 2.0
 FREED_WAIT_S = 0.2
@@ -102,17 +103,37 @@ def mark_lost(plan: Plan, record: dict, ended: dict[int, int]) -> bool:
     return True
 
 
+def replay_file(replays: Path, record: dict) -> Path | None:
+    name = record.get("replay", f"g{record['game_id']}.rep")
+    return replays / name if name else None
+
+
+def mark_no_replay(plan: Plan, record: dict, replays: Path) -> bool:
+    if not plan.save_replay or record.get("outcome") != "Finished":
+        return False
+    f = replay_file(replays, record)
+    if f is not None and f.is_file() and f.stat().st_size > 0:
+        return False
+    record["hostd_outcome"] = record["outcome"]
+    record["outcome"] = "Aborted"
+    record["no_result"] = REPLAY_MISSING
+    return True
+
+
 def last_attempt_sessions(sessions: list[dict]) -> list[dict]:
     return [s for ss in report.latest_sessions(sessions).values() for s in ss]
 
 
-def settled_games(plan: Plan, out: Path, redo_lost: bool) -> set[int]:
+def left_out(plan: Plan, out: Path) -> dict[int, str]:
     records = read_records(out / "games.jsonl")
-    done = done_games(records)
-    if not redo_lost:
-        return done
     ended = ended_sessions(last_attempt_sessions(report.lines(out / "results.jsonl")))
-    return {g for g, r in latest(records).items() if g in done and not mark_lost(plan, dict(r), ended)}
+    rows = [dict(r) for r in latest(records).values()]
+    return {r["game_id"]: r["no_result"] for r in rows if mark_lost(plan, r, ended) or mark_no_replay(plan, r, out / "replays")}
+
+
+def settled_games(plan: Plan, out: Path, redo_lost: bool) -> set[int]:
+    done = done_games(read_records(out / "games.jsonl"))
+    return done - left_out(plan, out).keys() if redo_lost else done
 
 
 class Recorder:
@@ -295,6 +316,7 @@ class Shared:
     spec_of: object = None
     agents_of: object = None
     agent_lost: list = field(default_factory=list)
+    replay_per_try: bool = False
 
     def policy(self, job: Job, index: int):
         if self.spec_of is not None:
@@ -332,14 +354,22 @@ class Shared:
         if self.finish is not None:
             self.finish(job, rec, blob)
             return
-        if blob and rec["outcome"] == "Finished":
-            save_replay(self.replays, job.spec.game_id, blob)
+        if rec["outcome"] == "Finished":
+            attempt = job.attempt if self.replay_per_try else 0
+            if blob:
+                save_replay(self.replays, job.spec.game_id, blob, attempt)
+            if self.replay_per_try and job.spec.save_replay:
+                rec["replay"] = replay_name(job.spec.game_id, attempt) if blob else None
         self.recorder.write(rec)
 
 
-def save_replay(dir_: Path, game_id: int, data: bytes) -> None:
+def replay_name(game_id: int, attempt: int) -> str:
+    return f"g{game_id}-a{attempt}.rep" if attempt else f"g{game_id}.rep"
+
+
+def save_replay(dir_: Path, game_id: int, data: bytes, attempt: int = 0) -> None:
     dir_.mkdir(parents=True, exist_ok=True)
-    write_durable(dir_ / f"g{game_id}.rep", data)
+    write_durable(dir_ / replay_name(game_id, attempt), data)
 
 
 class _Game:
@@ -574,7 +604,7 @@ def run_plan(plan_path: Path, out: Path, hosts: list[HostEntry], agent: dict | N
     log(f"[run] plan `{plan.name}`: {len(jobs)} games, {len(finished)} already recorded, {len(todo)} to run")
     lost = len(done_games(records)) - len(finished)
     if lost:
-        log(f"[run] {lost} finished games lost a session mid-game, playing them again")
+        log(f"[run] {lost} finished games lost a session mid-game or have no replay, playing them again")
     if agent_conn is not None:
         log(f"[run] agent {agent_conn.addr}")
     sh = Shared(Queue(todo, plan.bot_host_games), Recorder(games_path), out / "replays", {}, threading.Lock(), threading.Event(), [0], agent_conn, plan.concede)
@@ -582,6 +612,7 @@ def run_plan(plan_path: Path, out: Path, hosts: list[HostEntry], agent: dict | N
         sh.results = Recorder(out / "results.jsonl")
     sh.guard = guard
     sh.branch = branch
+    sh.replay_per_try = redo_lost
     if tag:
         sh.tag = lambda job, addr: dict(tag)
     presses = [0]
