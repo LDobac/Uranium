@@ -25,7 +25,7 @@ NO_LOGP = bytes(4 * decisions.HEADS)
 
 
 def _log(rows, step_frames: int = 6) -> decisions.DecisionLog:
-    d = decisions.DecisionLog(step_frames)
+    d = decisions.DecisionLog(step_frames, 0)
     for frame, action, status, units, target, loc in rows:
         d.add(frame, action, False, status, units, target, loc, 7, NO_LOGP)
     return d
@@ -43,7 +43,7 @@ def _with_record(folder, rows, **kw):
 
 
 def test_record_round_trip_and_refusals_048_r6():
-    d = decisions.DecisionLog(6)
+    d = decisions.DecisionLog(6, 0)
     d.add(1, 3, True, "ok", [9, 4], 12, -1, (1 << 64) - 5, np.arange(5, dtype="<f4").tobytes())
     d.add(13, 0, False, "type_masked", [], -1, 130, 0, NO_LOGP)
     r = decisions.Record(d.pack())
@@ -428,18 +428,27 @@ def test_live_model_inputs_equal_training_inputs_048_r6(tmp_path, monkeypatch, r
 def test_message_digest_is_the_units_array_048_r6():
     from test_session_log import frame
 
-    msg = frame(7)
-    assert decisions.message_digest(msg) == decisions.units_digest(proto.decode(msg)[2]["units"])
+    units = np.random.default_rng(4).integers(0, 256, (40, proto.UNIT.itemsize), dtype=np.uint8).reshape(-1).view(proto.UNIT)
+    units["owner"] = np.arange(40) % 2
+    got = [decisions.message_digest(frame(7, units=units), me) for me in range(3)]
+    assert got == [decisions.units_digest(units, me) for me in range(3)] and len(set(got)) == 3 and got[2] == 0
+    assert decisions.message_digest(frame(7), 0) == 0
 
 
-def test_units_digest_sees_every_field_and_order_048_r6():
+def test_units_digest_sees_every_field_and_order_of_own_units_048_r6():
     u = np.random.default_rng(3).integers(0, 256, (40, proto.UNIT.itemsize), dtype=np.uint8)
-    of = lambda a: decisions.units_digest(a.reshape(-1).view(proto.UNIT))
+    owner = proto.UNIT.fields["owner"][1]
+    u[:, owner] = 1
+    u[20:, owner] = 0
+    of = lambda a: decisions.units_digest(a.reshape(-1).view(proto.UNIT), 1)
     base = of(u)
-    assert proto.UNIT.itemsize % 8 == 0 and decisions.units_digest(np.zeros(0, proto.UNIT)) == 0
+    assert proto.UNIT.itemsize % 8 == 0 and decisions.units_digest(np.zeros(0, proto.UNIT), 0) == 0
     for at in range(proto.UNIT.itemsize):
         v = u.copy()
         v[17, at] ^= 1
         assert of(v) != base
-    assert of(u[::-1].copy()) != base and of(u[:-1].copy()) != base
-    assert decisions.units_digest(np.zeros(1, proto.UNIT)) != decisions.units_digest(np.zeros(2, proto.UNIT))
+        v = u.copy()
+        v[30, at] ^= 2
+        assert of(v) == base
+    assert of(u[::-1].copy()) != base and of(u[1:].copy()) != base and of(u[:-1].copy()) == base
+    assert decisions.units_digest(np.zeros(1, proto.UNIT), 0) != decisions.units_digest(np.zeros(2, proto.UNIT), 0)

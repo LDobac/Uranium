@@ -44,27 +44,25 @@ def _odd_words(n: int) -> np.ndarray:
 WORDS = _odd_words(1 << 15)
 
 
-def _digest(data, n: int, at: int = 0) -> int:
-    words = n * proto.UNIT.itemsize // 8
+def units_digest(units: np.ndarray, me: int) -> int:
+    own = units[units["owner"] == me]
+    words = len(own) * proto.UNIT.itemsize // 8
     if words > WORDS.size:
-        raise RecordError(f"{n} units are more than a digest covers")
-    return (int(np.dot(np.frombuffer(data, "<u8", words, at), WORDS[:words])) + n) & 0xFFFF_FFFF_FFFF_FFFF
+        raise RecordError(f"{len(own)} units are more than a digest covers")
+    return (int(np.dot(np.frombuffer(own.tobytes(), "<u8"), WORDS[:words])) + len(own)) & 0xFFFF_FFFF_FFFF_FFFF
 
 
-def units_digest(units: np.ndarray) -> int:
-    return _digest(np.ascontiguousarray(units).tobytes(), len(units))
-
-
-def message_digest(msg: bytes) -> int:
+def message_digest(msg: bytes, me: int) -> int:
     off, n, rec = _ARRAY.unpack_from(msg, _UNITS_AT)
     if n and rec != proto.UNIT.itemsize:
         raise RecordError(f"unit record of {rec} bytes, this build knows {proto.UNIT.itemsize}")
-    return _digest(msg, n, off if n else 0)
+    return units_digest(np.frombuffer(msg, proto.UNIT, n, off if n else 0), me)
 
 
 class DecisionLog:
-    def __init__(self, step_frames: int):
+    def __init__(self, step_frames: int, me: int):
         self.step_frames = step_frames
+        self.me = me
         self.rows = bytearray()
         self.sel = bytearray()
         self.n = 0
@@ -151,7 +149,7 @@ class Record:
             raise RecordError(f"decision at step {int(s[-1])}, the replay has {digests.size} steps (048-R6)")
         bad = np.flatnonzero(digests[s] != self.digest)
         if bad.size:
-            raise RecordError(f"{bad.size} of {s.size} decisions saw other units than the replay, first at frame {int(self.frame[bad[0]])} (048-R6)")
+            raise RecordError(f"{bad.size} of {s.size} decisions saw other own units than the replay, first at frame {int(self.frame[bad[0]])} (048-R6)")
 
 
 class Records:

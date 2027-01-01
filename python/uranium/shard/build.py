@@ -406,12 +406,12 @@ class TeacherLabels:
         return out
 
 
-def check_record(blob: bytes, bundles: list) -> dict:
+def check_record(blob: bytes, bundles: list, me: int) -> dict:
     rec = decisions.Record(blob)
     own = [o for _, _, grid, _ in bundles for o in parse_obs_stream(cpp.shard_decode_both(grid, None)[0][0])]
     if rec.step_frames != GRID_FRAMES:
         raise ShardError(f"decisions every {rec.step_frames} frames, grid frames are every {GRID_FRAMES} (048-R6)")
-    rec.check(np.array([decisions.units_digest(o.units) for o in own], np.uint64))
+    rec.check(np.array([decisions.units_digest(o.units, me) for o in own], np.uint64))
     return decisions.info(blob, rec.n)
 
 
@@ -537,7 +537,7 @@ def build_perspective(rep_bytes: bytes, src: str, player_id: int, folder: Bundle
     if teacher_label is not None:
         meta["relabel"] = teacher_label.info
     if record is not None:
-        meta["record"] = check_record(record, bundles)
+        meta["record"] = check_record(record, bundles, next(p["id"] for p in gi["players"] if p["is_self"]))
     d = PerspectiveData(sha, slot, enemy_slot, r["steps"], bundles, cmd_blob(tracker.raws), (run / "event.bin").read_bytes(), meta,
                         teacher_label.blob if teacher_label is not None else b"", record or b"")
     e = folder.append(d, after_data)

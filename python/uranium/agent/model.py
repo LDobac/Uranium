@@ -16,7 +16,7 @@ from uranium import decisions, feat, maps, proto
 from uranium.agent.batch import TORCH, FeatBatch
 from uranium.agent.batch import fields as batch_fields
 from uranium.agent.policies import act_msg
-from uranium.agent.server import Frame, Game, Result
+from uranium.agent.server import Frame, Game, Result, lobby_races
 from uranium.env import env_choice
 from uranium.kernels import core as core_kernel
 from uranium.kernels import bypass, pack, small, spatial
@@ -603,7 +603,7 @@ class ModelPolicy:
             self._grow()
         slot = self.free.pop(0)
         self._reset_slot(slot)
-        log = None if extra else decisions.DecisionLog(STEP_FRAMES)
+        log = None if extra else decisions.DecisionLog(STEP_FRAMES, lobby_races(game.info)[0])
         self.sessions[game.session] = Session(slot, fe, sampling, SAMPLES[sampling], [[0, self.version]], self.checkpoint, log=log, **extra)
 
     def _branch_session(self, spec) -> dict:
@@ -867,7 +867,9 @@ class ModelPolicy:
             state_put_(self.bank, rows, step.state)
             ch = step.chosen
             packed = torch.cat([ch["action"][:, None], ch["queued"][:, None], ch["selected"], ch["target_unit"][:, None],
-                                ch["target_loc"][:, None]], 1).cpu().numpy()
+                                ch["target_loc"][:, None]], 1)
+            digests = {int(i): decisions.message_digest(frames[i].msg, sess[i].log.me) for i in ok if sess[i].log is not None}
+            packed = packed.cpu().numpy()
             head_logp = step.head_logp.float().cpu()
         ms = (time.perf_counter() - t0) * 1000.0
         self.batches += 1
@@ -889,7 +891,7 @@ class ModelPolicy:
             s.decisions += 1
             if s.log is not None:
                 target = int(meta["entity_id"][i][tu]) if at_unit[action] and 0 <= tu < int(ns[i]) else -1
-                s.log.add(int(meta["frame"][i]), action, queued, status, ids, target, tl if at_loc[action] else -1, decisions.message_digest(frames[i].msg),
+                s.log.add(int(meta["frame"][i]), action, queued, status, ids, target, tl if at_loc[action] else -1, digests[int(i)],
                           logp[j].tobytes())
             s.act_ms.append(ms)
             if s.versions[-1][1] != self.version:
