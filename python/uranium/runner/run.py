@@ -117,18 +117,23 @@ def mark_lost(plan: Plan, record: dict, ended: dict[int, int]) -> bool:
     return True
 
 
-def excused(plan: Plan, record: dict) -> str | None:
+def excused(plan: Plan, record: dict, ended: dict[int, int]) -> str | None:
     from uranium.measure import eval_common as ec
 
+    if not is_final(record):
+        return None
     if record.get("outcome") == "Timeout":
         return WALL_LIMIT
     if record.get("outcome") != "Aborted" or bridge_sessions(plan, record) > 1:
         return None
+    stopped_by_host = (record.get("detail") or "").startswith("launcher exit codes [None,")
+    if not stopped_by_host and ended.get(record.get("hostd_id", record["game_id"]), 0) < 1:
+        return None
     return OPPONENT_CRASH if ec.opponent_crashes([record]) else OPPONENT_LOST if ec.opponent_lost(record) else None
 
 
-def mark_aborted(plan: Plan, record: dict) -> bool:
-    if record.get("outcome") != "Aborted" or record.get("no_result") or not is_final(record) or excused(plan, record):
+def mark_aborted(plan: Plan, record: dict, ended: dict[int, int]) -> bool:
+    if record.get("outcome") != "Aborted" or record.get("no_result") or not is_final(record) or excused(plan, record, ended):
         return False
     record["hostd_outcome"] = record["outcome"]
     record["no_result"] = SESSION_LOST
@@ -187,7 +192,7 @@ def last_attempt_sessions(sessions: list[dict]) -> list[dict]:
 
 def broken_try(plan: Plan, record: dict, ended: dict[int, int], replays: Path, missing: dict[int, bool]) -> str | None:
     r = dict(record)
-    marked = mark_lost(plan, r, ended) or mark_aborted(plan, r) or mark_no_replay(plan, r, replays) or mark_no_record(r, missing)
+    marked = mark_lost(plan, r, ended) or mark_aborted(plan, r, ended) or mark_no_replay(plan, r, replays) or mark_no_record(r, missing)
     return r["no_result"] if marked else None
 
 
@@ -232,7 +237,7 @@ def settled_games(plan: Plan, out: Path, redo_lost: bool, recorded: bool = False
         return done_games(read_records(out / "games.jsonl"))
     done, left, gave = lost_games(plan, out, recorded)
     last = latest(read_records(out / "games.jsonl"))
-    odd = {g for g in done if last[g].get("outcome") != "Finished" and excused(plan, last[g]) is None}
+    odd = {g for g in done if last[g].get("outcome") not in ("Finished", "Aborted", "Timeout")}
     return (done - left.keys() - odd) | (gave.keys() - owed_games(gave, redo or {}))
 
 

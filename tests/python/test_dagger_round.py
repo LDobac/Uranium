@@ -1557,7 +1557,7 @@ def test_041_r40_a_game_aborted_by_a_dead_inference_server_is_played_again(tmp_p
         srv.close()
 
 
-def ending(rows: dict[int, dict], played: list):
+def ending(rows: dict[int, dict], played: list, cut: bool = True):
     from dataclasses import replace
 
     whole = breaking_game(set(), played)
@@ -1566,27 +1566,29 @@ def ending(rows: dict[int, dict], played: list):
         end = rows.get(spec.seed)
         if end is None:
             return whole(cfg, platform, spec, stop)
-        r = breaking_game({(spec.seed, 0), (spec.seed, 1)}, played)(cfg, platform, spec, stop)
+        r = breaking_game({(spec.seed, 0), (spec.seed, 1)} if cut else set(), played)(cfg, platform, spec, stop)
         return replace(r, replay=None, **end)
 
     return play_game
 
 
 @pytest.mark.cpp
-@pytest.mark.parametrize("why", ["launcher exit codes [0, -13]; p0: a ; p1: b", "launcher exit codes [None, -13]; p0: a ; p1: b",
-                                 "RuntimeError: first launcher did not open its LAN endpoint within 60 s"])
-def test_041_r40_a_game_aborted_on_our_side_is_played_again_and_counted(tmp_path, monkeypatch, why):
+@pytest.mark.parametrize("game,why", [(3, "launcher exit codes [0, -13]; p0: a ; p1: b"), (3, "launcher exit codes [None, -13]; p0: a ; p1: b"),
+                                      (3, "RuntimeError: first launcher did not open its LAN endpoint within 60 s"),
+                                      (1, "launcher exit codes [0, -11]; p0: a ; p1: b"), (1, "launcher exit codes [-11, -11]; p0: a ; p1: b"),
+                                      (1, "OSS launcher p1 did not exit within 30 s after bridge launcher exited")])
+def test_041_r40_a_game_aborted_on_our_side_is_played_again_and_counted(tmp_path, monkeypatch, game, why):
     rnd = t0_round(tmp_path, 1)
-    rd, seed = rnd.dir, rnd.plan.seed_of(3)
+    rd, seed = rnd.dir, rnd.plan.seed_of(game)
     played: list = []
     h, srv, addr = breaking_host(tmp_path, monkeypatch, ending({seed: {"outcome": "Aborted", "reason": why}}, played))
     cfg = cfg_of(tmp_path)
     try:
         for tries in (1, 2, 3):
-            assert play(cfg, rnd, [1], addr) == 1 and not (rd / "DONE").exists() and D.merge(rd)["lost"] == [3]
+            assert play(cfg, rnd, [1], addr) == 1 and not (rd / "DONE").exists() and D.merge(rd)["lost"] == [game]
             h.aborts.clear()
         assert play(cfg, rnd, [1], addr) == 0 and (rd / "DONE").exists() and len(played) == 6 + 3
-        assert D.merge(rd)["gave_up"] == [3] and jsonl(rd / "games.jsonl")[2]["gave_up"] == [LOST] * 4
+        assert D.merge(rd)["gave_up"] == [game] and jsonl(rd / "games.jsonl")[game - 1]["gave_up"] == [LOST] * 4
     finally:
         srv.close()
 
@@ -1602,7 +1604,7 @@ def test_041_r40_games_the_opponent_broke_stay_out_with_their_reason(tmp_path, m
     rnd = t0_round(tmp_path, 1)
     rd = rnd.dir
     played: list = []
-    _, srv, addr = breaking_host(tmp_path, monkeypatch, ending({rnd.plan.seed_of(1): end}, played))
+    _, srv, addr = breaking_host(tmp_path, monkeypatch, ending({rnd.plan.seed_of(1): end}, played, "[None," in end["reason"]))
     try:
         assert play(cfg_of(tmp_path), rnd, [1], addr) == 0 and (rd / "DONE").exists() and len(played) == 6
         assert jsonl(rd / "games.jsonl")[0]["left_out"] == why and f"g1 ({why})" in (rd / "summary.md").read_text(encoding="utf-8")

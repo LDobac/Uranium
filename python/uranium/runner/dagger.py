@@ -461,13 +461,13 @@ def merge(rd: Path, guard=None) -> dict:
             if pg in broken:
                 gave[n] = broken[pg]
                 r.update({"hostd_outcome": r["outcome"], "outcome": "Aborted", "no_result": broken[pg][-1], "gave_up": broken[pg]})
-            elif run.mark_lost(part_plan, r, ended) or (not merged and run.mark_aborted(part_plan, r)):
+            elif run.mark_lost(part_plan, r, ended) or (not merged and run.mark_aborted(part_plan, r, ended)):
                 lost[n] = run.hostd_id(n, attempt)
             elif not merged and run.mark_no_replay(part_plan, r, pd / "replays"):
                 no_replay[n] = run.hostd_id(n, attempt)
             elif run.mark_no_record(r, missing):
                 no_record[n] = run.hostd_id(n, attempt)
-            elif why := run.excused(part_plan, r):
+            elif why := run.excused(part_plan, r, ended):
                 excused[n] = r["left_out"] = why
             elif run.is_final(r) and r.get("outcome") == "Finished":
                 kept[n] = [rd / "replays" / f"g{n}.rep"] if plan.save_replay else []
@@ -911,7 +911,8 @@ def play(cfg, rnd: Round, order: list[int], o: PlayOpts) -> int:
         + (f", left out for a session lost mid-game: {result['lost']}" if result["lost"] else "")
         + (f", left out without a replay: {result['no_replay']}" if result["no_replay"] else "")
         + (f", left out without a decision record: {result['no_record']}" if result["no_record"] else "")
-        + (f", given up: {result['gave_up']}" if result["gave_up"] else ""))
+        + (f", given up: {result['gave_up']}" if result["gave_up"] else "")
+        + (f", left out with a reason: {result['left_out']}" if result["left_out"] else ""))
     refuse_over_limit(result)
     return 0 if result["done"] else 1
 
