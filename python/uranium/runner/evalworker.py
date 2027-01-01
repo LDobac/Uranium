@@ -562,6 +562,7 @@ class EvalWorker:
         sh = rn.Shared(source, recorder, self.job.dir, {}, threading.Lock(), threading.Event(), [0], self.agent, False)
         sh.tag = lambda job, addr: self._tag(source, job, addr)
         sh.finish = lambda job, rec, blob: self._finish(source, recorder, job, rec, blob)
+        sh.records_at = self._records_at
         sh.spec_of = self._spec
         sh.agents_of = self._agents
         end: list = [None]
@@ -614,6 +615,10 @@ class EvalWorker:
             if wu.get("out_of_memory"):
                 out["infer_warmup_oom"] = wu["out_of_memory"]
         return out
+
+    def _records_at(self, game_id: int) -> tuple[Path, int]:
+        si, g = key_of(game_id)
+        return self.job.sub(self.job.stages[si].name) / "records", g
 
     def _finish(self, source: LedgerSource, recorder, job, rec: dict, blob: bytes | None) -> None:
         si, g = key_of(job.spec.game_id)

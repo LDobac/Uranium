@@ -8,6 +8,7 @@ from typing import Callable, Protocol
 import numpy as np
 
 from uranium import cpp
+from uranium import decisions
 from uranium.agent import sessionlog
 from uranium.agent.recorder import Recorder
 from uranium.transport import TransportError
@@ -300,18 +301,19 @@ class Serve:
         self.hidden.pop(s, None)
         self.kicked.discard(s)
         failed = self.failed.pop(s, None)
-        log, lines = {}, []
+        log, lines, blob = {}, [], None
         if g is not None and failed is None:
             if self.record:
                 log, lines, r.metrics = self.recorder.finish(s, final_frame(r))
             r.extra = {**(self.policy.end(g, r) or {}), **log}
+            blob = r.extra.pop(decisions.BLOB_KEY, None)
         if failed is not None:
             r.extra = {"start_error": failed[0]}
             r.started = not failed[1]
         rec = r.record()
         keep = getattr(self.policy, "finished", None)
         if keep is not None:
-            keep(r.game_id, rec, lines)
+            keep(r.game_id, rec, lines, blob)
         if self.results is not None:
             with open(self.results, "a", encoding="utf-8") as fh:
                 fh.write(json.dumps(rec) + "\n")

@@ -1,9 +1,11 @@
+import base64
 import json
 import socket
 import socketserver
 import threading
 from dataclasses import asdict, fields
 
+from uranium import decisions
 from uranium.agent.policies import PolicySpec, Router
 
 SPEC_TYPES = {"kind": str, "build": str, "seed": int, "name": str, "surrender": bool, "sampling": str, "branch": str}
@@ -32,6 +34,10 @@ def spec_from(d: dict) -> PolicySpec:
     return spec
 
 
+def blob_as(rows: list[dict], convert) -> list[dict]:
+    return [{**r, decisions.BLOB_KEY: convert(r[decisions.BLOB_KEY])} if decisions.BLOB_KEY in r else r for r in rows]
+
+
 def handle(router: Router, line: bytes) -> dict:
     try:
         req = json.loads(line)
@@ -49,7 +55,8 @@ def handle(router: Router, line: bytes) -> dict:
         if op == "sessions":
             return {"ok": True, "sessions": router.sessions(int(req["game_id"]), bool(req.get("pop", True)))}
         if op == "results":
-            return {"ok": True, "results": router.results(int(req["game_id"]), bool(req.get("pop", True)))}
+            return {"ok": True, "results": blob_as(router.results(int(req["game_id"]), bool(req.get("pop", True))),
+                                                    lambda b: base64.b64encode(b).decode("ascii"))}
         if op in ("load", "model"):
             model = router.policies.get("model")
             if model is None:
@@ -130,7 +137,7 @@ class Client:
         r = self.call({"op": "results", "game_id": game_id, "pop": pop})
         if not r.get("ok"):
             raise RuntimeError(f"results ({game_id}) failed: {r.get('error')}")
-        return list(r["results"])
+        return blob_as(r["results"], base64.b64decode)
 
     def load(self, checkpoint: str) -> str:
         r = self.call({"op": "load", "checkpoint": checkpoint})

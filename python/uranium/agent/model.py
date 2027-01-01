@@ -12,7 +12,7 @@ from pathlib import Path, PurePosixPath, PureWindowsPath
 import numpy as np
 import torch
 
-from uranium import feat, maps, proto
+from uranium import decisions, feat, maps, proto
 from uranium.agent.batch import TORCH, FeatBatch
 from uranium.agent.batch import fields as batch_fields
 from uranium.agent.policies import act_msg
@@ -425,6 +425,7 @@ class Session:
     br: object = None
     trace: dict | None = None
     snaps: list = field(default_factory=list)
+    log: decisions.DecisionLog | None = None
 
 
 def _pct(xs, q: float) -> float | None:
@@ -602,7 +603,8 @@ class ModelPolicy:
             self._grow()
         slot = self.free.pop(0)
         self._reset_slot(slot)
-        self.sessions[game.session] = Session(slot, fe, sampling, SAMPLES[sampling], [[0, self.version]], self.checkpoint, **extra)
+        log = None if extra else decisions.DecisionLog(STEP_FRAMES)
+        self.sessions[game.session] = Session(slot, fe, sampling, SAMPLES[sampling], [[0, self.version]], self.checkpoint, log=log, **extra)
 
     def _branch_session(self, spec) -> dict:
         text = getattr(spec, "branch", "") if spec is not None else ""
@@ -666,6 +668,9 @@ class ModelPolicy:
         if s.error is not None:
             out["act_error"] = s.error
         out["model"] = {"checkpoint": s.versions[-1][1], "sample": s.sampling, "decisions": s.decisions, **(result.metrics or {})}
+        if s.log is not None:
+            blob = s.log.pack()
+            out[decisions.KEY], out[decisions.BLOB_KEY] = decisions.info(blob, s.log.n), blob
         if s.cfg is not None:
             out["checkpoint_sha256"] = self.sha256
             if s.snap is not None:
@@ -870,6 +875,8 @@ class ModelPolicy:
         self.act_ms.append(ms)
         self.last = {"rows": ok.copy(), "packed": packed, "head_logp": head_logp, "width": width}
         k = self.net.cfg.heads.max_select
+        at_unit, at_loc = decisions.target_kinds()
+        logp = head_logp.numpy().astype("<f4")
         for j, i in enumerate(ok):
             s = sess[i]
             if i in forced:
@@ -880,6 +887,10 @@ class ModelPolicy:
             status, cmd = s.fe.execute(action, sel, tu, tl, queued)
             s.fe.record(action, ids)
             s.decisions += 1
+            if s.log is not None:
+                target = int(meta["entity_id"][i][tu]) if at_unit[action] and 0 <= tu < int(ns[i]) else -1
+                s.log.add(int(meta["frame"][i]), action, queued, status, ids, target, tl if at_loc[action] else -1, decisions.message_digest(frames[i].msg),
+                          logp[j].tobytes())
             s.act_ms.append(ms)
             if s.versions[-1][1] != self.version:
                 s.versions.append([s.observations - 1, self.version])

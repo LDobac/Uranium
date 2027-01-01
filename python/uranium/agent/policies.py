@@ -8,7 +8,7 @@ from typing import Callable
 
 import numpy as np
 
-from uranium import maps, proto, t0
+from uranium import decisions, maps, proto, t0
 from uranium.agent.server import Frame, Game, Result
 from uranium.agent.sessionlog import DETAIL_KEY
 
@@ -18,6 +18,7 @@ ORD_HOLD, ORD_STOP = 3, 4
 RACE_TERRAN = 1
 FPS = 24
 RESULTS_KEEP = 4096
+BLOB_BYTES_KEEP = 256 << 20
 COMBAT_KEYS = ("ops", "rush_combat")
 
 
@@ -253,15 +254,27 @@ class Router:
         with self.lock:
             return self.started.pop(game_id, 0) if pop else self.started.get(game_id, 0)
 
-    def finished(self, game_id: int, rec: dict, lines: list[str] | None = None) -> None:
+    def finished(self, game_id: int, rec: dict, lines: list[str] | None = None, blob: bytes | None = None) -> None:
         with self.lock:
             routed = self.routed.get(game_id)
             if routed is not None:
                 rec["routed_ns"] = routed
-            self.ended.setdefault(game_id, []).append({**rec, DETAIL_KEY: lines} if lines else rec)
+            row = {**rec, DETAIL_KEY: lines} if lines else rec
+            self.ended.setdefault(game_id, []).append({**row, decisions.BLOB_KEY: blob} if blob else row)
             self.ended.move_to_end(game_id)
             while len(self.ended) > RESULTS_KEEP:
                 self.ended.popitem(last=False)
+            if blob:
+                self._drop_blobs()
+
+    def _drop_blobs(self) -> None:
+        held = [r for rows in self.ended.values() for r in rows if decisions.BLOB_KEY in r]
+        size = sum(len(r[decisions.BLOB_KEY]) for r in held)
+        for r in held:
+            if size <= BLOB_BYTES_KEEP:
+                return
+            size -= len(r.pop(decisions.BLOB_KEY))
+            print(f"[agent] WARNING: decision record of game {r.get('game_id')} dropped, nobody took its results (048-R6)", file=sys.stderr, flush=True)
 
     def results(self, game_id: int, pop: bool = True) -> list[dict]:
         with self.lock:

@@ -351,6 +351,7 @@ class Shared:
     agents_of: object = None
     agent_lost: list = field(default_factory=list)
     replay_per_try: bool = False
+    records_at: object = None
 
     def policy(self, job: Job, index: int):
         if self.spec_of is not None:
@@ -535,22 +536,40 @@ def play(conn: HostConn, addr: str, oss_ids: dict[str, str], sh: Shared, g: _Gam
     return True
 
 
+def keep_record(sh: Shared, row: dict, hid: int, gid: int) -> None:
+    from uranium import decisions
+
+    blob = row.pop(decisions.BLOB_KEY, None)
+    if blob is None:
+        return
+    folder, game = sh.records_at(gid) if sh.records_at is not None else (sh.replays.parent / "records", gid)
+    name = decisions.file_name(game, hid // ATTEMPT_STRIDE, int(row["player_index"]))
+    folder.mkdir(parents=True, exist_ok=True)
+    write_durable(folder / name, blob)
+
+
 def session_results(sh: Shared, agent, hid: int, gid: int, got: int) -> int:
     try:
         recs = agent.results(hid, got)
     except (OSError, RuntimeError, ValueError) as e:
         log(f"[run] agent session results for game {gid} failed: {e}")
         recs = None
-    if sh.results is None or not getattr(agent, "remote", True) or not sh.owned():
+    remote = sh.results is not None and getattr(agent, "remote", True)
+    if not (remote or recs) or not sh.owned():
         return 0
     from uranium.agent import sessionlog
     from uranium.runner.agent import began
 
     for r in recs or []:
+        keep_record(sh, r, hid, gid)
+        if not remote:
+            continue
         lines = r.pop(sessionlog.DETAIL_KEY, None)
         sh.results.write(r)
         if lines:
             sessionlog.append_details(sh.results.path, lines)
+    if not remote:
+        return 0
     missing = max(0, got - sum(map(began, recs or [])))
     if missing:
         log(f"[run] game {gid}: {missing} of {got} session results missing (020-R13)")

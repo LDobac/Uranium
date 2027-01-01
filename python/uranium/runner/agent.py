@@ -72,8 +72,9 @@ class LocalAgent:
         return wait_sessions(lambda pop: self.router.sessions(game_id, pop), want)
 
     def results(self, game_id: int, want: int) -> list[dict]:
-        wait_results(lambda pop: self.router.results(game_id, pop), want)
-        return []
+        from uranium.decisions import BLOB_KEY
+
+        return [r for r in wait_results(lambda pop: self.router.results(game_id, pop), want) if BLOB_KEY in r]
 
     def close(self) -> None:
         self.stop.set()
