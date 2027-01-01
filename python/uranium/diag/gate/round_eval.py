@@ -22,11 +22,11 @@ DAGGER = ("dagger",)
 VAL_LIST = "val-list:"
 MIX_END, PREV_ROUND = "교사 섞기 끝", "직전 라운드"
 T0_REF = (63, 236)
-CP4_REF = {"전체": (54, 297), "UAlbertaBot": (31, 50), "Steamhammer": (9, 47), "ZZZKBot": (3, 50), "Stardust": (0, 50), "Iron": (3, 50), "McRave": (8, 50)}
+CP4_REF = {"전체": (50, 293), "UAlbertaBot": (31, 50), "Steamhammer": (5, 43), "ZZZKBot": (3, 50), "Stardust": (0, 50), "Iron": (3, 50), "McRave": (8, 50)}
 FIXED_CONDITIONS = (
     ("T0 기준", "T0 `terran_react`·`terran_tp`", "12칸 × 20판, 명시 seed 240개", "Python 실행기", "Linux 두 대, 동시 20판", "유효 236(무효 4 제외)"),
     ("Checkpoint 4 기록", "`m2b-teacher-t2/ckpt-3246`", "옛 T1 plan `t1_bc`, seed 46,001~46,300, `zero_last_failed` 켬", "Rust 실행기, CUDA bf16",
-     "Windows 한 대", "유효 297(무효 3 제외, 무승부 5 포함)"),
+     "Windows 한 대", "유효 293(무효 7 제외, 무승부 5 포함)"),
 )
 
 

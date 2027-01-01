@@ -185,6 +185,11 @@ def _score(path, sha, agree, full, data=None, src="dagger_r1", units=12):
     return path
 
 
+def test_050_r12_checkpoint4_baseline_k667():
+    total, *bots = round_eval.CP4_REF.values()
+    assert total == (50, 293) == tuple(map(sum, zip(*bots))) and len(bots) == len(gt.BOTS)
+
+
 def test_050_r11_r12_round_report_020_r15_rebuilt_from_completed_games(env):
     current, games, sessions = _stage(env, "current", True)
     previous, _, _ = _stage(env, "previous", False)

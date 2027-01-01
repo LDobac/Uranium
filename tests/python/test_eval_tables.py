@@ -6,6 +6,7 @@ import pytest
 
 from eval_helpers import LIN, build, cmds, dump, make_job, ops_value, rclick, row, rush_value
 
+from uranium.hostd import game
 from uranium.measure import eval_common as ec
 from uranium.measure import protocol
 from uranium.measure import tables
@@ -219,14 +220,15 @@ def test_only_a_game_with_a_whole_model_record_can_be_unclear_050_r9(tmp_path, r
 
 def test_t1_table_leaves_out_a_win_whose_opponent_was_lost_050_r9(tmp_path, capsys):
     won = {"reason": "Surrender"}
-    led = finished(1) + [{"game_id": 100000 + n, "outcome": "Timeout", "detail": None} for n in (2, 3)] + [{"game_id": 10_100_003, "outcome": "Finished", "detail": None}]
-    rows = [row(1, False), {**row(2, True), **won}, {**row(3, True), **won}, {**row(3, True), "game_id": 10_100_003}]
+    stuck = f"OSS launcher p1 did not exit within {game.OSS_EXIT_GRACE_S} s after bridge launcher exited"
+    led = finished(1) + [{"game_id": 100000 + n, "outcome": "Timeout", "detail": None} for n in (2, 3)] + [{"game_id": 100004, "outcome": "Aborted", "detail": stuck}] + [{"game_id": 10_100_003, "outcome": "Finished", "detail": None}]
+    rows = [row(1, False), {**row(2, True), **won}, {**row(3, True), **won}, {**row(4, True), **won}, {**row(3, True), "game_id": 10_100_003}]
     s = one_table(make_job(tmp_path, "t1_bc", rows, led), tmp_path, "t1_bc")
     t = s["table"]["total"]
-    assert s["void"]["opponent lost"] == [100002] and s["invalid_games"] == [100002]
-    assert (t["won"], t["lost"], t["n"], t["invalid"], t["surrender_wins"]) == (1, 1, 2, 1, 0)
+    assert s["void"]["opponent lost"] == [100002, 100004] and s["invalid_games"] == [100002, 100004]
+    assert (t["won"], t["lost"], t["n"], t["invalid"], t["surrender_wins"]) == (1, 1, 2, 2, 0)
     tables.print_tables({"x": s})
-    assert "opponent lost 1 (100002)" in capsys.readouterr().out
+    assert "opponent lost 2 (100002, 100004)" in capsys.readouterr().out
 
 
 def test_rush_table_counts_a_lost_session_as_invalid_050_r9(tmp_path):

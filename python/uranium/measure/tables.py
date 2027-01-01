@@ -309,7 +309,7 @@ def game_keys(plan: dict) -> dict[tuple, int]:
 
 def void_games(job: Path, plan: dict, stage: int, ledger: list[dict], results: list[dict]) -> tuple[dict[str, list[int]], list[int]]:
     crash = {g for g in ec.opponent_crashes(ledger) if ec.stage_of(g) == stage}
-    timeout = {g for g, r in ec.last_attempts(ledger, stage).items() if r.get("outcome") == "Timeout"} - crash
+    timeout = {g for g, r in ec.last_attempts(ledger, stage).items() if ec.opponent_lost(r)} - crash
     short = {g: may_be_whole for g, may_be_whole in ec.short_games(plan, stage, ledger, results).items() if g not in crash}
     broken = ec.broken_records(job, results)
     unclear = {g for g, may_be_whole in short.items() if may_be_whole and broken}

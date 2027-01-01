@@ -101,7 +101,7 @@ def md_table_a(t: dict, title: str = "표 A. 공개 봇 300판") -> str:
             cells += [_f(c["diff_pp"], 1), _f(c["p"])]
         lines.append("| " + " | ".join(cells) + " |")
     lines += ["", f"- 무효 {t['invalid']}, 무승부 {t['draw']}, 시간 상한 {t['time_limit']}, 시작 위치 모름 {t['unknown_start']}",
-              "- 판 = 유효 판(무승부·시간 상한 포함, 무효 제외), T0 기준 63/236·Checkpoint 4 기록 54/297과 같은 분모"]
+              "- 판 = 유효 판(무승부·시간 상한 포함, 무효 제외), T0 기준 63/236·Checkpoint 4 기록 50/293과 같은 분모"]
     return "\n".join(lines) + "\n"
 
 

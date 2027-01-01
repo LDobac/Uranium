@@ -148,6 +148,7 @@ def read_ledger(job: Path) -> Rows:
 
 
 _EXITS = re.compile(r"launcher exit codes \[([^\]]*)\]")
+_OSS_STUCK = re.compile(r"OSS launcher p\d did not exit")
 
 
 def opponent_crashes(ledger: list[dict]) -> set[int]:
@@ -172,6 +173,10 @@ def opponent_crashes(ledger: list[dict]) -> set[int]:
 
 def broken_records(job: Path, results: list[dict]) -> bool:
     return bool(getattr(results, "skipped", []) or getattr(results, "zeroed", False)) or any((Path(job) / "results").glob("*.jsonl.corrupt*"))
+
+
+def opponent_lost(record: dict) -> bool:
+    return record.get("outcome") == "Timeout" or (record.get("outcome") == "Aborted" and _OSS_STUCK.match(record.get("detail") or "") is not None)
 
 
 def last_attempts(ledger: list[dict], stage: int) -> dict[int, dict]:
