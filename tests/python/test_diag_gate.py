@@ -502,6 +502,59 @@ def test_half_round_worsening_050_r11(outcome_change, belief_change, worsened, s
     assert result["①-7.no_outcome"] == {"cur": 9.0, "prev": 9.0}
 
 
+def _half_round_run(exp_sum, exp_cnt, bel_sum, bel_cnt):
+    n = len(exp_sum)
+    acc = {"exp_sum": exp_sum, "exp_cnt": exp_cnt, "bel_sum": bel_sum, "bel_cnt": bel_cnt,
+           "rec_sum": np.ones(n), "rec_cnt": np.ones(n)}
+    return SimpleNamespace(units=[{} for _ in range(n)], keys=lambda: [(str(i), 0) for i in range(n)],
+                           acc={k: np.asarray(v, np.float64) for k, v in acc.items()})
+
+
+def test_half_round_no_outcome_uneven_counts_050_r11_050_r3():
+    from uranium.diag.gate import measure as gm
+    from uranium.diag.gate import report as gr
+
+    assert gm.TERMS == ("priv", "self", "event", "outcome") and len(gm.HEAD_K) == 2
+    cur = _half_round_run([[[2, 6, 1, 5], [2, 8, 3, 0]], [[10, 2, 3, 0], [10, 1, 6, 9]]],
+                          [[[2, 3, 1, 1], [1, 2, 1, 0]], [[4, 1, 3, 0], [3, 1, 2, 3]]], [6, 10], [2, 2])
+    prev = _half_round_run([[[3, 2, 4, 0], [5, 4, 6, 6]], [[3, 6, 2, 8], [4, 2, 18, 0]]],
+                           [[[1, 2, 2, 0], [2, 1, 2, 2]], [[2, 2, 1, 4], [1, 2, 4, 0]]], [4, 8], [2, 2])
+    cur_near, cur_far = 12 / 6 + 8 / 4 + 4 / 4, 12 / 4 + 9 / 3 + 9 / 3
+    prev_near, prev_far = 6 / 3 + 8 / 4 + 6 / 3, 9 / 3 + 6 / 3 + 24 / 6
+    assert (cur_near, cur_far, prev_near, prev_far) == (5, 9, 6, 9)
+
+    result = gr.half_round(prev, cur)
+    assert result["①-7.no_outcome"] == {"cur": 7.0, "prev": 7.5}
+    assert result["①-7"]["diff"] == ((5 + 5 / 1) + (9 + 9 / 3)) / 2 - ((6 + 8 / 4) + (9 + 6 / 2)) / 2 == 1.0
+    assert result["①-8"]["diff"] == 16 / 4 - 12 / 4
+
+    full = [gr.unit_stats(r, gs.boot_weights(2), np.ones(2, bool)) for r in (cur, prev)]
+    rows = gt.table_b({"cur": gr.strip(full[0]), "ref": gr.strip(full[1]), "diff": {}})
+    row = next(r for r in rows if r["metric"] == "①-7 승패 항 제외")
+    assert (row["cur"]["value"], row["ref"]["value"]) == (7.0, 7.5)
+
+
+@pytest.mark.parametrize("missing", ["explicit_nan", "belief_count_zero", "both"])
+@pytest.mark.parametrize("change", [0.0, 1.0])
+def test_half_round_no_finite_interval_050_r11(missing, change):
+    from uranium.diag.gate import measure as gm
+    from uranium.diag.gate import report as gr
+
+    shape = (2, len(gm.HEAD_K), len(gm.TERMS))
+
+    def run(delta):
+        exp_bad, bel_bad = missing != "belief_count_zero", missing != "explicit_nan"
+        return _half_round_run(np.full(shape, np.nan if exp_bad else 3.0 + delta), np.ones(shape),
+                               np.zeros(2) if bel_bad else np.full(2, 5.0 + delta), np.zeros(2) if bel_bad else np.ones(2))
+
+    result = gr.half_round(run(0.0), run(change))
+    for metric, absent in (("①-7", missing != "belief_count_zero"), ("①-8", missing != "explicit_nan")):
+        assert np.isnan([result[metric]["lo"], result[metric]["hi"]]).all() == absent
+        assert result[metric]["within_noise"] is (None if absent else change == 0.0)
+    assert result["stop_candidate"] is False
+    assert result["both_primary_metrics_worsened"] is False
+
+
 def test_gate_report_half_round_k321_k333_050_r11_050_r3(tiny, ref_run, train_stats):
     from uranium.diag.gate import marginal
     from uranium.diag.gate import report as gr
