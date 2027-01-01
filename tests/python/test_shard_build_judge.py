@@ -101,6 +101,35 @@ def test_duplicates_logged_and_shared_040_r20(tmp_path, monkeypatch):
     assert on_shared(tmp_path / "shared" / "x") and on_shared(Path("//server/share/x")) and not on_shared(tmp_path / "local")
 
 
+def test_log_cut_short_is_read_and_appended_again_048_r15(tmp_path):
+    import json
+
+    from uranium.shard.build import cut_torn_tail, logged_final
+
+    log = tmp_path / "build_log.jsonl"
+    cut_torn_tail(log)
+    assert not log.exists() and logged_final(log) == {}
+
+    def line(rel):
+        return json.dumps({"rel": rel, "perspective_player_id": 0, "status": "filtered", "why": "맵 제외"}, ensure_ascii=False).encode() + b"\n"
+
+    first, last = line("투혼/1.rep"), line("투혼/2.rep")
+    one, two = {("투혼/1.rep", 0): "filtered"}, {("투혼/1.rep", 0): "filtered", ("투혼/2.rep", 0): "filtered"}
+    for n in range(len(last)):
+        log.write_bytes(first + last[:n])
+        cut_torn_tail(log)
+        assert log.read_bytes() == first and logged_final(log) == one
+        with open(log, "ab") as f:
+            f.write(last)
+        assert logged_final(log) == two
+    log.write_bytes(first[:20])
+    cut_torn_tail(log)
+    assert log.read_bytes() == b""
+    log.write_bytes(last[:11] + last + first)
+    cut_torn_tail(log)
+    assert log.read_bytes() == last[:11] + last + first and logged_final(log) == one
+
+
 def test_cross_source_duplicates_first_source_keeps_040_r20_040_ac14():
     import pytest
 

@@ -738,11 +738,23 @@ def commands_reader(rows: list[Row], keys: dict[str, GameKey | None], root: Path
     return read
 
 
+def cut_torn_tail(log: Path) -> None:
+    if not log.is_file():
+        return
+    data = log.read_bytes()
+    cut = data.rfind(b"\n") + 1
+    if cut != len(data):
+        with open(log, "r+b") as f:
+            f.truncate(cut)
+            f.flush()
+            os.fsync(f.fileno())
+
+
 def logged_final(log: Path) -> dict[tuple[str, int], str]:
     done = {}
     if not log.is_file():
         return done
-    for ln in log.read_text(encoding="utf-8").splitlines():
+    for ln in log.read_bytes().split(b"\n"):
         try:
             d = json.loads(ln)
         except ValueError:
@@ -901,6 +913,7 @@ def main(argv: list[str] | None = None, guard=None) -> int:
             teachers = TeacherLabels(a.teacher)
         except (ShardError, OSError, KeyError) as e:
             p.error(str(e))
+    cut_torn_tail(log)
     skip = {} if a.retry_skipped else logged_final(log)
     errors: list[dict] = []
     picked = [i for i in range(len(rows)) if i % parts == part][:a.limit]

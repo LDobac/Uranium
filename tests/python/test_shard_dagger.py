@@ -618,6 +618,8 @@ def test_061_r5_build_stops_before_publish_and_resume_skips_filtered(tmp_path, m
     assert B.main(argv, guard=guard_until(2)) == 3
     log = [json.loads(x) for x in (tmp_path / "w" / "build_log.jsonl").read_text(encoding="utf-8").splitlines()]
     assert [(x["i"], x["status"]) for x in log] == [(0, "filtered")]
+    with open(tmp_path / "w" / "build_log.jsonl", "ab") as f:
+        f.write('{"rel": "투'.encode()[:-1])
     calls.clear()
     assert B.main(argv, guard=guard_until(4)) == 3
     log = [json.loads(x) for x in (tmp_path / "w" / "build_log.jsonl").read_text(encoding="utf-8").splitlines()]
