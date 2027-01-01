@@ -484,3 +484,71 @@ def test_train2_main_past_total_releases_lock_and_exits_2_041_r40(tmp_path, monk
     log.clear()
     assert train2.main([*argv, "--total", "0"]) == 0
     assert log == [("limit", None), "closed"] and len(checks) == 2 and all("no maps: map 1" in c for c in checks)
+
+
+def _write_round_config(path):
+    from test_train_stage1 import TINY
+
+    tables = {
+        "train": dict(lanes=1, steps=32, segment=16, warmup=2, epochs=1, seed=5, game_workers=2, label_threads=2, grad_terms_every=0, checkpoint_every=1),
+        "data": {"sources": ["community", "botgen"]},
+        "stage2": dict(world=0.5, teacher_sources=["botgen"], teacher_share=0.5, mix_epochs=1, race_share="cp4", round_share=0.5, dagger_shards=["r1"]),
+        **{f"net.{k}": v for k, v in TINY.items()},
+    }
+    path.write_text("".join(f"[{t}]\n" + "".join(f"{k} = {json.dumps(v)}\n" for k, v in d.items()) for t, d in tables.items()), encoding="utf-8")
+    return path
+
+
+def _spawn_round(rd, root, config, src, tick):
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    from test_ckpt_resume import _cfg
+
+    c = _cfg(root, "pc-a")
+    cmd = [sys.executable, str(Path(__file__).with_name("train_stage2_proc.py")), "--data", str(rd / "data"), "--dagger", str(rd), "--shared", str(c.shared),
+           "--cache", str(c.cache), "--host", "pc-a", "--tick", str(tick), "--run", "r", "--config", str(config), "--round-from", str(src),
+           "--backend", "cpu", "--provisional", "--total", "0"]
+    with open(root / "stderr.log", "ab") as f:
+        return c, subprocess.Popen(cmd, stderr=f)
+
+
+def _round_result(rd, d):
+    tr = make_round(rd)
+    try:
+        tr.load(d)
+        return {"step": tr.step, "loss": list(tr.counters["loss"]), "digest": digest(tr), "phase": tr.phase, "phase_start": tr.phase_start,
+                "epoch_start": tr.epoch_start, "lr_scale": tr.lr_scale, "round": tr.round, "round_from": tr.round_from, "fp": tr.fp, "ended": tr.ended}
+    finally:
+        tr.close()
+
+
+def test_killed_stage2_round_resumes_bit_equal_041_ac10_ac11(rounddata, mix_end, tmp_path):
+    from storage_fake_train import kill_tree
+    from test_ckpt_resume import _final, _latest, _wait
+    from uranium import train
+    from uranium.storage import status
+
+    end, _ = mix_end
+    start = json.loads((end / train.STATE).read_text(encoding="utf-8"))["step"]
+    config = _write_round_config(tmp_path / "c.toml")
+    for name in ("whole", "cut"):
+        (tmp_path / name).mkdir()
+    c, p = _spawn_round(rounddata, tmp_path / "whole", config, end, 0.0)
+    assert p.wait(timeout=600) == 0 and status.is_done(c, "r")
+    want = _round_result(rounddata, _final(c)[1])
+    assert want["phase"] == "round" and want["ended"] and want["phase_start"] == start and want["step"] >= start + 3
+
+    c, p = _spawn_round(rounddata, tmp_path / "cut", config, end, 1.0)
+    try:
+        _wait("a pushed round checkpoint", 300, lambda: _latest(c) > start)
+    finally:
+        kill_tree(p)
+    before = _latest(c)
+    assert start < before < want["step"] and not status.is_done(c, "r")
+    c, p = _spawn_round(rounddata, tmp_path / "cut", config, end, 0.0)
+    assert p.wait(timeout=600) == 0 and status.is_done(c, "r")
+    assert _round_result(rounddata, _final(c)[1]) == want
+    starts = [x["step"] for x in status.read_devices(c, "r") if x["event"] == "start"]
+    assert len(starts) == 2 and starts[0] == start and before <= starts[1] <= before + 1
