@@ -96,13 +96,13 @@ B와 mix50 1,230:
 | x 절대 반응, 학습 전 대비 | 1 | 0.10배 | 0.18배 | 13배(자기 옛 구조 대비) |
 
 - 묶음 풀·지도 요약·합침의 절대 반응은 enc_partnorm과 본 학습에서 학습 전보다 큼(5~43배). 다른 방향이 더 크게 자라 묻힘. 유닛 토큰은 모든 시점에서 절대 반응이 줄어듦.
-- Checkpoint 4의 본진 탐침은 옮긴 유닛을 따라감(옮긴 곳 0.712, 옛 곳 0.152). enc_partnorm은 번호를 따라감.
+- Checkpoint 4의 본진 탐침은 옮긴 유닛을 따라감(옮긴 곳 0.709, 옛 곳 0.152, 나중에 다시 맞춘 탐침은 0.712). enc_partnorm은 번호를 따라감.
 - mix50은 1,230에서 x가 11% 반응, 2,442에서 0.03%.
 - 학습 전 열, 절대 반응 줄, mix50 값은 46판 1,478행. enc_partnorm·본 학습 열은 90판 2,937행. Checkpoint 4는 2,722행, 뒤집기 없음, 시야는 안 옮김(그 구조의 코어 입력에 시야가 안 들어감). 코어 입력까지만 잼, 기억·행동이 쓰는지는 모름.
 - 175~600은 x와 묶음 풀의 절대 반응도 학습 전보다 작음. "묻힘"은 묶음 풀 기준으로 enc_partnorm, 본 학습, mix50 1,230에 맞음.
 - Checkpoint 4는 구조·자료·학습량이 모두 다르고, 다시 계산한 값이 저장 기록과 일부 다름(묶음 풀, 같은 프레임 135행: 중앙값 2.2%, 최대 38%. 전체 2,722행: 5.1%, 116%. 원인 모름).
 
-원 로그와 대조함. 로그가 없는 값(학습 전 열, 절대 반응 0.10·0.18·5~43배, mix50 2,442, 2.2%·38%)은 저장된 행에서 다시 계산해 맞춤. 로그 위치는 [근거](#근거).
+원 로그와 대조함. 로그가 없는 값(mix50 2,442의 0.03%, 2.2%·38%)은 저장된 행에서 다시 계산해 맞춤. 로그 위치는 [근거](#근거).
 
 ### 본진 신호의 크기
 값당 분산, (맵, 뒤집기) 8군집 안 사분면 간 분산 − 섞은 기준의 평균. 괄호는 군집 안 분산 중 몫.
@@ -239,4 +239,4 @@ B와 mix50 1,230:
 
 ## 근거
 - CPU 호스트 `local/work/cause/`(신호 크기 `stagevar_*.json`, 채널별 손실 `chan2.out`, 단계별 탐침 `p5_*.out`, 기준선 `nq/idmp.out`, 짝 `nq/pairs_*.out`, 머리 `refitscore.out`·`refitw_score.out`·`spec_*.out`, 손실 `losstab.out`, 기울기 `gr_*.out`·`gradin_*.json`), `local/work/outcome/`(승패 `oc_full.txt`). 작은 파일의 사본은 공용 드라이브 `scratch/area2_posfix/cause_0101/`.
-- 추론 쪽: 공용 드라이브 `scratch/area2_posfix/`의 `probe6/`(36,808·38,000 본진 적중), `probe7/`(짧은 비교 본진 적중 `hq_*.log`, Checkpoint 4), `probe8/`(옮긴 입력 `swap*.log`, 단계별 반응 `stage-*.log`, 이른 시점 `tl-*.log`, 평균표 `table3.log`), `geo_parts/lin/cp4.an.txt`(Checkpoint 4 단계별 반응·옮긴 본진 탐침).
+- 추론 쪽: 공용 드라이브 `scratch/area2_posfix/`의 `probe6/`(36,808·38,000 본진 적중), `probe7/`(짧은 비교 본진 적중 `hq_*.log`, Checkpoint 4), `probe8/`(옮긴 입력 `swap*.log`, 단계별 반응 `stage-*.log`, 이른 시점 `tl-*.log`, 평균표 `table3.log`), `geo_parts/lin/cp4.an.txt`(Checkpoint 4 단계별 반응, 다시 맞춘 탐침), `cause_0101/infer_logs/`(Checkpoint 4 탐침 `cp4an_all.log`, 학습 전 열 `sa-rand0p0.log`, 절대 반응 비율 `absratio_*.log`).
