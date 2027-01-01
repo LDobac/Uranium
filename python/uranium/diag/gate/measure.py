@@ -1118,6 +1118,10 @@ class GatePass:
         elif meta["map_input"] != self.map_input:
             raise RuntimeError(f"{p}: the saved run was scored {'with' if meta['map_input'] else 'without'} map precompute (--no-maps), resume refused (031)")
         if meta.get("missing_maps") is None:
+            if self.missing_maps is not None and self.map_input is not None:
+                from uranium.storage.config import elog
+
+                elog(f"[gate] {p}: the saved run does not say how many games had no map precompute, now {self.missing_maps['games']}; not compared")
             self.missing_maps = None
         elif meta["missing_maps"] != self.missing_maps:
             raise RuntimeError(f"{p}: the saved run had {meta['missing_maps']['games']} games without map precompute, now {(self.missing_maps or {}).get('games')} or other maps, resume refused (031)")

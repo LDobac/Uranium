@@ -55,11 +55,13 @@ def _maps(a, items: list):
 
     pre_of = train.map_pre_of()
     missing = train.missing_precompute(items, pre_of)
+    if missing is not None and not missing.names:
+        raise ValueError(train.refusal(missing))
     games = missing.games if missing is not None else 0
     if games != (a.missing_maps or 0):
         raise ValueError((train.refusal(missing) if missing is not None else "every map of the games has its precompute (031)")
                          + f"; --missing-maps {a.missing_maps if a.missing_maps is not None else 'not given'}, games without map precompute {games}")
-    return pre_of, {"games": games, "maps": missing.names if missing is not None else []}
+    return pre_of, {"games": games, "maps": sorted(missing.names) if missing is not None else []}
 
 
 def cmd_run(a) -> int:

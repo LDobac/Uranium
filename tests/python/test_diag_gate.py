@@ -952,7 +952,7 @@ def test_k483_dagger_list_and_gate_run_val_list_050_r11(tiny, capsys):
         run(tiny["base"] / "dagger_missing", later)
 
 
-def test_gate_run_refuses_missing_maps_unless_counted_031(tiny, tmp_path, monkeypatch):
+def test_gate_run_refuses_missing_maps_unless_counted_031(tiny, tmp_path, monkeypatch, capsys):
     from uranium import maps
     from uranium.diag.gate import measure as gm
     from uranium.diag.gate import report as gr
@@ -981,13 +981,18 @@ def test_gate_run_refuses_missing_maps_unless_counted_031(tiny, tmp_path, monkey
     with pytest.raises(ValueError, match="exclusive"):
         run("--no-maps", "--missing-maps", "2")
     monkeypatch.setenv(maps.MAPS_DIR_KEY, "")
-    with pytest.raises(ValueError, match=maps.MAPS_DIR_KEY):
-        run()
+    for extra in ((), ("--missing-maps", "2")):
+        with pytest.raises(ValueError, match=maps.MAPS_DIR_KEY):
+            run(*extra)
     monkeypatch.setenv(maps.MAPS_DIR_KEY, str(folder))
     assert not out.exists() and run("--missing-maps", "2") == 0
     score = gr.Run(out)
     got = gr.report(score, n_boot=8)["missing_maps"]
     assert score.meta["map_input"] is True and got["games"] == 2 and len(got["maps"]) == len(shared) and all(title in x for x in got["maps"][:1])
+    assert run("--missing-maps", "2") == 0 and gr.Run(out).meta["missing_maps"] == got
+    capsys.readouterr()
+    (out / gm.STATE).write_text(json.dumps({k: v for k, v in score.meta.items() if k != "missing_maps"}), encoding="utf-8")
+    assert run("--missing-maps", "2") == 0 and "does not say how many games" in capsys.readouterr().err
     (out / gm.STATE).write_text(json.dumps({**score.meta, "missing_maps": {"games": 1, "maps": got["maps"]}}), encoding="utf-8")
     with pytest.raises(RuntimeError, match="had 1 games without map precompute, now 2"):
         run("--missing-maps", "2")
