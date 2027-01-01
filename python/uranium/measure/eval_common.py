@@ -10,7 +10,7 @@ import tomllib
 from pathlib import Path
 
 from uranium import env
-from uranium.fsutil import write_durable
+from uranium.fsutil import TORN, write_durable
 
 ROOT = Path(__file__).resolve().parents[3]
 ACTIONS_TOML = ROOT / "tables" / "actions.toml"
@@ -177,7 +177,9 @@ def opponent_crashes(ledger: list[dict]) -> set[int]:
 
 
 def broken_records(job: Path, results: list[dict]) -> bool:
-    return bool(getattr(results, "skipped", []) or getattr(results, "zeroed", False)) or any((Path(job) / "results").glob("*.jsonl.corrupt*"))
+    if getattr(results, "skipped", []) or getattr(results, "zeroed", False):
+        return True
+    return any(any((Path(job) / "results").glob(p)) for p in ("*.jsonl.corrupt*", f"*.jsonl{TORN}"))
 
 
 def opponent_lost(record: dict) -> bool:

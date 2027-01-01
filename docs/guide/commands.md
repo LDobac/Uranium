@@ -270,6 +270,7 @@ URANIUM_BC_FEED_THREADS=2                # 공급 스레드 (이 호스트는 3�
 - `--hostd` 작업자는 끝날 때 그 hostd의 판(다른 작업자 판 포함)이 0이 될 때까지 기다린 뒤 hostd 끔(Linux hostd 출력 `<log>.hostd`).
 - 다시 하는 판: 브리지 미접속([020-R4](../spec/2026_10_15_22_24_020-env-orchestration.md)), hostd 끊김, 강제 정지. 시간 초과·crash는 결과로 남음. hostd 판 번호 `시도 × 10,000,000 + 단계 × 100,000 + 판 번호`. 재시도 시도가 `max_attempts`(`job.toml`, 기본 3, [AMB-020-6](../spec/README.md))에 이르면 결과 없이 끝내고 경고.
 - 기록: `games/<host>.jsonl`(판마다 `infer_host`·`backend`)·`results/<host>.jsonl`, 진행 중 `inflight/<host>.json`, 리플레이 `<stage>/replays/g<판 번호>.rep`, 작업자 상태 `workers/<host>.eval.json`(학습 작업자 파일과 별도).
+- 쓰다 끊긴 마지막 줄(`run`의 `games.jsonl`·`results.jsonl`, 평가 작업자 파일, build의 `build_log.jsonl`): 이어 쓸 때 `<파일>.torn`으로 옮기고 그 줄만 지움(줄바꿈만 빠진 온전한 줄은 그대로). 지워진 판은 새 시도 번호로 다시 둬 앞 로그 폴더를 덮지 않음.
 - 집계: `python -m uranium eval-status --job eval/<job> [--no-write]` → 단계별 진행 표, `<stage>/games.jsonl`·`results.jsonl`(plan 판 번호, 마지막 시도만)·`summary.md`(추론 backend별 판 수·게임 호스트별 `host_games` 포함) 재작성. 리그전 `tools/ablation/league_table.py --run <job>/<stage> <plan>`.
 
 ### 러시·교사 점검 plan (050-R6, [050-R8](../spec/2026_10_15_22_24_050-evaluation.md))

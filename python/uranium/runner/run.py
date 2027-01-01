@@ -13,7 +13,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from uranium import proto
-from uranium.fsutil import write_durable
+from uranium.fsutil import settle_tail, torn_lines, write_durable
 from uranium.hostd import control
 from uranium.hostd.control import Message
 from uranium.runner import report
@@ -255,14 +255,8 @@ class Recorder:
     def __init__(self, path: Path):
         path.parent.mkdir(parents=True, exist_ok=True)
         self.path = path
-        tail = b""
-        if path.exists() and path.stat().st_size:
-            with open(path, "rb") as f:
-                f.seek(-1, os.SEEK_END)
-                tail = f.read(1)
+        settle_tail(path)
         self.f = open(path, "ab")
-        if tail not in (b"", b"\n"):
-            self.f.write(b"\n")
         self.lock = threading.Lock()
 
     def write(self, rec: dict) -> None:
@@ -778,9 +772,12 @@ def run_plan(plan_path: Path, out: Path, hosts: list[HostEntry], agent: dict | N
     prepare_out(plan_path, out)
     needs_agent = any(m.p0.kind != "oss" or m.p1.kind != "oss" for m in plan.matchups)
     games_path = out / "games.jsonl"
+    for f in (games_path, out / "results.jsonl"):
+        settle_tail(f)
     records = read_records(games_path)
     finished = settled_games(plan, out, redo_lost, recorded, redo)
     tries = attempts(records)
+    torn = torn_lines(games_path) + torn_lines(out / "results.jsonl")
     jobs = expand(plan, "")
     branch = None
     if plan.uses_branch_keys():
@@ -793,7 +790,7 @@ def run_plan(plan_path: Path, out: Path, hosts: list[HostEntry], agent: dict | N
     agent_conn = open_agent(plan, out, agent) if needs_agent and len(finished) < plan.games() else None
     jobs = expand(plan, agent_conn.addr if agent_conn is not None else "")
     for j in jobs:
-        j.attempt = tries.get(j.spec.game_id, 0)
+        j.attempt = tries.get(j.spec.game_id, 0) + torn
     todo = [jobs[n - 1] for n in start_order(plan) if n not in finished]
     log(f"[run] plan `{plan.name}`: {len(jobs)} games, {len(finished)} already recorded, {len(todo)} to run")
     lost = len(done_games(records) - finished)

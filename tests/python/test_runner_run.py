@@ -8,6 +8,7 @@ from pathlib import Path
 
 import pytest
 
+from uranium.fsutil import torn_file
 from uranium.hostd import game, server
 from uranium.hostd.config import Config
 from uranium.runner import agent as ag
@@ -887,3 +888,74 @@ def test_020_r23_late_result_of_a_lost_try_is_not_counted(tmp_path, monkeypatch)
     finally:
         bad.close()
         good.close()
+
+
+def folder_game(seen: list):
+    def play(cfg, platform, spec, stop):
+        work = cfg.work_dir / f"g{spec.game_id}"
+        work.mkdir(parents=True)
+        (work / "launcher.log").write_text(f"seed {spec.seed}", encoding="utf-8")
+        seen.append(spec.game_id)
+        return game.Result(spec.game_id, "Finished", "", [0, 0], 1, None)
+
+    return play
+
+
+def cut_last_line(path: Path, keep) -> tuple[bytes, bytes]:
+    data = path.read_bytes()
+    start = data[:-1].rfind(b"\n") + 1
+    n = keep(len(data) - start)
+    path.write_bytes(data[:start + n])
+    return data[:start], data[start:start + n]
+
+
+@pytest.mark.parametrize("keep", [lambda n: 1, lambda n: n // 2, lambda n: n - 2], ids=["first-byte", "middle", "last-brace"])
+def test_020_r23_game_whose_record_was_cut_is_played_again_beside_its_old_logs(tmp_path, monkeypatch, keep):
+    from uranium.shard.teacher import last_lines
+
+    seen: list = []
+    srv, addr = limit_hostd(tmp_path, monkeypatch, folder_game(seen), 1)
+    pf, out, games = small_plan(tmp_path, 4), tmp_path / "out", tmp_path / "out" / "games.jsonl"
+    assert run.run_plan(pf, out, [P.HostEntry(addr)], install_signals=False) == 0
+    want = {g: (r["seed"], r["outcome"]) for g, r in final(out).items()}
+    fragments = b""
+    for again in (1, 2):
+        last = run.read_records(games)[-1]["game_id"]
+        old = {p: p.read_bytes() for p in (tmp_path / "w").glob("g*/launcher.log")}
+        n = len(seen)
+        whole, part = cut_last_line(games, keep)
+        fragments += part + b"\n"
+        assert run.run_plan(pf, out, [P.HostEntry(addr)], install_signals=False) == 0
+        assert seen[n:] == [run.hostd_id(last, again)], "only the cut game, under a new number"
+        assert len(set(seen)) == len(seen) and all(p.read_bytes() == b for p, b in old.items())
+        assert games.read_bytes().startswith(whole) and torn_file(games).read_bytes() == fragments
+        assert {g: (r["seed"], r["outcome"]) for g, r in final(out).items()} == want
+        assert {g: (r["seed"], r["outcome"]) for g, r in last_lines(games, False).items()} == want
+    srv.close()
+
+
+def test_020_r23_record_that_lost_only_its_newline_is_not_played_again(tmp_path, monkeypatch):
+    seen: list = []
+    srv, addr = limit_hostd(tmp_path, monkeypatch, folder_game(seen), 1)
+    pf, out, games = small_plan(tmp_path, 3), tmp_path / "out", tmp_path / "out" / "games.jsonl"
+    assert run.run_plan(pf, out, [P.HostEntry(addr)], install_signals=False) == 0
+    data = games.read_bytes()
+    games.write_bytes(data[:-1])
+    assert run.run_plan(pf, out, [P.HostEntry(addr)], install_signals=False) == 0
+    assert games.read_bytes() == data and len(seen) == 3 and not torn_file(games).exists()
+    srv.close()
+
+
+def test_020_r23_cut_session_result_moves_the_next_games_to_new_numbers(tmp_path, monkeypatch):
+    seen: list = []
+    srv, addr = limit_hostd(tmp_path, monkeypatch, folder_game(seen), 1)
+    pf, out, games = small_plan(tmp_path, 2), tmp_path / "out", tmp_path / "out" / "games.jsonl"
+    assert run.run_plan(pf, out, [P.HostEntry(addr)], install_signals=False) == 0
+    last = run.read_records(games)[-1]["game_id"]
+    data = games.read_bytes()
+    games.write_bytes(data[:data[:-1].rfind(b"\n") + 1])
+    (out / "results.jsonl").write_bytes(b'{"game_id": ')
+    assert run.run_plan(pf, out, [P.HostEntry(addr)], install_signals=False) == 0
+    assert seen[2:] == [run.hostd_id(last, 1)] and torn_file(out / "results.jsonl").read_bytes() == b'{"game_id": \n'
+    assert (out / "results.jsonl").read_bytes() == b""
+    srv.close()

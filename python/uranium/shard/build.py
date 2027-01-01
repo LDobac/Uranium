@@ -21,6 +21,7 @@ import numpy as np
 
 from uranium import cpp, decisions, maps, proto
 from uranium import replay as rp
+from uranium.fsutil import settle_tail
 from uranium.replay import cmd as rcmd
 from uranium.replay import header as rheader
 from uranium.replay.select import UNKNOWN_ACTION, Tracker, own_of
@@ -738,18 +739,6 @@ def commands_reader(rows: list[Row], keys: dict[str, GameKey | None], root: Path
     return read
 
 
-def cut_torn_tail(log: Path) -> None:
-    if not log.is_file():
-        return
-    data = log.read_bytes()
-    cut = data.rfind(b"\n") + 1
-    if cut != len(data):
-        with open(log, "r+b") as f:
-            f.truncate(cut)
-            f.flush()
-            os.fsync(f.fileno())
-
-
 def logged_final(log: Path) -> dict[tuple[str, int], str]:
     done = {}
     if not log.is_file():
@@ -935,7 +924,7 @@ def main(argv: list[str] | None = None, guard=None) -> int:
         print(json.dumps({k: out[k] for k in ("i", "src", "status", "total_s") if k in out}), flush=True)
 
     with BundleFolder(a.out, None if records is None else RECORD_VERSION) as folder:
-        cut_torn_tail(log)
+        settle_tail(log)
         skip = {} if a.retry_skipped else logged_final(log)
         for i in picked:
             if guard is not None and not guard():

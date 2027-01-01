@@ -6,7 +6,8 @@ from pathlib import Path
 
 import pytest
 
-from test_runner_run import start_hostd
+from test_runner_run import cut_last_line, folder_game, limit_hostd, start_hostd
+from uranium.fsutil import torn_file
 from uranium.runner import evaljob as J
 from uranium.runner import evalworker as W
 from uranium.runner import run
@@ -912,3 +913,32 @@ def test_020_r15_silent_hostd_game_goes_to_another_host_in_the_same_job(tmp_path
         bad.close()
         w.close()
         srv.close()
+
+
+def test_020_r15_game_whose_record_was_cut_is_played_again_as_the_next_attempt(tmp_path, monkeypatch):
+    seen: list = []
+    srv, addr = limit_hostd(tmp_path, monkeypatch, folder_game(seen), 1)
+    whole, cut = (make_job(tmp_path, addr, (3, 2), ("", ""), name=n) for n in ("whole", "cut"))
+    for d in (whole, cut):
+        w = worker(tmp_path, d, "h1")
+        assert w.wait_lease() == "lease" and w.dispatch() == "done"
+        w.close()
+        if d == whole:
+            (tmp_path / "w").rename(tmp_path / "w-whole")
+    job, n = J.EvalJob.load(cut), len(seen)
+    games = cut / "games" / "h1.jsonl"
+    last = json.loads(games.read_bytes().splitlines()[-1])["game_id"]
+    first, part = cut_last_line(games, lambda k: k // 2)
+    (cut / "inflight" / "h1.json").write_text(json.dumps({"host": "h1", "pid": 1, "time": 1, "games": [last]}), encoding="utf-8")
+    w = worker(tmp_path, cut, "h1")
+    assert w.wait_lease() == "lease" and w.dispatch() == "done"
+    w.close()
+    srv.close()
+    attempt, s, g = J.split_id(last)
+    assert seen[n:] == [J.hostd_id(s, g, attempt + 1)], "only the cut game, as its next attempt"
+    assert (tmp_path / "w" / f"g{last}" / "launcher.log").exists()
+    assert games.read_bytes().startswith(first) and all(json.loads(x) for x in games.read_bytes().splitlines())
+    assert torn_file(games).read_bytes() == part + b"\n"
+    for d in (whole, cut):
+        J.status(d, True)
+    assert [merged(cut, x) for x in "ab"] == [merged(whole, x) for x in "ab"]

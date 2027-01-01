@@ -6,6 +6,7 @@ import pytest
 
 from eval_helpers import LIN, build, cmds, dump, make_job, ops_value, rclick, row, rush_value
 
+from uranium.fsutil import settle_tail
 from uranium.hostd import game
 from uranium.measure import eval_common as ec
 from uranium.measure import protocol
@@ -383,3 +384,12 @@ def test_ops_tables_from_live_values_052_ac3(tmp_path):
     assert "ops" not in tables.job_tables(job, tmp_path / "cache", lin=LIN, ops="off")[f"{job.name}/tvz_bc"]
     with pytest.raises(tables.UnknownPlan, match="048 shards, then python -m uranium opsdump"):
         tables.job_tables(job, tmp_path / "cache", lin=LIN, ops="replay")
+
+
+def test_missing_record_with_a_cut_line_kept_aside_is_kept_and_listed_050_r9(tmp_path):
+    job = make_job(tmp_path, "tvz_bc", [row(1, True), row(2, True), other(2)], finished(1, 2))
+    with open(job / "results" / "h.jsonl", "ab") as f:
+        f.write(b'{"game_id": 1000')
+    settle_tail(job / "results" / "h.jsonl")
+    s = one_table(job, tmp_path, "tvz_bc")
+    assert s["unclear_games"] == [100001] and s["void"]["session lost"] == []

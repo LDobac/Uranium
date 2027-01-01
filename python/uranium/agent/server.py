@@ -11,6 +11,7 @@ from uranium import cpp
 from uranium import decisions
 from uranium.agent import sessionlog
 from uranium.agent.recorder import Recorder
+from uranium.fsutil import settle_tail
 from uranium.transport import TransportError
 
 EV_START, EV_FRAME, EV_END, EV_GONE = 1, 2, 3, 4
@@ -268,6 +269,10 @@ class Serve:
     revealed: dict = field(default_factory=dict)
     record: bool = True
     recorder: Recorder = field(default_factory=Recorder)
+
+    def __post_init__(self):
+        if self.results is not None:
+            settle_tail(self.results)
 
     def _start(self, e) -> None:
         s = int(e["session"])

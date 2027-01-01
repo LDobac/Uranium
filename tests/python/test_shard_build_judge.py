@@ -104,10 +104,11 @@ def test_duplicates_logged_and_shared_040_r20(tmp_path, monkeypatch):
 def test_log_cut_short_is_read_and_appended_again_048_r15(tmp_path):
     import json
 
-    from uranium.shard.build import cut_torn_tail, logged_final
+    from uranium.fsutil import settle_tail, torn_file
+    from uranium.shard.build import logged_final
 
     log = tmp_path / "build_log.jsonl"
-    cut_torn_tail(log)
+    settle_tail(log)
     assert not log.exists() and logged_final(log) == {}
 
     def line(rel):
@@ -117,16 +118,18 @@ def test_log_cut_short_is_read_and_appended_again_048_r15(tmp_path):
     one, two = {("투혼/1.rep", 0): "filtered"}, {("투혼/1.rep", 0): "filtered", ("투혼/2.rep", 0): "filtered"}
     for n in range(len(last)):
         log.write_bytes(first + last[:n])
-        cut_torn_tail(log)
-        assert log.read_bytes() == first and logged_final(log) == one
+        settle_tail(log)
+        whole = n == len(last) - 1
+        assert log.read_bytes() == (first + last if whole else first) and logged_final(log) == (two if whole else one)
         with open(log, "ab") as f:
             f.write(last)
         assert logged_final(log) == two
+    assert torn_file(log).read_bytes() == b"".join(last[:n] + b"\n" for n in range(1, len(last) - 1))
     log.write_bytes(first[:20])
-    cut_torn_tail(log)
+    settle_tail(log)
     assert log.read_bytes() == b""
     log.write_bytes(last[:11] + last + first)
-    cut_torn_tail(log)
+    settle_tail(log)
     assert log.read_bytes() == last[:11] + last + first and logged_final(log) == one
 
 
