@@ -12,12 +12,13 @@ VERSION = 1
 BLOB_KEY = "decision_record_blob"
 KEY = "decision_record"
 HEADS = 5
+DIGESTS = 3
 MAP = 128
 STATUS = {name: code for code, name in feat.EXEC.items()}
 ROW = np.dtype([("frame", "<u4"), ("action", "<u2"), ("queued", "u1"), ("status", "u1"), ("n_sel", "u1"), ("target", "<i4"), ("loc", "<i4"),
-                ("digest", "<u8"), ("logp", "<f4", (HEADS,))])
+                ("digest", "<u8", (DIGESTS,)), ("logp", "<f4", (HEADS,))])
 COLUMNS = {"r.head": "<u4", **{f"r.{n}": ROW[n].base.str for n in ROW.names}, "r.sel": "<i4", "r.value": "<f4"}
-_ROW = struct.Struct("<IHBBBiiQ20s")
+_ROW = struct.Struct("<IHBBBii3Q20s")
 _ARRAY = struct.Struct("<III")
 _UNITS_AT = proto.RAW_FRAME.fields["units"][1]
 
@@ -44,15 +45,32 @@ def _odd_words(n: int) -> np.ndarray:
 WORDS = _odd_words(1 << 15)
 
 
-def units_digest(units: np.ndarray, me: int) -> int:
-    own = units[units["owner"] == me]
-    words = len(own) * proto.UNIT.itemsize // 8
-    if words > WORDS.size:
-        raise RecordError(f"{len(own)} units are more than a digest covers")
-    return (int(np.dot(np.frombuffer(own.tobytes(), "<u8"), WORDS[:words])) + len(own)) & 0xFFFF_FFFF_FFFF_FFFF
+def _order_words() -> np.ndarray:
+    u = np.zeros(1, proto.UNIT)
+    raw = u.view(np.uint8)
+    for name in ("order", "order_target", "order_x", "order_y", "flags"):
+        dt, at = proto.UNIT.fields[name][:2]
+        raw[at:at + dt.itemsize] = 255
+    return u.view("<u8").copy()
 
 
-def message_digest(msg: bytes, me: int) -> int:
+ORDER = _order_words()
+
+
+def _digest(words: np.ndarray) -> int:
+    return (int(np.dot(words.reshape(-1), WORDS[:words.size])) + len(words)) & 0xFFFF_FFFF_FFFF_FFFF
+
+
+def units_digest(units: np.ndarray, me: int) -> tuple[int, int, int]:
+    words = np.frombuffer(units.tobytes(), "<u8").reshape(len(units), -1) if len(units) else np.zeros((0, ORDER.size), "<u8")
+    if words.size > WORDS.size:
+        raise RecordError(f"{len(units)} units are more than a digest covers")
+    mine = units["owner"] == me
+    rest = words[~mine]
+    return _digest(words[mine]), _digest(rest & ~ORDER), _digest(rest & ORDER)
+
+
+def message_digest(msg: bytes, me: int) -> tuple[int, int, int]:
     off, n, rec = _ARRAY.unpack_from(msg, _UNITS_AT)
     if n and rec != proto.UNIT.itemsize:
         raise RecordError(f"unit record of {rec} bytes, this build knows {proto.UNIT.itemsize}")
@@ -67,8 +85,8 @@ class DecisionLog:
         self.sel = bytearray()
         self.n = 0
 
-    def add(self, frame: int, action: int, queued: bool, status: str, units: list[int], target: int, loc: int, digest: int, logp: bytes) -> None:
-        self.rows += _ROW.pack(frame, action, queued, STATUS[status], len(units), target, loc, digest, logp)
+    def add(self, frame: int, action: int, queued: bool, status: str, units: list[int], target: int, loc: int, digest: tuple[int, int, int], logp: bytes) -> None:
+        self.rows += _ROW.pack(frame, action, queued, STATUS[status], len(units), target, loc, *digest, logp)
         self.sel += struct.pack(f"<{len(units)}i", *units)
         self.n += 1
 
@@ -100,12 +118,13 @@ class Record:
         self.frame = cols["r.frame"]
         n = self.frame.size
         for k in ROW.names:
-            if cols[f"r.{k}"].size != n * (HEADS if k == "logp" else 1):
+            if cols[f"r.{k}"].size != n * {"logp": HEADS, "digest": DIGESTS}.get(k, 1):
                 raise RecordError(f"decision record column r.{k} length (048-R6)")
         if cols["r.value"].size not in (0, n):
             raise RecordError("decision record column r.value length (048-R6)")
         self.action, self.queued, self.status, self.n_sel = (cols[f"r.{k}"] for k in ("action", "queued", "status", "n_sel"))
         self.target, self.loc, self.digest, self.sel = (cols[f"r.{k}"] for k in ("target", "loc", "digest", "sel"))
+        self.digest = self.digest.reshape(n, DIGESTS)
         self.logp = cols["r.logp"].reshape(n, HEADS)
         self.value = cols["r.value"]
         if n and int(self.n_sel.max()) > label.MAX_GROUP or int(self.n_sel.sum(dtype=np.int64)) != self.sel.size:
@@ -143,13 +162,15 @@ class Record:
             r["sel"][:int(self.n_sel[i])] = self.units(i)
         return out
 
-    def check(self, digests: np.ndarray) -> None:
+    def check(self, digests: np.ndarray) -> dict:
         s = self.step
-        if s.size and int(s[-1]) >= digests.size:
-            raise RecordError(f"decision at step {int(s[-1])}, the replay has {digests.size} steps (048-R6)")
-        bad = np.flatnonzero(digests[s] != self.digest)
+        if s.size and int(s[-1]) >= len(digests):
+            raise RecordError(f"decision at step {int(s[-1])}, the replay has {len(digests)} steps (048-R6)")
+        own, state, order = (digests[s] != self.digest).T
+        bad = np.flatnonzero(own)
         if bad.size:
             raise RecordError(f"{bad.size} of {s.size} decisions saw other own units than the replay, first at frame {int(self.frame[bad[0]])} (048-R6)")
+        return {"enemy_order_differs": int(order.sum()), "enemy_state_differs": int(state.sum())}
 
 
 class Records:

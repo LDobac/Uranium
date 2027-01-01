@@ -411,8 +411,7 @@ def check_record(blob: bytes, bundles: list, me: int) -> dict:
     own = [o for _, _, grid, _ in bundles for o in parse_obs_stream(cpp.shard_decode_both(grid, None)[0][0])]
     if rec.step_frames != GRID_FRAMES:
         raise ShardError(f"decisions every {rec.step_frames} frames, grid frames are every {GRID_FRAMES} (048-R6)")
-    rec.check(np.array([decisions.units_digest(o.units, me) for o in own], np.uint64))
-    return decisions.info(blob, rec.n)
+    return {**decisions.info(blob, rec.n), **rec.check(np.array([decisions.units_digest(o.units, me) for o in own], np.uint64).reshape(-1, decisions.DIGESTS))}
 
 
 def game_number(rel: str) -> int:
@@ -544,7 +543,7 @@ def build_perspective(rep_bytes: bytes, src: str, player_id: int, folder: Bundle
     size = sum(len(b[2]) + len(b[3]) for b in bundles)
     return {"status": "written", "steps": r["steps"], "bytes_obs": size, "bytes_grid": sum(len(b[2]) for b in bundles),
             "bytes_cmd": e.cmd[1], "bytes_event": e.event[1], "bytes_meta": e.meta[1], "wall_s": r["wall_s"],
-            "check_wall_s": None}
+            "check_wall_s": None, **({} if record is None else {"record": meta["record"]})}
 
 
 def retime(meta: dict, limit: int | None) -> dict:

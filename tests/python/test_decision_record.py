@@ -27,7 +27,7 @@ NO_LOGP = bytes(4 * decisions.HEADS)
 def _log(rows, step_frames: int = 6) -> decisions.DecisionLog:
     d = decisions.DecisionLog(step_frames, 0)
     for frame, action, status, units, target, loc in rows:
-        d.add(frame, action, False, status, units, target, loc, 7, NO_LOGP)
+        d.add(frame, action, False, status, units, target, loc, (7, 7, 7), NO_LOGP)
     return d
 
 
@@ -44,12 +44,12 @@ def _with_record(folder, rows, **kw):
 
 def test_record_round_trip_and_refusals_048_r6():
     d = decisions.DecisionLog(6, 0)
-    d.add(1, 3, True, "ok", [9, 4], 12, -1, (1 << 64) - 5, np.arange(5, dtype="<f4").tobytes())
-    d.add(13, 0, False, "type_masked", [], -1, 130, 0, NO_LOGP)
+    d.add(1, 3, True, "ok", [9, 4], 12, -1, ((1 << 64) - 5, 6, 7), np.arange(5, dtype="<f4").tobytes())
+    d.add(13, 0, False, "type_masked", [], -1, 130, (0, 1, 2), NO_LOGP)
     r = decisions.Record(d.pack())
     assert (r.n, r.step.tolist(), r.frame.tolist(), r.action.tolist(), r.queued.tolist(), r.status.tolist()) == (2, [0, 2], [1, 13], [3, 0], [1, 0], [0, 2])
     assert r.units(0).tolist() == [9, 4] and r.units(1).tolist() == [] and r.target.tolist() == [12, -1] and r.loc.tolist() == [-1, 130]
-    assert r.digest.tolist() == [(1 << 64) - 5, 0] and r.logp[0].tolist() == [0, 1, 2, 3, 4] and r.value.size == 0
+    assert r.digest.tolist() == [[(1 << 64) - 5, 6, 7], [0, 1, 2]] and r.logp[0].tolist() == [0, 1, 2, 3, 4] and r.value.size == 0
     st = r.label_steps(4, 6)
     assert st["kind"].tolist() == [label.KIND_CMD, label.KIND_UNKNOWN_ONLY, label.KIND_NOOP, label.KIND_UNKNOWN_ONLY]
     assert st["obs_step"].tolist() == [0, 1, 2, 3] and int(st[2]["target_tile"]) == 1 << 16 | 2
@@ -68,11 +68,13 @@ def test_record_round_trip_and_refusals_048_r6():
 
 def test_record_must_match_the_replay_observations_048_r6():
     r = decisions.Record(_log([(1, 0, "ok", [], -1, -1), (13, 0, "ok", [], -1, -1)]).pack())
-    r.check(np.array([7, 0, 7], np.uint64))
+    steps = lambda *own: np.array([(x, 7, 7) for x in own], np.uint64)
+    assert r.check(steps(7, 0, 7)) == {"enemy_order_differs": 0, "enemy_state_differs": 0}
+    assert r.check(np.array([(7, 7, 8), (0, 0, 0), (7, 9, 9)], np.uint64)) == {"enemy_order_differs": 2, "enemy_state_differs": 1}
     with pytest.raises(decisions.RecordError, match="first at frame 13"):
-        r.check(np.array([7, 7, 8], np.uint64))
+        r.check(steps(7, 7, 8))
     with pytest.raises(decisions.RecordError, match="2 steps"):
-        r.check(np.array([7, 7], np.uint64))
+        r.check(steps(7, 7))
 
 
 @pytest.mark.parametrize("teacher", [False, True])
@@ -431,8 +433,8 @@ def test_message_digest_is_the_units_array_048_r6():
     units = np.random.default_rng(4).integers(0, 256, (40, proto.UNIT.itemsize), dtype=np.uint8).reshape(-1).view(proto.UNIT)
     units["owner"] = np.arange(40) % 2
     got = [decisions.message_digest(frame(7, units=units), me) for me in range(3)]
-    assert got == [decisions.units_digest(units, me) for me in range(3)] and len(set(got)) == 3 and got[2] == 0
-    assert decisions.message_digest(frame(7), 0) == 0
+    assert got == [decisions.units_digest(units, me) for me in range(3)] and len(set(got)) == 3 and got[2][0] == 0
+    assert decisions.message_digest(frame(7), 0) == (0, 0, 0)
 
 
 def test_units_digest_sees_every_field_and_order_of_own_units_048_r6():
@@ -442,13 +444,14 @@ def test_units_digest_sees_every_field_and_order_of_own_units_048_r6():
     u[20:, owner] = 0
     of = lambda a: decisions.units_digest(a.reshape(-1).view(proto.UNIT), 1)
     base = of(u)
-    assert proto.UNIT.itemsize % 8 == 0 and decisions.units_digest(np.zeros(0, proto.UNIT), 0) == 0
+    order = {at + i for dt, at in (proto.UNIT.fields[n][:2] for n in ("order", "order_target", "order_x", "order_y", "flags")) for i in range(dt.itemsize)}
+    assert proto.UNIT.itemsize % 8 == 0 and decisions.units_digest(np.zeros(0, proto.UNIT), 0) == (0, 0, 0)
     for at in range(proto.UNIT.itemsize):
         v = u.copy()
         v[17, at] ^= 1
-        assert of(v) != base
+        assert of(v)[0] != base[0] and (at == owner or of(v)[1:] == base[1:])
         v = u.copy()
         v[30, at] ^= 2
-        assert of(v) == base
-    assert of(u[::-1].copy()) != base and of(u[1:].copy()) != base and of(u[:-1].copy()) == base
+        assert [x != y for x, y in zip(of(v), base)] == [False, at not in order, at in order]
+    assert of(u[::-1].copy()) != base and of(u[1:].copy())[0] != base[0] and of(u[:-1].copy())[0] == base[0] and of(u[:-1].copy())[1] != base[1]
     assert decisions.units_digest(np.zeros(1, proto.UNIT), 0) != decisions.units_digest(np.zeros(2, proto.UNIT), 0)
