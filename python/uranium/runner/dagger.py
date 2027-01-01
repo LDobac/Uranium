@@ -432,6 +432,8 @@ def merge(rd: Path, guard=None) -> dict:
     lost: dict[int, int] = {}
     no_replay: dict[int, int] = {}
     no_record: dict[int, int] = {}
+    excused: dict[int, str] = {}
+    kept: dict[int, list[Path]] = {}
     merged = (rd / "DONE").exists()
     if merged:
         try:
@@ -459,12 +461,19 @@ def merge(rd: Path, guard=None) -> dict:
             if pg in broken:
                 gave[n] = broken[pg]
                 r.update({"hostd_outcome": r["outcome"], "outcome": "Aborted", "no_result": broken[pg][-1], "gave_up": broken[pg]})
-            elif run.mark_lost(part_plan, r, ended):
+            elif run.mark_lost(part_plan, r, ended) or (not merged and run.mark_aborted(part_plan, r)):
                 lost[n] = run.hostd_id(n, attempt)
             elif not merged and run.mark_no_replay(part_plan, r, pd / "replays"):
                 no_replay[n] = run.hostd_id(n, attempt)
             elif run.mark_no_record(r, missing):
                 no_record[n] = run.hostd_id(n, attempt)
+            elif why := run.excused(part_plan, r):
+                excused[n] = r["left_out"] = why
+            elif run.is_final(r) and r.get("outcome") == "Finished":
+                kept[n] = [rd / "replays" / f"g{n}.rep"] if plan.save_replay else []
+                if rnd.recorded:
+                    model = [s for s in last if s["game_id"] == r.get("hostd_id", pg) and s.get("policy") == "model"]
+                    kept[n] += [rd / "records" / decisions.file_name(n, attempt, int(s["player_index"])) for s in model]
             games[n] = {**r, "game_id": n, "hostd_id": run.hostd_id(n, attempt), "matchup": owner[n - 1], "part": k, "part_game_id": pg,
                         "part_hostd_id": r.get("hostd_id")}
             if "replay" in r:
@@ -519,17 +528,36 @@ def merge(rd: Path, guard=None) -> dict:
             f"{len(owed)} still to be played once more, the limit is {limit}" if owed else "left out for good"
         tail.append(f"- given up after {run.LOST_REDOS} more tries ({then}, 041-R40): {len(gave)} games: "
                     + ", ".join(f"g{n} (part {games[n]['part']}, {why(n)})" for n in sorted(gave)) + f"; by last reason: {by_reason(gave)}")
+    if excused:
+        tail.append(f"- left out for good without a count (041-R40): {len(excused)} games: " + ", ".join(f"g{n} ({excused[n]})" for n in sorted(excused)))
     write_durable(rd / "summary.md", (md + "\n".join(tail + memory_table(rd)) + "\n").encode("utf-8"))
+    stray = unaccounted(want, games, kept, {*gave, *excused}) if done and not merged else {}
     if listed != redo:
         check_guard(guard)
         write_durable(rd / REDO, (json.dumps({str(n): listed[n] for n in sorted(listed)}) + "\n").encode("utf-8"))
+    if stray:
+        raise RoundError(f"round {rnd.round} is not DONE: {len(stray)} games are neither in the round nor left out for a known reason: "
+                         + ", ".join(f"g{n} ({why})" for n, why in stray.items()) + " (041-R40)")
     if done:
         check_guard(guard)
         write_durable(rd / "DONE", b"")
     return {"round": rnd.round, "games": plan.games(), "final": len(final), "missing": len(want) - len(final) - len(gave), "seeds_ok": seeds_ok,
-            "parts_done": parts_done, "lost": sorted(lost), "no_replay": sorted(no_replay), "no_record": sorted(no_record), "gave_up": sorted(gave),
+            "parts_done": parts_done, "lost": sorted(lost), "no_replay": sorted(no_replay), "no_record": sorted(no_record), "gave_up": sorted(gave), "left_out": excused,
             "give_up_limit": limit, "gave_up_by_reason": by_reason(gave), "over_limit": over, "redo_added": listed != redo,
             "to_redo": sorted(owed), "done": done}
+
+
+def unaccounted(want: list[int], games: dict[int, dict], kept: dict[int, list[Path]], out: set[int]) -> dict[int, str]:
+    bad = {}
+    for n in want:
+        if n in out:
+            continue
+        if n not in kept:
+            r = games.get(n, {})
+            bad[n] = f"{r.get('outcome', 'no record')}: {(r.get('detail') or 'no detail')[:160]}"
+        elif lack := [p.name for p in kept[n] if not (p.exists() and p.stat().st_size > 0)]:
+            bad[n] = f"missing {', '.join(lack)}"
+    return bad
 
 
 def give_up_limit(games: int) -> int:

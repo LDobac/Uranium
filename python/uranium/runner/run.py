@@ -29,6 +29,9 @@ RECORD_MISSING = "decision record missing"
 ONLY_LOST_LEFT = 4
 LOST_REDOS = 3
 AGENT_GONE = "agent_gone"
+OPPONENT_CRASH = "opponent crash"
+OPPONENT_LOST = "opponent lost"
+WALL_LIMIT = "wall-clock limit"
 CAPACITY_PAUSE_S = 2.0
 FREED_WAIT_S = 0.2
 CONNECT_TIMEOUT_S = 10.0
@@ -53,7 +56,9 @@ def is_final(rec: dict) -> bool:
     detail = rec.get("detail") or ""
     if rec.get("outcome") == "Rejected" and detail.startswith(QUARANTINED):
         return False
-    return not (rec.get("outcome") == "Aborted" and (rec.get(AGENT_GONE) or detail.startswith(HOSTD_LOST) or detail.startswith(BRIDGE_NEVER_CONNECTED)))
+    if rec.get(AGENT_GONE) and rec.get("outcome") in ("Aborted", "Timeout"):
+        return False
+    return not (rec.get("outcome") == "Aborted" and (detail.startswith(HOSTD_LOST) or detail.startswith(BRIDGE_NEVER_CONNECTED)))
 
 
 def read_records(path: Path) -> list[dict]:
@@ -112,6 +117,24 @@ def mark_lost(plan: Plan, record: dict, ended: dict[int, int]) -> bool:
     return True
 
 
+def excused(plan: Plan, record: dict) -> str | None:
+    from uranium.measure import eval_common as ec
+
+    if record.get("outcome") == "Timeout":
+        return WALL_LIMIT
+    if record.get("outcome") != "Aborted" or bridge_sessions(plan, record) > 1:
+        return None
+    return OPPONENT_CRASH if ec.opponent_crashes([record]) else OPPONENT_LOST if ec.opponent_lost(record) else None
+
+
+def mark_aborted(plan: Plan, record: dict) -> bool:
+    if record.get("outcome") != "Aborted" or record.get("no_result") or not is_final(record) or excused(plan, record):
+        return False
+    record["hostd_outcome"] = record["outcome"]
+    record["no_result"] = SESSION_LOST
+    return True
+
+
 def replay_file(replays: Path, record: dict) -> Path | None:
     name = record.get("replay", f"g{record['game_id']}.rep")
     return replays / name if name else None
@@ -164,7 +187,8 @@ def last_attempt_sessions(sessions: list[dict]) -> list[dict]:
 
 def broken_try(plan: Plan, record: dict, ended: dict[int, int], replays: Path, missing: dict[int, bool]) -> str | None:
     r = dict(record)
-    return r["no_result"] if mark_lost(plan, r, ended) or mark_no_replay(plan, r, replays) or mark_no_record(r, missing) else None
+    marked = mark_lost(plan, r, ended) or mark_aborted(plan, r) or mark_no_replay(plan, r, replays) or mark_no_record(r, missing)
+    return r["no_result"] if marked else None
 
 
 def counted_try(plan: Plan, record: dict, ended: dict[int, int], replays: Path, missing: dict[int, bool]) -> str | None:
@@ -207,7 +231,9 @@ def settled_games(plan: Plan, out: Path, redo_lost: bool, recorded: bool = False
     if not redo_lost:
         return done_games(read_records(out / "games.jsonl"))
     done, left, gave = lost_games(plan, out, recorded)
-    return (done - left.keys()) | (gave.keys() - owed_games(gave, redo or {}))
+    last = latest(read_records(out / "games.jsonl"))
+    odd = {g for g in done if last[g].get("outcome") != "Finished" and excused(plan, last[g]) is None}
+    return (done - left.keys() - odd) | (gave.keys() - owed_games(gave, redo or {}))
 
 
 class Recorder:
@@ -561,6 +587,7 @@ def play(conn: HostConn, addr: str, oss_ids: dict[str, str], sh: Shared, g: _Gam
             g.requeue()
             time.sleep(CAPACITY_PAUSE_S)
             return True
+        log(f"[run] game {gid} Rejected by hostd {addr}: {reason}")
         g.end(sh.record(job, addr, "Rejected", reason, 0, oss_ids), None)
         return True
     if m.kind != "started":

@@ -1516,7 +1516,8 @@ def test_041_r40_tries_cut_by_a_dead_inference_server_do_not_count(tmp_path, mon
 
 
 @pytest.mark.cpp
-def test_041_r40_a_game_aborted_by_a_dead_inference_server_is_played_again(tmp_path, monkeypatch):
+@pytest.mark.parametrize("end", ["Aborted", "Timeout"])
+def test_041_r40_a_game_aborted_by_a_dead_inference_server_is_played_again(tmp_path, monkeypatch, end):
     from dataclasses import replace
 
     from uranium.runner import agent as ag
@@ -1532,7 +1533,7 @@ def test_041_r40_a_game_aborted_by_a_dead_inference_server_is_played_again(tmp_p
         if spec.seed != seed or not dead["on"]:
             return whole(cfg, platform, spec, stop)
         r = cut(cfg, platform, spec, stop)
-        return replace(r, outcome="Aborted", reason="launcher exit codes [0, -13]", replay=None)
+        return replace(r, outcome=end, reason="launcher exit codes [0, -13]", replay=None)
 
     def connected(self, game_id, want):
         if dead["on"] and game_id % run.ATTEMPT_STRIDE == 3:
@@ -1554,6 +1555,88 @@ def test_041_r40_a_game_aborted_by_a_dead_inference_server_is_played_again(tmp_p
         assert [g["outcome"] for g in jsonl(rd / "games.jsonl")] == ["Finished"] * rnd.plan.games() and (rd / "replays" / "g3.rep").exists()
     finally:
         srv.close()
+
+
+def ending(rows: dict[int, dict], played: list):
+    from dataclasses import replace
+
+    whole = breaking_game(set(), played)
+
+    def play_game(cfg, platform, spec, stop):
+        end = rows.get(spec.seed)
+        if end is None:
+            return whole(cfg, platform, spec, stop)
+        r = breaking_game({(spec.seed, 0), (spec.seed, 1)}, played)(cfg, platform, spec, stop)
+        return replace(r, replay=None, **end)
+
+    return play_game
+
+
+@pytest.mark.cpp
+@pytest.mark.parametrize("why", ["launcher exit codes [0, -13]; p0: a ; p1: b", "launcher exit codes [None, -13]; p0: a ; p1: b",
+                                 "RuntimeError: first launcher did not open its LAN endpoint within 60 s"])
+def test_041_r40_a_game_aborted_on_our_side_is_played_again_and_counted(tmp_path, monkeypatch, why):
+    rnd = t0_round(tmp_path, 1)
+    rd, seed = rnd.dir, rnd.plan.seed_of(3)
+    played: list = []
+    h, srv, addr = breaking_host(tmp_path, monkeypatch, ending({seed: {"outcome": "Aborted", "reason": why}}, played))
+    cfg = cfg_of(tmp_path)
+    try:
+        for tries in (1, 2, 3):
+            assert play(cfg, rnd, [1], addr) == 1 and not (rd / "DONE").exists() and D.merge(rd)["lost"] == [3]
+            h.aborts.clear()
+        assert play(cfg, rnd, [1], addr) == 0 and (rd / "DONE").exists() and len(played) == 6 + 3
+        assert D.merge(rd)["gave_up"] == [3] and jsonl(rd / "games.jsonl")[2]["gave_up"] == [LOST] * 4
+    finally:
+        srv.close()
+
+
+@pytest.mark.cpp
+@pytest.mark.parametrize("end,why", [
+    ({"outcome": "Aborted", "reason": "launcher exit codes [0, -11]; p0: a ; p1: b"}, run.OPPONENT_CRASH),
+    ({"outcome": "Aborted", "reason": "launcher exit codes [None, -11]; p0: a ; p1: b"}, run.OPPONENT_CRASH),
+    ({"outcome": "Aborted", "reason": "OSS launcher p1 did not exit within 30 s after bridge launcher exited"}, run.OPPONENT_LOST),
+    ({"outcome": "Timeout", "reason": ""}, run.WALL_LIMIT),
+])
+def test_041_r40_games_the_opponent_broke_stay_out_with_their_reason(tmp_path, monkeypatch, end, why):
+    rnd = t0_round(tmp_path, 1)
+    rd = rnd.dir
+    played: list = []
+    _, srv, addr = breaking_host(tmp_path, monkeypatch, ending({rnd.plan.seed_of(1): end}, played))
+    try:
+        assert play(cfg_of(tmp_path), rnd, [1], addr) == 0 and (rd / "DONE").exists() and len(played) == 6
+        assert jsonl(rd / "games.jsonl")[0]["left_out"] == why and f"g1 ({why})" in (rd / "summary.md").read_text(encoding="utf-8")
+        assert play(cfg_of(tmp_path), rnd, [1], addr) == 0 and len(played) == 6
+    finally:
+        srv.close()
+
+
+@pytest.mark.cpp
+def test_041_r40_a_round_with_an_unaccounted_game_is_an_error_not_done(tmp_path, monkeypatch, capsys):
+    rnd = t0_round(tmp_path, 1)
+    rd, seed = rnd.dir, rnd.plan.seed_of(3)
+    played: list = []
+    h, srv, addr = breaking_host(tmp_path, monkeypatch, ending({seed: {"outcome": "Strange", "reason": "new kind of end"}}, played))
+    cfg = cfg_of(tmp_path)
+    try:
+        for n in (6, 7):
+            with pytest.raises(D.RoundError, match=r"not DONE: 1 games are neither .* g3 \(Strange: new kind of end\)"):
+                play(cfg, rnd, [1], addr)
+            assert not (rd / "DONE").exists() and not (D.part_dir(rd, 1) / "DONE").exists() and len(played) == n
+        h.run_game = breaking_game(set(), played)
+        assert play(cfg, rnd, [1], addr) == 0 and (rd / "DONE").exists() and len(played) == 8
+    finally:
+        srv.close()
+
+
+def test_041_r40_games_without_their_files_in_the_round_folder_are_unaccounted(tmp_path):
+    full, empty = tmp_path / "g1.rep", tmp_path / "g2.rep"
+    full.write_bytes(b"rep")
+    empty.write_bytes(b"")
+    kept = {1: [full], 2: [empty], 3: [full, tmp_path / "g3-p0.urd"], 4: []}
+    games = {5: {"outcome": "Aborted", "detail": "x"}}
+    got = D.unaccounted([1, 2, 3, 4, 5, 6, 7], games, kept, {7})
+    assert got == {2: "missing g2.rep", 3: "missing g3-p0.urd", 5: "Aborted: x", 6: "no record: no detail"}
 
 
 def test_041_r40_games_given_up_while_others_are_redone_join_the_list_once(tmp_path):
