@@ -3,10 +3,11 @@
 plan: round R plan from config/plans/dagger_round.toml (seed_base 41,000,000 + 1,000 x R, model checkpoint), seed check (050-R19), split into parts.
 play: runs parts on this inference host (own hostd + inference server), one part at a time under a shared drive lock (061-R5), per-game resume (020-R23),
   a finished game that lost an agent session mid-game or has no replay or decision record is left out and the next part starts; the next play plays it again,
-  3 times at most, then the round ends without it; more such games than 1% of the round (at least 1) end in an error instead,
+  3 times at most, then the round ends without it; a game over its wall-clock limit with our session unfinished is left out without another try;
+  more such games than 1% of the round (at least 1) end in an error instead,
   and the next play plays each of them once more (041-R40).
 merge: part records into the round folder (games.jsonl, results.jsonl, replays, summary.md, games with a lost session, no replay or no decision record left out, DONE when every game
-  has a final record or was given up after its 3 more tries, redo.json when too many were given up).
+  has a final record or was given up, redo.json when too many were given up).
 monitor: inference host memory samples (MemAvailable, GPU, inference server RSS), warning under 4 GiB (041-R22 ①).
 """
 

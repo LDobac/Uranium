@@ -798,7 +798,7 @@ def run_plan(plan_path: Path, out: Path, hosts: list[HostEntry], agent: dict | N
     log(f"[run] plan `{plan.name}`: {len(jobs)} games, {len(finished)} already recorded, {len(todo)} to run")
     lost = len(done_games(records) - finished)
     if lost:
-        log(f"[run] {lost} finished games lost a session mid-game or have no replay or decision record, playing them again")
+        log(f"[run] {lost} finished games lost a session mid-game, hit the wall-clock limit or have no replay or decision record, playing them again")
     if agent_conn is not None:
         log(f"[run] agent {agent_conn.addr}")
     sh = Shared(Queue(todo, plan.bot_host_games), Recorder(games_path), out / "replays", {}, threading.Lock(), threading.Event(), [0], agent_conn, plan.concede)
