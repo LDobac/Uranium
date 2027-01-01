@@ -24,11 +24,14 @@ EVENT = "event.zst"
 META = "meta.jsonl"
 TEACHER = "teacher.zst"
 TEACHER_REPEAT = "t.repeat_frame"
+RECORD = "record.zst"
 DATA_FILES_V1 = (GRID, MID, CMD, EVENT, META)
 DATA_FILES = (*DATA_FILES_V1, TEACHER)
+DATA_FILES_V3 = (*DATA_FILES, RECORD)
 INDEX_MAGIC = b"URIX"
 INDEX_VERSION = 2
-INDEX_VERSIONS = (1, 2)
+RECORD_VERSION = 3
+INDEX_VERSIONS = (1, 2, 3)
 FORMAT_TAG = f"048-v{INDEX_VERSION}"
 
 
@@ -220,6 +223,7 @@ class Entry:
     meta: tuple[int, int]
     teacher: tuple[int, int] = (0, 0)
     version: int = INDEX_VERSION
+    record: tuple[int, int] = (0, 0)
 
     @property
     def key(self) -> tuple[str, int]:
@@ -229,6 +233,8 @@ class Entry:
         e = {GRID: 0, MID: 0, CMD: sum(self.cmd), EVENT: sum(self.event), META: sum(self.meta)}
         if self.version >= 2:
             e[TEACHER] = sum(self.teacher)
+        if self.version >= RECORD_VERSION:
+            e[RECORD] = sum(self.record)
         for b in self.bundles:
             e[GRID] = max(e[GRID], b.grid_off + b.grid_len)
             e[MID] = max(e[MID], b.mid_off + b.mid_len)
@@ -243,6 +249,10 @@ class Entry:
             p += struct.pack("<QQ", *self.teacher)
         elif self.teacher != (0, 0):
             raise ShardError(f"{self.key}: index version {self.version} has no teacher column (048 file table)")
+        if self.version >= RECORD_VERSION:
+            p += struct.pack("<QQ", *self.record)
+        elif self.record != (0, 0):
+            raise ShardError(f"{self.key}: index version {self.version} has no decision record (048-R6)")
         return struct.pack("<I", len(p)) + p + struct.pack("<I", zlib.crc32(p))
 
     @staticmethod
@@ -259,13 +269,17 @@ class Entry:
         if version >= 2:
             teacher = struct.unpack_from("<QQ", p, at)
             at += 16
+        record = (0, 0)
+        if version >= RECORD_VERSION:
+            record = struct.unpack_from("<QQ", p, at)
+            at += 16
         if at != len(p):
             raise ShardError("index record size")
-        return Entry(sha, persp, enemy, n_steps, bundles, (c0, c1), (e0, e1), (m0, m1), teacher, version)
+        return Entry(sha, persp, enemy, n_steps, bundles, (c0, c1), (e0, e1), (m0, m1), teacher, version, record)
 
 
 def data_files(version: int) -> tuple[str, ...]:
-    return DATA_FILES if version >= 2 else DATA_FILES_V1
+    return DATA_FILES_V3 if version >= RECORD_VERSION else DATA_FILES if version >= 2 else DATA_FILES_V1
 
 
 def index_header(version: int) -> bytes:
@@ -376,11 +390,13 @@ class PerspectiveData:
     event: bytes
     meta: dict = field(default_factory=dict)
     teacher: bytes = b""
+    record: bytes = b""
 
 
 class BundleFolder:
-    def __init__(self, folder: Path):
+    def __init__(self, folder: Path, version: int | None = None):
         self.folder = Path(folder)
+        self.want = version
         self.folder.mkdir(parents=True, exist_ok=True)
         self._lock = acquire_folder(self.folder)
         try:
@@ -391,7 +407,9 @@ class BundleFolder:
 
     def _recover(self) -> None:
         self.entries, valid = read_index(self.folder)
-        self.version = read_version(self.folder) or INDEX_VERSION
+        self.version = read_version(self.folder) or self.want or INDEX_VERSION
+        if self.want is not None and self.version != self.want:
+            raise ShardError(f"{self.folder}: index version {self.version}, this build writes {self.want} (048 file table)")
         self.files = data_files(self.version)
         ends = {k: 0 for k in self.files}
         for e in self.entries:
@@ -456,6 +474,8 @@ class BundleFolder:
         starts = self.ends.copy()
         if d.teacher and self.version < 2:
             raise ShardError(f"{self.folder}: index version {self.version} has no teacher column (048 file table)")
+        if d.record and self.version < RECORD_VERSION:
+            raise ShardError(f"{self.folder}: index version {self.version} has no decision record (048-R6)")
         files = {k: open(self.folder / k, "r+b") for k in self.files}
         try:
             for f in files.values():
@@ -479,6 +499,7 @@ class BundleFolder:
             meta_bytes = (json.dumps(d.meta, sort_keys=True, separators=(",", ":")) + "\n").encode()
             meta = put(META, meta_bytes)
             teacher = put(TEACHER, d.teacher) if self.version >= 2 else (0, 0)
+            record = put(RECORD, d.record) if self.version >= RECORD_VERSION else (0, 0)
             for f in files.values():
                 _fsync(f)
         finally:
@@ -486,7 +507,7 @@ class BundleFolder:
                 f.close()
         if after_data:
             after_data()
-        e = Entry(d.rep_sha256, d.perspective, d.enemy, d.n_steps, refs, cmd, event, meta, teacher, self.version)
+        e = Entry(d.rep_sha256, d.perspective, d.enemy, d.n_steps, refs, cmd, event, meta, teacher, self.version, record)
         written = [
             (GRID, (g for _, _, g, _ in d.bundles)),
             (MID, (m for _, _, _, m in d.bundles)),
@@ -496,6 +517,8 @@ class BundleFolder:
         ]
         if self.version >= 2:
             written.append((TEACHER, (d.teacher,)))
+        if self.version >= RECORD_VERSION:
+            written.append((RECORD, (d.record,)))
         for name, blocks in written:
             with open(self.folder / name, "rb") as f:
                 if os.fstat(f.fileno()).st_size != self.ends[name]:
@@ -583,6 +606,9 @@ class Reader:
 
     def teacher(self, e: Entry) -> bytes | None:
         return self._read(TEACHER, *e.teacher) if e.teacher[1] else None
+
+    def record(self, e: Entry) -> bytes | None:
+        return self._read(RECORD, *e.record) if e.record[1] else None
 
     def teacher_drop(self, e: Entry, n_steps: int, step_frames: int) -> np.ndarray | None:
         from uranium import cpp

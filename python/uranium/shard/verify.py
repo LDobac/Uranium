@@ -9,15 +9,15 @@ from pathlib import Path
 
 import numpy as np
 
-from uranium import cpp, label
+from uranium import cpp, decisions, label
 from uranium.storage.manifest import FileEntry, sha256_file, write_atomic
 
 from . import (
-    BUNDLE_STEPS, CMD, DATA_FILES, DATA_FILES_V1, EVENT, GRID, GRID_FRAMES, INDEX, META, MID, TEACHER, TEACHER_REPEAT,
+    BUNDLE_STEPS, CMD, DATA_FILES_V1, DATA_FILES_V3, EVENT, GRID, GRID_FRAMES, INDEX, META, MID, RECORD, TEACHER, TEACHER_REPEAT,
     Entry, ShardError, data_files, last_stored_frame, parse_obs_stream, read_index, read_version,
 )
 
-BUNDLE_FILES = (INDEX, *DATA_FILES)
+BUNDLE_FILES = (INDEX, *DATA_FILES_V3)
 
 
 def bundle_files(folder: Path) -> tuple[str, ...]:
@@ -133,6 +133,10 @@ def _check_teacher(blob):
         raise ShardError("teacher repeat frame column length")
 
 
+def _check_record(blob):
+    decisions.Record(blob)
+
+
 def _check_event(blob):
     from .feed import Events
 
@@ -206,12 +210,13 @@ def _check_data(path, entries):
         for e in entries:
             if name == CMD:
                 _check_cmd(_blob_reader(f, e.cmd))
-            elif name == TEACHER:
-                if e.teacher[1] == 0:
-                    if e.teacher[0] != f.tell():
-                        raise ShardError(f"invalid empty teacher block at {e.teacher[0]}, expected {f.tell()}")
+            elif name in (TEACHER, RECORD):
+                at, what, check = (e.teacher, "teacher", _check_teacher) if name == TEACHER else (e.record, "record", _check_record)
+                if at[1] == 0:
+                    if at[0] != f.tell():
+                        raise ShardError(f"invalid empty {what} block at {at[0]}, expected {f.tell()}")
                 else:
-                    _check_teacher(_blob_reader(f, e.teacher))
+                    check(_blob_reader(f, at))
             elif name == EVENT:
                 _check_event(_blob_reader(f, e.event))
             elif name == GRID:
@@ -259,7 +264,7 @@ def _check_unindexed(path):
     if name == META:
         _check_meta(path, None)
     else:
-        check = {CMD: _check_cmd, TEACHER: _check_teacher, EVENT: _check_event, GRID: lambda b: cpp.shard_decode_both(b, None), MID: cpp.shard_unpack}[name]
+        check = {CMD: _check_cmd, TEACHER: _check_teacher, RECORD: _check_record, EVENT: _check_event, GRID: lambda b: cpp.shard_decode_both(b, None), MID: cpp.shard_unpack}[name]
         with path.open("rb") as f:
             for blob in _packed_blocks(f):
                 check(blob)
@@ -289,6 +294,8 @@ def verify_perspective(folder, entry):
             _check_event(read(EVENT, entry.event))
             if entry.version >= 2 and entry.teacher[1]:
                 _check_teacher(read(TEACHER, entry.teacher))
+            if entry.record[1]:
+                _check_record(read(RECORD, entry.record))
             for b in entry.bundles:
                 grid = read(GRID, (b.grid_off, b.grid_len))
                 mid = read(MID, (b.mid_off, b.mid_len))
@@ -347,7 +354,7 @@ def _collect(pool, pending, errors):
 def verified_files(root: Path, rels, jobs: int, work: Path | None = None) -> dict[str, FileEntry]:
     root = root.resolve()
     rels = set(map(Path, rels))
-    folders = {p.parent for p in rels if p.name in (INDEX, GRID, MID, CMD, EVENT, TEACHER)}
+    folders = {p.parent for p in rels if p.name in (INDEX, GRID, MID, CMD, EVENT, TEACHER, RECORD)}
     files = {d: bundle_files(root / d) for d in folders}
     rels = {p for p in rels if not (p.parent in folders and p.name in BUNDLE_FILES and p.name not in files[p.parent])}
     rels.update(d / name for d in folders for name in files[d])
@@ -356,7 +363,7 @@ def verified_files(root: Path, rels, jobs: int, work: Path | None = None) -> dic
         work = work.resolve()
         work.mkdir(parents=True, exist_ok=True)
         verifier = Path(__file__)
-        sources = [verifier, verifier.with_name("__init__.py"), verifier.with_name("feed.py"), Path(cpp.__file__), Path(label.__file__)]
+        sources = [verifier, verifier.with_name("__init__.py"), verifier.with_name("feed.py"), Path(cpp.__file__), Path(label.__file__), Path(decisions.__file__)]
         version = [hashlib.sha256(p.read_bytes()).hexdigest() for p in sources]
         if folders:
             version.append(_stamp(cpp.lib_path()))
