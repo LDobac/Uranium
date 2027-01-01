@@ -25,6 +25,7 @@ HOSTD_LOST = "hostd lost"
 BRIDGE_NEVER_CONNECTED = "bridge never connected"
 SESSION_LOST = "session lost"
 REPLAY_MISSING = "replay missing"
+RECORD_MISSING = "decision record missing"
 ONLY_LOST_LEFT = 4
 LOST_REDOS = 3
 CAPACITY_PAUSE_S = 2.0
@@ -130,40 +131,56 @@ def mark_no_replay(plan: Plan, record: dict, replays: Path) -> bool:
     return True
 
 
+def unrecorded(sessions: list[dict]) -> set[int]:
+    from uranium.decisions import KEY
+
+    return {s["game_id"] for s in sessions if s.get("policy") == "model" and KEY not in s}
+
+
+def mark_no_record(record: dict, missing: set[int]) -> bool:
+    if record.get("outcome") != "Finished" or record.get("hostd_id", record["game_id"]) not in missing:
+        return False
+    record["hostd_outcome"] = record["outcome"]
+    record["outcome"] = "Aborted"
+    record["no_result"] = RECORD_MISSING
+    return True
+
+
 def last_attempt_sessions(sessions: list[dict]) -> list[dict]:
     return [s for ss in report.latest_sessions(sessions).values() for s in ss]
 
 
-def broken_try(plan: Plan, record: dict, ended: dict[int, int], replays: Path) -> str | None:
+def broken_try(plan: Plan, record: dict, ended: dict[int, int], replays: Path, missing: set[int]) -> str | None:
     r = dict(record)
-    return r["no_result"] if mark_lost(plan, r, ended) or mark_no_replay(plan, r, replays) else None
+    return r["no_result"] if mark_lost(plan, r, ended) or mark_no_replay(plan, r, replays) or mark_no_record(r, missing) else None
 
 
-def given_up(plan: Plan, records: list[dict], ended: dict[int, int], replays: Path) -> dict[int, list[str]]:
+def given_up(plan: Plan, records: list[dict], ended: dict[int, int], replays: Path, missing: set[int]) -> dict[int, list[str]]:
     tries: dict[int, list[dict]] = {}
     for r in records:
         tries.setdefault(r["game_id"], []).append(r)
     out = {}
     for g, rs in tries.items():
-        if len(rs) <= LOST_REDOS or (is_final(rs[-1]) and broken_try(plan, rs[-1], ended, replays) is None):
+        if len(rs) <= LOST_REDOS or (is_final(rs[-1]) and broken_try(plan, rs[-1], ended, replays, missing) is None):
             continue
-        why = [w for r in rs if (w := broken_try(plan, r, ended, replays)) is not None]
+        why = [w for r in rs if (w := broken_try(plan, r, ended, replays, missing)) is not None]
         if len(why) > LOST_REDOS:
             out[g] = why
     return out
 
 
-def lost_games(plan: Plan, out: Path) -> tuple[set[int], dict[int, str], dict[int, list[str]]]:
+def lost_games(plan: Plan, out: Path, recorded: bool = False) -> tuple[set[int], dict[int, str], dict[int, list[str]]]:
     records, replays = read_records(out / "games.jsonl"), out / "replays"
-    ended = ended_sessions(last_attempt_sessions(report.lines(out / "results.jsonl")))
-    left = {g: why for g, r in latest(records).items() if (why := broken_try(plan, r, ended, replays)) is not None}
-    return done_games(records), left, given_up(plan, records, ended, replays)
+    sessions = last_attempt_sessions(report.lines(out / "results.jsonl"))
+    ended, missing = ended_sessions(sessions), unrecorded(sessions) if recorded else set()
+    left = {g: why for g, r in latest(records).items() if (why := broken_try(plan, r, ended, replays, missing)) is not None}
+    return done_games(records), left, given_up(plan, records, ended, replays, missing)
 
 
-def settled_games(plan: Plan, out: Path, redo_lost: bool) -> set[int]:
+def settled_games(plan: Plan, out: Path, redo_lost: bool, recorded: bool = False) -> set[int]:
     if not redo_lost:
         return done_games(read_records(out / "games.jsonl"))
-    done, left, gave = lost_games(plan, out)
+    done, left, gave = lost_games(plan, out, recorded)
     return (done - left.keys()) | gave.keys()
 
 
@@ -680,13 +697,14 @@ def halt(sh: Shared) -> None:
 
 
 def run_plan(plan_path: Path, out: Path, hosts: list[HostEntry], agent: dict | None = None, install_signals: bool = True, guard=None,
-             stop: threading.Event | None = None, tag: dict | None = None, redo_lost: bool = False) -> int:
+             stop: threading.Event | None = None, tag: dict | None = None, redo_lost: bool = False,
+             recorded: bool = False) -> int:
     plan = load_plan(plan_path)
     prepare_out(plan_path, out)
     needs_agent = any(m.p0.kind != "oss" or m.p1.kind != "oss" for m in plan.matchups)
     games_path = out / "games.jsonl"
     records = read_records(games_path)
-    finished = settled_games(plan, out, redo_lost)
+    finished = settled_games(plan, out, redo_lost, recorded)
     tries = attempts(records)
     jobs = expand(plan, "")
     branch = None
@@ -705,7 +723,7 @@ def run_plan(plan_path: Path, out: Path, hosts: list[HostEntry], agent: dict | N
     log(f"[run] plan `{plan.name}`: {len(jobs)} games, {len(finished)} already recorded, {len(todo)} to run")
     lost = len(done_games(records) - finished)
     if lost:
-        log(f"[run] {lost} finished games lost a session mid-game or have no replay, playing them again")
+        log(f"[run] {lost} finished games lost a session mid-game or have no replay or decision record, playing them again")
     if agent_conn is not None:
         log(f"[run] agent {agent_conn.addr}")
     sh = Shared(Queue(todo, plan.bot_host_games), Recorder(games_path), out / "replays", {}, threading.Lock(), threading.Event(), [0], agent_conn, plan.concede)
@@ -781,7 +799,7 @@ def run_plan(plan_path: Path, out: Path, hosts: list[HostEntry], agent: dict | N
     missing = sum(int(r.get("session_results_missing") or 0) for r in last.values())
     if missing:
         log(f"[run] {missing} session results missing (020-R13)")
-    settled = settled_games(plan, out, redo_lost)
+    settled = settled_games(plan, out, redo_lost, recorded)
     left = len(jobs) - len(settled)
     log(f"[run] {left} games without a final record" if left else "[run] all games recorded")
     if redo_lost and left and len(done_games(read_records(games_path)) | settled) == len(jobs) and not sh.queue.stopping.is_set():

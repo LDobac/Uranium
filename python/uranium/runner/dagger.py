@@ -2,9 +2,9 @@
 
 plan: round R plan from config/plans/dagger_round.toml (seed_base 41,000,000 + 1,000 x R, model checkpoint), seed check (050-R19), split into parts.
 play: runs parts on this inference host (own hostd + inference server), one part at a time under a shared drive lock (061-R5), per-game resume (020-R23),
-  a finished game that lost an agent session mid-game or has no replay is left out and the next part starts; the next play plays it again,
+  a finished game that lost an agent session mid-game or has no replay or decision record is left out and the next part starts; the next play plays it again,
   3 times at most, then the round ends without it (041-R40).
-merge: part records into the round folder (games.jsonl, results.jsonl, replays, summary.md, games with a lost session or no replay left out, DONE when every game
+merge: part records into the round folder (games.jsonl, results.jsonl, replays, summary.md, games with a lost session, no replay or no decision record left out, DONE when every game
   has a final record or was given up after its 3 more tries).
 monitor: inference host memory samples (MemAvailable, GPU, inference server RSS), warning under 4 GiB (041-R22 ①).
 """
@@ -170,6 +170,7 @@ class Round:
     checkpoint: str
     parts: list[list[int]]
     plan: Plan
+    recorded: bool = False
 
     def part_plan(self, k: int) -> Path:
         return part_dir(self.dir, k) / "plan.toml"
@@ -205,11 +206,11 @@ def prepare(rd: Path, r: int, checkpoint: str, parts: int, template: Path = TEMP
         ranges = seeds.load_ranges(seeds.DEFAULT_TABLE)
     text, part_plans, plan = build(Path(template).read_text(encoding="utf-8"), r, checkpoint, parts, ranges, check)
     info_path = rd / INFO
-    info = {"round": r, "checkpoint": checkpoint, "seed_base": seed_base(r), "games": plan.games(), "plan_sha256": sha256(text),
+    info = {"round": r, "checkpoint": checkpoint, "seed_base": seed_base(r), "games": plan.games(), "plan_sha256": sha256(text), "decision_records": True,
             "parts": [{"part": k, "plan_sha256": sha256(pt), "games": nums} for k, (pt, nums) in enumerate(part_plans, 1)]}
     if info_path.exists():
         held = json.loads(info_path.read_text(encoding="utf-8"))
-        if held != info:
+        if held | {"decision_records": True} != info:
             raise RoundError(f"{rd} holds round {held.get('round')} with checkpoint {held.get('checkpoint')!r} and {len(held.get('parts', []))} parts; "
                              f"asked round {r} with {checkpoint!r} and {parts} parts (use another --dir)")
         return load(rd)
@@ -237,7 +238,8 @@ def load(rd: Path) -> Round:
         pp = part_dir(rd, p["part"]) / "plan.toml"
         if sha256(pp.read_bytes()) != p["plan_sha256"]:
             raise RoundError(f"{pp} changed since the round was planned")
-    return Round(rd, info["round"], info["checkpoint"], [p["games"] for p in info["parts"]], load_plan(rd / "plan.toml"))
+    return Round(rd, info["round"], info["checkpoint"], [p["games"] for p in info["parts"]], load_plan(rd / "plan.toml"),
+                 bool(info.get("decision_records")))
 
 
 def meminfo_available_mb(text: str) -> int | None:
@@ -426,6 +428,7 @@ def merge(rd: Path, guard=None) -> dict:
     copies: list[tuple[Path, Path]] = []
     lost: dict[int, int] = {}
     no_replay: dict[int, int] = {}
+    no_record: dict[int, int] = {}
     merged = (rd / "DONE").exists()
     held = given_up_games(rd) if merged else {}
     gave: dict[int, list[str]] = {}
@@ -434,8 +437,9 @@ def merge(rd: Path, guard=None) -> dict:
         part_plan = load_plan(rnd.part_plan(k))
         part_records = run.read_records(pd / "games.jsonl")
         part_sessions = [s for s in report.lines(pd / "results.jsonl") if isinstance(s.get("game_id"), int)]
-        ended = run.ended_sessions(run.last_attempt_sessions(part_sessions))
-        broken = {g: held[n] for g, n in enumerate(nums, 1) if n in held} if merged else run.given_up(part_plan, part_records, ended, pd / "replays")
+        last = run.last_attempt_sessions(part_sessions)
+        ended, missing = run.ended_sessions(last), run.unrecorded(last) if rnd.recorded and not merged else set()
+        broken = {g: held[n] for g, n in enumerate(nums, 1) if n in held} if merged else run.given_up(part_plan, part_records, ended, pd / "replays", missing)
         for pg, r in sorted(run.latest(part_records).items()):
             if not 1 <= pg <= len(nums):
                 raise RoundError(f"part {k}: game {pg} outside its {len(nums)} games")
@@ -450,6 +454,8 @@ def merge(rd: Path, guard=None) -> dict:
                 lost[n] = run.hostd_id(n, attempt)
             elif not merged and run.mark_no_replay(part_plan, r, pd / "replays"):
                 no_replay[n] = run.hostd_id(n, attempt)
+            elif run.mark_no_record(r, missing):
+                no_record[n] = run.hostd_id(n, attempt)
             games[n] = {**r, "game_id": n, "hostd_id": run.hostd_id(n, attempt), "matchup": owner[n - 1], "part": k, "part_game_id": pg,
                         "part_hostd_id": r.get("hostd_id")}
             if "replay" in r:
@@ -463,13 +469,13 @@ def merge(rd: Path, guard=None) -> dict:
             if 1 <= pg <= len(nums) and nums[pg - 1] not in gave:
                 sessions.append({**s, "game_id": run.hostd_id(nums[pg - 1], attempt), "part": k, "part_hostd_id": hid})
                 n = nums[pg - 1]
-                if decisions.KEY in s and n in games and n not in lost and n not in no_replay and games[n]["hostd_id"] == run.hostd_id(n, attempt):
+                if decisions.KEY in s and n in games and n not in {*lost, *no_replay, *no_record} and games[n]["hostd_id"] == run.hostd_id(n, attempt):
                     src, dst = (decisions.file_name(g, attempt, int(s["player_index"])) for g in (pg, n))
                     if (pd / "records" / src).exists():
                         copies.append((pd / "records" / src, rd / "records" / dst))
                     elif not merged:
                         raise RoundError(f"part {k} game {pg}: the sessions name a decision record but {pd / 'records' / src} is missing (048-R6)")
-    dropped = {*lost.values(), *no_replay.values()}
+    dropped = {*lost.values(), *no_replay.values(), *no_record.values()}
     sessions = [s for s in sessions if s["game_id"] not in dropped]
     check_guard(guard)
     for src, dst in copies:
@@ -482,14 +488,14 @@ def merge(rd: Path, guard=None) -> dict:
     write_durable(rd / "games.jsonl", enc(games[n] for n in sorted(games)))
     write_durable(rd / "results.jsonl", enc(sessions))
     md = report.write(rd, plan)
-    final = sorted(n for n, r in games.items() if run.is_final(r) and n not in lost and n not in no_replay and n not in gave)
+    final = sorted(n for n, r in games.items() if run.is_final(r) and n not in {*lost, *no_replay, *no_record, *gave})
     want = list(range(1, plan.games() + 1))
     seeds_ok = sorted(games[n]["seed"] for n in [*final, *gave]) == sorted(plan.all_seeds())
     done = sorted([*final, *gave]) == want and seeds_ok
     parts_done = [k for k in range(1, len(rnd.parts) + 1) if (part_dir(rd, k) / "DONE").exists()]
     tail = ["", f"- round {rnd.round}: {len(final)} of {plan.games()} games final, parts done {parts_done} of {len(rnd.parts)}, "
             f"checkpoint `{rnd.checkpoint}`, seeds {plan.seed_of(1)}..{plan.seed_of(plan.games())}"]
-    for what, out in (("a session lost mid-game", lost), ("finished without a replay", no_replay)):
+    for what, out in (("a session lost mid-game", lost), ("finished without a replay", no_replay), ("finished without its decision record", no_record)):
         if out:
             tail.append(f"- {what} (left out, played again by the next play, 041-R40): {len(out)} games: "
                         + ", ".join(f"g{n} (part {games[n]['part']}, {games[n]['hostd_id'] // run.ATTEMPT_STRIDE + 1} tries)" for n in sorted(out)))
@@ -502,7 +508,7 @@ def merge(rd: Path, guard=None) -> dict:
         check_guard(guard)
         write_durable(rd / "DONE", b"")
     return {"round": rnd.round, "games": plan.games(), "final": len(final), "missing": len(want) - len(final) - len(gave), "seeds_ok": seeds_ok,
-            "parts_done": parts_done, "lost": sorted(lost), "no_replay": sorted(no_replay), "gave_up": sorted(gave), "done": done}
+            "parts_done": parts_done, "lost": sorted(lost), "no_replay": sorted(no_replay), "no_record": sorted(no_record), "gave_up": sorted(gave), "done": done}
 
 
 def given_up_games(rd: Path) -> dict[int, list[str]]:
@@ -787,7 +793,7 @@ def play(cfg, rnd: Round, order: list[int], o: PlayOpts) -> int:
                 log(f"[dagger] round {rnd.round} part {k} on {cfg.host}: {len(rnd.parts[k - 1])} games, out {pd}")
                 try:
                     rc = run.run_plan(rnd.part_plan(k), pd, o.hosts, agent, install_signals=o.install_signals, guard=fence, stop=fence.stop,
-                                      redo_lost=True)
+                                      redo_lost=True, recorded=rnd.recorded)
                 finally:
                     beat.close()
                     monitor.part = "-"
@@ -821,6 +827,7 @@ def play(cfg, rnd: Round, order: list[int], o: PlayOpts) -> int:
     log(f"[dagger] round {result['round']}: {result['final']} of {result['games']} games final, {'DONE' if result['done'] else 'not done'}"
         + (f", left out for a session lost mid-game: {result['lost']}" if result["lost"] else "")
         + (f", left out without a replay: {result['no_replay']}" if result["no_replay"] else "")
+        + (f", left out without a decision record: {result['no_record']}" if result["no_record"] else "")
         + (f", given up: {result['gave_up']}" if result["gave_up"] else ""))
     return 0 if result["done"] else 1
 
@@ -829,28 +836,29 @@ def part_done(rnd: Round, k: int) -> bool:
     pd = part_dir(rnd.dir, k)
     if not (pd / "DONE").exists():
         return False
-    return (rnd.dir / "DONE").exists() or len(run.settled_games(load_plan(rnd.part_plan(k)), pd, redo_lost=True)) == len(rnd.parts[k - 1])
+    return (rnd.dir / "DONE").exists() or len(run.settled_games(load_plan(rnd.part_plan(k)), pd, True, rnd.recorded)) == len(rnd.parts[k - 1])
 
 
 def all_recorded(rnd: Round, k: int) -> bool:
-    done, _, gave = run.lost_games(load_plan(rnd.part_plan(k)), part_dir(rnd.dir, k))
+    done, _, gave = run.lost_games(load_plan(rnd.part_plan(k)), part_dir(rnd.dir, k), rnd.recorded)
     return len(done | gave.keys()) == len(rnd.parts[k - 1])
 
 
 def part_state(rnd: Round, k: int) -> str:
     nums, pd = rnd.parts[k - 1], part_dir(rnd.dir, k)
     try:
-        done, why, gave = run.lost_games(load_plan(rnd.part_plan(k)), pd)
+        done, why, gave = run.lost_games(load_plan(rnd.part_plan(k)), pd, rnd.recorded)
         merged = (rnd.dir / "DONE").exists()
         held = given_up_games(rnd.dir) if merged else {}
     except OSError as e:
         return f"records unreadable: {e}"
     if merged:
         gave = {g: held[n] for g, n in enumerate(nums, 1) if n in held}
-        why = {g: w for g, w in why.items() if w != run.REPLAY_MISSING}
+        why = {g: w for g, w in why.items() if w not in (run.REPLAY_MISSING, run.RECORD_MISSING)}
     why = {g: w for g, w in why.items() if g not in gave}
     text = f"{len(done - why.keys() - gave.keys())} of {len(nums)} final"
-    for reason, said in ((run.SESSION_LOST, "for a session lost mid-game"), (run.REPLAY_MISSING, "without a replay")):
+    for reason, said in ((run.SESSION_LOST, "for a session lost mid-game"), (run.REPLAY_MISSING, "without a replay"),
+                         (run.RECORD_MISSING, "without a decision record")):
         out = sorted(nums[g - 1] for g, w in why.items() if w == reason)
         text += f", {len(out)} left out {said}: {out}" if out else ""
     return text + (f", {len(gave)} given up: {sorted(nums[g - 1] for g in gave)}" if gave else "")

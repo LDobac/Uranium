@@ -21,7 +21,6 @@ import os
 import sys
 from pathlib import Path
 
-from uranium import decisions
 from uranium.fsutil import write_durable
 from uranium.replay import header as rheader
 
@@ -221,7 +220,9 @@ def parts_record(rd: Path, parts: int) -> dict:
 
 
 def has_records(rd: Path) -> bool:
-    return bool(decisions.Records(rd).of)
+    from uranium.runner import dagger as rounds
+
+    return rounds.load(rd).recorded
 
 
 def build_part(rd: Path, root: Path, work: Path, part: int, parts: int, check_rate: float | None = None, guard=None) -> int:

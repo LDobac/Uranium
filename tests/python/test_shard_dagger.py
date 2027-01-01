@@ -716,8 +716,9 @@ def test_048_r6_dagger_build_passes_records_only_when_the_round_has_them(tmp_pat
     monkeypatch.setattr(B, "main", lambda argv, guard=None: got.append(argv) or 0)
     rd = round_dir(tmp_path, {1: "Finished"})
     S.write_list(rd, tmp_path / "share")
-    assert S.build_part(rd, tmp_path / "share", tmp_path / "w1", 0, 1) == 0 and "--records" not in got[-1]
-    row = {"game_id": 1, "player_index": 0, "slot": 0, "end_frame": 9, "decision_record": {"sha256": "0", "bytes": 1, "decisions": 1}}
-    (rd / "results.jsonl").write_text(json.dumps(row) + "\n", encoding="utf-8")
-    assert S.build_part(rd, tmp_path / "share", tmp_path / "w2", 0, 1) == 0
+    assert S.build_part(rd, tmp_path / "share", tmp_path / "w1", 0, 1) == 0
     assert got[-1][got[-1].index("--records") + 1] == str(rd)
+    info = json.loads((rd / D.INFO).read_text(encoding="utf-8"))
+    assert info.pop("decision_records") is True
+    (rd / D.INFO).write_text(json.dumps(info), encoding="utf-8")
+    assert S.build_part(rd, tmp_path / "share", tmp_path / "w2", 0, 1) == 0 and "--records" not in got[-1]

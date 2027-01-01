@@ -1185,3 +1185,57 @@ def test_041_r40_a_game_broken_four_times_is_given_up_and_the_round_ends(tmp_pat
     assert got["games"] == 6 and got["kept"] == 5 and len(S.list_keys(rd)) == 5
     assert "g3.rep" not in (rd / S.LIST).read_text(encoding="utf-8")
     assert [(x["game_id"], x["why"]) for x in jsonl(rd / S.DECISIONS) if not x["keep"]] == [(3, "outcome Aborted keeps no replay (020-R15)")]
+
+
+def write_recorded(rnd: D.Round, tries: dict[int, list[str]]) -> Path:
+    from uranium import decisions
+
+    pd = D.part_dir(rnd.dir, 1)
+    write_tries(rnd, {n: ["ok" if w == "no record" else w for w in ws] for n, ws in tries.items()})
+    (pd / "records").mkdir(exist_ok=True)
+    rows = jsonl(pd / "results.jsonl")
+    for s in rows:
+        a, n = divmod(s["game_id"], run.ATTEMPT_STRIDE)
+        if s["slot"] == 0:
+            s["policy"] = "model"
+            if tries.get(n, ["ok"])[a] != "no record":
+                blob = f"record {n} {a}".encode()
+                (pd / "records" / decisions.file_name(n, a, 0)).write_bytes(blob)
+                s[decisions.KEY] = decisions.info(blob, 1)
+    write_lines(pd / "results.jsonl", rows)
+    return pd
+
+
+def test_041_r40_a_game_without_its_decision_record_is_played_again(tmp_path):
+    from uranium import decisions
+
+    none = run.RECORD_MISSING
+    rnd = t0_round(tmp_path, 1)
+    rd = rnd.dir
+    part = D.load_plan(rnd.part_plan(1))
+    pd = write_recorded(rnd, {3: ["no record"], 5: ["lost", "no record"]})
+    (pd / "DONE").write_bytes(b"")
+    assert rnd.recorded and run.settled_games(part, pd, True, True) == {1, 2, 4, 6} and not D.part_done(rnd, 1)
+    r = D.merge(rd)
+    assert r["no_record"] == [3, 5] and r["final"] == 4 and r["lost"] == r["no_replay"] == r["gave_up"] == [] and not r["done"]
+    assert sorted(p.name for p in (rd / "records").iterdir()) == [f"g{n}-p0.urd" for n in (1, 2, 4, 6)]
+    assert "without its decision record" in (rd / "summary.md").read_text(encoding="utf-8") and "2 left out without a decision record: [3, 5]" in D.status(rd)
+    write_recorded(rnd, {3: ["no record", "ok"], 5: ["lost", "no record", "no replay", "no record"]})
+    assert D.part_done(rnd, 1)
+    r = D.merge(rd)
+    assert r["done"] and r["no_record"] == [] and r["gave_up"] == [5] and r["final"] == 5
+    assert jsonl(rd / "games.jsonl")[4]["gave_up"] == [LOST, none, GONE, none]
+    assert sorted(p.name for p in (rd / "records").iterdir()) == ["g1-p0.urd", "g2-p0.urd", "g3-a1-p0.urd", "g4-p0.urd", "g6-p0.urd"]
+    assert decisions.Records(rd).missing([1, 2, 3, 4, 6]) == []
+    before = (rd / "games.jsonl").read_bytes()
+    assert D.merge(rd)["done"] and (rd / "games.jsonl").read_bytes() == before
+
+
+def test_041_r40_a_round_planned_without_decision_records_keeps_its_games(tmp_path):
+    rnd = t0_round(tmp_path, 1)
+    info = json.loads((rnd.dir / D.INFO).read_text(encoding="utf-8"))
+    del info["decision_records"]
+    (rnd.dir / D.INFO).write_text(json.dumps(info), encoding="utf-8")
+    write_recorded(rnd, {3: ["no record"]})
+    again = t0_round(tmp_path, 1)
+    assert not again.recorded and D.merge(rnd.dir)["done"]
