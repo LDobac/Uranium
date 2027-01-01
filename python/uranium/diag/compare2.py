@@ -241,6 +241,8 @@ class Results:
         self.expect: dict = {}
         self.cache: dict = {}
         self.stage1 = None
+        self.stage1_sha256 = None
+        self.init_checks: dict = {}
 
     def _open(self, name: str):
         from uranium.diag.gate import report as gr
@@ -261,6 +263,7 @@ class Results:
             if (ts.get("stage") or 1) != 1:
                 raise ValueError(f"{path}: {STAGE1} must be a pass over the stage 1 end checkpoint, not stage {ts.get('stage')} (041-R37)")
             self.stage1 = {"fingerprint": ts["fingerprint"], "step": c1.train_step_of(meta)}
+            self.stage1_sha256 = meta.get("checkpoint_sha256")
         else:
             got = gate_digest(meta)
             if got != exp["digest"]:
@@ -271,6 +274,14 @@ class Results:
             if self.stage1 is not None and have != self.stage1:
                 raise ValueError(f"{path}: the cell started from {have}, the {STAGE1} pass measures {self.stage1} "
                                  "(041-R37: every cell from the stage 1 end checkpoint)")
+            sha = start.get("checkpoint_sha256")
+            if self.stage1_sha256 and sha:
+                if sha != self.stage1_sha256:
+                    raise ValueError(f"{path}: init_from.checkpoint_sha256 {sha} differs from the {STAGE1} pass "
+                                     f"{self.stage1_sha256} (041-R37)")
+                self.init_checks[name] = "verified"
+            else:
+                self.init_checks[name] = "unverified"
         if not meta.get("done"):
             return None
         run = gr.Run(path)
@@ -366,6 +377,8 @@ def _cell_row(plan: Plan, c: Cell, cfg_root: Path, res: Results, stage1: dict | 
     if log.exists():
         row["train"] = c1.log_stats(log, cfg.lanes, cfg.steps, cfg.warmup)
     m = res.metrics(c.name)
+    if c.name in res.init_checks:
+        row["init_check"] = res.init_checks[c.name]
     if m is None:
         row["kept"] = None
         return row
@@ -455,10 +468,10 @@ def _vs(r: dict | None) -> str:
 
 
 def markdown(t: dict) -> str:
-    head = ["칸", "종류", "항목"] + [NAMES[k] for k in TABLE_KEYS] + ["단계 ① 대비 유지", "ms/step", "건너뜀"]
+    head = ["칸", "종류", "항목"] + [NAMES[k] for k in TABLE_KEYS] + ["시작 가중치", "단계 ① 대비 유지", "ms/step", "건너뜀"]
     lines = ["| " + " | ".join(head) + " |", "|" + "---|" * len(head)]
     s1 = t.get("stage1") or {}
-    lines.append("| " + " | ".join(["단계 ① 끝", "", ""] + [_fmt(s1.get(k)) for k in TABLE_KEYS] + ["기준", "", ""]) + " |")
+    lines.append("| " + " | ".join(["단계 ① 끝", "", ""] + [_fmt(s1.get(k)) for k in TABLE_KEYS] + ["", "기준", "", ""]) + " |")
     for r in t["rows"]:
         v, j = r.get("values") or {}, r.get("vs_stage1") or {}
         vals = []
@@ -468,8 +481,9 @@ def markdown(t: dict) -> str:
                 x += f" (단계 ① 대비 {_vs(j[k])})"
             vals.append(x)
         keep = {True: "유지", False: "나빠짐", None: "대기"}[r.get("kept")]
+        start = {"verified": "일치", "unverified": "확인 불가"}.get(r.get("init_check"), "")
         tr = r.get("train", {})
-        lines.append("| " + " | ".join([r["cell"], r["kind"], r["axis"], *vals, keep, _fmt(tr.get("ms_per_step"), 3), _fmt(tr.get("skipped"))]) + " |")
+        lines.append("| " + " | ".join([r["cell"], r["kind"], r["axis"], *vals, start, keep, _fmt(tr.get("ms_per_step"), 3), _fmt(tr.get("skipped"))]) + " |")
     out = "\n".join(lines) + "\n"
     for axis, g in t["groups"].items():
         out += f"\n항목 {axis}: 후보 {', '.join(g['members'])}"

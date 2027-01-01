@@ -117,13 +117,8 @@ def _b(**vals):
 
 class _Fake(c2.Results):
     def __init__(self, root, table):
-        self.root = Path(root)
-        self.n_boot, self.seed = 8, 0
+        super().__init__(root, 8, 0, None)
         self.table = table
-        self.expect = {}
-        self.cache = {}
-        self.data_tag = None
-        self.layout = None
 
     def metrics(self, name):
         return self.table.get(name)
@@ -239,7 +234,7 @@ def test_compare2_results_check_cells_start_at_stage1_end_041_r37(tmp_path, monk
     cfg, data, net, s2 = c2.load_cell(cfg_path)
     tag = c1.GATE_VAL_LIST + "0" * 64
     gate = {"cond": "truth", "policy": True, "lanes": 8, "steps": 256}
-    metas = {c2.STAGE1: {"data": tag, "cfg": gate, "train_step": 4000}}
+    metas = {c2.STAGE1: {"data": tag, "cfg": gate, "train_step": 4000, "checkpoint_sha256": "a" * 64}}
     monkeypatch.setattr(c1, "gate_meta", lambda path: metas.get(Path(path).parent.name))
     with pytest.raises(ValueError, match="train_stage"):
         c2.Results(tmp_path, 8, 0, tag).metrics(c2.STAGE1)
@@ -258,6 +253,22 @@ def test_compare2_results_check_cells_start_at_stage1_end_041_r37(tmp_path, monk
         else:
             with pytest.raises(ValueError, match="the cell started from"):
                 res.metrics("mix_t40")
+    start = {"fingerprint": "f1", "step": 4000, "dir": "moved"}
+    cell["train_stage"]["init_from"] = start
+    for sha, status in (("b" * 64, None), ("a" * 64, "verified"), (None, "unverified")):
+        start["checkpoint_sha256"] = sha
+        res = c2.Results(tmp_path, 8, 0, tag)
+        res.expect["mix_t40"] = {"update": 2442, "digest": c2.gate_digest(cell), "config": str(cfg_path)}
+        res.metrics(c2.STAGE1)
+        if status is None:
+            with pytest.raises(ValueError, match="checkpoint_sha256"):
+                res.metrics("mix_t40")
+        else:
+            assert res.metrics("mix_t40") is None
+            row = c2._cell_row(plan, plan.by_name()["mix_t40"], ROOT, res, None)
+            assert row["init_check"] == status
+            table = {"rows": [row], "groups": {}, "due": []}
+            assert ("확인 불가" in c2.markdown(table)) == (status == "unverified")
 
 
 def test_compare2_gate_meta_checks_041_r37_k550(tmp_path):

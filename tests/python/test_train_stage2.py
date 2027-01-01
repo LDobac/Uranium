@@ -406,9 +406,11 @@ def test_label_counts_logged_once_per_game_resume_safe_048_r10(data, tmp_path):
         b.close()
 
 
-def test_init_from_stage1_checkpoint_and_refusals_041_r33(data, tmp_path):
+@pytest.mark.parametrize("sealed", [False, True])
+def test_init_from_stage1_checkpoint_and_refusals_041_r33(data, tmp_path, monkeypatch, sealed):
     from uranium import train
     from uranium.model.world import WMConfig
+    from uranium.storage import manifest
 
     cfg = train.TrainCfg(lanes=2, steps=32, segment=16, warmup=2, epochs=1, seed=5, game_workers=1, label_threads=1, grad_terms_every=0)
     s1 = train.Trainer(cfg, ld.catalog([data]), "cpu", net_sizes=TINY, wm_cfg=WMConfig(action=16, sample=16), belief_kw=BELIEF,
@@ -421,6 +423,14 @@ def test_init_from_stage1_checkpoint_and_refusals_041_r33(data, tmp_path):
         want = {k: v.clone() for k, v in s1.model.state_dict().items()}
     finally:
         s1.close()
+    sha = manifest.sha256_file(d1 / train.MODEL).sha256
+    if sealed:
+        manifest.Manifest.build(d1).write(d1)
+
+        def reread(path):
+            pytest.fail(f"manifest already has the hash of {path}")
+
+        monkeypatch.setattr(manifest, "sha256_file", reread)
     tr = make(data)
     try:
         tr.init_weights(d1)
@@ -435,6 +445,7 @@ def test_init_from_stage1_checkpoint_and_refusals_041_r33(data, tmp_path):
         tr.save(d2)
         meta = json.loads((d2 / train.STATE).read_text(encoding="utf-8"))
         assert meta["stage"] == 2 and meta["phase"] == "all" and meta["init_from"]["step"] == 1 and meta["stage2"]["world"] == 0.5
+        assert meta["init_from"]["checkpoint_sha256"] == sha
         with pytest.raises(RuntimeError, match="stage 1"):
             tr.init_weights(d2)
     finally:

@@ -512,13 +512,18 @@ class Stage2Trainer(train.Trainer):
             self.epochs_cap = 0
 
     def init_weights(self, d: Path) -> None:
+        from uranium.storage import manifest
+
         d = Path(d)
         meta = stage1_meta(d, self)
         stage1_mix(d, meta, self.cfg)
         stage1_weights(d, meta, self.cfg)
         warn_grad_limits(d, meta, self.cfg)
-        train.load_model(self.model, d / train.MODEL)
-        self.init_from = {"dir": d.name, "step": int(meta["step"]), "fingerprint": meta["fingerprint"]}
+        model = d / train.MODEL
+        entry = manifest.Manifest.read(d).files.get(train.MODEL) if (d / manifest.MANIFEST_FILE).is_file() else None
+        sha = entry.sha256 if entry is not None and entry.bytes == model.stat().st_size else manifest.sha256_file(model).sha256
+        train.load_model(self.model, model)
+        self.init_from = {"dir": d.name, "step": int(meta["step"]), "fingerprint": meta["fingerprint"], "checkpoint_sha256": sha}
 
     def round_items(self, info: dict) -> tuple[list, dict]:
         names = list(info["dagger_shards"])
