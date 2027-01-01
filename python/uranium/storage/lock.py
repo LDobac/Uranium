@@ -103,6 +103,8 @@ def _same(a: LockInfo, b: LockInfo) -> bool:
 def _read_back(path: Path) -> LockInfo:
     try:
         return LockInfo.parse(share_io.retry_denied(path.read_bytes))
+    except FileNotFoundError:
+        raise LockBusy(f"lock {path}: its old owner released it during the take-over; start again (061-R5)") from None
     except (OSError, ValueError) as e:
         raise OSError(f"reading back lock {path}: {e}") from e
 
@@ -213,12 +215,17 @@ class Lease:
         return Held()
 
     def release(self) -> None:
+        share_io.retry_denied(self._release)
+
+    def _release(self) -> None:
         try:
             held = self.read()
+        except PermissionError:
+            raise
         except (OSError, ValueError):
             return
         if self.owns(held):
-            share_io.unlink(self.path())
+            self.path().unlink()
 
 
 def peek_lock(cfg: StorageConfig, name: str) -> LockInfo | None:

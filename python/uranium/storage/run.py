@@ -231,6 +231,16 @@ class Run(Lease):
         if not self.owns(held):
             raise LockTaken(held)
 
+    def _drop_copy(self, step: int, moved: bool) -> None:
+        done, tmp = self.shared_dir() / ckpt_name(step), self.shared_dir() / self.stage_name(step)
+        try:
+            if moved and self.latest() != step:
+                share_io.replace(done, tmp)
+            if tmp.exists():
+                share_io.rmtree(tmp)
+        except (OSError, ValueError) as e:
+            elog(f"WARNING: could not remove the stopped push of {ckpt_name(step)} ({e}) (061-R11-4)")
+
     def _copy_to_share(self, step: int, local: Path, m: Manifest, stage: PushStage) -> None:
         done = self.shared_dir() / ckpt_name(step)
         tmp = self.shared_dir() / self.stage_name(step)
@@ -260,14 +270,9 @@ class Run(Lease):
             if latest is None or latest < step:
                 self._check_mine()
                 self._write_latest(step)
-        except LockTaken:
-            try:
-                if moved:
-                    share_io.replace(done, tmp)
-                if tmp.exists():
-                    share_io.rmtree(tmp)
-            except OSError as e:
-                elog(f"WARNING: could not remove the stopped push {tmp if tmp.exists() else done} ({e}) (061-R11-4)")
+        except LockTaken as e:
+            if e.holder.host != self.me.host:
+                self._drop_copy(step, moved)
             raise
 
     def unpushed(self) -> list[int]:

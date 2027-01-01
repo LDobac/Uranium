@@ -596,6 +596,39 @@ def test_half_copied_checkpoint_is_not_seen_and_the_next_push_replaces_it_061_r1
     assert not tmp.exists() and not (a.shared_dir() / "ckpt-5" / "stray").exists()
 
 
+@pytest.mark.parametrize("host,latest", [("pc-a", 1), ("pc-b", 5)])
+def test_stopped_push_keeps_a_checkpoint_the_new_owner_uses_061_r11(tmp_path, monkeypatch, host, latest):
+    a = Run.acquire(cfg(tmp_path, "pc-a"), "run1")
+    write_ckpt(a, 1)
+    assert a.push(1) == Pushed()
+    write_ckpt(a, 5)
+    replace = share_io.replace
+
+    def moved(src, dst):
+        replace(src, dst)
+        if Path(dst).name == "ckpt-5":
+            a.path().write_bytes(json.dumps({"host": host, "pid": 1, "started": 1, "heartbeat": 1}).encode())
+            (a.shared_dir() / "LATEST").write_text(f"ckpt-{latest}\n")
+            read = a.latest
+            monkeypatch.setattr(a, "latest", lambda: 1 if not seen.append(1) and len(seen) == 1 else read())
+
+    seen: list = []
+    monkeypatch.setattr(share_io, "replace", moved)
+    assert isinstance(a.push(5), LockLost)
+    verify_dir(a.shared_dir() / "ckpt-5")
+
+
+def test_take_over_racing_with_a_release_is_busy_061_r5(tmp_path, monkeypatch):
+    from uranium.storage import lock as lockmod
+
+    a = Run.acquire(cfg(tmp_path, "pc-a"), "run1")
+    monkeypatch.setattr(lockmod, "time", SimpleNamespace(sleep=lambda _: a.path().unlink()))
+    with pytest.raises(LockBusy):
+        Run.acquire(cfg(tmp_path, "pc-b"), "run1", True)
+    monkeypatch.undo()
+    assert Run.acquire(cfg(tmp_path, "pc-b"), "run1").heartbeat() == Held()
+
+
 def gate_run(tmp_path, steps=(1, 2)) -> Run:
     run = Run.acquire(cfg(tmp_path, "pc-a"), "run1")
     for step in steps:
