@@ -557,6 +557,8 @@ def keep_record(sh: Shared, row: dict, hid: int, gid: int) -> None:
             log(f"[run] could not write the decision record {name} ({e}), try {i + 1} of {KEEP_TRIES}")
             if i + 1 < KEEP_TRIES:
                 time.sleep(KEEP_PAUSE_S * (i + 1))
+                if not sh.owned():
+                    return
     row.pop(decisions.KEY, None)
     log(f"[run] WARNING: game {gid} has no decision record: it was not written (048-R6)")
 
@@ -575,6 +577,8 @@ def session_results(sh: Shared, agent, hid: int, gid: int, got: int) -> int:
 
     for r in recs or []:
         keep_record(sh, r, hid, gid)
+        if not sh.owned():
+            return 0
         if not remote:
             continue
         lines = r.pop(sessionlog.DETAIL_KEY, None)

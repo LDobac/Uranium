@@ -216,6 +216,24 @@ def test_unwritten_record_keeps_the_session_048_r6(tmp_path, monkeypatch):
     assert not tries
 
 
+def test_record_retry_stops_when_the_lock_is_lost_048_r6(tmp_path, monkeypatch):
+    blob = _log(_rows()).pack()
+    monkeypatch.setattr(run, "KEEP_PAUSE_S", 0.0)
+    tries = []
+
+    def write(path, data):
+        tries.append(path)
+        raise OSError("drive gone")
+
+    monkeypatch.setattr(run, "write_durable", write)
+    s = _shared(tmp_path, run.Recorder(tmp_path / "results.jsonl"))
+    s.owned = lambda: not tries
+    row = {"game_id": 7, "player_index": 0, decisions.KEY: decisions.info(blob, STEPS), decisions.BLOB_KEY: blob}
+    assert run.session_results(s, types.SimpleNamespace(remote=True, results=lambda h, got: [row]), 7, 7, 1) == 0
+    s.results.close()
+    assert len(tries) == 1 and (tmp_path / "results.jsonl").read_bytes() == b""
+
+
 def test_peeking_at_results_leaves_the_record_out_048_r6():
     router = Router({})
     router.finished(7, {"game_id": 7}, None, b"12345")
@@ -237,6 +255,10 @@ def test_build_refuses_a_round_with_some_records_048_r6(tmp_path, monkeypatch, c
     with pytest.raises(SystemExit):
         B.main(["--manifest", str(lst), "--root", str(tmp_path), "--out", str(tmp_path / "out"), "--work", str(tmp_path / "w"), "--records", str(tmp_path)])
     assert "1 of 2 games have no decision record, first game 2" in capsys.readouterr().err and not (tmp_path / "out").exists()
+    lst.write_text(f"self\treplays/other.rep\t{'1' * 64}\t0\n")
+    with pytest.raises(SystemExit):
+        B.main(["--manifest", str(lst), "--root", str(tmp_path), "--out", str(tmp_path / "out"), "--work", str(tmp_path / "w"), "--records", str(tmp_path)])
+    assert "not a g<n>.rep game" in capsys.readouterr().err
 
 
 def test_untaken_records_are_bounded_048_r6(monkeypatch, capsys):

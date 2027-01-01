@@ -871,7 +871,7 @@ def main(argv: list[str] | None = None, guard=None) -> int:
         try:
             records = decisions.Records(a.records)
             gone = records.missing(game_number(r.rel) for r in rows)
-        except (OSError, KeyError, ValueError) as e:
+        except (ShardError, OSError, KeyError, ValueError) as e:
             p.error(f"{a.records}: {e}")
         if gone:
             p.error(f"{len(gone)} of {len(rows)} games have no decision record, first game {gone[0]}: a round is built with the records of all "
