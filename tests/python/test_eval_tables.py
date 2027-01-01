@@ -157,7 +157,7 @@ def test_t1_table_leaves_out_a_lost_session_050_r9(tmp_path, capsys):
     s = one_table(job, tmp_path, "t1_bc")
     t = s["table"]["total"]
     assert (t["won"], t["draw"], t["lost"], t["n"], t["invalid"]) == (1, 0, 1, 2, 2)
-    assert s["void"] == {"opponent crash": [], "session lost": [100003, 100004]} and s["unclear_games"] == []
+    assert s["void"] == {"opponent crash": [], "opponent lost": [], "session lost": [100003, 100004]} and s["unclear_games"] == []
     assert t["missing"] == s["games_planned"] - 4
     tables.print_tables({"x": s})
     assert "session lost 2 (100003, 100004)" in capsys.readouterr().out
@@ -215,6 +215,18 @@ def test_only_a_game_with_a_whole_model_record_can_be_unclear_050_r9(tmp_path, r
     s = one_table(job, tmp_path, "tvz_bc")
     assert (s["unclear_games"], s["void"]["session lost"]) == (([100001], []) if kept else ([], [100001]))
     assert s["table"]["total"]["n"] == int(kept)
+
+
+def test_t1_table_leaves_out_a_win_whose_opponent_was_lost_050_r9(tmp_path, capsys):
+    won = {"reason": "Surrender"}
+    led = finished(1) + [{"game_id": 100000 + n, "outcome": "Timeout", "detail": None} for n in (2, 3)] + [{"game_id": 10_100_003, "outcome": "Finished", "detail": None}]
+    rows = [row(1, False), {**row(2, True), **won}, {**row(3, True), **won}, {**row(3, True), "game_id": 10_100_003}]
+    s = one_table(make_job(tmp_path, "t1_bc", rows, led), tmp_path, "t1_bc")
+    t = s["table"]["total"]
+    assert s["void"]["opponent lost"] == [100002] and s["invalid_games"] == [100002]
+    assert (t["won"], t["lost"], t["n"], t["invalid"], t["surrender_wins"]) == (1, 1, 2, 1, 0)
+    tables.print_tables({"x": s})
+    assert "opponent lost 1 (100002)" in capsys.readouterr().out
 
 
 def test_rush_table_counts_a_lost_session_as_invalid_050_r9(tmp_path):

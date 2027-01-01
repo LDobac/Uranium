@@ -174,13 +174,18 @@ def broken_records(job: Path, results: list[dict]) -> bool:
     return bool(getattr(results, "skipped", []) or getattr(results, "zeroed", False)) or any((Path(job) / "results").glob("*.jsonl.corrupt*"))
 
 
-def short_games(plan: dict, stage: int, ledger: list[dict], results: list[dict]) -> dict[int, bool]:
+def last_attempts(ledger: list[dict], stage: int) -> dict[int, dict]:
     last: dict[int, dict] = {}
     for g in ledger:
         if stage_of(g["game_id"]) == stage:
             k = game_key(g["game_id"])
             if k not in last or g["game_id"] >= last[k]["game_id"]:
                 last[k] = g
+    return last
+
+
+def short_games(plan: dict, stage: int, ledger: list[dict], results: list[dict]) -> dict[int, bool]:
+    last = last_attempts(ledger, stage)
     rows: dict[int, list[dict]] = {}
     for r in results:
         rows.setdefault(r["game_id"], []).append(r)
