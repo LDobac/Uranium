@@ -303,6 +303,21 @@ def test_020_r4_failed_start_frees_the_slot(tmp_path, monkeypatch, broken):
     assert h.try_start(s) is None
 
 
+def test_020_r4_failed_alert_log_still_frees_the_slot(tmp_path, monkeypatch):
+    h = server.Host(cfg(tmp_path, max_games=1), None, FakeGames())
+    s = spec()
+    h.aborts[game.config_key(s)] = server.QUARANTINE_AFTER - 1
+    assert h.try_start(s) is None
+
+    def fail(_):
+        raise OSError("no space left")
+
+    monkeypatch.setattr(server, "log", fail)
+    with pytest.raises(OSError):
+        h.finish(s, "Aborted")
+    assert h.running == 0 and h.status() == {"running": [], "quarantined": [game.config_key(s)]}
+
+
 def _client(port: int):
     c = socket.create_connection(("127.0.0.1", port), timeout=10)
     r = c.makefile("rb")

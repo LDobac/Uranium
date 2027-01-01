@@ -59,15 +59,15 @@ class Host:
     def finish(self, spec: GameSpec, outcome: str | None) -> None:
         key = game.config_key(spec)
         with self.lock:
+            self.games.discard(spec.game_id)
+            self.stop_requests.discard(spec.game_id)
+            self.running -= 1
             if outcome == "Aborted":
                 self.aborts[key] = self.aborts.get(key, 0) + 1
                 if self.aborts[key] == QUARANTINE_AFTER:
                     log(f"[hostd] ALERT: quarantining configuration {key} after {QUARANTINE_AFTER} consecutive aborts")
             elif outcome is not None:
                 self.aborts[key] = 0
-            self.games.discard(spec.game_id)
-            self.stop_requests.discard(spec.game_id)
-            self.running -= 1
 
     def play(self, spec: GameSpec) -> game.Result:
         gid = spec.game_id
@@ -144,7 +144,7 @@ class Connection:
             try:
                 self.send(Message("started", {"game_id": spec.game_id}))
                 threading.Thread(target=self._game, args=(spec,), daemon=True).start()
-            except (OSError, RuntimeError):
+            except BaseException:
                 self.owned.discard(spec.game_id)
                 h.finish(spec, None)
                 raise
