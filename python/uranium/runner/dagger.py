@@ -40,6 +40,7 @@ WARN_EVERY_S = 60.0
 INFER_READY_S = 900.0
 INFO = "round.json"
 LOST_EXIT = 3
+MERGE_WAIT_STALES = 3
 
 
 class RoundError(RuntimeError):
@@ -454,6 +455,7 @@ def merge(rd: Path, guard=None) -> dict:
             dst.parent.mkdir(parents=True, exist_ok=True)
             write_durable(dst, data)
     enc = lambda rows: "".join(json.dumps(x, ensure_ascii=False, separators=(",", ":")) + "\n" for x in rows).encode("utf-8")
+    check_guard(guard)
     write_durable(rd / "games.jsonl", enc(games[n] for n in sorted(games)))
     write_durable(rd / "results.jsonl", enc(sessions))
     md = report.write(rd, plan)
@@ -483,12 +485,18 @@ def check_guard(guard) -> None:
 def merge_round(cfg, rnd: Round, poll: float = 2.0) -> dict:
     from uranium.storage.lock import LockBusy
 
+    end, said = time.monotonic() + MERGE_WAIT_STALES * cfg.stale_after, None
     while True:
         try:
             lease = acquire(cfg, f"dagger-r{rnd.round}-merge", False, True, poll)
             break
-        except LockBusy as e:
-            log(f"[dagger] waiting to merge: {e}")
+        except (LockBusy, ValueError) as e:
+            if time.monotonic() >= end:
+                raise RoundError(f"round not merged, its merge lock stayed busy: {e}; run `dagger-round merge` later, "
+                                 f"or if no merge is running remove locks/dagger-r{rnd.round}-merge.json first") from None
+            if str(e) != said:
+                said = str(e)
+                log(f"[dagger] waiting to merge: {e}")
             time.sleep(poll)
     fence = Fence(lease, cfg.stale_after)
     beat = Heartbeat(lease, cfg.heartbeat_every, fence.mark_lost)

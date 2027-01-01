@@ -606,6 +606,75 @@ def test_041_r40_merge_waits_for_another_merge_and_reads_the_newest_records(tmp_
     assert not lock_path(cfg_of(tmp_path), "dagger-r2-merge").exists()
 
 
+@pytest.mark.cpp
+def test_041_r40_play_merges_under_the_merge_lock(tmp_path, monkeypatch):
+    from uranium.storage.lock import NO_TAKE_OVER, Lease
+
+    rnd = t0_round(tmp_path, 1)
+    _, srv, addr = breaking_host(tmp_path, monkeypatch, breaking_game(set(), []))
+    other = Lease(cfg_of(tmp_path, "hB"), "dagger-r2-merge", NO_TAKE_OVER)
+    real = D.acquire
+    asked = threading.Event()
+
+    def acquire(cfg, name, take_over, wait, poll=30.0):
+        if name.endswith("-merge"):
+            asked.set()
+            poll = 0.05
+        return real(cfg, name, take_over, wait, poll)
+
+    monkeypatch.setattr(D, "acquire", acquire)
+    out: list = []
+    t = threading.Thread(target=lambda: out.append(play(cfg_of(tmp_path), rnd, [1], addr)), daemon=True)
+    try:
+        t.start()
+        assert asked.wait(30)
+        time.sleep(0.3)
+        assert t.is_alive() and not (rnd.dir / "games.jsonl").exists()
+        other.release()
+        t.join(30)
+        assert out == [0] and (rnd.dir / "DONE").exists()
+    finally:
+        srv.close()
+
+
+def test_041_r40_merge_round_gives_up_on_a_lock_that_stays_busy(tmp_path, monkeypatch):
+    rnd = t0_round(tmp_path, 1)
+    cfg = cfg_of(tmp_path, stale=0.2)
+    path = lock_path(cfg, "dagger-r2-merge")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(b"")
+    with pytest.raises(D.RoundError, match="stayed busy"):
+        D.merge_round(cfg, rnd, poll=0.05)
+    assert not (rnd.dir / "games.jsonl").exists() and path.read_bytes() == b""
+
+
+def test_041_r40_merge_that_loses_its_lock_while_copying_keeps_the_newer_round(tmp_path, monkeypatch):
+    rnd = t0_round(tmp_path, 1)
+    cfg, pd = cfg_of(tmp_path), D.part_dir(rnd.dir, 1)
+    cfg.heartbeat_every = 3600
+    write_lines(pd / "games.jsonl", [{"game_id": n, "hostd_id": n, "matchup": 0 if n < 3 else 1, "seed": rnd.plan.seed_of(n), "map": "m", "outcome": "Finished"}
+                                     for n in range(1, 7)])
+    write_lines(pd / "results.jsonl", [{"game_id": n, "slot": s, "player_index": s, "winner": 0, "end_frame": 900, "error": 0}
+                                       for n in range(1, 7) for s in range(2)])
+    (pd / "replays").mkdir()
+    (pd / "replays" / "g1.rep").write_bytes(b"rep")
+    real = D.write_durable
+
+    def write(path, data):
+        real(path, data)
+        if path.suffix == ".rep":
+            p = lock_path(cfg, "dagger-r2-merge")
+            held = json.loads(p.read_text(encoding="utf-8"))
+            p.write_text(json.dumps({**held, "host": "hB"}), encoding="utf-8")
+            real(rnd.dir / "games.jsonl", b"newer")
+
+    monkeypatch.setattr(D, "write_durable", write)
+    with pytest.raises(D.RoundError, match="merge lock was taken"):
+        D.merge_round(cfg, rnd, poll=0.05)
+    assert (rnd.dir / "games.jsonl").read_bytes() == b"newer" and not (rnd.dir / "DONE").exists()
+    assert json.loads(lock_path(cfg, "dagger-r2-merge").read_text(encoding="utf-8"))["host"] == "hB"
+
+
 def test_041_r40_merge_writes_nothing_after_losing_its_lock(tmp_path):
     rnd = t0_round(tmp_path, 1)
     with pytest.raises(D.RoundError, match="merge lock"):
