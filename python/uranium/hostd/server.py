@@ -56,14 +56,14 @@ class Host:
             if game_id in self.games:
                 self.stop_requests.add(game_id)
 
-    def finish(self, spec: GameSpec, outcome: str) -> None:
+    def finish(self, spec: GameSpec, outcome: str | None) -> None:
         key = game.config_key(spec)
         with self.lock:
             if outcome == "Aborted":
                 self.aborts[key] = self.aborts.get(key, 0) + 1
                 if self.aborts[key] == QUARANTINE_AFTER:
                     log(f"[hostd] ALERT: quarantining configuration {key} after {QUARANTINE_AFTER} consecutive aborts")
-            else:
+            elif outcome is not None:
                 self.aborts[key] = 0
             self.games.discard(spec.game_id)
             self.stop_requests.discard(spec.game_id)
@@ -141,8 +141,13 @@ class Connection:
                 self.send(Message("rejected", {"reason": why, "game_id": spec.game_id}))
                 return True
             self.owned.add(spec.game_id)
-            self.send(Message("started", {"game_id": spec.game_id}))
-            threading.Thread(target=self._game, args=(spec,), daemon=True).start()
+            try:
+                self.send(Message("started", {"game_id": spec.game_id}))
+                threading.Thread(target=self._game, args=(spec,), daemon=True).start()
+            except (OSError, RuntimeError):
+                self.owned.discard(spec.game_id)
+                h.finish(spec, None)
+                raise
         else:
             self.send(Message("unsupported", {"what": m.kind}))
         return True

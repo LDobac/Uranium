@@ -278,6 +278,31 @@ def test_020_r4_capacity_and_quarantine(tmp_path):
     assert h.status()["quarantined"] == [game.config_key(s)]
 
 
+@pytest.mark.parametrize("broken", ["reply", "thread"])
+def test_020_r4_failed_start_frees_the_slot(tmp_path, monkeypatch, broken):
+    fake = FakeGames()
+    h = server.Host(cfg(tmp_path, max_games=1), None, fake)
+    s = spec()
+    h.aborts[game.config_key(s)] = 2
+    a, b = socket.socketpair()
+    with a, b:
+        conn = server.Connection(h, a)
+
+        def fail(*_):
+            raise OSError("peer is gone") if broken == "reply" else RuntimeError("can't start new thread")
+
+        if broken == "reply":
+            monkeypatch.setattr(conn, "send", fail)
+        else:
+            monkeypatch.setattr(server.threading.Thread, "start", fail)
+        with pytest.raises((OSError, RuntimeError)):
+            conn.handle(Message("start_game", {"spec": s.to_json()}))
+    assert fake.seen == [] and conn.owned == set()
+    assert h.running == 0 and h.status()["running"] == []
+    assert h.aborts[game.config_key(s)] == 2
+    assert h.try_start(s) is None
+
+
 def _client(port: int):
     c = socket.create_connection(("127.0.0.1", port), timeout=10)
     r = c.makefile("rb")
