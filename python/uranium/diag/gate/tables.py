@@ -1,4 +1,5 @@
 import json
+from collections import Counter
 from pathlib import Path
 
 import numpy as np
@@ -78,6 +79,7 @@ def table_a(games: list[dict], refs: dict[str, object], *, by_race: bool = False
         rows.append(row)
     tot = tally(games)
     return {"rows": rows, "refs": list(refs), "draw": tot[DRAW], "time_limit": tot[TIME_LIMIT], "invalid": tot[INVALID],
+            "void": dict(sorted(Counter(g["void"] for g in games if g["result"] == INVALID and g.get("void")).items())),
             "unknown_start": sum(1 for g in games if g.get("start") not in dict(STARTS))}
 
 
@@ -101,6 +103,7 @@ def md_table_a(t: dict, title: str = "표 A. 공개 봇 300판") -> str:
             cells += [_f(c["diff_pp"], 1), _f(c["p"])]
         lines.append("| " + " | ".join(cells) + " |")
     lines += ["", f"- 무효 {t['invalid']}, 무승부 {t['draw']}, 시간 상한 {t['time_limit']}, 시작 위치 모름 {t['unknown_start']}",
+              *(["- 무효 이유: " + ", ".join(f"{why} {n}" for why, n in t["void"].items())] if t["void"] else []),
               "- 판 = 유효 판(무승부·시간 상한 포함, 무효 제외), T0 기준 63/236·Checkpoint 4 기록 50/293과 같은 분모"]
     return "\n".join(lines) + "\n"
 

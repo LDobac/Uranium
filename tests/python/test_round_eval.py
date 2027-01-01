@@ -190,6 +190,18 @@ def test_050_r12_checkpoint4_baseline_k667():
     assert total == (50, 293) == tuple(map(sum, zip(*bots))) and len(bots) == len(gt.BOTS)
 
 
+def test_050_r12_void_reasons_under_the_gate_table():
+    base = {"game_id": 1, "detail": None}
+    for want, game in (("격리", {"outcome": "Rejected", "detail": round_eval.QUARANTINED + ": x"}),
+                       ("세션 끊김", {"outcome": "Aborted", "no_result": round_eval.SESSION_LOST}),
+                       ("상대 접속 끊김", {"outcome": "Timeout"}),
+                       ("그 밖(Rejected)", {"outcome": "Rejected"}),
+                       ("우리 쪽 중단·승패 모름", {"outcome": "Finished"})):
+        assert round_eval.void_reason({**base, **game}) == want
+    crash = {**base, "outcome": "Aborted", "detail": "launcher exit codes [0, 139]"}
+    assert round_eval.void_reason(crash) == "상대 크래시"
+
+
 def test_050_r11_r12_round_report_020_r15_rebuilt_from_completed_games(env):
     current, games, sessions = _stage(env, "current", True)
     previous, _, _ = _stage(env, "previous", False)
@@ -211,7 +223,7 @@ def test_050_r11_r12_round_report_020_r15_rebuilt_from_completed_games(env):
     md = first.decode()
     assert "| 전체 | 297/299(99.3) |" in md
     assert all(f"| {race} | " in md and f"| {race} × 투혼 | " in md for race in ("테란", "프로토스", "저그"))
-    assert "무효 1, 무승부 1, 시간 상한 1, 시작 위치 모름 0" in md
+    assert "무효 1, 무승부 1, 시간 상한 1, 시작 위치 모름 0" in md and "- 무효 이유: 상대 접속 끊김 1\n" in md
     ualberta = next(line for line in md.splitlines() if line.startswith("| UAlbertaBot |"))
     assert ualberta.endswith(f"| {100 * (47 / 49 - 31 / 50):.1f} | {ec.fisher_p(47, 49, 31, 50):.3f} |")
     assert "| 이번 | `ckpt-1@" in md and f"host_games {HOST_GAMES}" in md and "| 유효 299(무효 1 제외, 무승부 2 포함) |" in md

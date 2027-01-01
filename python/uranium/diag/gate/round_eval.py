@@ -10,7 +10,7 @@ from uranium.diag.gate import tables as gt
 from uranium.measure import eval_common as ec, protocol
 from uranium.runner import report
 from uranium.runner.plan import MAPS, expand, parse_plan
-from uranium.runner.run import QUARANTINED
+from uranium.runner.run import QUARANTINED, SESSION_LOST
 from uranium.runner.start_slots import start_slots
 from uranium.shard.build import is_source
 
@@ -67,6 +67,18 @@ def _result(game: dict, sessions: list[dict], matchup, policy_version: str) -> s
     return gt.INVALID
 
 
+def void_reason(game: dict) -> str:
+    if game["outcome"] == "Rejected" and (game.get("detail") or "").startswith(QUARANTINED):
+        return "격리"
+    if game.get("no_result") == SESSION_LOST:
+        return "세션 끊김"
+    if ec.opponent_crashes([game]):
+        return "상대 크래시"
+    if ec.opponent_lost(game):
+        return "상대 접속 끊김"
+    return "우리 쪽 중단·승패 모름" if game["outcome"] == "Finished" else f"그 밖({game['outcome']})"
+
+
 def _jsonl(path: Path) -> list[dict]:
     return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
 
@@ -105,6 +117,7 @@ def read_stage(stage: Path) -> Stage:
         rows.append({"bot": BOT_NAMES[p1.bot], "race": p1.race.lower(), "map": MAP_KEYS[game["map"]],
                      "start": "diagonal" if slots in DIAGONAL_SLOTS else "adjacent",
                      "quarantined": game["outcome"] == "Rejected" and (game.get("detail") or "").startswith(QUARANTINED),
+                     "void": void_reason(game),
                      "result": _result(game, sessions[game["game_id"], game["hostd_id"]], plan.matchups[job_.matchup], policy_version)})
     seeds = [j.spec.seed for j in jobs]
     backends = sorted({str(g.get("backend")) for g in games if g["outcome"] == "Finished"})
