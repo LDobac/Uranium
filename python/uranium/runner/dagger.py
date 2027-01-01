@@ -526,7 +526,7 @@ def merge(rd: Path, guard=None) -> dict:
         why = lambda n: ", ".join(f"{w} x{gave[n].count(w)}" for w in sorted(set(gave[n])))
         then = f"more than the limit of {limit}, not DONE, {len(owed)} to be played once more" if over else \
             f"{len(owed)} still to be played once more, the limit is {limit}" if owed else "left out for good"
-        tail.append(f"- given up after {run.LOST_REDOS} more tries ({then}, 041-R40): {len(gave)} games: "
+        tail.append(f"- given up after {run.LOST_REDOS} more tries or at the wall-clock limit ({then}, 041-R40): {len(gave)} games: "
                     + ", ".join(f"g{n} (part {games[n]['part']}, {why(n)})" for n in sorted(gave)) + f"; by last reason: {by_reason(gave)}")
     if excused:
         tail.append(f"- left out for good without a count (041-R40): {len(excused)} games: " + ", ".join(f"g{n} ({excused[n]})" for n in sorted(excused)))
@@ -566,7 +566,7 @@ def give_up_limit(games: int) -> int:
 
 def by_reason(gave: dict[int, list[str]]) -> str:
     last = [why[-1] for why in gave.values()]
-    return ", ".join(f"{w} {last.count(w)}" for w in (run.SESSION_LOST, run.REPLAY_MISSING, run.RECORD_MISSING))
+    return ", ".join(f"{w} {last.count(w)}" for w in (run.SESSION_LOST, run.REPLAY_MISSING, run.RECORD_MISSING, run.WALL_LIMIT))
 
 
 def redo_games(rd: Path) -> dict[int, int]:

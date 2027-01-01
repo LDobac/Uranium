@@ -1042,7 +1042,7 @@ def write_tries(rnd: D.Round, tries: dict[int, list[str]]) -> Path:
     return pd
 
 
-LOST, GONE = run.SESSION_LOST, run.REPLAY_MISSING
+LOST, GONE, WALL = run.SESSION_LOST, run.REPLAY_MISSING, run.WALL_LIMIT
 
 
 @pytest.mark.parametrize("tries,why", [
@@ -1058,6 +1058,11 @@ LOST, GONE = run.SESSION_LOST, run.REPLAY_MISSING
     (["Stopped: x", "lost", "Aborted: hostd lost: timed out", "no replay", "Stopped: x", "lost", "lost"], [LOST, GONE, LOST, LOST]),
     (["lost"] * 4 + ["Aborted: hostd lost: timed out"], [LOST] * 4),
     (["lost"] * 5 + ["ok"], None),
+    (["Timeout: x"], [WALL]),
+    (["lost", "Timeout: x"], [LOST, WALL]),
+    (["Timeout: x", "lost"], [WALL, LOST]),
+    (["Timeout: x", "Aborted: hostd lost: timed out"], [WALL]),
+    (["Timeout: x", "ok"], None),
 ])
 def test_041_r40_only_broken_tries_count_to_giving_a_game_up(tmp_path, tries, why):
     rnd = t0_round(tmp_path, 1)
@@ -1177,7 +1182,7 @@ def test_041_r40_a_game_broken_four_times_is_given_up_and_the_round_ends(tmp_pat
         **{g: ("Finished", None) for g in (1, 2, 4, 5, 6)}, 3: ("Aborted", [LOST] * 4)}
     assert sorted(p.name for p in (rd / "replays").iterdir()) == [f"g{g}.rep" for g in (1, 2, 4, 5, 6)]
     md = (rd / "summary.md").read_text(encoding="utf-8")
-    assert "given up after 3 more tries (left out for good, 041-R40): 1 games: g3 (part 1, session lost x4)" in md and "played again by" not in md
+    assert "given up after 3 more tries or at the wall-clock limit (left out for good, 041-R40): 1 games: g3 (part 1, session lost x4)" in md and "played again by" not in md
     assert "part 1: 2 of 3 final, 1 given up: [3], DONE" in D.status(rd)
     monkeypatch.setattr(T, "scan_bytes", lambda data: {"sha256": hashlib.sha256(data).hexdigest(), "frames": 900, "players": [
         {"id": 0, "race": rheader.RACE_TERRAN, "name": b"p0-t0".hex()}, {"id": 1, "race": rheader.RACE_ZERG, "name": b"p1-zz".hex()}]})
@@ -1382,7 +1387,7 @@ def test_041_r40_over_the_limit_is_an_error_with_the_reasons(tmp_path, monkeypat
         raise RuntimeError("no shared drive")
 
     monkeypatch.setattr(D, "storage", none)
-    said = "session lost 2, replay missing 1, decision record missing 1"
+    said = "session lost 2, replay missing 1, decision record missing 1, wall-clock limit 0"
     for first in (True, False):
         assert D.main(["merge", "--round", "2", "--dir", str(rd)]) == 2
         out = capsys.readouterr()
@@ -1459,7 +1464,7 @@ def test_041_r40_play_ends_over_the_limit_and_finishes_after_the_cause_is_fixed(
     try:
         for _ in range(3):
             assert play(cfg, rnd, [1, 2], addr) == 1
-        with pytest.raises(D.RoundError, match="2 of 6 games given up, at most 1 may be \\(session lost 2, replay missing 0, decision record missing 0\\)"):
+        with pytest.raises(D.RoundError, match="2 of 6 games given up, at most 1 may be \\(session lost 2, replay missing 0, decision record missing 0, wall-clock limit 0\\)"):
             play(cfg, rnd, [1, 2], addr)
         assert not (rd / "DONE").exists() and len(played) == 4 + 2 * 4
         h.run_game = breaking_game({(s4, 1)}, played)
@@ -1598,7 +1603,7 @@ def test_041_r40_a_game_aborted_on_our_side_is_played_again_and_counted(tmp_path
     ({"outcome": "Aborted", "reason": "launcher exit codes [0, -11]; p0: a ; p1: b"}, run.OPPONENT_CRASH),
     ({"outcome": "Aborted", "reason": "launcher exit codes [None, -11]; p0: a ; p1: b"}, run.OPPONENT_CRASH),
     ({"outcome": "Aborted", "reason": "OSS launcher p1 did not exit within 30 s after bridge launcher exited"}, run.OPPONENT_LOST),
-    ({"outcome": "Timeout", "reason": ""}, run.WALL_LIMIT),
+    ({"outcome": "Timeout", "reason": ""}, run.OPPONENT_LOST),
 ])
 def test_041_r40_games_the_opponent_broke_stay_out_with_their_reason(tmp_path, monkeypatch, end, why):
     rnd = t0_round(tmp_path, 1)
@@ -1609,6 +1614,35 @@ def test_041_r40_games_the_opponent_broke_stay_out_with_their_reason(tmp_path, m
         assert play(cfg_of(tmp_path), rnd, [1], addr) == 0 and (rd / "DONE").exists() and len(played) == 6
         assert jsonl(rd / "games.jsonl")[0]["left_out"] == why and f"g1 ({why})" in (rd / "summary.md").read_text(encoding="utf-8")
         assert play(cfg_of(tmp_path), rnd, [1], addr) == 0 and len(played) == 6
+    finally:
+        srv.close()
+
+
+@pytest.mark.cpp
+@pytest.mark.parametrize("games,ours", [([1, 2], False), ([1], True), ([3], True), ([1, 2], True), ([1, 3], True)])
+def test_041_r40_only_timeouts_with_our_session_unfinished_count_to_the_limit(tmp_path, monkeypatch, games, ours):
+    rnd = t0_round(tmp_path, 1)
+    rd, rows = rnd.dir, {rnd.plan.seed_of(n): {"outcome": "Timeout", "reason": ""} for n in games}
+    played: list = []
+    h, srv, addr = breaking_host(tmp_path, monkeypatch, ending(rows, played, ours))
+    cfg = cfg_of(tmp_path)
+    try:
+        if ours and len(games) > 1:
+            for n in (6, 8):
+                with pytest.raises(D.RoundError, match="2 of 6 games given up, at most 1 may be .*wall-clock limit 2"):
+                    play(cfg, rnd, [1], addr)
+                assert not (rd / "DONE").exists() and len(played) == n
+            h.run_game = breaking_game(set(), played)
+            assert play(cfg, rnd, [1], addr) == 0 and (rd / "DONE").exists()
+            assert sorted(s for s, _ in played[8:]) == [rnd.plan.seed_of(n) for n in games]
+            assert [g["outcome"] for g in jsonl(rd / "games.jsonl")] == ["Finished"] * 6
+            return
+        assert play(cfg, rnd, [1], addr) == 0 and (rd / "DONE").exists() and len(played) == 6
+        merged, rec, md = D.merge(rd), jsonl(rd / "games.jsonl"), (rd / "summary.md").read_text(encoding="utf-8")
+        assert merged["gave_up"] == (games if ours else []) and merged["left_out"] == ({} if ours else {n: run.OPPONENT_LOST for n in games})
+        assert all(rec[n - 1].get("gave_up") == ([run.WALL_LIMIT] if ours else None) for n in games)
+        assert ("wall-clock limit 1" in md) == ours and ("left out for good without a count" in md) == (not ours)
+        assert play(cfg, rnd, [1], addr) == 0 and len(played) == 6
     finally:
         srv.close()
 

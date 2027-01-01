@@ -117,13 +117,21 @@ def mark_lost(plan: Plan, record: dict, ended: dict[int, int]) -> bool:
     return True
 
 
+def sessions_all_ended(plan: Plan, record: dict, ended: dict[int, int]) -> bool:
+    return ended.get(record.get("hostd_id", record["game_id"]), 0) >= bridge_sessions(plan, record)
+
+
+def stuck(plan: Plan, record: dict, ended: dict[int, int]) -> bool:
+    return record.get("outcome") == "Timeout" and is_final(record) and not sessions_all_ended(plan, record, ended)
+
+
 def excused(plan: Plan, record: dict, ended: dict[int, int]) -> str | None:
     from uranium.measure import eval_common as ec
 
     if not is_final(record):
         return None
     if record.get("outcome") == "Timeout":
-        return WALL_LIMIT
+        return OPPONENT_LOST if bridge_sessions(plan, record) == 1 and sessions_all_ended(plan, record, ended) else WALL_LIMIT
     if record.get("outcome") != "Aborted" or bridge_sessions(plan, record) > 1:
         return None
     stopped_by_host = (record.get("detail") or "").startswith("launcher exit codes [None,")
@@ -199,6 +207,8 @@ def broken_try(plan: Plan, record: dict, ended: dict[int, int], replays: Path, m
 def counted_try(plan: Plan, record: dict, ended: dict[int, int], replays: Path, missing: dict[int, bool]) -> str | None:
     if record.get(AGENT_GONE):
         return None
+    if stuck(plan, record, ended):
+        return WALL_LIMIT
     why = broken_try(plan, record, ended, replays, missing)
     hid = record.get("hostd_id", record["game_id"])
     if why == REPLAY_MISSING and record.get("replay"):
@@ -212,10 +222,10 @@ def given_up(plan: Plan, records: list[dict], ended: dict[int, int], replays: Pa
         tries.setdefault(r["game_id"], []).append(r)
     out = {}
     for g, rs in tries.items():
-        if len(rs) <= LOST_REDOS or (is_final(rs[-1]) and counted_try(plan, rs[-1], ended, replays, missing) is None):
+        if is_final(rs[-1]) and counted_try(plan, rs[-1], ended, replays, missing) is None:
             continue
         why = [w for r in rs if (w := counted_try(plan, r, ended, replays, missing)) is not None]
-        if len(why) > LOST_REDOS:
+        if len(why) > LOST_REDOS or WALL_LIMIT in why:
             out[g] = why
     return out
 
@@ -238,7 +248,7 @@ def settled_games(plan: Plan, out: Path, redo_lost: bool, recorded: bool = False
     done, left, gave = lost_games(plan, out, recorded)
     last = latest(read_records(out / "games.jsonl"))
     odd = {g for g in done if last[g].get("outcome") not in ("Finished", "Aborted", "Timeout")}
-    return (done - left.keys() - odd) | (gave.keys() - owed_games(gave, redo or {}))
+    return ((done - left.keys() - odd) | gave.keys()) - owed_games(gave, redo or {})
 
 
 class Recorder:
