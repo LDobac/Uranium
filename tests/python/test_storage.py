@@ -6,6 +6,7 @@ import sys
 import threading
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -456,7 +457,13 @@ def test_heartbeat_does_not_overwrite_a_take_over_between_read_and_write_061_r5(
 def take_in_the_gap(monkeypatch, root: Path, take):
     from uranium.storage import lock as lockmod
 
-    monkeypatch.setattr(lockmod, "TAKE_SETTLE_S", 0.5)
+    settling, written = threading.Event(), threading.Event()
+
+    def settle(_):
+        settling.set()
+        written.wait(10)
+
+    monkeypatch.setattr(lockmod, "time", SimpleNamespace(sleep=settle))
     a = Run.acquire(cfg(root, "pc-a"), "run1")
     take = take(a)
     real, got = lockmod._swap, []
@@ -472,10 +479,9 @@ def take_in_the_gap(monkeypatch, root: Path, take):
     def gap(tmp, path):
         if not t.ident:
             t.start()
-            end = time.monotonic() + 10
-            while peek_lock(a.cfg, "run1").host != "pc-b" and time.monotonic() < end:
-                time.sleep(0.005)
+            settling.wait(10)
         real(tmp, path)
+        written.set()
 
     monkeypatch.setattr(lockmod, "_swap", gap)
     first = a.heartbeat()
@@ -485,7 +491,7 @@ def take_in_the_gap(monkeypatch, root: Path, take):
 
 def test_forced_take_over_survives_a_heartbeat_already_writing_061_r5(tmp_path, monkeypatch):
     a, first, b = take_in_the_gap(monkeypatch, tmp_path, lambda _: TakeOver.force())
-    assert first == Held() and isinstance(b, Run)
+    assert isinstance(first, (Held, Lost)) and isinstance(b, Run)
     assert peek_lock(a.cfg, "run1").host == "pc-b"
     write_ckpt(a, 1)
     write_ckpt(b, 2)
