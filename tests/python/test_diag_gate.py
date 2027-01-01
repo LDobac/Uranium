@@ -972,7 +972,7 @@ def test_gate_run_refuses_missing_maps_unless_counted_031(tiny, tmp_path, monkey
 
     def run(*extra):
         return main(["run", "--ckpt", str(tiny["base"] / "ckpt"), "--out", str(out), "--list", str(listed), "--lanes", "2", "--steps", "32",
-                     "--segment", "16", "--folders", str(data), *extra])
+                     "--segment", "16", "--extra-sources", "test", "--folders", str(data), *extra])
 
     for extra in ((), ("--missing-maps", "1"), ("--missing-maps", "3")):
         with pytest.raises(ValueError, match=r"\(2 games\) have no map precompute") as e:
