@@ -11,6 +11,7 @@ from test_shard_trainfeed import _chunk_obs, _feed_rows, _host, _opt, _reference
 from uranium import cpp, decisions, feat, label, proto, wmlabel
 from uranium import shard as sh
 from uranium.agent import control as ac
+from uranium.agent import policies
 from uranium.agent.policies import PolicySpec, Router
 from uranium.runner import run
 from uranium.shard import loader as ld
@@ -262,8 +263,6 @@ def test_build_refuses_a_round_with_some_records_048_r6(tmp_path, monkeypatch, c
 
 
 def test_untaken_records_are_bounded_048_r6(monkeypatch, capsys):
-    from uranium.agent import policies
-
     monkeypatch.setattr(policies, "BLOB_BYTES_KEEP", 10)
     router = Router({})
     for g in (1, 2, 3):
@@ -308,7 +307,7 @@ def _model_game(tmp_path, hcfg, race):
     model = ModelPolicy(str(save_ckpt(tmp_path / "ck", tiny(3))), "cpu", "f32", sample="stochastic")
     seen = Seen(model)
     router = Router({"model": model, "t0": T0Policy()})
-    router.route(1, 0, PolicySpec(kind="model"))
+    router.route(1, 0, PolicySpec(kind="model", surrender=True))
     router.route(1, 1, PolicySpec(kind="t0"))
     with sv.Server() as server:
         addr = server.listen("127.0.0.1:0")
@@ -337,7 +336,7 @@ def _model_game(tmp_path, hcfg, race):
 
 @pytest.mark.host_env
 @pytest.mark.parametrize("race", ["Terran", "Zerg", "Protoss"])
-def test_live_model_inputs_equal_training_inputs_048_r6(tmp_path, race):
+def test_live_model_inputs_equal_training_inputs_048_r6(tmp_path, monkeypatch, race):
     from uranium import env as uenv
     from uranium import maps
     from uranium import replay as rp
@@ -351,6 +350,8 @@ def test_live_model_inputs_equal_training_inputs_048_r6(tmp_path, race):
         B.PlayConfig.from_env()
     except (ConfigError, sh.ShardError) as e:
         pytest.skip(f"no game host environment: {e}")
+    if race == "Protoss":
+        monkeypatch.setattr(policies.Collapse, "step", lambda self, frame, supply: frame >= 1500)
     hcfg.work_dir = tmp_path / "hostd"
     hcfg.replay_dir = None
     seen, rows, rep, info = _model_game(tmp_path, hcfg, race)
@@ -416,7 +417,8 @@ def test_live_model_inputs_equal_training_inputs_048_r6(tmp_path, race):
         return {n: k for n in seen.parts[1] if (k := sum(f in parts and parts[f][n].tobytes() != v[n].tobytes() for f, v in seen.parts.items()))}
 
     new_obs, new_parts = trained(whole)
-    assert set(seen.obs) <= set(new_obs) and len(new_obs) - len(seen.obs) <= 1
+    assert set(seen.obs) <= set(new_obs) and all(f > max(seen.obs) for f in new_obs.keys() - seen.obs.keys())
+    assert rows[0]["reason"] == ("Surrender" if race == "Protoss" else rows[0]["reason"])
     assert differing(new_parts) == {}
     assert all(new_obs[f] == v for f, v in seen.obs.items())
     old_obs, old_parts = trained(old)
