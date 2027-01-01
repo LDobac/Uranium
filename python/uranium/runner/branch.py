@@ -599,14 +599,18 @@ def opponent_prefix_acts(trunk_acts: Path, branch_acts: Path, f_t: int) -> dict:
 
 
 def session_invalid(row: dict, br: dict) -> dict | None:
-    lost = (row.get("model") or {}).get("metrics_error")
     if br.get("invalid") is not None:
         return br["invalid"]
     if row.get("act_error"):
         return {"reason": "missing_input", "detail": f"model act error: {row['act_error']}"}
     if br.get("restore_check") is False:
         return {"reason": "state", "detail": "slot state read after restore differs from the state file (051-R4)"}
-    return {"reason": "missing_input", "detail": f"session metrics lost: {lost}"} if lost else None
+    return None
+
+
+def metrics_lost(row: dict) -> dict | None:
+    why = (row.get("model") or {}).get("metrics_error")
+    return {"reason": "missing_input", "detail": f"session metrics lost: {why}"} if why else None
 
 
 def branch_rows(job: Job, stage: str) -> list[dict]:
@@ -663,6 +667,7 @@ def branch_rows(job: Job, stage: str) -> list[dict]:
                 mism["opponent"] = {"branch": rec.get("opponent"), "trunk": ln.get("opponent_id")}
             if inv is None and mism:
                 inv = {"reason": "missing_input", "policy_mismatch": mism}
+        inv = inv or metrics_lost(row)
         r["prefix"] = prefix
         r["invalid"] = inv
         r["valid"] = inv is None and bool(br.get("valid"))

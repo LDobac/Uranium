@@ -72,7 +72,7 @@ class LocalAgent:
         return wait_sessions(lambda pop: self.router.sessions(game_id, pop), want)
 
     def results(self, game_id: int, want: int) -> list[dict]:
-        self.router.results(game_id)
+        wait_results(lambda pop: self.router.results(game_id, pop), want)
         return []
 
     def close(self) -> None:

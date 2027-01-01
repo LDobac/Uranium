@@ -372,13 +372,13 @@ def test_recorder_that_hangs_costs_little_and_loses_no_row(monkeypatch, capfd):
 
 def test_lost_metrics_are_not_counted_as_not_held():
     from uranium.measure.eval_common import metrics_missing
-    from uranium.runner.branch import metrics_of, session_invalid
+    from uranium.runner.branch import metrics_lost, metrics_of, session_invalid
 
     m = metrics_of({"model": {"metrics_error": "x"}, "won": True, "end_frame": 100})
     assert m["held_s"] is None and m["held_8m"] is None
     assert metrics_missing([{"metrics_error": "x"}, {}]) == {"metrics_missing": 1} and metrics_missing([{}]) == {}
-    assert session_invalid({"model": {"metrics_error": "x"}}, {}) == {"reason": "missing_input", "detail": "session metrics lost: x"}
-    assert session_invalid({"model": {"scv_8m": 1}}, {}) is None and session_invalid({"model": None}, {}) is None
+    assert metrics_lost({"model": {"metrics_error": "x"}}) == {"reason": "missing_input", "detail": "session metrics lost: x"}
+    assert metrics_lost({"model": {"scv_8m": 1}}) is None and metrics_lost({"model": None}) is None
     assert session_invalid({"model": {"metrics_error": "x"}}, {"restore_check": False})["reason"] == "state"
     assert session_invalid({"act_error": "y", "model": {"metrics_error": "x"}}, {})["detail"] == "model act error: y"
     assert session_invalid({"model": {"metrics_error": "x"}}, {"invalid": {"reason": "state"}}) == {"reason": "state"}
