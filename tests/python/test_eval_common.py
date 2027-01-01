@@ -48,6 +48,12 @@ def test_model_rows_highest_attempt_050_r9():
     assert sorted(got) == [1, 2] and got[1]["model"]["scv_8m"] == 9 and got[2]["model"]["scv_8m"] == 5
 
 
+def test_model_rows_leave_out_cut_off_sessions_050_r9():
+    row = lambda g, **kw: {"game_id": g, "model": {"scv_8m": 3}, "end_frame": 5000, "error": None, **kw}
+    got = ec.model_rows([row(100001), row(100002, end_frame=None), row(100003, error="x"), row(100004), row(10100004, end_frame=None)], 1)
+    assert sorted(got) == [1], "game 4: its last attempt was cut off, the older one is not taken back"
+
+
 def test_wilson_and_fisher_050_r2():
     lo, hi = ec.wilson(33, 300)
     assert (round(100 * lo, 1), round(100 * hi, 1)) == (7.9, 15.0)

@@ -126,6 +126,10 @@ def attempt_of(game_id: int) -> int:
     return int(game_id) // ATTEMPT_BASE
 
 
+def cut_off(row: dict) -> bool:
+    return bool(row.get("error")) or row.get("end_frame", 0) is None
+
+
 def model_rows(rows: list[dict], stage: int) -> dict[int, dict]:
     best: dict[int, tuple[int, dict]] = {}
     for r in rows:
@@ -133,7 +137,7 @@ def model_rows(rows: list[dict], stage: int) -> dict[int, dict]:
             n, a = game_key(r["game_id"]) % STAGE_BASE, attempt_of(r["game_id"])
             if n not in best or a >= best[n][0]:
                 best[n] = (a, r)
-    return {n: r for n, (_, r) in best.items()}
+    return {n: r for n, (_, r) in best.items() if not cut_off(r)}
 
 
 def read_ledger(job: Path) -> Rows:
