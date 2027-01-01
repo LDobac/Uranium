@@ -19,14 +19,14 @@ from pathlib import Path
 
 import numpy as np
 
-from uranium import cpp, maps, proto
+from uranium import cpp, decisions, maps, proto
 from uranium import replay as rp
 from uranium.replay import cmd as rcmd
 from uranium.replay import header as rheader
 from uranium.replay.select import UNKNOWN_ACTION, Tracker, own_of
 
-from . import (FILTER_STREAK, FORMAT_TAG, INDEX, INDEX_MAGIC, RESUME_HINT, BundleFolder, FilterStreak, PerspectiveData, ReplayFault, ShardError,
-               TransientError)
+from . import (FILTER_STREAK, FORMAT_TAG, GRID_FRAMES, INDEX, INDEX_MAGIC, RECORD_VERSION, RESUME_HINT, BundleFolder, FilterStreak, PerspectiveData,
+               ReplayFault, ShardError, TransientError, parse_obs_stream)
 from . import automation
 from .loader import RECORD_DELAY_OF_PROTOCOL
 
@@ -406,11 +406,27 @@ class TeacherLabels:
         return out
 
 
+def check_record(blob: bytes, bundles: list) -> dict:
+    rec = decisions.Record(blob)
+    own = [o for _, _, grid, _ in bundles for o in parse_obs_stream(cpp.shard_decode_both(grid, None)[0][0])]
+    if rec.step_frames != GRID_FRAMES:
+        raise ShardError(f"decisions every {rec.step_frames} frames, grid frames are every {GRID_FRAMES} (048-R6)")
+    rec.check(np.array([decisions.units_digest(o.units) for o in own], np.uint64))
+    return decisions.info(blob, rec.n)
+
+
+def game_number(rel: str) -> int:
+    m = re.fullmatch(r"g([0-9]+)", Path(rel).stem)
+    if m is None:
+        raise ShardError(f"{rel}: not a g<n>.rep game of a round, its decision record cannot be found (048-R6)")
+    return int(m[1])
+
+
 def build_perspective(rep_bytes: bytes, src: str, player_id: int, folder: BundleFolder, cfg: PlayConfig, work: Path,
                       check: bool, time_limit: int | None = None, recorded_winner_id: int | None = None, after_data=None,
                       teacher: str = "", plan: dict | None = None, trunk: str = "", accounts: frozenset[str] | None = None,
                       bc_excluded: str = "", branch_frame: int | None = None, record_delay: int | None = None,
-                      teacher_label: "TeacherLabel | None" = None) -> dict:
+                      teacher_label: "TeacherLabel | None" = None, record: bytes | None = None) -> dict:
     if teacher_label is not None and not teacher:
         raise ShardError("teacher column without a teacher kind (041-R22 ②, 048-R7)")
     if branch_frame is not None and (not is_source(src, BRANCH_SOURCES) or branch_frame < 2):
@@ -520,8 +536,10 @@ def build_perspective(rep_bytes: bytes, src: str, player_id: int, folder: Bundle
     }
     if teacher_label is not None:
         meta["relabel"] = teacher_label.info
+    if record is not None:
+        meta["record"] = check_record(record, bundles)
     d = PerspectiveData(sha, slot, enemy_slot, r["steps"], bundles, cmd_blob(tracker.raws), (run / "event.bin").read_bytes(), meta,
-                        teacher_label.blob if teacher_label is not None else b"")
+                        teacher_label.blob if teacher_label is not None else b"", record or b"")
     e = folder.append(d, after_data)
     size = sum(len(b[2]) + len(b[3]) for b in bundles)
     return {"status": "written", "steps": r["steps"], "bytes_obs": size, "bytes_grid": sum(len(b[2]) for b in bundles),
@@ -823,6 +841,9 @@ def main(argv: list[str] | None = None, guard=None) -> int:
     p.add_argument("--retry-skipped", action="store_true", help="replay rows logged as filtered or desync again")
     p.add_argument("--publish", type=Path, default=None, help="shared folder: verified copy when every row is final (040-R17)")
     p.add_argument("--allow-errors", action="store_true", help="publish without the rows that ended in error; they are listed in publish.json")
+    p.add_argument("--records", type=Path, default=None,
+                   help="round folder (games.jsonl, results.jsonl, records/): each row gets the decisions its model made in the game, index format 3 "
+                        "(048-R6)")
     p.add_argument("--teacher", type=Path, default=None,
                    help="relabel output folder (games/<sha256>_<player>/teacher.zst, done.jsonl): rows with a teacher kind get its teacher "
                         "column (041-R22 ②, 048-R7, index format 2)")
@@ -871,6 +892,12 @@ def main(argv: list[str] | None = None, guard=None) -> int:
             teachers = TeacherLabels(a.teacher)
         except (ShardError, OSError, KeyError) as e:
             p.error(str(e))
+    records = None
+    if a.records is not None:
+        try:
+            records = decisions.Records(a.records)
+        except (OSError, KeyError, ValueError) as e:
+            p.error(f"{a.records}: {e}")
     skip = {} if a.retry_skipped else logged_final(log)
     errors: list[dict] = []
     picked = [i for i in range(len(rows)) if i % parts == part][:a.limit]
@@ -893,7 +920,7 @@ def main(argv: list[str] | None = None, guard=None) -> int:
             f.write(json.dumps(out, ensure_ascii=False) + "\n")
         print(json.dumps({k: out[k] for k in ("i", "src", "status", "total_s") if k in out}), flush=True)
 
-    with BundleFolder(a.out) as folder:
+    with BundleFolder(a.out, None if records is None else RECORD_VERSION) as folder:
         for i in picked:
             if guard is not None and not guard():
                 print(json.dumps({"stopped": "lock lost (061-R5)", "at": i}), flush=True)
@@ -921,6 +948,7 @@ def main(argv: list[str] | None = None, guard=None) -> int:
                     if isinstance(label, str):
                         out = {"status": "filtered", "why": label}
                     else:
+                        record = records.read(game_number(rel)) if records is not None else None
                         plan = {}
                         if row.plan:
                             plan = {"path": row.plan, "sha256": hashlib.sha256((root / row.plan).read_bytes()).hexdigest()}
@@ -929,7 +957,8 @@ def main(argv: list[str] | None = None, guard=None) -> int:
                             return build_perspective(
                                 data, src, pid, folder, cfg, a.work / "p", check_selected(sha_hex, a.check_rate), row.time_limit,
                                 row.recorded_winner_id, teacher=row.teacher, plan=plan, trunk=row.trunk, bc_excluded=row.bc_excluded,
-                                branch_frame=row.branch_frame, record_delay=row.record_delay, accounts=accounts, teacher_label=label)
+                                branch_frame=row.branch_frame, record_delay=row.record_delay, accounts=accounts, teacher_label=label,
+                                record=record)
 
                         played = True
                         out = tries(one) if a.stop_on_error else one()

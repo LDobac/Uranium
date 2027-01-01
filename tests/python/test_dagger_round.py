@@ -965,3 +965,25 @@ def test_020_r23_unreadable_records_play_no_finished_game_again(tmp_path, monkey
         assert play(cfg_of(tmp_path), rnd, [1], addr) == 0 and (rnd.dir / "DONE").exists() and len(played) == 6
     finally:
         srv.close()
+
+
+def test_048_r6_merge_copies_decision_records_under_round_numbers(tmp_path):
+    from uranium import decisions
+
+    rnd = oss_round(tmp_path)
+    rd, p1 = rnd.dir, D.part_dir(rnd.dir, 1)
+    write_lines(p1 / "games.jsonl", [{"game_id": 2, "hostd_id": run.hostd_id(2, a), "matchup": 0, "seed": rnd.plan.seed_of(3), "map": "FightingSpirit",
+                                      "outcome": o, "detail": None, "wall_s": 1} for a, o in ((0, "Stopped"), (1, "Finished"))])
+    (p1 / "replays").mkdir()
+    (p1 / "replays" / "g2.rep").write_bytes(b"rep")
+    blobs = {a: f"record {a}".encode() for a in (0, 1)}
+    write_lines(p1 / "results.jsonl", [{"game_id": run.hostd_id(2, a), "slot": 0, "player_index": 0, "winner": 0, "end_frame": 900,
+                                        decisions.KEY: decisions.info(b, 3)} for a, b in blobs.items()])
+    with pytest.raises(FileNotFoundError):
+        D.merge(rd)
+    (p1 / "records").mkdir()
+    for a, b in blobs.items():
+        (p1 / "records" / decisions.file_name(2, a, 0)).write_bytes(b)
+    D.merge(rd)
+    assert sorted(p.name for p in (rd / "records").iterdir()) == ["g3-a1-p0.urd", "g3-p0.urd"]
+    assert decisions.Records(rd).read(3) == blobs[1]

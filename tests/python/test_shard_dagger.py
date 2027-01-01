@@ -706,3 +706,18 @@ def test_041_r22_relabel_then_build_teacher_end_to_end_resume_048_r7(tmp_path, c
         build("stale", teacher="rl2")
     err = capsys.readouterr().err
     assert "another relabel format or source" in err and f"{sha}_{pids[1]} (src)" in err
+
+
+def test_048_r6_dagger_build_passes_records_only_when_the_round_has_them(tmp_path, monkeypatch):
+    monkeypatch.setattr(T, "scan_bytes", fake_scan)
+    monkeypatch.setattr(S, "host_ready", lambda: None)
+    monkeypatch.setattr(S, "relabel_left", lambda rd: [])
+    got = []
+    monkeypatch.setattr(B, "main", lambda argv, guard=None: got.append(argv) or 0)
+    rd = round_dir(tmp_path, {1: "Finished"})
+    S.write_list(rd, tmp_path / "share")
+    assert S.build_part(rd, tmp_path / "share", tmp_path / "w1", 0, 1) == 0 and "--records" not in got[-1]
+    row = {"game_id": 1, "player_index": 0, "slot": 0, "end_frame": 9, "decision_record": {"sha256": "0", "bytes": 1, "decisions": 1}}
+    (rd / "results.jsonl").write_text(json.dumps(row) + "\n", encoding="utf-8")
+    assert S.build_part(rd, tmp_path / "share", tmp_path / "w2", 0, 1) == 0
+    assert got[-1][got[-1].index("--records") + 1] == str(rd)

@@ -143,7 +143,8 @@ def teacher_blob(raws, repeats=(19, 43)) -> bytes:
     return cpp.shard_pack(cols, 9)
 
 
-def _write_game(folder, seed: int, sel=(2, 3), crowd: bool = False, cmds=None, teacher_col=None, v1: bool = False, key: bytes | None = None, **extra):
+def _write_game(folder, seed: int, sel=(2, 3), crowd: bool = False, cmds=None, teacher_col=None, v1: bool = False, key: bytes | None = None,
+                record: bytes = b"", **extra):
     if v1 and not (Path(folder) / sh.INDEX).exists():
         Path(folder).mkdir(parents=True, exist_ok=True)
         (Path(folder) / sh.INDEX).write_bytes(sh.index_header(1))
@@ -169,7 +170,7 @@ def _write_game(folder, seed: int, sel=(2, 3), crowd: bool = False, cmds=None, t
     meta = make_meta(bytes.fromhex(sha), 0, 1, STEPS, **_meta(gi, sha), observations=len(obs), last_frame=last, bc_apm_low=False, bc_short=False)
     meta.update(extra)
     with sh.BundleFolder(folder) as bf:
-        bf.append(sh.PerspectiveData(bytes.fromhex(sha), 0, 1, STEPS, bundles, cmd_blob(raws), ev, meta, teacher_col or b""))
+        bf.append(sh.PerspectiveData(bytes.fromhex(sha), 0, 1, STEPS, bundles, cmd_blob(raws), ev, meta, teacher_col or b"", record))
 
 
 def _digest(rows) -> list:

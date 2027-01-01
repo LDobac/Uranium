@@ -23,6 +23,7 @@ import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from uranium import decisions
 from uranium.fsutil import write_durable
 from uranium.runner import report, run, seeds
 from uranium.runner.plan import HostEntry, Plan, PlanError, hosts_file, load_hosts, load_plan, parse_plan
@@ -453,6 +454,10 @@ def merge(rd: Path, guard=None) -> dict:
             attempt, pg = divmod(hid, run.ATTEMPT_STRIDE)
             if 1 <= pg <= len(nums):
                 sessions.append({**s, "game_id": run.hostd_id(nums[pg - 1], attempt), "part": k, "part_hostd_id": hid})
+                if decisions.KEY in s:
+                    src, dst = (decisions.file_name(g, attempt, int(s["player_index"])) for g in (pg, nums[pg - 1]))
+                    if not merged or (pd / "records" / src).exists():
+                        copies.append((pd / "records" / src, rd / "records" / dst))
     dropped = {*lost.values(), *no_replay.values()}
     sessions = [s for s in sessions if s["game_id"] not in dropped]
     check_guard(guard)

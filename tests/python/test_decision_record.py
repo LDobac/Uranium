@@ -1,0 +1,330 @@
+import hashlib
+import json
+import threading
+import types
+
+import numpy as np
+import pytest
+
+from test_shard_feed import MOVE, STEPS, _write_game, teacher_blob, teacher_raws
+from test_shard_trainfeed import _chunk_obs, _feed_rows, _host, _opt, _reference
+from uranium import cpp, decisions, feat, label, proto
+from uranium import shard as sh
+from uranium.agent import control as ac
+from uranium.agent.policies import PolicySpec, Router
+from uranium.runner import run
+from uranium.shard import loader as ld
+from uranium.shard.publish import verified_files
+from uranium.shard.trainfeed import ROW_VALID, TrainFeed
+
+pytestmark = pytest.mark.cpp
+
+MAX_FRAMES = 1800
+NO_LOGP = bytes(4 * decisions.HEADS)
+
+
+def _log(rows, step_frames: int = 6) -> decisions.DecisionLog:
+    d = decisions.DecisionLog(step_frames)
+    for frame, action, status, units, target, loc in rows:
+        d.add(frame, action, False, status, units, target, loc, 7, NO_LOGP)
+    return d
+
+
+def _rows(skip=()) -> list:
+    return [(1 + 6 * s, MOVE if s % 3 == 1 else 0, "bad_location" if s == 4 else "ok", [2 + s % 2, 4] if s % 3 == 1 else [], -1,
+             (20 + s) * feat.MAP + 30 if s % 3 == 1 else -1) for s in range(STEPS) if s not in skip]
+
+
+def _with_record(folder, rows, **kw):
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / sh.INDEX).write_bytes(sh.index_header(sh.RECORD_VERSION))
+    _write_game(folder, 1, record=_log(rows).pack(), **kw)
+
+
+def test_record_round_trip_and_refusals_048_r6():
+    d = decisions.DecisionLog(6)
+    d.add(1, 3, True, "ok", [9, 4], 12, -1, (1 << 64) - 5, np.arange(5, dtype="<f4").tobytes())
+    d.add(13, 0, False, "type_masked", [], -1, 130, 0, NO_LOGP)
+    r = decisions.Record(d.pack())
+    assert (r.n, r.step.tolist(), r.frame.tolist(), r.action.tolist(), r.queued.tolist(), r.status.tolist()) == (2, [0, 2], [1, 13], [3, 0], [1, 0], [0, 2])
+    assert r.units(0).tolist() == [9, 4] and r.units(1).tolist() == [] and r.target.tolist() == [12, -1] and r.loc.tolist() == [-1, 130]
+    assert r.digest.tolist() == [(1 << 64) - 5, 0] and r.logp[0].tolist() == [0, 1, 2, 3, 4] and r.value.size == 0
+    st = r.label_steps(4, 6)
+    assert st["kind"].tolist() == [label.KIND_CMD, label.KIND_UNKNOWN_ONLY, label.KIND_NOOP, label.KIND_UNKNOWN_ONLY]
+    assert st["obs_step"].tolist() == [0, 1, 2, 3] and int(st[2]["target_tile"]) == 1 << 16 | 2
+    with pytest.raises(decisions.RecordError, match="step length"):
+        r.label_steps(4, 12)
+    for rows in ([(2, 0, "ok", [], -1, -1)], [(7, 0, "ok", [], -1, -1), (1, 0, "ok", [], -1, -1)]):
+        with pytest.raises(decisions.RecordError, match="in order"):
+            decisions.Record(_log(rows).pack())
+    assert decisions.Record(_log([]).pack()).n == 0
+    cols = cpp.shard_unpack(d.pack())
+    with pytest.raises(decisions.RecordError, match="columns"):
+        decisions.Record(cpp.shard_pack({k: v for k, v in cols.items() if k != "r.loc"}, 9))
+    with pytest.raises(decisions.RecordError, match="length"):
+        decisions.Record(cpp.shard_pack({**cols, "r.loc": b""}, 9))
+
+
+def test_record_must_match_the_replay_observations_048_r6():
+    r = decisions.Record(_log([(1, 0, "ok", [], -1, -1), (13, 0, "ok", [], -1, -1)]).pack())
+    r.check(np.array([7, 0, 7], np.uint64))
+    with pytest.raises(decisions.RecordError, match="first at frame 13"):
+        r.check(np.array([7, 7, 8], np.uint64))
+    with pytest.raises(decisions.RecordError, match="2 steps"):
+        r.check(np.array([7, 7], np.uint64))
+
+
+@pytest.mark.parametrize("teacher", [False, True])
+def test_record_is_the_model_action_and_bc_label_stays_048_r6_r7(tmp_path, teacher):
+    col = teacher_blob(teacher_raws()) if teacher else None
+    _write_game(tmp_path / "plain", 1, teacher_col=col)
+    _with_record(tmp_path / "rec", _rows(skip=(6,)), teacher_col=col)
+    plain, rec = _feed_rows(tmp_path / "plain"), _feed_rows(tmp_path / "rec")
+    assert plain.keys() == rec.keys() and len(rec) == STEPS
+    assert rec == _reference(ld.catalog([tmp_path / "rec"]), 6)
+    for k, v in rec.items():
+        s, h = k[1], _host(v[1])
+        assert v[8] == plain[k][8] and v[9] == plain[k][9] and v[5] == plain[k][5] and v[4] == s
+        if s == 6:
+            assert int(h["action"]) == 0 and label.REASONS[int(h["reason"])] == "unknown"
+        elif s % 3 == 1:
+            assert int(h["action"]) == MOVE and int(h["target_loc"]) == (20 + s) * feat.MAP + 30 and int(h["n_selected"]) == 2
+        else:
+            assert int(h["action"]) == 0
+    assert any(rec[k][0] != plain[k][0] for k in rec)
+
+
+def test_record_step_length_must_match_048_r6(tmp_path):
+    _with_record(tmp_path / "rec", _rows())
+    with pytest.raises(Exception, match="step length"):
+        _feed_rows(tmp_path / "rec", 12)
+
+
+def test_index_version_three_only_with_records_048_r6(tmp_path):
+    _write_game(tmp_path / "v2", 1)
+    assert sh.read_version(tmp_path / "v2") == 2 and not (tmp_path / "v2" / sh.RECORD).exists()
+    with pytest.raises(sh.ShardError, match="no decision record"):
+        _write_game(tmp_path / "v2", 2, record=_log(_rows()).pack())
+    with pytest.raises(sh.ShardError, match="index version 2"):
+        sh.BundleFolder(tmp_path / "v2", sh.RECORD_VERSION)
+    _with_record(tmp_path / "v3", _rows())
+    _write_game(tmp_path / "v3", 2)
+    r = sh.Reader(tmp_path / "v3")
+    assert [e.version for e in r.entries] == [3, 3] and r.record(r.entries[0]) == _log(_rows()).pack() and r.record(r.entries[1]) is None
+    rels = [p.relative_to(tmp_path) for p in (tmp_path / "v3").iterdir() if p.name != sh.LOCK]
+    assert set(verified_files(tmp_path, rels, 2)) == {f"v3/{n}" for n in (sh.INDEX, *sh.DATA_FILES_V3)}
+    b = bytearray((tmp_path / "v3" / sh.RECORD).read_bytes())
+    b[-3] ^= 0xFF
+    (tmp_path / "v3" / sh.RECORD).write_bytes(b)
+    with pytest.raises(sh.ShardError, match=sh.RECORD):
+        verified_files(tmp_path, rels, 2)
+
+
+def test_record_append_cut_and_resumed_equals_unbroken_048_r15(tmp_path):
+    for g in ("cut", "whole"):
+        _with_record(tmp_path / g, _rows())
+    (tmp_path / "cut" / sh.INDEX).write_bytes(sh.index_header(3))
+    with sh.BundleFolder(tmp_path / "cut") as f:
+        assert f.entries == [] and f.ends[sh.RECORD] == 0
+    _write_game(tmp_path / "cut", 1, record=_log(_rows()).pack())
+    for n in (sh.INDEX, *sh.DATA_FILES_V3):
+        assert (tmp_path / "cut" / n).read_bytes() == (tmp_path / "whole" / n).read_bytes(), n
+
+
+def _shared(tmp_path, results) -> types.SimpleNamespace:
+    return types.SimpleNamespace(results=results, owned=lambda: True, replays=tmp_path / "replays", records_at=None)
+
+
+def test_record_reaches_the_runner_folder_048_r6(tmp_path):
+    blob = _log(_rows()).pack()
+    router = Router({})
+    row = {"game_id": 7, "player_index": 0, decisions.KEY: decisions.info(blob, STEPS)}
+    c = ac.Control(router, "127.0.0.1:0")
+    try:
+        with ac.Client(c.addr) as client:
+            for hid in (7, run.hostd_id(7, 2)):
+                router.finished(hid, {**row, "game_id": hid}, None, blob)
+                sh_ = _shared(tmp_path, run.Recorder(tmp_path / "results.jsonl"))
+                agent = types.SimpleNamespace(remote=True, results=lambda h, got: client.results(h))
+                assert run.session_results(sh_, agent, hid, 7, 1) == 0
+                sh_.results.close()
+    finally:
+        c.close()
+    assert sorted(p.name for p in (tmp_path / "records").iterdir()) == ["g7-a2-p0.urd", "g7-p0.urd"]
+    assert all(p.read_bytes() == blob for p in (tmp_path / "records").iterdir())
+    rows = [json.loads(x) for x in (tmp_path / "results.jsonl").read_text().splitlines()]
+    assert [r["game_id"] for r in rows] == [7, run.hostd_id(7, 2)] and all(decisions.BLOB_KEY not in r and r[decisions.KEY] == row[decisions.KEY] for r in rows)
+    (tmp_path / "games.jsonl").write_text(json.dumps({"game_id": 7, "hostd_id": run.hostd_id(7, 2)}) + "\n")
+    got = decisions.Records(tmp_path)
+    assert got.read(7) == blob
+    with pytest.raises(decisions.RecordError, match="game 8"):
+        got.read(8)
+    (tmp_path / "records" / "g7-a2-p0.urd").write_bytes(blob[:-1])
+    with pytest.raises(decisions.RecordError, match="sha256"):
+        got.read(7)
+
+
+def test_untaken_records_are_bounded_048_r6(monkeypatch, capsys):
+    from uranium.agent import policies
+
+    monkeypatch.setattr(policies, "BLOB_BYTES_KEEP", 10)
+    router = Router({})
+    for g in (1, 2, 3):
+        router.finished(g, {"game_id": g}, None, b"12345")
+    assert router.results(1) == [{"game_id": 1}] and decisions.BLOB_KEY in router.results(2)[0] and decisions.BLOB_KEY in router.results(3)[0]
+    assert "game 1 dropped" in capsys.readouterr().err
+
+
+def _obs_sha(arrays) -> str:
+    h = hashlib.sha256()
+    for a in arrays:
+        h.update(np.ascontiguousarray(a).tobytes())
+    return h.hexdigest()
+
+
+class Seen:
+    def __init__(self, policy):
+        self.policy, self.write, self.obs, self.parts = policy, policy.fb.write, {}, {}
+        policy.fb.write = self
+
+    def __call__(self, feats, frames):
+        fb = self.policy.fb
+        k = fb.slot
+        rc = self.write(feats, frames)
+        assert len(feats) == 1 and not rc.any()
+        arrays = {n: (fb.extra[k] if n in fb.extra[k] else fb.views[k])[n][0] for n in feat.OBS_ARRAYS}
+        frame = int(fb.recs[k][0]["frame"])
+        self.obs[frame] = _obs_sha(arrays.values())
+        self.parts[frame] = {n: arrays[n].copy() for n in ("entity_cat", "entity_cont", "scalar", "scalar_cat", "type_mask", "entity_id")}
+        return rc
+
+
+def _model_game(tmp_path, hcfg):
+    from test_agent_model import save_ckpt, tiny
+    from uranium.agent import server as sv
+    from uranium.agent.model import ModelPolicy
+    from uranium.agent.policies import T0Policy
+    from uranium.hostd import game as hgame
+    from uranium.hostd.control import GameSpec, PlayerSpec
+    from uranium.hostd.platform import native
+
+    model = ModelPolicy(str(save_ckpt(tmp_path / "ck", tiny(3))), "cpu", "f32", sample="stochastic")
+    seen = Seen(model)
+    router = Router({"model": model, "t0": T0Policy()})
+    router.route(1, 0, PolicySpec(kind="model"))
+    router.route(1, 1, PolicySpec(kind="t0"))
+    with sv.Server() as server:
+        addr = server.listen("127.0.0.1:0")
+        serve = sv.Serve(server, router)
+        ended: list = []
+        stop = threading.Event()
+
+        def loop():
+            while not stop.is_set() and len(ended) < 2:
+                ended.extend(serve.step(200))
+
+        th = threading.Thread(target=loop, daemon=True)
+        th.start()
+        spec = GameSpec(1, "FightingSpirit", [PlayerSpec("Terran", "bridge", addr), PlayerSpec("Terran", "bridge", addr)], seed=7,
+                        max_frames=MAX_FRAMES, save_replay=True, wall_timeout_s=600)
+        try:
+            r = hgame.run(hcfg, native(hcfg.port_base, 1), spec, lambda: False)
+            th.join(30)
+        finally:
+            stop.set()
+            th.join()
+            serve.close()
+    assert r.outcome == "Finished", r.reason
+    return seen, router.results(1), r.replay, next(e for e in ended if e.player_index == 0).info
+
+
+@pytest.mark.host_env
+def test_live_model_inputs_equal_training_inputs_048_r6(tmp_path):
+    from uranium import env as uenv
+    from uranium import maps
+    from uranium import replay as rp
+    from uranium.hostd.config import Config, ConfigError
+    from uranium.shard import build as B
+    from uranium.shard import teacher as T
+
+    uenv.load()
+    try:
+        hcfg = Config.from_env(log=lambda *_: None)
+        B.PlayConfig.from_env()
+    except (ConfigError, sh.ShardError) as e:
+        pytest.skip(f"no game host environment: {e}")
+    hcfg.work_dir = tmp_path / "hostd"
+    hcfg.replay_dir = None
+    seen, rows, rep, info = _model_game(tmp_path, hcfg)
+
+    rd = tmp_path / "round"
+    (rd / "replays").mkdir(parents=True)
+    (rd / "replays" / "g1.rep").write_bytes(rep)
+    agent = types.SimpleNamespace(remote=True, results=lambda h, got: rows)
+    s = _shared(rd, run.Recorder(rd / "results.jsonl"))
+    assert run.session_results(s, agent, 1, 1, 2) == 0
+    s.results.close()
+    (rd / "games.jsonl").write_text(json.dumps({"game_id": 1, "hostd_id": 1, "outcome": "Finished"}) + "\n")
+    me = next(p for p, _ in rp.parse(rep).active_players() if p.name.rstrip(b"\0").endswith(b"p0"))
+    lst = tmp_path / "list.tsv"
+    lst.write_text(T.manifest_line({"src": "self", "rel": "round/replays/g1.rep", "sha256": hashlib.sha256(rep).hexdigest(), "player_id": me.id,
+                                    "time_limit": rp.parse(rep).header.frames, "teacher": "", "plan": ""}), encoding="utf-8")
+
+    def build(name, *extra, guard=None):
+        return B.main(["--manifest", str(lst), "--root", str(tmp_path), "--out", str(tmp_path / name / "out"), "--work", str(tmp_path / name / "w"),
+                       "--publish", str(tmp_path / name / "pub"), "--stop-on-error", "--check-rate", "0", *extra], guard=guard)
+
+    calls = []
+
+    def lost_at_publish():
+        calls.append(1)
+        return len(calls) < 2
+
+    rec_arg = ("--records", str(rd))
+    assert build("old") == 0 and build("whole", *rec_arg) == 0
+    assert build("cut", *rec_arg, guard=lost_at_publish) == 3 and build("cut", *rec_arg) == 0
+    old, whole, cut = (tmp_path / n / "pub" for n in ("old", "whole", "cut"))
+    names = sorted(p.name for p in whole.iterdir())
+    assert sh.RECORD in names and names == sorted(p.name for p in cut.iterdir())
+    assert all((cut / n).read_bytes() == (whole / n).read_bytes() for n in names)
+    assert sh.read_version(old) == 2 and sh.read_version(whole) == 3
+    for n in (sh.GRID, sh.MID, sh.CMD, sh.EVENT):
+        assert (old / n).read_bytes() == (whole / n).read_bytes()
+
+    rd_ = sh.Reader(whole)
+    rec = decisions.Record(rd_.record(rd_.entries[0]))
+    row = next(r for r in rows if r["player_index"] == 0)
+    assert rec.n == row["decisions"] == row[decisions.KEY]["decisions"] == rd_.meta(rd_.entries[0])["record"]["decisions"]
+    assert int((rec.status != 0).sum()) == sum(row["exec_rejected"].values()) and row["failed_commands"] + row["unit_rejections"] > 0
+    assert rec.frame.tolist() == sorted(seen.obs)
+
+    pre = maps.for_session(info).pre
+
+    def trained(folder):
+        out, parts = {}, {}
+        with TrainFeed.fixed(ld.catalog([folder]), 1, 8, pre_of=lambda meta: pre, opt=_opt(6, enemy=False)) as tf:
+            for c in tf:
+                for t in range(8):
+                    if int(c.rows[0, t]["flags"]) & ROW_VALID:
+                        f = int(c.rows[0, t]["frame"])
+                        out[f] = hashlib.sha256(_chunk_obs(c.self_obs, t)).hexdigest()
+                        parts[f] = {n: np.array(c.self_obs[n][t]) for n in seen.parts[1]}
+                c.release()
+        return out, parts
+
+    def differing(parts):
+        return {n: k for n in seen.parts[1] if (k := sum(f in parts and parts[f][n].tobytes() != v[n].tobytes() for f, v in seen.parts.items()))}
+
+    new_obs, new_parts = trained(whole)
+    assert set(seen.obs) <= set(new_obs) and len(new_obs) - len(seen.obs) <= 1
+    assert differing(new_parts) == {}
+    assert all(new_obs[f] == v for f, v in seen.obs.items())
+    old_obs, old_parts = trained(old)
+    assert differing(old_parts) and any(old_obs[f] != v for f, v in seen.obs.items())
+
+
+def test_message_digest_is_the_units_array_048_r6():
+    from test_session_log import frame
+
+    msg = frame(7)
+    assert decisions.message_digest(msg) == decisions.units_digest(proto.decode(msg)[2]["units"])

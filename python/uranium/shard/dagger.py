@@ -6,7 +6,8 @@ relabel: C++ T0 teacher relabel of the list -> relabel/ (resume per game). Only 
          ends a game filtered with its reason; a timeout or file error is tried three times, any other error (host setup) stops the step,
          and so do 3 games in a row filtered for the same reason (in finish order with --jobs > 1), none of them recorded;
          fix the cause and run again to resume.
-build: replay build with the relabel teacher columns (index format 2, build --stop-on-error: the same rules, and a desync stops it at
+build: replay build with the relabel teacher columns (index format 2, 3 when the round has decision records,
+       048-R6; build --stop-on-error: the same rules, and a desync stops it at
        once, that row unrecorded) into <work>/r<R>_p<i>of<n>,
        published to shard/part_<i>; shard/parts.json holds n and the list sha256, every part of a round uses the same.
 Each step holds a shared drive lock (061-R5) on one host; when it is lost, relabel stops between games and build before publishing (exit 3).
@@ -20,6 +21,7 @@ import os
 import sys
 from pathlib import Path
 
+from uranium import decisions
 from uranium.fsutil import write_durable
 from uranium.replay import header as rheader
 
@@ -218,6 +220,10 @@ def parts_record(rd: Path, parts: int) -> dict:
     return want
 
 
+def has_records(rd: Path) -> bool:
+    return bool(decisions.Records(rd).of)
+
+
 def build_part(rd: Path, root: Path, work: Path, part: int, parts: int, check_rate: float | None = None, guard=None) -> int:
     from . import build
 
@@ -236,6 +242,8 @@ def build_part(rd: Path, root: Path, work: Path, part: int, parts: int, check_ra
     w = local_dir(work, stamp, f"{rd.name}_p{part}of{parts}")
     argv = ["--manifest", str(rd / LIST), "--root", str(root), "--out", str(w / "out"), "--work", str(w / "build"),
             "--part", f"{part}/{parts}", "--teacher", str(rd / RELABEL), "--publish", str(pub), "--stop-on-error"]
+    if has_records(rd):
+        argv += ["--records", str(rd)]
     if check_rate is not None:
         argv += ["--check-rate", repr(check_rate)]
     try:
