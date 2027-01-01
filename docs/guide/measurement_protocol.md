@@ -254,7 +254,7 @@
 - 운영형 경제: CC 지시 ≤ 5:00, `scv_8m` ≥ 16
   - 8:00 전에 끝난 판은 `scv_8m` ≥ 16 실패(Checkpoint 1 모델 표 `test_table.py`와 같음).
   - Checkpoint 1 임시 결정 "섬멸 승으로 8:00 전에 끝난 판은 통과"는 교사 세션 표(`summary.md`의 T0 Terran sessions)에만 적용 → JSON `scv_8m_16_winpass`로만(r1 31 → 37, r2 34 → 37, e10 26 → 32, Checkpoint 1 RL 37 → 37).
-- 무효 판(상대 크래시): 상대 launcher만 0 아닌 값으로 끝난 Aborted 시도가 있는 판(종료 코드 `[None, -11]`처럼 우리 launcher는 0이거나 아직 도는 중(`None`). 12-05 전 기록은 `Some(..)` 형식이고 우리 쪽이 `Some(0)`일 때만). 그 판의 나중 기록(재시도, Surrender 승)도 안 셈. 우리 쪽이나 양쪽이 비정상 종료한 판은 상대 크래시로 안 셈. 표(`tables.py`)는 판 도중 세션이 끊긴 판(`session lost`)과 상대 쪽 접속이 끊긴 판(`opponent lost`: 벽시계 초과 `Timeout`, 우리 launcher가 끝난 뒤 공개 봇이 안 끝나 `Aborted`)도 무효, 이유별 판 번호를 표 밑에 적음. 기록 줄이 깨져 한쪽 세션 기록이 없는 판은 기록대로 세고 따로 적음(원 기록 확인).
+- 무효 판(상대 크래시): 상대 launcher만 0 아닌 값으로 끝난 Aborted 시도가 있는 판(종료 코드 `[None, -11]`처럼 우리 launcher는 0이거나 아직 도는 중(`None`). 12-05 전 기록은 `Some(..)` 형식이고 우리 쪽이 `Some(0)`일 때만). 그 판의 나중 기록(재시도, Surrender 승)도 안 셈. 우리 쪽이나 양쪽이 비정상 종료한 판은 상대 크래시로 안 셈. 표(`tables.py`)는 판 도중 세션이 끊긴 판(`session lost`)과 상대 쪽 접속이 끊긴 판(`opponent lost`: 벽시계 초과 `Timeout`, 우리 launcher가 끝난 뒤 공개 봇이 안 끝나 `Aborted`, 050 기본안(미확정))도 무효, 이유별 판 번호를 표 밑에 적음. 기록 줄이 깨져 한쪽 세션 기록이 없는 판은 기록대로 세고 따로 적음(원 기록 확인).
 - 판 번호: `시도 × 10,000,000 + 단계 × 100,000 + n`에서 시도를 떼고 셈. 한 판 모델 행이 여럿이면 시도 번호가 가장 큰 행, 같으면 나중 행.
 - 위치 지표([045-R7][s045], [spatial_ablation] 2·3절과 같은 정의): bc-eval 출력 `target_loc_groups.<묶음>` = `steps`, `nll`, `within4`, `exact`, `err_mean`.
   - 대상: 채점 step(가중치 > 0) 중 위치 레이블 있는 step. 묶음은 레이블 행동으로: `build`(행동 그룹 build = `Build_*` 12개), `move`(그룹 move 중 위치 행동 = `Move_Pos`·`Attack_Pos`·`Patrol_Pos`·`Smart_Pos`), `rally`(`SetRally_Pos`), `other`(나머지), `all`(전부).
