@@ -1,8 +1,9 @@
 """DAgger round game generation (041-R22 ①, 041-R40, 020-R23): `python -m uranium dagger-round plan|play|merge|status|monitor`.
 
 plan: round R plan from config/plans/dagger_round.toml (seed_base 41,000,000 + 1,000 x R, model checkpoint), seed check (050-R19), split into parts.
-play: runs parts on this inference host (own hostd + inference server), one part at a time under a shared drive lock (061-R5), per-game resume (020-R23).
-merge: part records into the round folder (games.jsonl, results.jsonl, replays, summary.md, DONE when every game has a final record).
+play: runs parts on this inference host (own hostd + inference server), one part at a time under a shared drive lock (061-R5), per-game resume (020-R23),
+  a finished game that lost an agent session mid-game is played again (041-R40).
+merge: part records into the round folder (games.jsonl, results.jsonl, replays, summary.md, lost-session games left out, DONE when every game has a final record).
 monitor: inference host memory samples (MemAvailable, GPU, inference server RSS), warning under 4 GiB (041-R22 ①).
 """
 
@@ -419,8 +420,12 @@ def merge(rd: Path) -> dict:
     games: dict[int, dict] = {}
     sessions: list[dict] = []
     copies: list[tuple[Path, Path]] = []
+    lost: dict[int, int] = {}
     for k, nums in enumerate(rnd.parts, 1):
         pd = part_dir(rd, k)
+        part_plan = load_plan(rnd.part_plan(k))
+        part_sessions = [s for s in report.lines(pd / "results.jsonl") if isinstance(s.get("game_id"), int)]
+        ended = run.ended_sessions(run.last_attempt_sessions(part_sessions))
         for pg, r in sorted(run.latest(run.read_records(pd / "games.jsonl")).items()):
             if not 1 <= pg <= len(nums):
                 raise RoundError(f"part {k}: game {pg} outside its {len(nums)} games")
@@ -428,17 +433,19 @@ def merge(rd: Path) -> dict:
             if r.get("seed") != plan.seed_of(n):
                 raise RoundError(f"part {k} game {pg}: seed {r.get('seed')} is not round game {n} seed {plan.seed_of(n)}")
             attempt = int(r.get("hostd_id", pg)) // run.ATTEMPT_STRIDE
+            if run.mark_lost(part_plan, r, ended):
+                lost[n] = run.hostd_id(n, attempt)
             games[n] = {**r, "game_id": n, "hostd_id": run.hostd_id(n, attempt), "matchup": owner[n - 1], "part": k, "part_game_id": pg,
                         "part_hostd_id": r.get("hostd_id")}
             if run.is_final(r) and r.get("outcome") == "Finished" and (pd / "replays" / f"g{pg}.rep").exists():
                 copies.append((pd / "replays" / f"g{pg}.rep", rd / "replays" / f"g{n}.rep"))
-        for s in report.lines(pd / "results.jsonl"):
-            hid = s.get("game_id")
-            if not isinstance(hid, int):
-                continue
+        for s in part_sessions:
+            hid = s["game_id"]
             attempt, pg = divmod(hid, run.ATTEMPT_STRIDE)
             if 1 <= pg <= len(nums):
                 sessions.append({**s, "game_id": run.hostd_id(nums[pg - 1], attempt), "part": k, "part_hostd_id": hid})
+    dropped = set(lost.values())
+    sessions = [s for s in sessions if s["game_id"] not in dropped]
     for src, dst in copies:
         data = src.read_bytes()
         if not (dst.exists() and dst.read_bytes() == data):
@@ -448,13 +455,15 @@ def merge(rd: Path) -> dict:
     write_durable(rd / "games.jsonl", enc(games[n] for n in sorted(games)))
     write_durable(rd / "results.jsonl", enc(sessions))
     md = report.write(rd, plan)
-    final = sorted(n for n, r in games.items() if run.is_final(r))
+    final = sorted(n for n, r in games.items() if run.is_final(r) and n not in lost)
     want = list(range(1, plan.games() + 1))
     seeds_ok = sorted(games[n]["seed"] for n in final) == sorted(plan.all_seeds())
     done = final == want and seeds_ok
     parts_done = [k for k in range(1, len(rnd.parts) + 1) if (part_dir(rd, k) / "DONE").exists()]
     tail = ["", f"- round {rnd.round}: {len(final)} of {plan.games()} games final, parts done {parts_done} of {len(rnd.parts)}, "
             f"checkpoint `{rnd.checkpoint}`, seeds {plan.seed_of(1)}..{plan.seed_of(plan.games())}"]
+    if lost:
+        tail.append(f"- a session lost mid-game (left out, played again by the next play, 041-R40): {len(lost)} games")
     write_durable(rd / "summary.md", (md + "\n".join(tail + memory_table(rd)) + "\n").encode("utf-8"))
     if done:
         write_durable(rd / "DONE", b"")
@@ -708,7 +717,8 @@ def play(cfg, rnd: Round, order: list[int], o: PlayOpts) -> int:
                 monitor.part = f"p{k}"
                 log(f"[dagger] round {rnd.round} part {k} on {cfg.host}: {len(rnd.parts[k - 1])} games, out {pd}")
                 try:
-                    rc = run.run_plan(rnd.part_plan(k), pd, o.hosts, agent, install_signals=o.install_signals, guard=fence, stop=fence.stop)
+                    rc = run.run_plan(rnd.part_plan(k), pd, o.hosts, agent, install_signals=o.install_signals, guard=fence, stop=fence.stop,
+                                      redo_lost=True)
                 finally:
                     beat.close()
                     monitor.part = "-"
@@ -746,7 +756,7 @@ def status(rd: Path, cfg=None) -> str:
     out = [f"round {rnd.round}, checkpoint {rnd.checkpoint}, {rnd.plan.games()} games, seeds {rnd.plan.seed_of(1)}..{rnd.plan.seed_of(rnd.plan.games())}"]
     for k, nums in enumerate(rnd.parts, 1):
         pd = part_dir(rd, k)
-        final = len(run.done_games(run.read_records(pd / "games.jsonl")))
+        final = len(run.settled_games(load_plan(rnd.part_plan(k)), pd, redo_lost=True))
         holder = ""
         if cfg is not None:
             from uranium.storage.lock import peek_lock

@@ -8,7 +8,7 @@ from pathlib import Path
 
 from uranium.runner import report
 from uranium.runner.plan import Plan, PlanError, load_plan, start_order
-from uranium.runner.run import BRIDGE_NEVER_CONNECTED, HOSTD_LOST
+from uranium.runner.run import BRIDGE_NEVER_CONNECTED, HOSTD_LOST, ended_sessions, mark_lost
 from uranium.storage.config import check_name
 from uranium.storage.manifest import write_atomic
 from uranium.storage.watch import ContentObserver, Expired
@@ -326,18 +326,6 @@ def clear_leaving(job: EvalJob, addr: str) -> None:
         pass
 
 
-def bridge_sessions(plan: Plan, record: dict) -> int:
-    mi = record.get("matchup")
-    if not isinstance(mi, int) or not 0 <= mi < len(plan.matchups):
-        return 2
-    m = plan.matchups[mi]
-    return (m.p0.kind != "oss") + (m.p1.kind != "oss")
-
-
-def session_lost(record: dict, ended_sessions: int, bridges: int) -> bool:
-    return record.get("outcome") == "Finished" and ended_sessions < bridges
-
-
 def merge_stage(job: EvalJob, si: int, recs: list[Rec], st: LedgerState) -> None:
     s = job.stages[si]
     d = job.sub(s.name)
@@ -345,10 +333,7 @@ def merge_stage(job: EvalJob, si: int, recs: list[Rec], st: LedgerState) -> None
     finals = {i: k[1] for k, i in st.done.items() if k[0] == si}
     gave_up = {st.done[k] for k in st.gave_up if k[0] == si}
     sessions = [v for v in read_dir_lines(job.sub("results")) if v.get("game_id") in finals]
-    ended: dict[int, int] = {}
-    for v in sessions:
-        if v.get("end_frame") is not None and not v.get("error"):
-            ended[v["game_id"]] = ended.get(v["game_id"], 0) + 1
+    ended = ended_sessions(sessions)
     lost: set[int] = set()
     games: dict[int, dict] = {}
     for r in recs:
@@ -359,10 +344,7 @@ def merge_stage(job: EvalJob, si: int, recs: list[Rec], st: LedgerState) -> None
         v["game_id"] = finals[r.id]
         if r.id in gave_up:
             v["gave_up"] = True
-        if session_lost(v, ended.get(r.id, 0), bridge_sessions(s.plan, v)):
-            v["hostd_outcome"] = v.get("outcome")
-            v["outcome"] = "Aborted"
-            v["no_result"] = "session lost"
+        if mark_lost(s.plan, v, ended):
             lost.add(r.id)
         games[finals[r.id]] = v
     rows = [games[g] for g in sorted(games)]

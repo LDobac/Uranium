@@ -422,3 +422,149 @@ def test_061_r6_play_warns_on_a_rolling_checkpoint(tmp_path, monkeypatch, capsys
         assert D.main(["play", "--round", "2", "--checkpoint", ckpt, "--dir", str(tmp_path / f"r{k}")]) == 2
         err = capsys.readouterr().err
         assert ("keep-gate" in err) == warned and "no hosts" in err, err
+
+
+T0_ROUND = """name = "dagger-round"
+seed_base = 1
+save_replay = true
+host_games = 2
+
+[[matchup]]
+map = "fighting_spirit"
+games = 2
+p0 = { kind = "t0", race = "terran" }
+p1 = { kind = "oss", name = "zz", race = "zerg" }
+
+[[matchup]]
+map = "circuit_breaker"
+games = 4
+p0 = { kind = "t0", race = "terran" }
+p1 = { kind = "t0", race = "zerg" }
+"""
+
+
+def t0_round(tmp_path: Path, parts: int = 2) -> D.Round:
+    t = tmp_path / "t0.toml"
+    t.write_text(T0_ROUND, encoding="utf-8")
+    return D.prepare(tmp_path / "round", 2, CKPT, parts, t, check=False)
+
+
+def jsonl(path: Path) -> list[dict]:
+    return [json.loads(x) for x in path.read_text(encoding="utf-8").splitlines()]
+
+
+def test_041_r40_merge_leaves_out_finished_games_with_a_lost_session(tmp_path, monkeypatch):
+    from uranium.shard import dagger as S
+    from uranium.shard import teacher as T
+
+    rnd = t0_round(tmp_path, 1)
+    rd, plan = rnd.dir, rnd.plan
+    pd = D.part_dir(rd, 1)
+
+    def rec(n, attempt=0):
+        return {"game_id": n, "hostd_id": run.hostd_id(n, attempt), "matchup": 0 if n < 3 else 1, "seed": plan.seed_of(n), "map": "CircuitBreaker",
+                "outcome": "Finished", "detail": None, "wall_s": 1}
+
+    def ses(n, slot, end=900, attempt=0, **kw):
+        return {"game_id": run.hostd_id(n, attempt), "slot": slot, "player_index": slot, "winner": 0, "end_frame": end, "error": 0,
+                "reason": "Elimination" if end else "Disconnected", **kw}
+
+    write_lines(pd / "games.jsonl", [rec(n) for n in range(1, 7)])
+    (pd / "replays").mkdir()
+    for n in range(1, 7):
+        (pd / "replays" / f"g{n}.rep").write_bytes(f"try0-{n}".encode())
+    good = [ses(1, 0), ses(3, 0), ses(3, 1)]
+    write_lines(pd / "results.jsonl", good + [ses(2, 0, None), ses(4, 0), ses(4, 1, None), ses(5, 0, routed_ns=1), ses(5, 1, routed_ns=1),
+                                             ses(5, 0, routed_ns=2), ses(5, 1, None, routed_ns=2), ses(6, 0), ses(6, 1, error=3)])
+    raw = (pd / "games.jsonl").read_bytes(), (pd / "results.jsonl").read_bytes()
+    (pd / "DONE").write_bytes(b"")
+    r = D.merge(rd)
+    assert r["final"] == 2 and r["missing"] == 4 and not r["done"] and not (rd / "DONE").exists()
+    got = {g["game_id"]: (g["outcome"], g.get("no_result"), g.get("hostd_outcome")) for g in jsonl(rd / "games.jsonl")}
+    lost = ("Aborted", "session lost", "Finished")
+    assert got == {1: ("Finished", None, None), 2: lost, 3: ("Finished", None, None), 4: lost, 5: lost, 6: lost}
+    assert sorted(p.name for p in (rd / "replays").iterdir()) == ["g1.rep", "g3.rep"]
+    assert sorted((s["game_id"], s["slot"]) for s in jsonl(rd / "results.jsonl")) == [(1, 0), (3, 0), (3, 1)]
+    assert "2 of 6 games final" in (rd / "summary.md").read_text(encoding="utf-8") and "041-R40): 4 games" in (rd / "summary.md").read_text(encoding="utf-8")
+    assert "2 of 6 final" in D.status(rd)
+    assert raw == ((pd / "games.jsonl").read_bytes(), (pd / "results.jsonl").read_bytes())
+    monkeypatch.setattr(T, "scan_bytes", lambda data: {"sha256": "0", "error": "fake"})
+    assert "Aborted" in S.judge(jsonl(rd / "games.jsonl")[3], b"try0-4")[1]
+
+    again = (2, 4, 5, 6)
+    write_lines(pd / "games.jsonl", [rec(n) for n in range(1, 7)] + [rec(n, 1) for n in again])
+    with open(pd / "results.jsonl", "a", encoding="utf-8") as f:
+        f.writelines(json.dumps(ses(n, slot, attempt=1)) + "\n" for n in again for slot in ((0,) if n == 2 else (0, 1)))
+    for n in again:
+        (pd / "replays" / f"g{n}.rep").write_bytes(f"try1-{n}".encode())
+    r = D.merge(rd)
+    assert r["done"] and r["seeds_ok"] and r["final"] == 6
+    assert [(rd / "replays" / f"g{n}.rep").read_bytes().decode() for n in range(1, 7)] == ["try0-1", "try1-2", "try0-3", "try1-4", "try1-5", "try1-6"]
+    assert "lost mid-game" not in (rd / "summary.md").read_text(encoding="utf-8")
+
+
+def breaking_game(broken: set[tuple[int, int]], played: list):
+    from test_agent_server import _bridge
+    from uranium.hostd import game
+
+    def play_game(cfg, platform, spec, stop):
+        out = {}
+        played.append((spec.seed, spec.game_id))
+        for i, p in enumerate(spec.players):
+            if p.kind == "bridge":
+                _bridge(p.agent_addr, spec.game_id, i, 3, out, end=(spec.seed, i) not in broken)
+        return game.Result(spec.game_id, "Finished", "", [0, 0], 1, f"rep{spec.game_id}".encode() if spec.save_replay else None)
+
+    return play_game
+
+
+@pytest.mark.cpp
+def test_041_r40_play_repeats_a_finished_game_with_one_broken_session(tmp_path, monkeypatch):
+    from test_runner_run import SpecTag
+    from uranium.hostd import server
+    from uranium.hostd.config import Config
+    from uranium.runner import agent as ag
+
+    real = ag.LocalAgent.__init__
+    monkeypatch.setattr(ag.LocalAgent, "__init__", lambda self, listen, results, public=None, policies=None:
+                        real(self, "127.0.0.1:0", results, None, {"t0": SpecTag()}))
+    rnd = t0_round(tmp_path)
+    rd, plan = rnd.dir, rnd.plan
+    played: list = []
+    h = server.Host(Config(listen="127.0.0.1:0", bwapi_dir=tmp_path, bridge_lib=tmp_path, data_dir=tmp_path, maps_dir=tmp_path, max_games=2,
+                           work_dir=tmp_path / "w", oss_bots_dir=None), None, breaking_game({(plan.seed_of(3), 1)}, played))
+    srv = server.listen("127.0.0.1:0")
+
+    def accept():
+        while True:
+            try:
+                sock, _ = srv.accept()
+            except OSError:
+                return
+            threading.Thread(target=server.Connection(h, sock).serve, daemon=True).start()
+
+    threading.Thread(target=accept, daemon=True).start()
+    addr = f"127.0.0.1:{srv.getsockname()[1]}"
+    cfg = cfg_of(tmp_path)
+    p1 = D.part_dir(rd, 1)
+    try:
+        assert play(cfg, rnd, [2, 1], addr) != 0
+        assert (D.part_dir(rd, 2) / "DONE").exists() and not (p1 / "DONE").exists() and not (rd / "DONE").exists()
+        before = run.read_records(p1 / "games.jsonl")
+        assert [r["outcome"] for r in before] == ["Finished"] * 3
+        assert D.merge(rd)["final"] == 5 and not (rd / "replays" / "g3.rep").exists()
+        first = len(played)
+        h.run_game = breaking_game(set(), played)
+        assert play(cfg, rnd, [1, 2], addr) == 0
+        assert played[first:] == [(plan.seed_of(3), run.hostd_id(2, 1))], "only the broken game is played again, same seed, next attempt"
+        assert run.read_records(p1 / "games.jsonl")[:3] == before
+        games = {g["game_id"]: g for g in run.read_records(rd / "games.jsonl")}
+        assert sorted(g["seed"] for g in games.values()) == plan.all_seeds() and {g["outcome"] for g in games.values()} == {"Finished"}
+        assert (rd / "DONE").exists() and (rd / "replays" / "g3.rep").read_bytes() == f"rep{run.hostd_id(2, 1)}".encode()
+        h.run_game = breaking_game({(plan.seed_of(3), 1)}, played)
+        out = tmp_path / "plain"
+        assert run.run_plan(rnd.part_plan(1), out, [P.HostEntry(addr)], install_signals=False) == 0
+        n = len(played)
+        assert run.run_plan(rnd.part_plan(1), out, [P.HostEntry(addr)], install_signals=False) == 0 and len(played) == n
+    finally:
+        srv.close()

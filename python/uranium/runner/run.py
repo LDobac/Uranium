@@ -23,6 +23,7 @@ RETRY_OUTCOMES = ("Stopped",)
 QUARANTINED = "configuration quarantined"
 HOSTD_LOST = "hostd lost"
 BRIDGE_NEVER_CONNECTED = "bridge never connected"
+SESSION_LOST = "session lost"
 CAPACITY_PAUSE_S = 2.0
 FREED_WAIT_S = 0.2
 CONNECT_TIMEOUT_S = 10.0
@@ -69,6 +70,48 @@ def latest(records: list[dict]) -> dict[int, dict]:
 
 def done_games(records: list[dict]) -> set[int]:
     return {g for g, r in latest(records).items() if is_final(r)}
+
+
+def bridge_sessions(plan: Plan, record: dict) -> int:
+    mi = record.get("matchup")
+    if not isinstance(mi, int) or not 0 <= mi < len(plan.matchups):
+        return 2
+    m = plan.matchups[mi]
+    return (m.p0.kind != "oss") + (m.p1.kind != "oss")
+
+
+def session_lost(record: dict, ended_sessions: int, bridges: int) -> bool:
+    return record.get("outcome") == "Finished" and ended_sessions < bridges
+
+
+def ended_sessions(sessions: list[dict]) -> dict[int, int]:
+    out: dict[int, int] = {}
+    for s in sessions:
+        if s.get("end_frame") is not None and not s.get("error"):
+            out[s.get("game_id")] = out.get(s.get("game_id"), 0) + 1
+    return out
+
+
+def mark_lost(plan: Plan, record: dict, ended: dict[int, int]) -> bool:
+    if not session_lost(record, ended.get(record.get("hostd_id", record["game_id"]), 0), bridge_sessions(plan, record)):
+        return False
+    record["hostd_outcome"] = record["outcome"]
+    record["outcome"] = "Aborted"
+    record["no_result"] = SESSION_LOST
+    return True
+
+
+def last_attempt_sessions(sessions: list[dict]) -> list[dict]:
+    return [s for ss in report.latest_sessions(sessions).values() for s in ss]
+
+
+def settled_games(plan: Plan, out: Path, redo_lost: bool) -> set[int]:
+    records = read_records(out / "games.jsonl")
+    done = done_games(records)
+    if not redo_lost:
+        return done
+    ended = ended_sessions(last_attempt_sessions(report.lines(out / "results.jsonl")))
+    return {g for g, r in latest(records).items() if g in done and not mark_lost(plan, dict(r), ended)}
 
 
 class Recorder:
@@ -505,13 +548,13 @@ def halt(sh: Shared) -> None:
 
 
 def run_plan(plan_path: Path, out: Path, hosts: list[HostEntry], agent: dict | None = None, install_signals: bool = True, guard=None,
-             stop: threading.Event | None = None, tag: dict | None = None) -> int:
+             stop: threading.Event | None = None, tag: dict | None = None, redo_lost: bool = False) -> int:
     plan = load_plan(plan_path)
     prepare_out(plan_path, out)
     needs_agent = any(m.p0.kind != "oss" or m.p1.kind != "oss" for m in plan.matchups)
     games_path = out / "games.jsonl"
     records = read_records(games_path)
-    finished = done_games(records)
+    finished = settled_games(plan, out, redo_lost)
     tries = attempts(records)
     jobs = expand(plan, "")
     branch = None
@@ -528,6 +571,9 @@ def run_plan(plan_path: Path, out: Path, hosts: list[HostEntry], agent: dict | N
         j.attempt = tries.get(j.spec.game_id, 0)
     todo = [jobs[n - 1] for n in start_order(plan) if n not in finished]
     log(f"[run] plan `{plan.name}`: {len(jobs)} games, {len(finished)} already recorded, {len(todo)} to run")
+    lost = len(done_games(records)) - len(finished)
+    if lost:
+        log(f"[run] {lost} finished games lost a session mid-game, playing them again")
     if agent_conn is not None:
         log(f"[run] agent {agent_conn.addr}")
     sh = Shared(Queue(todo, plan.bot_host_games), Recorder(games_path), out / "replays", {}, threading.Lock(), threading.Event(), [0], agent_conn, plan.concede)
@@ -602,7 +648,7 @@ def run_plan(plan_path: Path, out: Path, hosts: list[HostEntry], agent: dict | N
     missing = sum(int(r.get("session_results_missing") or 0) for r in last.values())
     if missing:
         log(f"[run] {missing} session results missing (020-R13)")
-    left = len(jobs) - len(done_games(read_records(games_path)))
+    left = len(jobs) - len(settled_games(plan, out, redo_lost))
     log(f"[run] {left} games without a final record" if left else "[run] all games recorded")
     return 1 if left else 0
 

@@ -522,8 +522,8 @@ def test_020_r15_session_lost_counts_bridge_sides(tmp_path):
                  encoding="utf-8")
     plan = J.EvalJob.load(d).stages[0].plan
     rec = {"matchup": 0, "outcome": "Finished"}
-    assert J.bridge_sessions(plan, rec) == 1
-    assert J.session_lost(rec, 0, 1) and not J.session_lost(rec, 1, 1) and not J.session_lost(dict(rec, outcome="Timeout"), 0, 1)
+    assert run.bridge_sessions(plan, rec) == 1
+    assert run.session_lost(rec, 0, 1) and not run.session_lost(rec, 1, 1) and not run.session_lost(dict(rec, outcome="Timeout"), 0, 1)
 
 
 def test_020_r15_merge_marks_lost_sessions(tmp_path):
