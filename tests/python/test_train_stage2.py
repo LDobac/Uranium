@@ -407,7 +407,7 @@ def test_label_counts_logged_once_per_game_resume_safe_048_r10(data, tmp_path):
 
 
 @pytest.mark.parametrize("sealed", [False, True])
-def test_init_from_stage1_checkpoint_and_refusals_041_r33(data, tmp_path, monkeypatch, sealed):
+def test_init_from_stage1_checkpoint_and_refusals_041_r33(data, tmp_path, sealed):
     from uranium import train
     from uranium.model.world import WMConfig
     from uranium.storage import manifest
@@ -423,14 +423,18 @@ def test_init_from_stage1_checkpoint_and_refusals_041_r33(data, tmp_path, monkey
         want = {k: v.clone() for k, v in s1.model.state_dict().items()}
     finally:
         s1.close()
-    sha = manifest.sha256_file(d1 / train.MODEL).sha256
+    model = d1 / train.MODEL
+    original_sha = manifest.sha256_file(model).sha256
     if sealed:
         manifest.Manifest.build(d1).write(d1)
+        from safetensors.torch import load_file
 
-        def reread(path):
-            pytest.fail(f"manifest already has the hash of {path}")
-
-        monkeypatch.setattr(manifest, "sha256_file", reread)
+        raw = bytearray(model.read_bytes())
+        raw[-1] ^= 1
+        model.write_bytes(raw)
+        want = load_file(str(model))
+    sha = manifest.sha256_file(model).sha256
+    assert (sha != original_sha) == sealed
     tr = make(data)
     try:
         tr.init_weights(d1)
@@ -1211,17 +1215,20 @@ def test_stage2_loss_weights_carried_from_stage1_041_r36(data, tmp_path):
         train2.stage1_weights(d1, {}, train.TrainCfg(recon=0.25))
 
 
-def test_stage2_init_warns_when_gradient_limits_differ_041_r2(monkeypatch, capsys):
+def test_stage2_init_warns_when_gradient_limits_differ_041_r2(tmp_path, monkeypatch, capsys):
     from types import SimpleNamespace
 
     from uranium import train, train2
 
+    d = tmp_path / "ckpt-3"
+    d.mkdir()
+    (d / train.MODEL).write_bytes(b"x")
     meta = {"step": 3, "fingerprint": "f", "train": {"belief_mix": 0.0, "g_grad_cut": 16, "mem_grad_clip": 0.001}}
     monkeypatch.setattr(train2, "stage1_meta", lambda d, tr: meta)
     monkeypatch.setattr(train, "load_model", lambda model, path: None)
     for over, names in (({}, ["g_grad_cut", "mem_grad_clip"]), ({"g_grad_cut": 16}, ["mem_grad_clip"]), ({"g_grad_cut": 16, "mem_grad_clip": 0.001}, [])):
         tr = SimpleNamespace(cfg=train.TrainCfg(**over), model=None)
-        train2.Stage2Trainer.init_weights(tr, "ckpt-3")
+        train2.Stage2Trainer.init_weights(tr, d)
         lines = capsys.readouterr().err.splitlines()
         assert len(lines) == len(names) and all(x.startswith(f"[train2] warning: ckpt-3: checkpoint {n} ") for x, n in zip(lines, names))
         assert tr.init_from["step"] == 3

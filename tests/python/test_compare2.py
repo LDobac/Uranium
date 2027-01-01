@@ -121,6 +121,8 @@ class _Fake(c2.Results):
         self.table = table
 
     def metrics(self, name):
+        if name in self.table:
+            self.init_checks.setdefault(name, "verified")
         return self.table.get(name)
 
 
@@ -269,6 +271,19 @@ def test_compare2_results_check_cells_start_at_stage1_end_041_r37(tmp_path, monk
             assert row["init_check"] == status
             table = {"rows": [row], "groups": {}, "due": []}
             assert ("확인 불가" in c2.markdown(table)) == (status == "unverified")
+
+
+def test_compare2_only_verified_cells_can_win_041_r37(tmp_path):
+    plan = c2.load_plan(CELLS)
+    res = _Fake(tmp_path, {c2.STAGE1: _b(**S1), "w025": _cell(2.0), "w050": _cell(2.5), "w100": _cell(3.0)})
+    res.init_checks["w025"] = "unverified"
+    out = c2.build_table(plan, ROOT, res)
+    g = out["groups"]["world"]
+    assert g["winner"] == "w050" and g["unverified"] == ["w025"] and g["dropped"] == [] and "w025" not in g["vs_winner"]
+    assert "승자 w050, 뺀 칸(시작 가중치 확인 불가) w025" in c2.markdown(out)
+    res.init_checks.update(dict.fromkeys(("w050", "w100"), "unverified"))
+    out = c2.build_table(plan, ROOT, res)
+    assert out["groups"]["world"]["winner"] is None and "승자 없음, 뺀 칸(시작 가중치 확인 불가) w025, w050, w100" in c2.markdown(out)
 
 
 def test_compare2_gate_meta_checks_041_r37_k550(tmp_path):

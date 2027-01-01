@@ -520,8 +520,7 @@ class Stage2Trainer(train.Trainer):
         stage1_weights(d, meta, self.cfg)
         warn_grad_limits(d, meta, self.cfg)
         model = d / train.MODEL
-        entry = manifest.Manifest.read(d).files.get(train.MODEL) if (d / manifest.MANIFEST_FILE).is_file() else None
-        sha = entry.sha256 if entry is not None and entry.bytes == model.stat().st_size else manifest.sha256_file(model).sha256
+        sha = manifest.sha256_file(model).sha256
         train.load_model(self.model, model)
         self.init_from = {"dir": d.name, "step": int(meta["step"]), "fingerprint": meta["fingerprint"], "checkpoint_sha256": sha}
 

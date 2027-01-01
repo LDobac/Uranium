@@ -38,7 +38,8 @@ WAIT_WORLD = ("waits for the weight winner: after the weight cells, set common.m
 KEPT_RULE = ("world model (explicit label loss without the outcome term, K534) and belief NLL kept against the stage 1 end checkpoint: "
              "paired game bootstrap 95% interval of cell - stage 1 not above 0 (better counts as kept; 041-R37, user confirmed 2026-12-15 K554)")
 WIN_RULE = ("per item the candidates are its cells (weight cells) or its cells + the ratio base cell; the winner is the lowest BC validation NLL "
-            "value among the kept cells; BC differences to the winner with their paired game bootstrap interval beside (041-R37, K260, K529)")
+            "value among the kept cells with a verified stage 1 start (model hash); BC differences to the winner with their paired game "
+            "bootstrap interval beside (041-R37, K260, K529)")
 COMBO_RULE = ("winner values that differ from the ratio base cell merged into its config, one cell; candidates = combo + every mix cell, "
               "same rule (041-R37, K263)")
 
@@ -313,8 +314,10 @@ def choose(members: list, rows: dict, res: Results) -> dict:
     if out["pending"]:
         out["winner"] = None
         return out
-    ok = [m for m in members if rows[m]["kept"] and BC in (res.metrics(m) or {})]
-    out["dropped"] = [m for m in members if m not in ok]
+    out["unverified"] = [m for m in members if res.init_checks.get(m) != "verified"]
+    able = [m for m in members if m not in out["unverified"]]
+    ok = [m for m in able if rows[m]["kept"] and BC in (res.metrics(m) or {})]
+    out["dropped"] = [m for m in able if m not in ok]
     if not ok:
         out["winner"] = None
         return out
@@ -493,10 +496,10 @@ def markdown(t: dict) -> str:
         if g.get("pending"):
             out += f" — 대기 {', '.join(g['pending'])}\n"
             continue
-        if g.get("winner") is None:
-            out += " — 유지 칸 없음\n"
-            continue
-        out += f" — 승자 {g['winner']}" + (f", 뺀 칸(나빠짐) {', '.join(g['dropped'])}" if g.get("dropped") else "") + "\n"
+        out += " — 승자 없음" if g.get("winner") is None else f" — 승자 {g['winner']}"
+        out += f", 뺀 칸(나빠짐) {', '.join(g['dropped'])}" if g.get("dropped") else ""
+        out += f", 뺀 칸(시작 가중치 확인 불가) {', '.join(g['unverified'])}" if g.get("unverified") else ""
+        out += "\n"
         for m, r in g.get("vs_winner", {}).items():
             out += f"- {m} − {g['winner']} BC: {_vs(r)}{' (잡음 폭 안 동률)' if m in g['ties'] else ''}\n"
     c = t.get("combo")
@@ -506,7 +509,7 @@ def markdown(t: dict) -> str:
         else:
             out += "\n조합 칸: " + ", ".join(f"{k} = {v['value']!r} ({v['from']})" for k, v in c["changes"].items()) + "\n"
     out += ("\n- 유지 = 단계 ① 끝 대비 세계 모델(승패 뺀 명시 정답 손실)·belief NLL의 판 단위 짝 부트스트랩 95% 구간이 0보다 위가 아님(나음 포함, 사용자 확인 2026-12-15 K554)\n"
-            "- 승자 = 유지 칸 중 BC 검증 NLL 값 최저, 승자 대비 차 구간이 0을 포함하면 잡음 폭 안 동률(041-R37, seed 재실행 없음 K529)\n")
+            "- 승자 = 시작 가중치가 일치하는 유지 칸 중 BC 검증 NLL 값 최저, 승자 대비 차 구간이 0을 포함하면 잡음 폭 안 동률(041-R37, seed 재실행 없음 K529)\n")
     if t["due"]:
         out += "\n다음 칸:\n" + "".join(f"- {d['cell']}: {d['why']}\n" for d in t["due"])
     return out
