@@ -328,3 +328,16 @@ def test_message_digest_is_the_units_array_048_r6():
 
     msg = frame(7)
     assert decisions.message_digest(msg) == decisions.units_digest(proto.decode(msg)[2]["units"])
+
+
+def test_units_digest_sees_every_field_and_order_048_r6():
+    u = np.random.default_rng(3).integers(0, 256, (40, proto.UNIT.itemsize), dtype=np.uint8)
+    of = lambda a: decisions.units_digest(a.reshape(-1).view(proto.UNIT))
+    base = of(u)
+    assert proto.UNIT.itemsize % 8 == 0 and decisions.units_digest(np.zeros(0, proto.UNIT)) == 0
+    for at in range(proto.UNIT.itemsize):
+        v = u.copy()
+        v[17, at] ^= 1
+        assert of(v) != base
+    assert of(u[::-1].copy()) != base and of(u[:-1].copy()) != base
+    assert decisions.units_digest(np.zeros(1, proto.UNIT)) != decisions.units_digest(np.zeros(2, proto.UNIT))

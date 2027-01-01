@@ -34,21 +34,32 @@ def target_kinds() -> tuple[np.ndarray, np.ndarray]:
     return kind == TARGET_UNIT, kind == TARGET_LOC
 
 
-def _fnv(a: np.ndarray) -> int:
-    return int(cpp.load().ur_fnv1a64(cpp._ptr(a), a.size)) if a.size else 0
+def _odd_words(n: int) -> np.ndarray:
+    z = np.arange(1, n + 1, dtype=np.uint64) * np.uint64(0x9E37_79B9_7F4A_7C15)
+    z = (z ^ (z >> np.uint64(30))) * np.uint64(0xBF58_476D_1CE4_E5B9)
+    z = (z ^ (z >> np.uint64(27))) * np.uint64(0x94D0_49BB_1331_11EB)
+    return (z ^ (z >> np.uint64(31))) | np.uint64(1)
+
+
+WORDS = _odd_words(1 << 15)
+
+
+def _digest(data, n: int, at: int = 0) -> int:
+    words = n * proto.UNIT.itemsize // 8
+    if words > WORDS.size:
+        raise RecordError(f"{n} units are more than a digest covers")
+    return (int(np.dot(np.frombuffer(data, "<u8", words, at), WORDS[:words])) + n) & 0xFFFF_FFFF_FFFF_FFFF
 
 
 def units_digest(units: np.ndarray) -> int:
-    return _fnv(np.ascontiguousarray(units).view(np.uint8).reshape(-1))
+    return _digest(np.ascontiguousarray(units).tobytes(), len(units))
 
 
 def message_digest(msg: bytes) -> int:
     off, n, rec = _ARRAY.unpack_from(msg, _UNITS_AT)
-    if not n:
-        return 0
-    if rec != proto.UNIT.itemsize:
+    if n and rec != proto.UNIT.itemsize:
         raise RecordError(f"unit record of {rec} bytes, this build knows {proto.UNIT.itemsize}")
-    return _fnv(np.frombuffer(msg, np.uint8, n * rec, off))
+    return _digest(msg, n, off if n else 0)
 
 
 class DecisionLog:
