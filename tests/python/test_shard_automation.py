@@ -484,6 +484,14 @@ def test_game_key_table_and_kept_copy_040_r20(tmp_path):
     assert keys[sha["full.rep"]] == kf and keys[sha["again.rep"]] == kf and keys[sha["bad.rep"]] is None
     assert len(cache.read_text(encoding="utf-8").splitlines()) == 7
     assert B.content_keys(rows, tmp_path, cache) == keys
+    tag = B.content_keys_tag()
+    for n in (0, 1, len(tag)):
+        cut = tmp_path / f"cut{n}.tsv"
+        cut.write_text(tag[:n], encoding="utf-8")
+        assert B.content_keys(rows, tmp_path, cut) == keys and cut.read_text(encoding="utf-8").splitlines()[0] == tag
+    (tmp_path / "other.tsv").write_text("x", encoding="utf-8")
+    with pytest.raises(B.ShardError, match="content key table"):
+        B.content_keys(rows, tmp_path, tmp_path / "other.tsv")
     kept = min(("community", sha["again.rep"]), ("stardata", sha["full.rep"]))
     out = B.other_copies(rows, keys, B.commands_reader(rows, keys, tmp_path))
     assert out == {0: f"duplicate game content (040-R20): same game as {kept[1]} kept in source {kept[0]}",

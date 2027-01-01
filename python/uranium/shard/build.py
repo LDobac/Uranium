@@ -630,8 +630,8 @@ def content_keys(rows: list[Row], root: Path, cache: Path, jobs: int = 8) -> dic
     cpp.load()
     tag = content_keys_tag()
     known: dict[str, GameKey | None] = {}
-    if cache.is_file():
-        raw = cache.read_bytes()
+    raw = cache.read_bytes() if cache.is_file() else b""
+    if b"\n" in raw or not tag.encode("utf-8").startswith(raw):
         lines = raw.decode("utf-8").split("\n")
         if lines[0] != tag:
             raise ShardError(f"{cache}: not a content key table of this definition and parser ({tag!r}); use a new file (040-R20)")
@@ -913,8 +913,6 @@ def main(argv: list[str] | None = None, guard=None) -> int:
             teachers = TeacherLabels(a.teacher)
         except (ShardError, OSError, KeyError) as e:
             p.error(str(e))
-    cut_torn_tail(log)
-    skip = {} if a.retry_skipped else logged_final(log)
     errors: list[dict] = []
     picked = [i for i in range(len(rows)) if i % parts == part][:a.limit]
     if teachers is not None:
@@ -937,6 +935,8 @@ def main(argv: list[str] | None = None, guard=None) -> int:
         print(json.dumps({k: out[k] for k in ("i", "src", "status", "total_s") if k in out}), flush=True)
 
     with BundleFolder(a.out, None if records is None else RECORD_VERSION) as folder:
+        cut_torn_tail(log)
+        skip = {} if a.retry_skipped else logged_final(log)
         for i in picked:
             if guard is not None and not guard():
                 print(json.dumps({"stopped": "lock lost (061-R5)", "at": i}), flush=True)
