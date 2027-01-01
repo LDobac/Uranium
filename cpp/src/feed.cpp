@@ -38,7 +38,7 @@ struct Fail {
 };
 
 constexpr uint32_t kRing = UR_LABEL_MAX_DEFER + 1;
-constexpr uint32_t kRecordVersion = 1;
+constexpr uint32_t kRecordVersion = 2;
 constexpr int SELF = 0;
 constexpr int ENEMY = 1;
 constexpr size_t kKeepFiles = 2;

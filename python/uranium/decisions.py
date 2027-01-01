@@ -8,7 +8,7 @@ import numpy as np
 from uranium import cpp, feat, label, proto
 from uranium.shard import ShardError
 
-VERSION = 1
+VERSION = 2
 BLOB_KEY = "decision_record_blob"
 KEY = "decision_record"
 HEADS = 5

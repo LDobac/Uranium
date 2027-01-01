@@ -66,6 +66,14 @@ def test_record_round_trip_and_refusals_048_r6():
         decisions.Record(cpp.shard_pack({**cols, "r.loc": b""}, 9))
 
 
+def test_record_of_an_older_format_is_refused_by_its_version_048_r6(monkeypatch):
+    monkeypatch.setattr(decisions, "VERSION", 1)
+    blob = _log(_rows()).pack()
+    monkeypatch.undo()
+    with pytest.raises(decisions.RecordError, match="this build reads version 2"):
+        decisions.Record(blob)
+
+
 def test_record_must_match_the_replay_observations_048_r6():
     r = decisions.Record(_log([(1, 0, "ok", [], -1, -1), (13, 0, "ok", [], -1, -1)]).pack())
     steps = lambda *own: np.array([(x, 7, 7) for x in own], np.uint64)
