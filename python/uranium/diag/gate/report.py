@@ -71,8 +71,11 @@ def unit_stats(run: Run, w: np.ndarray, mask: np.ndarray) -> dict:
 
     out = {}
     es, ec = a["exp_sum"], a["exp_cnt"]
-    out["①-7"] = _summ(explicit_loss(tot(es, one), tot(ec, one)), explicit_loss(tot(es, W), tot(ec, W)))
-    out["①-7"]["reps"] = explicit_loss(tot(es, W), tot(ec, W))
+    point_sum, point_cnt = tot(es, one), tot(ec, one)
+    out["①-7"] = _summ(explicit_loss(point_sum, point_cnt), explicit_loss(tot(es, W), tot(ec, W)))
+    no_outcome = [i for i, term in enumerate(gm.TERMS) if term != "outcome"]
+    value = explicit_loss(point_sum[:, no_outcome], point_cnt[:, no_outcome])
+    out["①-7.no_outcome"] = {"value": float(value), "lo": None, "hi": None}
     terms = {}
     for ki in range(es.shape[1]):
         for ti, name in enumerate(gm.TERMS):
@@ -385,8 +388,13 @@ def compare(a: Run, b: Run, keep=None, n_boot: int = gs.BOOT, seed: int = gs.BOO
     w = gs.boot_weights(len(a.units), n_boot, seed)
     mask = unit_mask(a, keep)
     ua, ub = unit_stats(a, w, mask), unit_stats(b, w, mask)
-    return {mid: gs.paired(ua[mid]["value"], ua[mid]["reps"], ub[mid]["value"], ub[mid]["reps"]) for mid in ("①-7", "①-8", "①-10", "BC", "agree", "agree_full")
-            if mid in ua and mid in ub}
+    out = {
+        mid: gs.paired(ua[mid]["value"], ua[mid]["reps"], ub[mid]["value"], ub[mid]["reps"])
+        for mid in ("①-7", "①-8", "①-10", "BC", "agree", "agree_full")
+        if mid in ua and mid in ub
+    }
+    out["①-7.no_outcome"] = {"cur": ua["①-7.no_outcome"]["value"], "prev": ub["①-7.no_outcome"]["value"]}
+    return out
 
 
 def compare_full(a: Run, b: Run, keep=None, value_mask=None, baseline=None, n_boot: int = gs.BOOT, seed: int = gs.BOOT_SEED,
@@ -411,6 +419,9 @@ def half_round(prev: Run, cur: Run, n_boot: int = gs.BOOT, seed: int = gs.BOOT_S
     stop = all(d[m]["within_noise"] for m in keys)
     out = {m: d[m] for m in ("BC", "①-7", "①-8") if m in d}
     out.update({"stage": stage, "decides": list(keys), "stop_candidate": bool(stop)})
+    if stage == 1:
+        out["both_primary_metrics_worsened"] = all(d[m]["lo"] > 0 for m in keys)
+        out["①-7.no_outcome"] = d["①-7.no_outcome"]
     return out
 
 

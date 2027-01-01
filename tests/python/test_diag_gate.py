@@ -475,7 +475,34 @@ def test_gate_starts_k470(tiny, monkeypatch):
     assert gm.GatePass._start_keys(fake, s2)
 
 
-def test_gate_report_half_round_k321_k333(tiny, ref_run, train_stats):
+@pytest.mark.parametrize("outcome_change,belief_change,worsened,stop_candidate", [
+    ((1, 2), (2, 3), True, False),
+    ((1, 2), (-1, 2), False, False),
+    ((0, 2), (2, 3), False, False),
+    ((-1, 2), (0, 2), False, True),
+    ((-2, -1), (-3, -2), False, False),
+])
+def test_half_round_worsening_050_r11(outcome_change, belief_change, worsened, stop_candidate):
+    from uranium.diag.gate import measure as gm
+    from uranium.diag.gate import report as gr
+
+    def run(outcome_delta, belief_delta):
+        exp = np.full((2, len(gm.HEAD_K), len(gm.TERMS)), 3.0)
+        exp[:, :, gm.TERMS.index("outcome")] += np.asarray(outcome_delta)[:, None]
+        return SimpleNamespace(units=[{}, {}], keys=lambda: [("a", 0), ("b", 0)],
+                               acc={"exp_sum": exp, "exp_cnt": np.ones_like(exp), "bel_sum": 5.0 + np.asarray(belief_delta),
+                                    "bel_cnt": np.ones(2), "rec_sum": np.ones(2), "rec_cnt": np.ones(2)})
+
+    result = gr.half_round(run((0, 0), (0, 0)), run(outcome_change, belief_change))
+    assert result["both_primary_metrics_worsened"] is worsened
+    assert result["stop_candidate"] is stop_candidate
+    assert result["decides"] == ["①-7", "①-8"]
+    assert result["①-7"]["diff"] == np.mean(outcome_change)
+    assert result["①-8"]["diff"] == np.mean(belief_change)
+    assert result["①-7.no_outcome"] == {"cur": 9.0, "prev": 9.0}
+
+
+def test_gate_report_half_round_k321_k333_050_r11_050_r3(tiny, ref_run, train_stats):
     from uranium.diag.gate import marginal
     from uranium.diag.gate import report as gr
     from uranium.diag.gate import trainstats as ts
@@ -503,6 +530,10 @@ def test_gate_report_half_round_k321_k333(tiny, ref_run, train_stats):
     assert cmp["diff"]["①-8"]["diff"] == 0.0
     rows = gt.table_b(cmp)
     assert rows[0]["metric"] == "①-7" and "①-8" in gt.md_table_b(rows)
+    assert rows[1]["metric"] == "①-7 승패 항 제외"
+    value = hr["①-7.no_outcome"]["cur"]
+    assert rows[1]["cur"]["value"] == rows[1]["ref"]["value"] == value
+    assert f"| ①-7 승패 항 제외 | {value:.4f} |  | {value:.4f} |  |  |" in gt.md_table_b(rows)
     json.dumps(cmp, allow_nan=True)
 
 
@@ -732,6 +763,7 @@ def test_policy_bc_nll_agree_half_round_dagger_050_r11(tiny):
     assert u["BC"]["value"] > 0 and 0 <= u["agree_full"]["value"] <= u["agree"]["value"] <= 1
     hr = gr.half_round(run, run, n_boot=20, stage=2)
     assert hr["decides"] == ["BC"] and hr["stop_candidate"] and hr["BC"]["diff"] == 0.0
+    assert "both_primary_metrics_worsened" not in hr
     d = gr.dagger_round(run, run, n_boot=20)
     assert d["main"] == "②-6.agree" and d["②-6.agree"]["value"] == pytest.approx(u["agree"]["value"])
     assert d["②-6.agree_full"]["value"] == pytest.approx(u["agree_full"]["value"])
