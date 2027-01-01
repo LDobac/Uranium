@@ -379,7 +379,7 @@ def merge_stage(job: EvalJob, si: int, recs: list[Rec], st: LedgerState) -> None
     kept = [v for v in sessions if v["game_id"] not in gave_up and v["game_id"] not in lost]
     out = [json.dumps(dict(v, hostd_id=v["game_id"], game_id=finals[v["game_id"]]), ensure_ascii=False, separators=(",", ":")) + "\n" for v in kept]
     write_atomic(d / "results.jsonl", "".join(out).encode("utf-8"))
-    md = report.markdown(s.plan, report.summarize(s.plan, rows, kept))
+    md = report.render(s.plan, rows, kept)
     tail = []
     if gave_up:
         tail.append(f"\nGiven up after max_attempts failed attempts (no result, 020-R15 ④): {len(gave_up)} games\n")

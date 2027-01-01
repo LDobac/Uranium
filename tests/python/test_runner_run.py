@@ -10,6 +10,7 @@ import pytest
 
 from uranium.hostd import game, server
 from uranium.hostd.config import Config
+from uranium.runner import agent as ag
 from uranium.runner import plan as P
 from uranium.runner import report, run
 
@@ -283,6 +284,57 @@ def test_020_r13_summary_counts_oss_wins(tmp_path, bridge_index):
         assert (row.p0, row.p1, row.undecided) == (int(winner == 0), int(winner == 1), 0)
     md = report.write(tmp_path, pl)
     assert "| 4 | Finished 3, Timeout 1 | 1 | 1 | 1 | 33% [6, 79] | 0 |" in md
+
+
+def test_020_r13_local_agent_waits_for_ended_sessions(tmp_path):
+    a = ag.LocalAgent("127.0.0.1:0", tmp_path / "results.jsonl")
+    try:
+        threading.Timer(0.3, lambda: a.router.finished(5, {"game_id": 5})).start()
+        t = time.monotonic()
+        assert a.results(5, 1) == [] and 0.2 < time.monotonic() - t < 10 and a.router.results(5) == []
+        assert a.results(6, 0) == []
+    finally:
+        a.close()
+
+
+def t0_session(gid, won, **kw):
+    react = kw.pop("react", None)
+    keys = {"scv_min_1m": None, "bunker_s": None, "scv_8m": None, **{k: kw.pop(k) for k in ("scv_min_1m", "bunker_s", "scv_8m", "metrics_error") if k in kw}}
+    return {"game_id": gid, "slot": 0, "won": won, "t0_build": "terran_react", "end_frame": 12_000, "scripted": {**keys, "react": react}, **kw}
+
+
+def test_050_ac4_summary_t0_terran_sessions():
+    react = lambda rule, expand, **rules: {"rush_rule": rule, "expand_s": expand, "rules_s": rules}
+    games = [{"game_id": i, "matchup": m, "map": "fs", "outcome": "Finished"} for i, m in ((1, 0), (2, 0), (3, 1), (4, 1), (5, 2), (6, 2), (7, 3))]
+    games.append({"game_id": 8, "matchup": 3, "map": "fs", "outcome": "Aborted"})
+    sessions = [
+        t0_session(1, True, scv_min_1m=9, bunker_s=150.0, scv_8m=18, react=react("pool_start", None, pool_start=130.0, army=200.0)),
+        t0_session(2, False, scv_min_1m=4, bunker_s=230.0, scv_8m=15, react=react("army", 170.0, army=220.0)),
+        {"game_id": 2, "slot": 1, "won": True, "t0_build": "zerg_rush"},
+        t0_session(3, True, scv_min_1m=9, end_frame=10_000, react=react(None, 200.0)),
+        t0_session(4, False, scv_min_1m=2, end_frame=8_000, react=react(None, None)),
+        t0_session(5, False, scv_min_1m=8, bunker_s=200.0, scv_8m=10, react=react("one_base", None, one_base=190.0)),
+        t0_session(6, False, scv_min_1m=8, bunker_s=180.0, scv_8m=7, react=react("one_base", None, one_base=190.0)),
+        t0_session(7, True, metrics_error="x", end_frame=5_000, react=react("army", 100.0, army=90.0)),
+        t0_session(8, True, scv_min_1m=9),
+        t0_session(7, None, scv_min_1m=9, end_frame=None),
+    ]
+    md = report.t0_markdown(report.t0_terran(games, sessions))
+    assert "| 0 | terran_react | fs | 2 | 1 | 1 | 2 | 1 | 1 | 1 | 1 / 2 / 2 / 2 (0) | 16 | army 1, pool_start 1 | 170 | 0 |" in md
+    assert "| 1 | terran_react | fs | 2 | 1 | 1 | 0 | 0 | 0 | 1 | 1 / 1 / 1 / 2 (1) | - | none 2 | 200 | 0 |" in md
+    assert "| 2 | terran_react | fs | 2 | 2 | 0 | 2 | 1 | 2 | 0 | 0 / 0 / 1 / 2 (0) | 8 | one_base 2 | - | 0 |" in md
+    assert "| 3 | terran_react | fs | 1 | 0 | 1 | 0 | 0 | 0 | 0 | 0 / 0 / 0 / 0 (0) | - | - | - | 1 |" in md
+    assert report.t0_markdown(report.t0_terran(games, sessions[2:3])) == ""
+
+
+def test_010_ac6_summary_counts_visibility_violations():
+    pl = P.parse_plan({"name": "s", "matchup": [{"map": "fighting_spirit", "games": 2, "p0": {"kind": "t0", "race": "terran"},
+                                                  "p1": {"kind": "t0", "race": "zerg"}}]})
+    games = [{"game_id": g, "matchup": 0, "map": "fs", "outcome": "Finished"} for g in (1, 2)]
+    s = lambda g, slot, **kw: {"game_id": g, "slot": slot, "winner": 0, "end_frame": 5000, "reason": "Elimination", "player_index": slot, **kw}
+    row = lambda ss: report.markdown(pl, report.summarize(pl, games, ss)).splitlines()[4]
+    assert row([s(1, 0, visibility_violations=0), s(1, 1, visibility_violations=2), s(2, 0, visibility_violations=1)]).endswith("| 3 |")
+    assert row([s(1, 0, visibility_violations=0)]).endswith("| 0 |") and row([s(1, 0)]).endswith("| - |")
 
 
 def test_020_r4_quarantine_rejection_runs_again_bad_spec_is_final():
