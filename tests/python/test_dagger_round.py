@@ -986,3 +986,35 @@ def test_048_r6_merge_copies_decision_records_under_round_numbers(tmp_path):
     D.merge(rd)
     assert [p.name for p in (rd / "records").iterdir()] == ["g3-a1-p0.urd"]
     assert decisions.Records(rd).read(3) == blobs[1]
+
+
+def test_048_r6_records_of_left_out_games_stay_out_of_the_round(tmp_path):
+    from uranium import decisions
+
+    rnd = t0_round(tmp_path, 1)
+    rd, pd = rnd.dir, D.part_dir(rnd.dir, 1)
+
+    def rec(n, attempt=0):
+        return {"game_id": n, "hostd_id": run.hostd_id(n, attempt), "matchup": 0, "seed": rnd.plan.seed_of(n), "map": "CircuitBreaker",
+                "outcome": "Finished", "detail": None, "wall_s": 1}
+
+    def ses(n, end=900, attempt=0):
+        blob = f"record {n} {attempt}".encode()
+        (pd / "records" / decisions.file_name(n, attempt, 0)).write_bytes(blob)
+        return {"game_id": run.hostd_id(n, attempt), "slot": 0, "player_index": 0, "winner": 0, "end_frame": end, "error": 0,
+                "reason": "Elimination" if end else "Disconnected", decisions.KEY: decisions.info(blob, 1)}
+
+    (pd / "records").mkdir(parents=True)
+    (pd / "replays").mkdir()
+    (pd / "replays" / "g1.rep").write_bytes(b"1")
+    write_lines(pd / "games.jsonl", [rec(1), rec(2)])
+    write_lines(pd / "results.jsonl", [ses(1), ses(2, None)])
+    assert D.merge(rd)["lost"] == [2]
+    assert [p.name for p in (rd / "records").iterdir()] == ["g1-p0.urd"]
+    assert decisions.Records(rd).missing([1, 2]) == [2]
+    (pd / "replays" / "g2.rep").write_bytes(b"2")
+    write_lines(pd / "games.jsonl", [rec(1), rec(2), rec(2, 1)])
+    write_lines(pd / "results.jsonl", [ses(1), ses(2, None), ses(2, attempt=1)])
+    assert D.merge(rd)["lost"] == []
+    assert sorted(p.name for p in (rd / "records").iterdir()) == ["g1-p0.urd", "g2-a1-p0.urd"]
+    assert decisions.Records(rd).read(2) == b"record 2 1"
