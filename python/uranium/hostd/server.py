@@ -31,7 +31,7 @@ class Host:
 
     def capabilities(self) -> dict:
         return {"os": "Windows" if sys.platform == "win32" else "Linux", "cores": os.cpu_count() or 1, "max_concurrent_games": self.cfg.max_games,
-                "oss_bots": self.cfg.oss_bots(),
+                "oss_bots": self.cfg.oss_bots(), "oss_bot_sha256": self.cfg.oss_bot_hashes(),
                 "maps": [k for k, f in control.MAPS.items() if (self.cfg.maps_dir / f).is_file()]}
 
     def status(self) -> dict:

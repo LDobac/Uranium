@@ -1,3 +1,4 @@
+import hashlib
 import json
 import threading
 import time
@@ -197,7 +198,7 @@ class FakeStarts:
         return s
 
 
-def capture_hostd(tmp_path: Path, seen: list):
+def capture_hostd(tmp_path: Path, seen: list, bots: Path | None = None):
     from test_runner_run import fake_game
     from uranium.hostd import server
     from uranium.hostd.config import Config
@@ -209,7 +210,7 @@ def capture_hostd(tmp_path: Path, seen: list):
         return inner(cfg, platform, spec, stop)
 
     c = Config(listen="127.0.0.1:0", bwapi_dir=tmp_path, bridge_lib=tmp_path, data_dir=tmp_path, maps_dir=tmp_path, max_games=2,
-               work_dir=tmp_path / "w", oss_bots_dir=None)
+               work_dir=tmp_path / "w", oss_bots_dir=bots)
     h = server.Host(c, None, play)
     srv = server.listen("127.0.0.1:0")
 
@@ -423,6 +424,65 @@ def test_020_r15_050_r9_job_runs_records_host_and_merges(tmp_path):
     assert "## Game hosts (050-R9)" in md and f"| {addr} | 1 | 3 |" in md
     assert not (tmp_path / "share" / "locks" / "eval-job.json").exists()
     assert not J.inflight_path(J.EvalJob.load(d), "h1").exists()
+
+
+def _bot(root: Path, name: str, data: bytes) -> str:
+    from uranium.hostd.config import module_file
+
+    (root / name).mkdir(parents=True, exist_ok=True)
+    (root / name / module_file()).write_bytes(data)
+    return hashlib.sha256(data).hexdigest()
+
+
+def _record(d: Path, hashes: dict) -> None:
+    (d / "protocol.json").write_text(json.dumps({"bot_hashes": hashes}), encoding="utf-8")
+
+
+def test_050_r9_bot_problems():
+    rec = {"h1:1": {"ub": "a" * 64, "zz": "b" * 64}, "h2:1": {"ub": "c" * 64, "zz": "b" * 64}}
+    good = dict(rec["h1:1"])
+    assert J.bot_problems(rec, "h1:1", good) == []
+    assert J.bot_problems(rec, "h1:1", {**good, "other": "f" * 64}) == []
+    assert J.bot_problems(rec, "h1:1", {**good, "ub": "c" * 64}) == ["ub cccccccccccc, recorded aaaaaaaaaaaa"]
+    assert J.bot_problems(rec, "h1:1", {"ub": "a" * 64}) == ["zz None, recorded bbbbbbbbbbbb"]
+    assert J.bot_problems(rec, "h3:1", {**good, "ub": "c" * 64}) == []
+    assert J.bot_problems(rec, "h3:1", {**good, "ub": "d" * 64}) == ["ub dddddddddddd, recorded aaaaaaaaaaaa/cccccccccccc"]
+    assert len(J.bot_problems(rec, "h1:1", None)) == 1
+    assert J.bot_problems({}, "h1:1", None) == [] and J.bot_problems({"h1:1": {}}, "h1:1", None) == []
+
+
+def test_050_r9_unreadable_job_record_refused(tmp_path):
+    assert J.recorded_bots(tmp_path) == {}
+    for text in ("{", "[]", '{"bot_hashes": [1]}'):
+        (tmp_path / "protocol.json").write_text(text, encoding="utf-8")
+        with pytest.raises(J.JobError):
+            J.recorded_bots(tmp_path)
+
+
+def test_050_r9_host_with_other_bot_files_gets_no_game(tmp_path, capfd):
+    bots = tmp_path / "bots"
+    want = {"ub": _bot(bots, "ub", b"one"), "zz": _bot(bots, "zz", b"two")}
+    seen: list = []
+    srv, addr = capture_hostd(tmp_path, seen, bots)
+    d = make_job(tmp_path, addr, (2, 1))
+    _record(d, {addr: want})
+    _bot(bots, "zz", b"changed")
+    w = worker(tmp_path, d, "h1")
+    out: list = []
+    t = threading.Thread(target=lambda: out.append(w.dispatch()), daemon=True)
+    try:
+        assert w.wait_lease() == "lease"
+        t.start()
+        time.sleep(2.0)
+        assert seen == [] and t.is_alive()
+        err = capfd.readouterr().err
+        assert err.count(f"host {addr} not used") == 1 and "zz" in err and want["zz"][:12] in err
+        _bot(bots, "zz", b"two")
+        t.join(30)
+        assert out == ["done"] and len(seen) == 3
+    finally:
+        w.close()
+        srv.close()
 
 
 def test_020_r15_stop_and_resume_equals_uninterrupted(tmp_path):

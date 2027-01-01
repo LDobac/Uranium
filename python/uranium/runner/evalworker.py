@@ -14,9 +14,9 @@ from pathlib import Path
 from uranium.hostd import control
 from uranium.hostd.control import Message
 from uranium.runner import run as rn
-from uranium.runner.evaljob import (STAGE_BASE, EvalJob, Flights, JobError, LedgerState, clear_leaving, flights, hostd_id, is_failure, key_of,
-                                    ledger_state, mark_leaving, model_players, pending, read_leaving, read_records, retryable, status,
-                                    write_inflight, inflight_path)
+from uranium.runner.evaljob import (STAGE_BASE, EvalJob, Flights, JobError, LedgerState, bot_problems, clear_leaving, flights, hostd_id, is_failure,
+                                    key_of, ledger_state, mark_leaving, model_players, pending, read_leaving, read_records, recorded_bots,
+                                    retryable, status, write_inflight, inflight_path)
 from uranium.runner.plan import PlanError, expand, job_bots, load_hosts
 from uranium.storage.config import StorageConfig, check_name, elog
 from uranium.storage.lock import Held, Lease, LockBusy, Lost, TakeOver, NO_TAKE_OVER, peek_lock
@@ -235,6 +235,7 @@ class EvalWorker:
     def __init__(self, job_dir: Path, cfg: StorageConfig, priority: int, backend: str, local_hostd: str | None, stop, agent: dict | None = None,
                  tick: float = 5.0, every: float = 60.0, infer: dict | None = None, start_server=None):
         self.job = EvalJob.load(job_dir)
+        self.bots = recorded_bots(self.job.dir)
         check_name(cfg.host)
         self.branches: dict = {}
         self.checkpoints: list[str] = []
@@ -708,6 +709,7 @@ class EvalWorker:
     def _run_hosts(self, source: LedgerSource, sh) -> None:
         live: dict[str, list[threading.Thread]] = {}
         said_down: set = set()
+        said_bots: dict[str, list[str]] = {}
         while True:
             live = {a: [t for t in ts if t.is_alive()] for a, ts in live.items()}
             live = {a: ts for a, ts in live.items() if ts}
@@ -732,6 +734,14 @@ class EvalWorker:
                             elog(f"[eval] hostd {h.addr} unreachable, trying again every {int(self.every)}s: {e}")
                         continue
                     said_down.discard(h.addr)
+                    wrong = bot_problems(self.bots, h.addr, caps.get("oss_bot_sha256"))
+                    if wrong:
+                        if said_bots.get(h.addr) != wrong:
+                            said_bots[h.addr] = wrong
+                            elog(f"[eval] WARNING: host {h.addr} not used, its bot files differ from protocol.json, checking again every "
+                                 f"{int(self.every)}s (050-R9): " + "; ".join(wrong))
+                        continue
+                    said_bots.pop(h.addr, None)
                     cap = rn.host_slots(h, caps, None)
                     want = [s.plan.host_games or cap for s in self.job.stages]
                     slots = max([w for w in want if w <= cap], default=0)

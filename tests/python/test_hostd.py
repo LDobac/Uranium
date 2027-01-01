@@ -1,3 +1,4 @@
+import hashlib
 import io
 import os
 import socket
@@ -29,6 +30,19 @@ def spec(seed=None, save=False, game_id=3) -> GameSpec:
     return GameSpec(game_id=game_id, map="FightingSpirit",
                     players=[PlayerSpec("Terran", "bridge", agent_addr="127.0.0.1:7600"), PlayerSpec("Random", "oss", bot="ub", name="ub")],
                     seed=seed, max_frames=1000, save_replay=save, wall_timeout_s=10)
+
+
+def test_050_r9_hostd_reports_bot_file_hashes(tmp_path):
+    root = tmp_path / "bots"
+    for name, data in (("ub", b"one"), ("zz", b"two")):
+        (root / name).mkdir(parents=True)
+        (root / name / config.module_file()).write_bytes(data)
+    (root / "empty").mkdir()
+    want = {n: hashlib.sha256(d).hexdigest() for n, d in (("ub", b"one"), ("zz", b"two"))}
+    assert cfg(tmp_path, oss_bots_dir=root).oss_bot_hashes() == want
+    (root / "zz" / config.module_file()).write_bytes(b"three")
+    assert cfg(tmp_path, oss_bots_dir=root).oss_bot_hashes()["zz"] == hashlib.sha256(b"three").hexdigest()
+    assert cfg(tmp_path).oss_bot_hashes() == {}
 
 
 def test_020_r1_control_roundtrip():

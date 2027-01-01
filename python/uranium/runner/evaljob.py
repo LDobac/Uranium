@@ -15,6 +15,7 @@ from uranium.storage.watch import ContentObserver, Expired
 
 STAGE_BASE = 100_000
 ATTEMPT_BASE = 10_000_000
+JOB_RECORD = "protocol.json"
 JOB_KEYS = {"stages", "hosts", "max_attempts"}
 DEFAULT_MAX_ATTEMPTS = 3
 OLD_HOSTD_LOST = "hostd connection lost"
@@ -324,6 +325,32 @@ def clear_leaving(job: EvalJob, addr: str) -> None:
         (job.sub("leaving") / leaving_file(addr)).unlink()
     except FileNotFoundError:
         pass
+
+
+def recorded_bots(d: Path) -> dict[str, dict[str, str]]:
+    f = Path(d) / JOB_RECORD
+    if not f.is_file():
+        return {}
+    try:
+        hashes = json.loads(f.read_text(encoding="utf-8")).get("bot_hashes") or {}
+        return {addr: dict(bots) for addr, bots in hashes.items()}
+    except (OSError, ValueError, TypeError, AttributeError) as e:
+        raise JobError(f"{f}: {e}") from None
+
+
+def bot_problems(recorded: dict[str, dict[str, str]], addr: str, seen: dict[str, str] | None) -> list[str]:
+    if not any(recorded.values()):
+        return []
+    if seen is None:
+        return ["hostd does not report bot file hashes (older code)"]
+    if addr in recorded:
+        want = {b: {v} for b, v in recorded[addr].items()}
+    else:
+        want = {}
+        for bots in recorded.values():
+            for b, v in bots.items():
+                want.setdefault(b, set()).add(v)
+    return [f"{b} {str(seen.get(b))[:12]}, recorded {'/'.join(sorted(v[:12] for v in vs))}" for b, vs in sorted(want.items()) if seen.get(b) not in vs]
 
 
 def merge_stage(job: EvalJob, si: int, recs: list[Rec], st: LedgerState) -> None:

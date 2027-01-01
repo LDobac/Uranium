@@ -1,3 +1,4 @@
+import hashlib
 import os
 import sys
 import tempfile
@@ -127,6 +128,19 @@ class Config:
                 ver = ""
             out.append(ver if ver.startswith(f"{name}@") else name)
         return sorted(out)
+
+    def oss_bot_hashes(self) -> dict[str, str]:
+        if self.oss_bots_dir is None or not self.oss_bots_dir.is_dir():
+            return {}
+        out = {}
+        for d in sorted(self.oss_bots_dir.iterdir()):
+            f = oss_module(d)
+            if f is not None:
+                try:
+                    out[d.name] = hashlib.sha256(f.read_bytes()).hexdigest()
+                except OSError:
+                    continue
+        return out
 
     def oss_bot_dir(self, name: str) -> Path | None:
         if self.oss_bots_dir is None:
