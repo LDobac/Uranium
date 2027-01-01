@@ -7,12 +7,12 @@
 ## 조건
 | 항목 | 값 |
 |---|---|
-| 시작 시점 | 판 기록 + 포기 상한 층을 올린 뒤, bc250 GPU가 비어 있을 때(코디네이터 확인) |
+| 시작 시점 | 판 기록 + 포기 상한 층을 올리기 전이라도, bc250 한 대의 GPU가 비고 시험 조각과 메모리가 겹치지 않을 때. GPU 메모리 4 GB 이상 남김 |
 | 장비 | bc250 한 대: hostd, 추론 서버(`--backend rocm`, f32), `play`. 두 대가 겹치는 경우는 안 봄(단위 시험만) |
 | 체크포인트 | 공용 `checkpoints/stage1-main/half/stage1-half1-ckpt-36808`, 읽기만. 추론 서버가 이 체크포인트로 뜨는지 먼저 확인. 승률은 안 봄 |
-| 라운드 | `--round 5`, `--dir <공용>/scratch/dagger_small/<A·B·C>`. `<공용>/dagger/`는 안 씀 |
-| 잠금 | 라운드 번호로 이름이 정해짐(`locks/dagger-r5-*`). 진짜 라운드 5가 없을 때만, A·B·C는 차례로 |
-| 템플릿 | 추적하지 않는 시험용 사본(`--template`): 투혼 2판 + 서킷브레이커 2판, 상대 T0 저그 `zerg_rush`, `host_games = 1`, 나머지 키는 `config/plans/dagger_round.toml`과 같음. 상한 = 1판 |
+| 라운드 | `--round 5`, `--dir <작업 폴더>/<A·B·C>/round`. 공용 드라이브에는 안 씀 |
+| 공용 폴더 | `URANIUM_SHARED_DIR`·`URANIUM_CACHE_DIR`를 작업 폴더 안 시험용 폴더로 바꿈(잠금 이름 `dagger-r5-*`이 진짜 라운드와 겹치지 않게), 체크포인트만 링크 |
+| 템플릿 | 추적하지 않는 시험용 사본(`--template`): 투혼 2판 + 서킷브레이커 2판(`--parts 1`), 상대 T0 저그 `zerg_rush`, `host_games = 1`, 나머지 키는 `config/plans/dagger_round.toml`과 같음. 상한 = 1판 |
 | seed | 라운드 5 구간을 씀. 결과는 학습·표에 안 넣음 |
 | 끊는 방법 | 추론 서버를 따로 띄우고(`--agent`·`--agent-control`) 브리지 주소 앞에 TCP 중계기를 둠. 정한 판·시도에서 판 도중 연결만 끊음. 한 번에 한 판이라 연결 순서로 판을 앎 |
 
