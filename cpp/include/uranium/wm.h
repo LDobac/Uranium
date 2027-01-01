@@ -71,6 +71,7 @@ typedef struct UrWmGameSpec {
     const UrLabelCmds* cmds;
     const void* events;
     uint64_t events_len;
+    const UrLabelStep* labels;
     int32_t map_family;
     uint32_t step_frames;
     uint32_t n_steps;

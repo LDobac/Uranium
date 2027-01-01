@@ -23,7 +23,7 @@ DIMS = np.dtype([(n, "<u4") for n in ("version", "events", "distances", "summari
                 [(n, "<u4") for n in ("actions", "coarse", "privileged", "self_scalar", "self_visible", "self_map", "self_total", "reserved")],
                 align=True)
 GAME_SPEC = np.dtype([("game_info", "<u8"), ("game_info_len", "<u8"), ("pre", "<u8"), ("cmds", "<u8"), ("events", "<u8"), ("events_len", "<u8"),
-                      ("map_family", "<i4"), ("step_frames", "<u4"), ("n_steps", "<u4"), ("flags", "<u4"), ("result", "u1"),
+                      ("labels", "<u8"), ("map_family", "<i4"), ("step_frames", "<u4"), ("n_steps", "<u4"), ("flags", "<u4"), ("result", "u1"),
                       ("term_known", "u1"), ("reserved", "u1", (6,))], align=True)
 REGIONS = np.dtype([("main_x", "<i4", (2,)), ("main_y", "<i4", (2,)), ("natural_x", "<i4", (2,)), ("natural_y", "<i4", (2,)),
                     ("has_main", "u1", (2,)), ("has_natural", "u1", (2,)), ("self_player", "u1"), ("enemy_player", "u1"), ("map_w", "<u2"),
@@ -182,7 +182,7 @@ def _pre_struct(pre: feat.Precompute | None):
 class Game:
     def __init__(self, ctx: Context, game_info_msg: bytes, cmds: label.Commands, n_steps: int, *, result: int, term_known: bool,
                  step_frames: int = STEP_FRAMES, pre: feat.Precompute | None = None, events: bytes | None = None, self_state: bool = False,
-                 map_family: int = 0):
+                 map_family: int = 0, recorded: np.ndarray | None = None):
         self._h = None
         self.ctx = ctx
         self.n_steps = n_steps
@@ -196,6 +196,10 @@ class Game:
         spec[0]["cmds"] = rec.ctypes.data
         if ev is not None:
             spec[0]["events"], spec[0]["events_len"] = ev.ctypes.data, ev.size
+        if recorded is not None:
+            if recorded.dtype != label.STEP or recorded.shape != (n_steps,) or not recorded.flags.c_contiguous:
+                raise WmError(f"recorded steps must be {n_steps} label steps in one block")
+            spec[0]["labels"] = recorded.ctypes.data
         spec[0]["map_family"], spec[0]["step_frames"], spec[0]["n_steps"] = map_family, step_frames, n_steps
         spec[0]["flags"] = SELF_STATE if self_state else 0
         spec[0]["result"], spec[0]["term_known"] = result, int(term_known)
@@ -247,16 +251,18 @@ class Game:
 
 def game_from_shard(ctx: Context, reader, entry, *, meta: dict | None = None, pre: feat.Precompute | None = None, self_state: bool = False,
                     step_frames: int = STEP_FRAMES) -> Game:
-    from uranium import maps
+    from uranium import decisions, maps
     from uranium import shard as sh
     from uranium.shard.feed import SELF, game_info_msg
 
     meta = reader.meta(entry) if meta is None else meta
     n = sh.train_steps(entry.n_steps, step_frames, sh.last_stored_frame(meta) if sh.needs_mid(step_frames) else None)
     result, term_known = outcome(meta)
+    rec = reader.record(entry)
     g = Game(ctx, game_info_msg(meta, SELF), label.Commands.from_blob(reader.cmd(entry)), n, result=result, term_known=term_known,
              step_frames=step_frames, pre=pre, events=reader.event(entry), self_state=self_state,
-             map_family=maps.family_index(str(meta.get("map_family", ""))))
+             map_family=maps.family_index(str(meta.get("map_family", ""))),
+             recorded=None if rec is None else decisions.Record(rec).label_steps(n, step_frames))
     for i in range(len(entry.bundles)):
         grid, mid = reader.bundle(entry, i, mid=True)
         g.push_bundle(grid, mid)

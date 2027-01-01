@@ -656,9 +656,14 @@ void build(const UrWm& wm, const UrWmGameSpec& sp, UrWmGame& g) {
     g.priv.assign(static_cast<size_t>(g.n) * g.n_priv, 0);
     g.have.assign(g.n, 0);
     g.labels.resize(g.n);
-    UrLabelCounts counts{};
-    int32_t r = ur_label_steps(&wm.label_fe, sp.cmds, g.n, g.S, 0, nullptr, g.labels.data(), &counts);
-    if (r < 0) throw Fail{UR_WM_ERR_LABEL, "label steps " + std::to_string(r)};
+    int32_t r = 0;
+    if (sp.labels) {
+        std::copy(sp.labels, sp.labels + g.n, g.labels.begin());
+    } else {
+        UrLabelCounts counts{};
+        r = ur_label_steps(&wm.label_fe, sp.cmds, g.n, g.S, 0, nullptr, g.labels.data(), &counts);
+        if (r < 0) throw Fail{UR_WM_ERR_LABEL, "label steps " + std::to_string(r)};
+    }
     g.target.assign(g.n, ActTarget{});
     g.lookups.assign(g.n, {});
     for (uint32_t i = 0; i < g.n; ++i) {
@@ -788,7 +793,8 @@ const UrLayoutEntry kWmLayout[] = {
     UR_LAYOUT(UrWmDims, privileged), UR_LAYOUT(UrWmDims, self_scalar), UR_LAYOUT(UrWmDims, self_visible), UR_LAYOUT(UrWmDims, self_map),
     UR_LAYOUT(UrWmDims, self_total), UR_LAYOUT(UrWmDims, reserved),
     UR_LAYOUT(UrWmGameSpec, game_info), UR_LAYOUT(UrWmGameSpec, game_info_len), UR_LAYOUT(UrWmGameSpec, pre), UR_LAYOUT(UrWmGameSpec, cmds),
-    UR_LAYOUT(UrWmGameSpec, events), UR_LAYOUT(UrWmGameSpec, events_len), UR_LAYOUT(UrWmGameSpec, map_family),
+    UR_LAYOUT(UrWmGameSpec, events), UR_LAYOUT(UrWmGameSpec, events_len), UR_LAYOUT(UrWmGameSpec, labels),
+    UR_LAYOUT(UrWmGameSpec, map_family),
     UR_LAYOUT(UrWmGameSpec, step_frames), UR_LAYOUT(UrWmGameSpec, n_steps), UR_LAYOUT(UrWmGameSpec, flags), UR_LAYOUT(UrWmGameSpec, result),
     UR_LAYOUT(UrWmGameSpec, term_known), UR_LAYOUT(UrWmGameSpec, reserved),
     UR_LAYOUT(UrWmRegions, main_x), UR_LAYOUT(UrWmRegions, main_y), UR_LAYOUT(UrWmRegions, natural_x), UR_LAYOUT(UrWmRegions, natural_y),
