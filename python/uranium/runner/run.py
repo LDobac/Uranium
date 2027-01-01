@@ -24,6 +24,7 @@ QUARANTINED = "configuration quarantined"
 HOSTD_LOST = "hostd lost"
 BRIDGE_NEVER_CONNECTED = "bridge never connected"
 SESSION_LOST = "session lost"
+ONLY_LOST_LEFT = 4
 CAPACITY_PAUSE_S = 2.0
 FREED_WAIT_S = 0.2
 CONNECT_TIMEOUT_S = 10.0
@@ -650,6 +651,8 @@ def run_plan(plan_path: Path, out: Path, hosts: list[HostEntry], agent: dict | N
         log(f"[run] {missing} session results missing (020-R13)")
     left = len(jobs) - len(settled_games(plan, out, redo_lost))
     log(f"[run] {left} games without a final record" if left else "[run] all games recorded")
+    if left and len(done_games(read_records(games_path))) == len(jobs) and not sh.queue.stopping.is_set():
+        return ONLY_LOST_LEFT
     return 1 if left else 0
 
 

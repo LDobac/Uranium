@@ -485,7 +485,7 @@ def test_041_r40_merge_leaves_out_finished_games_with_a_lost_session(tmp_path, m
     assert got == {1: ("Finished", None, None), 2: lost, 3: ("Finished", None, None), 4: lost, 5: lost, 6: lost}
     assert sorted(p.name for p in (rd / "replays").iterdir()) == ["g1.rep", "g3.rep"]
     assert sorted((s["game_id"], s["slot"]) for s in jsonl(rd / "results.jsonl")) == [(1, 0), (3, 0), (3, 1)]
-    assert "2 of 6 games final" in (rd / "summary.md").read_text(encoding="utf-8") and "041-R40): 4 games" in (rd / "summary.md").read_text(encoding="utf-8")
+    assert "2 of 6 games final" in (rd / "summary.md").read_text(encoding="utf-8") and "041-R40): 4 games: g2 (part 1, 1 tries), g4" in (rd / "summary.md").read_text(encoding="utf-8")
     assert "2 of 6 final" in D.status(rd)
     assert raw == ((pd / "games.jsonl").read_bytes(), (pd / "results.jsonl").read_bytes())
     monkeypatch.setattr(T, "scan_bytes", lambda data: {"sha256": "0", "error": "fake"})
@@ -518,8 +518,7 @@ def breaking_game(broken: set[tuple[int, int]], played: list):
     return play_game
 
 
-@pytest.mark.cpp
-def test_041_r40_play_repeats_a_finished_game_with_one_broken_session(tmp_path, monkeypatch):
+def breaking_host(tmp_path, monkeypatch, run_game):
     from test_runner_run import SpecTag
     from uranium.hostd import server
     from uranium.hostd.config import Config
@@ -528,11 +527,8 @@ def test_041_r40_play_repeats_a_finished_game_with_one_broken_session(tmp_path, 
     real = ag.LocalAgent.__init__
     monkeypatch.setattr(ag.LocalAgent, "__init__", lambda self, listen, results, public=None, policies=None:
                         real(self, "127.0.0.1:0", results, None, {"t0": SpecTag()}))
-    rnd = t0_round(tmp_path)
-    rd, plan = rnd.dir, rnd.plan
-    played: list = []
     h = server.Host(Config(listen="127.0.0.1:0", bwapi_dir=tmp_path, bridge_lib=tmp_path, data_dir=tmp_path, maps_dir=tmp_path, max_games=2,
-                           work_dir=tmp_path / "w", oss_bots_dir=None), None, breaking_game({(plan.seed_of(3), 1)}, played))
+                           work_dir=tmp_path / "w", oss_bots_dir=None), None, run_game)
     srv = server.listen("127.0.0.1:0")
 
     def accept():
@@ -544,7 +540,60 @@ def test_041_r40_play_repeats_a_finished_game_with_one_broken_session(tmp_path, 
             threading.Thread(target=server.Connection(h, sock).serve, daemon=True).start()
 
     threading.Thread(target=accept, daemon=True).start()
-    addr = f"127.0.0.1:{srv.getsockname()[1]}"
+    return h, srv, f"127.0.0.1:{srv.getsockname()[1]}"
+
+
+@pytest.mark.cpp
+def test_041_r40_play_goes_on_after_a_game_that_keeps_losing_its_session(tmp_path, monkeypatch, capsys):
+    rnd = t0_round(tmp_path)
+    rd, plan = rnd.dir, rnd.plan
+    played: list = []
+    h, srv, addr = breaking_host(tmp_path, monkeypatch, breaking_game({(plan.seed_of(3), 1)}, played))
+    cfg = cfg_of(tmp_path)
+    try:
+        for tries in (1, 2, 3):
+            assert play(cfg, rnd, [1, 2], addr) == 1
+            assert not (D.part_dir(rd, 1) / "DONE").exists() and (D.part_dir(rd, 2) / "DONE").exists() and not (rd / "DONE").exists()
+            assert len(run.read_records(D.part_dir(rd, 2) / "games.jsonl")) == 3
+            assert f"041-R40): 1 games: g3 (part 1, {tries} tries)" in (rd / "summary.md").read_text(encoding="utf-8")
+            g3 = jsonl(rd / "games.jsonl")[2]
+            assert (g3["game_id"], g3["outcome"], g3["no_result"]) == (3, "Aborted", "session lost")
+            said = "".join(capsys.readouterr())
+            assert "part 1: 2 of 3 final, 1 left out for a session lost mid-game: [3], going on" in said and "not done, left out" in said
+            assert "part 1: 2 of 3 final, 1 left out" in D.status(rd)
+        assert len(played) == 8 and not (rd / "replays" / "g3.rep").exists()
+        h.run_game = breaking_game(set(), played)
+        assert play(cfg, rnd, [1, 2], addr) == 0 and (rd / "DONE").exists() and len(played) == 9
+        assert "lost mid-game" not in (rd / "summary.md").read_text(encoding="utf-8")
+    finally:
+        srv.close()
+
+
+@pytest.mark.cpp
+def test_041_r40_a_stop_request_still_stops_with_a_lost_game_left(tmp_path, monkeypatch):
+    rnd = t0_round(tmp_path, 1)
+    plan = rnd.plan
+    played: list = []
+    _, srv, addr = breaking_host(tmp_path, monkeypatch, breaking_game({(plan.seed_of(3), 1)}, played))
+    part, out, hosts = rnd.part_plan(1), tmp_path / "out", [P.HostEntry(addr)]
+    try:
+        assert run.run_plan(part, out, hosts, install_signals=False, redo_lost=True) == run.ONLY_LOST_LEFT
+        stop = threading.Event()
+        stop.set()
+        real = run.capabilities
+        monkeypatch.setattr(run, "capabilities", lambda a: (time.sleep(0.6), real(a))[1])
+        n = len(played)
+        assert run.run_plan(part, out, hosts, install_signals=False, redo_lost=True, stop=stop) == 1 and len(played) == n
+    finally:
+        srv.close()
+
+
+@pytest.mark.cpp
+def test_041_r40_play_repeats_a_finished_game_with_one_broken_session(tmp_path, monkeypatch):
+    rnd = t0_round(tmp_path)
+    rd, plan = rnd.dir, rnd.plan
+    played: list = []
+    h, srv, addr = breaking_host(tmp_path, monkeypatch, breaking_game({(plan.seed_of(3), 1)}, played))
     cfg = cfg_of(tmp_path)
     p1 = D.part_dir(rd, 1)
     try:

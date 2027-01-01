@@ -2,7 +2,7 @@
 
 plan: round R plan from config/plans/dagger_round.toml (seed_base 41,000,000 + 1,000 x R, model checkpoint), seed check (050-R19), split into parts.
 play: runs parts on this inference host (own hostd + inference server), one part at a time under a shared drive lock (061-R5), per-game resume (020-R23),
-  a finished game that lost an agent session mid-game is played again (041-R40).
+  a finished game that lost an agent session mid-game is left out and the next part starts; the next play plays it again (041-R40).
 merge: part records into the round folder (games.jsonl, results.jsonl, replays, summary.md, lost-session games left out, DONE when every game has a final record).
 monitor: inference host memory samples (MemAvailable, GPU, inference server RSS), warning under 4 GiB (041-R22 ①).
 """
@@ -424,9 +424,10 @@ def merge(rd: Path) -> dict:
     for k, nums in enumerate(rnd.parts, 1):
         pd = part_dir(rd, k)
         part_plan = load_plan(rnd.part_plan(k))
+        part_records = run.read_records(pd / "games.jsonl")
         part_sessions = [s for s in report.lines(pd / "results.jsonl") if isinstance(s.get("game_id"), int)]
         ended = run.ended_sessions(run.last_attempt_sessions(part_sessions))
-        for pg, r in sorted(run.latest(run.read_records(pd / "games.jsonl")).items()):
+        for pg, r in sorted(run.latest(part_records).items()):
             if not 1 <= pg <= len(nums):
                 raise RoundError(f"part {k}: game {pg} outside its {len(nums)} games")
             n = nums[pg - 1]
@@ -463,12 +464,13 @@ def merge(rd: Path) -> dict:
     tail = ["", f"- round {rnd.round}: {len(final)} of {plan.games()} games final, parts done {parts_done} of {len(rnd.parts)}, "
             f"checkpoint `{rnd.checkpoint}`, seeds {plan.seed_of(1)}..{plan.seed_of(plan.games())}"]
     if lost:
-        tail.append(f"- a session lost mid-game (left out, played again by the next play, 041-R40): {len(lost)} games")
+        tail.append(f"- a session lost mid-game (left out, played again by the next play, 041-R40): {len(lost)} games: "
+                    + ", ".join(f"g{n} (part {games[n]['part']}, {games[n]['hostd_id'] // run.ATTEMPT_STRIDE + 1} tries)" for n in sorted(lost)))
     write_durable(rd / "summary.md", (md + "\n".join(tail + memory_table(rd)) + "\n").encode("utf-8"))
     if done:
         write_durable(rd / "DONE", b"")
     return {"round": rnd.round, "games": plan.games(), "final": len(final), "missing": len(want) - len(final), "seeds_ok": seeds_ok,
-            "parts_done": parts_done, "done": done}
+            "parts_done": parts_done, "lost": sorted(lost), "done": done}
 
 
 def pid_alive(pid: int) -> bool:
@@ -696,6 +698,7 @@ def play(cfg, rnd: Round, order: list[int], o: PlayOpts) -> int:
     monitor.start()
     agent = o.agent if server is None else {"addr": server.addr, "control": server.control}
     stopped = lost = False
+    short: set[int] = set()
     try:
         for k in order:
             pd = part_dir(rd, k)
@@ -733,7 +736,10 @@ def play(cfg, rnd: Round, order: list[int], o: PlayOpts) -> int:
             if fence.lost.is_set():
                 lost = True
                 break
-            if rc != 0:
+            if rc == run.ONLY_LOST_LEFT:
+                short.add(k)
+                log(f"[dagger] part {k}: {part_state(rnd, k)}, going on with the next part (041-R40)")
+            elif rc != 0:
                 stopped = True
                 break
     finally:
@@ -743,30 +749,40 @@ def play(cfg, rnd: Round, order: list[int], o: PlayOpts) -> int:
         log(monitor.line())
     if lost:
         return LOST_EXIT
-    if not all((part_dir(rd, k) / "DONE").exists() for k in range(1, len(rnd.parts) + 1)):
+    if stopped or not all(k in short or (part_dir(rd, k) / "DONE").exists() for k in range(1, len(rnd.parts) + 1)):
         log("[dagger] " + status(rd, cfg).replace("\n", "; "))
         return 130 if stopped else 1
     result = merge(rd)
-    log(f"[dagger] round {result['round']}: {result['final']} of {result['games']} games final, {'DONE' if result['done'] else 'not done'}")
+    log(f"[dagger] round {result['round']}: {result['final']} of {result['games']} games final, {'DONE' if result['done'] else 'not done'}"
+        + (f", left out for a session lost mid-game: {result['lost']}" if result["lost"] else ""))
     return 0 if result["done"] else 1
+
+
+def part_state(rnd: Round, k: int) -> str:
+    nums, pd = rnd.parts[k - 1], part_dir(rnd.dir, k)
+    settled = run.settled_games(load_plan(rnd.part_plan(k)), pd, redo_lost=True)
+    lost = sorted(nums[g - 1] for g in run.done_games(run.read_records(pd / "games.jsonl")) - settled)
+    return f"{len(settled)} of {len(nums)} final" + (f", {len(lost)} left out for a session lost mid-game: {lost}" if lost else "")
+
+
+def lock_state(cfg, rnd: Round, k: int) -> str:
+    if cfg is None:
+        return ""
+    from uranium.storage.lock import peek_lock
+
+    try:
+        h = peek_lock(cfg, lock_name(rnd.round, k))
+        return f", lock {h.host} pid {h.pid} heartbeat {h.heartbeat}" if h else ", no lock"
+    except (OSError, ValueError) as e:
+        return f", lock unreadable: {e}"
 
 
 def status(rd: Path, cfg=None) -> str:
     rnd = load(rd)
     out = [f"round {rnd.round}, checkpoint {rnd.checkpoint}, {rnd.plan.games()} games, seeds {rnd.plan.seed_of(1)}..{rnd.plan.seed_of(rnd.plan.games())}"]
-    for k, nums in enumerate(rnd.parts, 1):
+    for k in range(1, len(rnd.parts) + 1):
         pd = part_dir(rd, k)
-        final = len(run.settled_games(load_plan(rnd.part_plan(k)), pd, redo_lost=True))
-        holder = ""
-        if cfg is not None:
-            from uranium.storage.lock import peek_lock
-
-            try:
-                h = peek_lock(cfg, lock_name(rnd.round, k))
-                holder = f", lock {h.host} pid {h.pid} heartbeat {h.heartbeat}" if h else ", no lock"
-            except (OSError, ValueError) as e:
-                holder = f", lock unreadable: {e}"
-        out.append(f"part {k}: {final} of {len(nums)} final{', DONE' if (pd / 'DONE').exists() else ''}{holder}")
+        out.append(f"part {k}: {part_state(rnd, k)}{', DONE' if (pd / 'DONE').exists() else ''}{lock_state(cfg, rnd, k)}")
     out.append("round DONE" if (rd / "DONE").exists() else "round not merged complete")
     return "\n".join(out)
 
