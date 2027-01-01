@@ -1515,6 +1515,47 @@ def test_041_r40_tries_cut_by_a_dead_inference_server_do_not_count(tmp_path, mon
         srv.close()
 
 
+@pytest.mark.cpp
+def test_041_r40_a_game_aborted_by_a_dead_inference_server_is_played_again(tmp_path, monkeypatch):
+    from dataclasses import replace
+
+    from uranium.runner import agent as ag
+
+    rnd = t0_round(tmp_path, 1)
+    rd, seed = rnd.dir, rnd.plan.seed_of(3)
+    dead = {"on": True}
+    played: list = []
+    cut, whole = breaking_game({(seed, 0), (seed, 1)}, played), breaking_game(set(), played)
+    real = ag.LocalAgent.connected
+
+    def both_cut(cfg, platform, spec, stop):
+        if spec.seed != seed or not dead["on"]:
+            return whole(cfg, platform, spec, stop)
+        r = cut(cfg, platform, spec, stop)
+        return replace(r, outcome="Aborted", reason="launcher exit codes [0, -13]", replay=None)
+
+    def connected(self, game_id, want):
+        if dead["on"] and game_id % run.ATTEMPT_STRIDE == 3:
+            raise BrokenPipeError("inference server gone")
+        return real(self, game_id, want)
+
+    h, srv, addr = breaking_host(tmp_path, monkeypatch, both_cut)
+    monkeypatch.setattr(ag.LocalAgent, "connected", connected)
+    cfg = cfg_of(tmp_path)
+    try:
+        for i in range(5):
+            assert play(cfg, rnd, [1], addr) != 0 and not (rd / "DONE").exists() and not (D.part_dir(rd, 1) / "DONE").exists()
+            h.aborts.clear()
+        merged = D.merge(rd)
+        assert merged["final"] == rnd.plan.games() - 1 and merged["gave_up"] == [] and not merged["done"]
+        dead["on"] = False
+        n = len(played)
+        assert play(cfg, rnd, [1], addr) == 0 and (rd / "DONE").exists() and [s for s, _ in played[n:]] == [seed]
+        assert [g["outcome"] for g in jsonl(rd / "games.jsonl")] == ["Finished"] * rnd.plan.games() and (rd / "replays" / "g3.rep").exists()
+    finally:
+        srv.close()
+
+
 def test_041_r40_games_given_up_while_others_are_redone_join_the_list_once(tmp_path):
     rnd = t0_round(tmp_path, 1)
     rd, bad = rnd.dir, ["lost"] * 4

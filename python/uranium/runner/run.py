@@ -53,7 +53,7 @@ def is_final(rec: dict) -> bool:
     detail = rec.get("detail") or ""
     if rec.get("outcome") == "Rejected" and detail.startswith(QUARANTINED):
         return False
-    return not (rec.get("outcome") == "Aborted" and (detail.startswith(HOSTD_LOST) or detail.startswith(BRIDGE_NEVER_CONNECTED)))
+    return not (rec.get("outcome") == "Aborted" and (rec.get(AGENT_GONE) or detail.startswith(HOSTD_LOST) or detail.startswith(BRIDGE_NEVER_CONNECTED)))
 
 
 def read_records(path: Path) -> list[dict]:
