@@ -167,6 +167,34 @@ def opponent_crashes(ledger: list[dict]) -> set[int]:
     return out
 
 
+def broken_records(job: Path, results: list[dict]) -> bool:
+    return bool(getattr(results, "skipped", [])) or any((Path(job) / "results").glob("*.jsonl.corrupt*"))
+
+
+def short_games(plan: dict, stage: int, ledger: list[dict], results: list[dict]) -> dict[int, bool]:
+    last: dict[int, dict] = {}
+    for g in ledger:
+        if stage_of(g["game_id"]) == stage:
+            k = game_key(g["game_id"])
+            if k not in last or g["game_id"] >= last[k]["game_id"]:
+                last[k] = g
+    seen: dict[int, int] = {}
+    ended: dict[int, int] = {}
+    for r in results:
+        i = r["game_id"]
+        seen[i] = seen.get(i, 0) + 1
+        ended[i] = ended.get(i, 0) + (r.get("end_frame") is not None and not r.get("error"))
+    out, n = {}, 0
+    for m in plan["matchup"]:
+        need = sum(m[p]["kind"] != "oss" for p in ("p0", "p1"))
+        for _ in range(m["games"]):
+            n += 1
+            g = last.get(stage * STAGE_BASE + n)
+            if g is not None and g.get("outcome") == "Finished" and ended.get(g["game_id"], 0) < need:
+                out[stage * STAGE_BASE + n] = seen.get(g["game_id"], 0) < need
+    return out
+
+
 def ledger_backends(ledger: list[dict]) -> dict[str, int]:
     out: dict[str, int] = {}
     for g in ledger:

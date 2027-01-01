@@ -1,5 +1,6 @@
 import json
 import tomllib
+from pathlib import Path
 
 import pytest
 
@@ -133,6 +134,71 @@ def test_t1_table_drops_opponent_crash_games_050_r9(tmp_path):
     assert (uab_z["bot"], uab_z["n"], uab_z["won"], uab_z["missing"]) == ("ualbertabot", 2, 1, 16)
     assert (uab_p["n"], uab_p["won"], uab_p["surrender_wins"], uab_p["invalid"]) == (1, 1, 1, 1)
     assert t["table"]["total"]["won"] == 2 and t["table"]["total"]["n"] == 3
+
+
+def lost_row(n: int, **kw) -> dict:
+    return {**row(n, None), "end_frame": None, "reason": "Disconnected", "error": "io", **kw}
+
+
+def other(n: int, **kw) -> dict:
+    return {"game_id": 100000 + n, "slot": 1, "won": None, "reason": "Elimination", "end_frame": 1440 * n, "error": None, **kw}
+
+
+def finished(*ns: int) -> list[dict]:
+    return [{"game_id": 100000 + n, "outcome": "Finished", "detail": None} for n in ns]
+
+
+def one_table(job: Path, tmp_path: Path, pid: str) -> dict:
+    return tables.job_tables(job, tmp_path / "cache", lin=LIN)[f"{job.name}/{pid}"]
+
+
+def test_t1_table_leaves_out_a_lost_session_050_r9(tmp_path, capsys):
+    job = make_job(tmp_path, "t1_bc", [row(1, True), row(2, False), lost_row(3)], finished(1, 2, 3, 4))
+    s = one_table(job, tmp_path, "t1_bc")
+    t = s["table"]["total"]
+    assert (t["won"], t["draw"], t["lost"], t["n"], t["invalid"]) == (1, 0, 1, 2, 2)
+    assert s["void"] == {"opponent crash": [], "session lost": [100003, 100004]} and s["unclear_games"] == []
+    assert t["missing"] == s["games_planned"] - 4
+    tables.print_tables({"x": s})
+    assert "session lost 2 (100003, 100004)" in capsys.readouterr().out
+
+
+def test_winrate_table_leaves_out_either_sides_lost_session_050_r9(tmp_path):
+    rows = [row(1, True), other(1), row(2, None), other(2), row(3, True), other(3, end_frame=None, error="io"), lost_row(4), other(4), row(5, True)]
+    job = make_job(tmp_path, "tvz_bc", rows, finished(1, 2, 3, 4, 5))
+    s = one_table(job, tmp_path, "tvz_bc")
+    t = s["table"]["total"]
+    assert (t["won"], t["draw"], t["lost"], t["n"], t["invalid"]) == (1, 1, 0, 2, 3)
+    assert s["invalid_games"] == s["void"]["session lost"] == [100003, 100004, 100005]
+
+
+def test_only_the_last_attempt_decides_a_lost_session_050_r9(tmp_path):
+    again = 10_000_000
+    rows = [lost_row(1), {**row(1, True), "game_id": again + 100001}, row(2, True), {**lost_row(2), "game_id": again + 100002}]
+    led = finished(1, 2) + [{**g, "game_id": again + g["game_id"]} for g in finished(1, 2)]
+    s = one_table(make_job(tmp_path, "t1_bc", rows, led), tmp_path, "t1_bc")
+    assert s["void"]["session lost"] == [100002] and (s["table"]["total"]["won"], s["table"]["total"]["n"]) == (1, 1)
+
+
+def test_missing_record_next_to_a_broken_line_is_kept_and_listed_050_r9(tmp_path, capsys):
+    job = make_job(tmp_path, "tvz_bc", [row(1, True), row(2, True), other(2, end_frame=None, error="io")], finished(1, 2))
+    with open(job / "results" / "h.jsonl", "ab") as f:
+        f.write(b'{"game_id": 100001, "slo\n')
+    s = one_table(job, tmp_path, "tvz_bc")
+    assert s["unclear_games"] == [100001] and s["void"]["session lost"] == [100002]
+    assert (s["table"]["total"]["won"], s["table"]["total"]["n"]) == (1, 1)
+    tables.print_tables({"x": s})
+    assert "check the raw records: 100001" in capsys.readouterr().out
+
+
+def test_missing_record_with_a_kept_corrupt_original_is_kept_and_listed_050_r9(tmp_path):
+    job = make_job(tmp_path, "tvz_bc", [row(1, True), row(2, True), other(2)], finished(1, 2))
+    lost = one_table(job, tmp_path, "tvz_bc")
+    assert lost["void"]["session lost"] == [100001] and lost["unclear_games"] == []
+    (job / "results" / "h.jsonl.corrupt-20261113").write_bytes(b"\0" * 8)
+    s = one_table(job, tmp_path, "tvz_bc")
+    assert s["unclear_games"] == [100001] and s["invalid_games"] == []
+    assert (s["table"]["total"]["won"], s["table"]["total"]["n"]) == (2, 2)
 
 
 def test_winrate_table_tvz_050_r9(tmp_path):

@@ -307,13 +307,28 @@ def game_keys(plan: dict) -> dict[tuple, int]:
     return out
 
 
+def void_games(job: Path, plan: dict, stage: int, ledger: list[dict], results: list[dict]) -> tuple[dict[str, list[int]], list[int]]:
+    crash = {g for g in ec.opponent_crashes(ledger) if ec.stage_of(g) == stage}
+    short = {g: no_row for g, no_row in ec.short_games(plan, stage, ledger, results).items() if g not in crash}
+    broken = ec.broken_records(job, results)
+    unclear = {g for g, no_row in short.items() if no_row and broken}
+    return {"opponent crash": sorted(crash), "session lost": sorted(short.keys() - unclear)}, sorted(unclear)
+
+
+def print_voids(s: dict) -> None:
+    if any(s["void"].values()):
+        print("void games, left out of wins, draws, losses and the denominator: "
+              + ", ".join(f"{why} {len(g)} ({', '.join(map(str, g))})" for why, g in s["void"].items() if g))
+    if s["unclear_games"]:
+        print(f"a session record is missing and the job has broken record lines; kept as recorded, check the raw records: {', '.join(map(str, s['unclear_games']))}")
+
+
 def subset_tables(job: Path, plan_id: str, lin: dict | None = None, cache: Path | None = None, ops: str = "live") -> dict:
     lin = lin or lineage.load_lineage()
     target = tomllib.loads(lineage.render(lin, plan_id, "checkpoints/subset/ckpt-0", plan_id))
     want = game_keys(target)
     rows_all = ec.read_results(job)
     ledger = ec.read_ledger(job)
-    invalid = ec.opponent_crashes(ledger)
     skipped = ec.skipped_lines(rows_all, ledger)
     for k, f, plan in ec.job_stages(job):
         if ec.is_branch_plan(plan):
@@ -328,10 +343,13 @@ def subset_tables(job: Path, plan_id: str, lin: dict | None = None, cache: Path 
             raise lineage.Refused(f"{job.name} stage {plan['name']}: zero_last_failed differs from plan {plan_id} (recorded {rec_zlf})")
         src = ec.model_rows(rows_all, k)
         rows = {m: src[have[key]] for key, m in want.items() if have[key] in src}
-        bad = {ec.STAGE_BASE + m for key, m in want.items() if k * ec.STAGE_BASE + have[key] in invalid}
+        void, unclear = void_games(job, plan, k, ledger, rows_all)
+        here = {k * ec.STAGE_BASE + have[key]: ec.STAGE_BASE + m for key, m in want.items()}
+        void = {why: sorted(here[g] for g in games if g in here) for why, games in void.items()}
+        bad = {g for games in void.values() for g in games}
         res = {"job": job.name, "stage": k, "plan_file": f.name, "plan": plan_id, "kind": "winrate", "subset_of": plan["name"],
                "protocol": None, "conditions_sha256": lin["plan"][plan_id]["conditions_sha256"], "plan_sha256": ec.file_sha256(f),
-               "games_planned": len(want), "rows": len(rows), "invalid_games": sorted(bad),
+               "games_planned": len(want), "rows": len(rows), "invalid_games": sorted(bad), "void": void, "unclear_games": sorted(here[g] for g in unclear if g in here),
                "skipped_lines": skipped,
                "checkpoints": sorted({r["model"].get("checkpoint") for r in rows.values()}),
                "zero_last_failed": sorted({r["model"].get("zero_last_failed") for r in rows.values()}, key=str),
@@ -353,7 +371,6 @@ def job_tables(job: Path, cache: Path, override: dict[str, str] | None = None, l
     lin = lin or lineage.load_lineage()
     rows_all = ec.read_results(job)
     ledger = ec.read_ledger(job)
-    invalid = ec.opponent_crashes(ledger)
     skipped = ec.skipped_lines(rows_all, ledger)
     rec = lineage.read_record(job)
     out = {}
@@ -365,6 +382,8 @@ def job_tables(job: Path, cache: Path, override: dict[str, str] | None = None, l
             continue
         kind, pid = stage_kind(lin, plan, override or {})
         rows = ec.model_rows(rows_all, k)
+        void, unclear = void_games(job, plan, k, ledger, rows_all)
+        invalid = {g for games in void.values() for g in games}
         res = {"job": job.name, "stage": k, "plan_file": f.name, "plan": pid, "kind": kind,
                "protocol": None if rec is None else {
                    "lineage": rec.get("lineage"), "point": rec.get("point"), "checkpoint_sha256": rec.get("checkpoint_sha256"),
@@ -372,7 +391,7 @@ def job_tables(job: Path, cache: Path, override: dict[str, str] | None = None, l
                    "platforms": sorted({h.get("platform") or "?" for h in rec.get("hosts", [])}), "t1_platforms": rec.get("t1_platforms")},
                "conditions_sha256": lineage.conditions_sha256(plan, pid is not None and lineage.is_gate(lin, pid)), "plan_sha256": ec.file_sha256(f),
                "games_planned": sum(m["games"] for m in plan["matchup"]), "rows": len(rows),
-               "invalid_games": sorted(g for g in invalid if ec.stage_of(g) == k),
+               "invalid_games": sorted(invalid), "void": void, "unclear_games": unclear,
                "skipped_lines": skipped,
                "checkpoints": sorted({r["model"].get("checkpoint") for r in rows.values()}),
                "zero_last_failed": sorted({r["model"].get("zero_last_failed") for r in rows.values()}, key=str),
@@ -471,6 +490,7 @@ def print_tables(res: dict) -> None:
                 print(f"  {r}: {_pct(v['won'], v['n'])}, {v['draw']} draws")
             v = t["total"]
             print(f"total: {_pct(v['won'], v['n'])}, {v['draw']} draws, invalid {v['invalid']}, missing {v['missing']}")
+        print_voids(s)
         if s.get("teacher_mode"):
             print_teacher_mode(s["teacher_mode"])
         if s["inference"]:
