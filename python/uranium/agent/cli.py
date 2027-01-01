@@ -81,6 +81,7 @@ def run(a) -> int:
             for r in serve.step(500):
                 done += r.started
                 print(json.dumps(r.record()), flush=True)
+        serve.close()
         if control is not None:
             control.close()
         stats = {"stats": s.stats()}

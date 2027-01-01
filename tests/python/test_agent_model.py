@@ -17,6 +17,8 @@ from uranium.model.batch import ObsBatch
 from uranium.model.config import UraniumNetConfig
 from uranium.model.core import State
 from uranium.model.heads import table_columns
+from uranium.measure.scout import KEYS
+from uranium.measure.session import SessionMetrics
 from uranium.model.net import UraniumNet
 from uranium.step import STEP_FRAMES
 
@@ -88,8 +90,12 @@ def test_model_policy_answers_six_frame_steps_032_r9_031_r9_020_r5(tmp_path):
         for m in out:
             body, _ = decode(m)
             assert int(body["advance_frames"]) == STEP_FRAMES and int(body["surrender"]) == 0
-    rec = p.end(gs[0], sv.Result(7, 1, True))
+    m = SessionMetrics.for_game(gs[0].info)
+    assert p.wants_metrics(gs[0])
+    rec = p.end(gs[0], sv.Result(7, 1, True, metrics=m.record()))
     sha = read_weights(str(ck)).sha256
+    assert list(rec["model"]) == ["checkpoint", "sample", "decisions", *KEYS, "ops", "rush_combat"]
+    assert (rec["model"]["checkpoint"], rec["model"]["sample"], rec["model"]["decisions"]) == (f"ckpt-3@{sha[:12]}", "stochastic", 4)
     assert rec["policy"] == "model" and rec["policy_version"] == f"ckpt-3@{sha[:12]}:stochastic"
     assert rec["decisions"] == 4 and rec["feature_errors"] == 0 and rec["policy_versions"] == [[0, f"ckpt-3@{sha[:12]}"]]
     assert sum(rec["exec_rejected"].values()) <= 4 and rec["act_ms"]["p50"] > 0

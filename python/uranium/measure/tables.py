@@ -13,6 +13,7 @@ from uranium.measure import eval_common as ec
 from uranium.measure import lineage
 
 INF = 10**9
+SESSION_KEYS = frozenset(("held_8m", "held_s", "bunker_unit_3m", "bunker_unit_4m", "scv_8m_16"))
 
 
 def rush_table(stage: int, plan: dict, rows: dict[int, dict], invalid: set[int], dumps: dict[int, Path]) -> dict:
@@ -22,13 +23,14 @@ def rush_table(stage: int, plan: dict, rows: dict[int, dict], invalid: set[int],
     for c in ("early", "late"):
         g = [(n, r) for n, r in sorted(rows.items()) if cond[n] == c and stage * 100000 + n not in invalid]
         an = {n: ec.analyze_both(dumps[n], r.get("slot", 0)) if n in dumps else (None, None, None) for n, r in g}
-        m = [r["model"] for _, r in g]
+        known = [(r["model"], r.get("won")) for _, r in g if "metrics_error" not in r["model"]]
+        m = [x for x, _ in known]
         first = [an[n][0] for n, _ in g]
         bunker_s = [x.get("bunker_s") for x in m]
         out[c] = {
             "n": len(g),
             "held_8m": sum(1 for x in m if (x.get("scv_8m") or 0) >= 8),
-            "held_8m_winpass": sum(1 for x, (_, r) in zip(m, g) if (x["scv_8m"] >= 8 if x.get("scv_8m") is not None else bool(r.get("won")))),
+            "held_8m_winpass": sum(1 for x, won in known if (x["scv_8m"] >= 8 if x.get("scv_8m") is not None else bool(won))),
             "held_s": sum(1 for x in m if (x.get("scv_min_1m") or 0) > 4),
             "scout_3m": sum(1 for n, _ in g if an[n][1] is not None),
             "scout_3m_fixed": sum(1 for n, _ in g if an[n][2] is not None),
@@ -40,6 +42,7 @@ def rush_table(stage: int, plan: dict, rows: dict[int, dict], invalid: set[int],
             "scv_4m_p50_known": ec.median([x["scv_4m"] for x in m if x.get("scv_4m") is not None]),
             "won": sum(1 for _, r in g if r.get("won") is True),
             "dumped": sum(1 for f in first if f is not None),
+            **ec.metrics_missing([r["model"] for _, r in g]),
             "invalid": sum(1 for n, x in cond.items() if x == c and stage * 100000 + n in invalid),
         }
     return out
@@ -51,7 +54,8 @@ def macro_table(stage: int, plan: dict, rows: dict[int, dict], invalid: set[int]
     for o in dict.fromkeys(opp):
         g = [(n, r) for n, r in sorted(rows.items()) if opp[n - 1] == o and stage * 100000 + n not in invalid]
         first = [ec.analyze(dumps[n], r.get("slot", 0))[0] if n in dumps else None for n, r in g]
-        m = [r["model"] for _, r in g]
+        known = [(r["model"], r.get("won")) for _, r in g if "metrics_error" not in r["model"]]
+        m = [x for x, _ in known]
         w = sum(1 for _, r in g if r["won"])
         d = sum(1 for _, r in g if r["won"] is None)
         out[o] = {
@@ -60,13 +64,24 @@ def macro_table(stage: int, plan: dict, rows: dict[int, dict], invalid: set[int]
             "bunker_unit_4m": sum(1 for x in m if x.get("bunker_s") is not None and x["bunker_s"] < 240),
             "cc_order_5m": sum(1 for f in first if f and f.get(ec.CC, INF) <= 5 * 60 * ec.FPS),
             "scv_8m_16": sum(1 for x in m if (x.get("scv_8m") or 0) >= 16),
-            "scv_8m_16_winpass": sum(1 for x, (_, r) in zip(m, g) if (x["scv_8m"] >= 16 if x.get("scv_8m") is not None else r.get("won") is True)),
+            "scv_8m_16_winpass": sum(1 for x, won in known if (x["scv_8m"] >= 16 if x.get("scv_8m") is not None else won is True)),
             "won": w, "draw": d, "lost": len(g) - w - d,
             "dumped": sum(1 for f in first if f is not None),
+            **ec.metrics_missing([r["model"] for _, r in g]),
         }
     tot = {k: sum(v[k] for v in out.values()) for k in ("n", "bunker_order_4m", "bunker_unit_4m", "cc_order_5m", "scv_8m_16", "scv_8m_16_winpass", "won", "draw", "lost", "dumped")}
-    out["total"] = tot
+    lost = sum(v.get("metrics_missing", 0) for v in out.values())
+    out["total"] = {**tot, "metrics_missing": lost} if lost else tot
     return out
+
+
+def _count(v: dict, key: str) -> list[int]:
+    return [v[key], v["n"] - (v.get("metrics_missing", 0) if key in SESSION_KEYS else 0)]
+
+
+def _lost(v: dict) -> str:
+    k = v.get("metrics_missing", 0)
+    return f" | session metrics lost in {k} of {v['n']} games, left out of held, bunker_unit and scv" if k else ""
 
 
 def _blocks(plan: dict):
@@ -270,7 +285,8 @@ def stage_ops(rows: dict[int, dict], source: str) -> dict:
         raise UnknownPlan(f"--ops {source}: one of {', '.join(OPS_SOURCES)}")
     if source == "off":
         return {}
-    values = {n: {"ops": r["model"].get("ops"), "rush_combat": r["model"].get("rush_combat")} for n, r in rows.items() if r["model"].get("ops") is not None}
+    values = {n: {"ops": r["model"].get("ops"), "rush_combat": r["model"].get("rush_combat")} for n, r in rows.items()
+              if r["model"].get("ops") is not None and "metrics_error" not in r["model"]}
     ops, rush = ops_tables(rows, values)
     return {"ops_source": source, "ops": ops, "rush_combat": rush}
 
@@ -403,9 +419,9 @@ def job_tables(job: Path, cache: Path, override: dict[str, str] | None = None, l
             dumps = ec.dump_stage(job / plan["name"], sorted(rows), cache / job.name / plan["name"])
             res["table"] = rush_table(k, plan, rows, invalid, dumps) if kind == "rush" else macro_table(k, plan, rows, invalid, dumps)
             if kind == "rush":
-                res["counts"] = {c: {key: [v[key], v["n"]] for key in ("held_8m", "held_s", "scout_3m", "scout_3m_fixed", "bunker_order_3m", "bunker_order_4m", "bunker_unit_3m", "bunker_unit_4m", "won")} for c, v in res["table"].items()}
+                res["counts"] = {c: {key: _count(v, key) for key in ("held_8m", "held_s", "scout_3m", "scout_3m_fixed", "bunker_order_3m", "bunker_order_4m", "bunker_unit_3m", "bunker_unit_4m", "won")} for c, v in res["table"].items()}
             else:
-                res["counts"] = {o: {key: [v[key], v["n"]] for key in ("bunker_order_4m", "bunker_unit_4m", "cc_order_5m", "scv_8m_16", "won")} for o, v in res["table"].items()}
+                res["counts"] = {o: {key: _count(v, key) for key in ("bunker_order_4m", "bunker_unit_4m", "cc_order_5m", "scv_8m_16", "won")} for o, v in res["table"].items()}
         elif kind == "t1":
             res["table"] = t1_table(k, plan, rows, invalid)
             res["counts"] = {b: {"won": [v["won"], v["n"]]} for b, v in {**res["table"]["bots"], "total": res["table"]["total"]}.items()}
@@ -469,11 +485,11 @@ def print_tables(res: dict) -> None:
             print("cond | n | held_8m (scv_8m>=8) | held_s (scv_min_1m>4) | scout<3:00 (old) | scout<3:00 fixed | bunker_order<3:00 | bunker_order<4:00 | bunker_unit<3:00 | bunker_unit<4:00 | scv_4m p50 | won | dumped | invalid")
             for c, v in t.items():
                 s4 = "-" if v["scv_4m_p50"] is None else f"{v['scv_4m_p50']:.0f}"
-                print(f"{c} | {v['n']} | {v['held_8m']} | {v['held_s']} | {v['scout_3m']} | {v['scout_3m_fixed']} | {v['bunker_order_3m']} | {v['bunker_order_4m']} | {v['bunker_unit_3m']} | {v['bunker_unit_4m']} | {s4} | {v['won']} | {v['dumped']} | {v['invalid']}")
+                print(f"{c} | {v['n']} | {v['held_8m']} | {v['held_s']} | {v['scout_3m']} | {v['scout_3m_fixed']} | {v['bunker_order_3m']} | {v['bunker_order_4m']} | {v['bunker_unit_3m']} | {v['bunker_unit_4m']} | {s4} | {v['won']} | {v['dumped']} | {v['invalid']}{_lost(v)}")
         elif s["kind"] == "macro":
             print("opponent | n | bunker_order<4:00 | bunker_unit<4:00 | CC order<=5:00 | scv_8m>=16 | won/draw/lost | dumped")
             for o, v in t.items():
-                print(f"{o} | {v['n']} | {v['bunker_order_4m']} | {v['bunker_unit_4m']} | {v['cc_order_5m']} | {v['scv_8m_16']} | {v['won']}/{v['draw']}/{v['lost']} | {v['dumped']}")
+                print(f"{o} | {v['n']} | {v['bunker_order_4m']} | {v['bunker_unit_4m']} | {v['cc_order_5m']} | {v['scv_8m_16']} | {v['won']}/{v['draw']}/{v['lost']} | {v['dumped']}{_lost(v)}")
         elif s["kind"] == "t1":
             print("bot | race | n valid | won | draw | lost | surrender-wins | minutes p50 | invalid | missing")
             for v in t["blocks"]:

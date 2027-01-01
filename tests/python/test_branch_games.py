@@ -197,7 +197,7 @@ def test_forced_prefix_then_restore_051_r5_r6_r2_051_ac1_051_ac4(tmp_path):
     assert [x["i"] for x in snap] == [4] and snap[0]["snapshots"] == ["t"] and snap[0]["policy_top"]
     tops = snap[0]["policy_top"]
     assert {a for a, _ in tops} == set(snap[0]["type_mask"]) and [p for _, p in tops] == sorted((p for _, p in tops), reverse=True)
-    assert rec["trunk"]["snapshots"][0]["state_sha256"] == snap[0]["state_sha256"] and set(rec["model"]) >= {"scv_min_1m", "scv_8m"}
+    assert rec["trunk"]["snapshots"][0]["state_sha256"] == snap[0]["state_sha256"] and rec["model"]["decisions"] == rec["decisions"]
     for x, o in zip(lines, outs):
         assert br.act_bytes(x["act"]) == o and x["decision"] is not None and x["forced"] is False
     alt = [{"op": "force", "action": "NoOp", "from_s": 0, "to_s": 0}]

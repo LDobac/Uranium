@@ -390,7 +390,7 @@ def metrics_of(row: dict | None) -> dict | None:
         return None
     m = dict(row["model"])
     hs, h8 = held(m, row.get("won"), row.get("end_frame"))
-    m["held_s"], m["held_8m"] = hs, h8
+    m["held_s"], m["held_8m"] = (None, None) if "metrics_error" in m else (hs, h8)
     return m
 
 
@@ -598,6 +598,17 @@ def opponent_prefix_acts(trunk_acts: Path, branch_acts: Path, f_t: int) -> dict:
     return {"source": "acts", "match": first is None or first > f_t, "first_diff_frame": first}
 
 
+def session_invalid(row: dict, br: dict) -> dict | None:
+    lost = (row.get("model") or {}).get("metrics_error")
+    if br.get("invalid") is not None:
+        return br["invalid"]
+    if row.get("act_error"):
+        return {"reason": "missing_input", "detail": f"model act error: {row['act_error']}"}
+    if br.get("restore_check") is False:
+        return {"reason": "state", "detail": "slot state read after restore differs from the state file (051-R4)"}
+    return {"reason": "missing_input", "detail": f"session metrics lost: {lost}"} if lost else None
+
+
 def branch_rows(job: Job, stage: str) -> list[dict]:
     sd = job.dir / stage
     lines = jsonl(sd / LINES)
@@ -626,11 +637,7 @@ def branch_rows(job: Job, stage: str) -> list[dict]:
                  samples=br.get("samples"), dilution=br.get("dilution"), metrics=metrics_of(row), end=end_result(row, ln["horizon"]))
         e = r["end"]
         r["score"] = None if e is None else (1.0 if e["result"] == "win" else 0.0 if e["result"] == "loss" and e["before_horizon"] else 0.5)
-        inv = br.get("invalid")
-        if inv is None and row.get("act_error"):
-            inv = {"reason": "missing_input", "detail": f"model act error: {row['act_error']}"}
-        if inv is None and br.get("restore_check") is False:
-            inv = {"reason": "state", "detail": "slot state read after restore differs from the state file (051-R4)"}
+        inv = session_invalid(row, br)
         prefix = {"obs": br["prefix"]["obs"], "match": br["prefix"]["match"], "opponent_match": None, "opponent_first_diff_frame": None}
         try:
             rep_t, rep_b = resolve(ln["trunk"]["replay"]), sd / "replays" / f"g{k}.rep"

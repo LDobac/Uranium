@@ -78,6 +78,7 @@ class LocalAgent:
     def close(self) -> None:
         self.stop.set()
         self.thread.join()
+        self.serve.close()
         self.server.close()
 
 

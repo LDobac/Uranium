@@ -1,6 +1,8 @@
 import json
 from dataclasses import asdict, replace
 
+import numpy as np
+
 from uranium.feat import Precompute
 from uranium.measure import ops as O
 from uranium.measure.ops import CARRYING, COMPLETED, CONSTRUCTING, IDLE, LIFTED, LOADED, TRAINING, FieldCheck, Obs, OpsTracker, Unit
@@ -424,7 +426,9 @@ def test_052_r6_t0_session_counts_the_final_observation():
 
     from uranium import proto
     from uranium.agent.policies import T0Policy
-    from uranium.agent.server import Game, Result
+    from uranium.agent.server import Game, Result, final_frame
+    from uranium.measure.scout import KEYS, ScoutTracker
+    from uranium.measure.session import SessionMetrics
 
     class Bot:
         build = "standard"
@@ -444,11 +448,32 @@ def test_052_r6_t0_session_counts_the_final_observation():
         return proto.encode(proto.MSG_RAW_FRAME, body, {"units": np.zeros(0, proto.UNIT)})
 
     pol = T0Policy(hints=None)
-    pol.bots[1], pol.trackers[1] = Bot(), tracker()
-    pol.trackers[1].step(frame(11_000, []))
+    pol.bots[1] = Bot()
+    m = SessionMetrics(ScoutTracker(ME, [ENEMY], None, []), tracker())
+    m.ops.step(frame(11_000, []))
     end = np.zeros(1, proto.GAME_END)
     end[0]["frame"], end[0]["winner"] = 11_520, 0
     msg = proto.encode(proto.MSG_GAME_END, end, {"final_frame": np.frombuffer(raw(11_520), np.uint8)})
     g = Game(session=1, game_id=1, slot=0, mode=0, info=b"")
-    out = pol.end(g, Result(1, 0, True, msg))
+    r = Result(1, 0, True, msg)
+    assert "scripted" not in pol.end(g, r)
+    pol.bots[1], r.metrics = Bot(), m.record(final_frame(r))
+    out = pol.end(g, r)
     assert out["scripted"]["ops"]["end_s"] == 480.0
+    assert list(out["scripted"]) == [*KEYS, "react", "ops", "rush_combat"] and out["scripted"]["react"] is None and out["scripted"]["scv_8m"] == 0
+
+
+def test_052_r6_kept_mineral_line_equals_a_fresh_one():
+    rng = np.random.default_rng(4)
+    kept, fresh = tracker(), tracker()
+    used = 0
+    for i in range(60):
+        units = [cc()] if rng.random() < 0.8 else []
+        units += [field(int(a)) for a in rng.integers(0, 2, 1) * 1500]
+        units.append(unit(5, ME, "Terran_Supply_Depot", (int(rng.integers(30, 40)) * 32, int(rng.integers(28, 36)) * 32)))
+        fresh.line_key = None
+        for t in (kept, fresh):
+            t.step(frame(6 * (i + 1), units))
+        used += bool(kept.line)
+        assert kept.line == fresh.line and kept.record() == fresh.record()
+    assert used > 10

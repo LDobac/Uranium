@@ -143,6 +143,11 @@ def model_rows(rows: list[dict], stage: int) -> dict[int, dict]:
     return {n: r for n, (_, r) in best.items() if not cut_off(r)}
 
 
+def metrics_missing(models: list[dict]) -> dict:
+    n = sum("metrics_error" in m for m in models)
+    return {"metrics_missing": n} if n else {}
+
+
 def read_ledger(job: Path) -> Rows:
     return read_jsonl_dir(job / "games")
 

@@ -423,7 +423,6 @@ class Session:
     cfg: dict | None = None
     snap: object = None
     br: object = None
-    scout: object = None
     trace: dict | None = None
     snaps: list = field(default_factory=list)
 
@@ -595,7 +594,7 @@ class ModelPolicy:
             fe.close()
             raise
         try:
-            extra = self._branch_session(spec, game)
+            extra = self._branch_session(spec)
         except Exception:
             fe.close()
             raise
@@ -605,15 +604,14 @@ class ModelPolicy:
         self._reset_slot(slot)
         self.sessions[game.session] = Session(slot, fe, sampling, SAMPLES[sampling], [[0, self.version]], self.checkpoint, **extra)
 
-    def _branch_session(self, spec, game: Game) -> dict:
+    def _branch_session(self, spec) -> dict:
         text = getattr(spec, "branch", "") if spec is not None else ""
         if not text:
             return {}
         from uranium.agent import branch as br
-        from uranium.measure.scout import ScoutTracker
 
         cfg = json.loads(text)
-        out = {"cfg": cfg, "scout": ScoutTracker.for_game(game.info)}
+        out = {"cfg": cfg}
         if cfg.get("snapshots"):
             out["snap"] = br.Snapper(br.parse_rules(cfg["snapshots"]))
         if cfg.get("line") is not None:
@@ -667,16 +665,17 @@ class ModelPolicy:
                "exec_rejected": dict(sorted(s.rejected.items())), "kernels": self.kernels, "act_ms": _ms(s.act_ms)}
         if s.error is not None:
             out["act_error"] = s.error
+        out["model"] = {"checkpoint": s.versions[-1][1], "sample": s.sampling, "decisions": s.decisions, **(result.metrics or {})}
         if s.cfg is not None:
-            from uranium.agent.policies import final_frame
-
             out["checkpoint_sha256"] = self.sha256
-            out["model"] = s.scout.record(final_frame(result))
             if s.snap is not None:
                 out["trunk"] = {"snapshots": s.snaps}
             if s.br is not None:
                 out["branch"] = s.br.record()
         return out
+
+    def wants_metrics(self, game: Game) -> bool:
+        return True
 
     def act(self, batch: list[Frame]) -> list[bytes | None]:
         self._apply_pending()
@@ -745,7 +744,6 @@ class ModelPolicy:
             if s.cfg is None:
                 continue
             s.trace = {"decision": None, "forced": False}
-            s.scout.step(f.msg)
             b = s.br
             if b is None:
                 if s.snap is not None and rc[i] == 0:

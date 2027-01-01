@@ -109,6 +109,30 @@ def test_bunker_unit_boundaries_050_r7(tmp_path, monkeypatch):
     assert next(iter(m.values()))["table"]["total"]["bunker_unit_4m"] == 2
 
 
+def test_lost_session_metrics_left_out_of_the_denominator_050_r7(tmp_path, monkeypatch, capsys):
+    early = early_games(monkeypatch, 3)
+    rows = [row(early[0], True, scv_8m=10, scv_min_1m=5, bunker_s=170.0, scv_4m=9), row(early[1], False, scv_8m=2, scv_min_1m=1, scv_4m=5),
+            row(early[2], True, metrics_error="x")]
+    res = tables.job_tables(make_job(tmp_path, "rush_check", rows), tmp_path / "cache", lin=LIN)
+    (t,) = res.values()
+    e, c = t["table"]["early"], t["counts"]["early"]
+    assert (e["n"], e["metrics_missing"], e["held_8m_winpass"], e["scv_4m_p50"]) == (3, 1, 1, 7)
+    assert c["held_8m"] == c["held_s"] == c["bunker_unit_3m"] == c["bunker_unit_4m"] == [1, 2] and c["won"] == [2, 3]
+    tables.print_tables(res)
+    assert "session metrics lost in 1 of 3 games" in capsys.readouterr().out
+    res = tables.job_tables(make_job(tmp_path / "m", "macro", [row(1, True, scv_8m=16), row(2, True, metrics_error="x")]), tmp_path / "cache", lin=LIN)
+    (t,) = res.values()
+    assert t["counts"]["total"]["scv_8m_16"] == [1, 1] and t["counts"]["total"]["won"] == [2, 2]
+    assert t["table"]["total"]["metrics_missing"] == 1 and t["table"]["total"]["scv_8m_16_winpass"] == 1
+
+
+def test_partial_session_metrics_are_missing_in_the_ops_table_052_r6():
+    ok = row(1, True, **ops_value(4000))
+    cut = row(2, True, **ops_value(4000), metrics_error="x")
+    t = tables.stage_ops({1: ok, 2: cut}, "live")["ops"]
+    assert (t["all"]["n"], t["all"]["missing"]) == (1, 1)
+
+
 def test_macro_table_050_r8(tmp_path):
     rows = [row(1, True, scv_8m=16, bunker_s=230.0), row(2, None, scv_8m=15, bunker_s=250.0), row(11, False, scv_8m=None, bunker_s=None),
             row(12, True, scv_8m=None, bunker_s=None)]

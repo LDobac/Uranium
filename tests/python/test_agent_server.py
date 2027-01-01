@@ -241,6 +241,9 @@ def test_player_index_from_name_020_r11_020_r16(name, slot, want):
     assert sv.player_index(proto.encode(proto.MSG_GAME_INFO, body, {"players": players}), slot) == want
 
 
+LOG = {"failed_commands": 0, "failed_commands_by": {}, "unit_rejections": 0, "unit_rejections_by": {}, "visibility_violations": 0, "final_frame": None}
+
+
 def test_results_jsonl_fields_020_r11(tmp_path):
     import json
 
@@ -261,7 +264,7 @@ def test_results_jsonl_fields_020_r11(tmp_path):
                                              "enemy_race": "Protoss", "enemy_race_lobby": "Protoss", "winner": 0, "won": True, "reason": "Elimination",
                                              "end_frame": 24, "observations": 3, "error": 0, "frame_digest": "",
                                              "stats": {"game_frames": 24, "observations": 3, "game_time_ms": 12.5, "agent_wait_ms": 3.0,
-                                                       "serialize_us_p99": 40.0}, "policy": "random"}
+                                                       "serialize_us_p99": 40.0}, "policy": "random", **LOG, "commands": sum(len(proto.decode(a)[2]["cmds"]) for a in out[(11, 0)])}
     assert rows[1]["reason"] == "Disconnected" and rows[1]["winner"] is None and rows[1]["end_frame"] is None
     assert rows[1] | m == rows[1] and rows[1]["self_race"] == "Protoss" and rows[1]["won"] is None and rows[1]["stats"] is None
 

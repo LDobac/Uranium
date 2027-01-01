@@ -10,14 +10,15 @@ import numpy as np
 
 from uranium import maps, proto, t0
 from uranium.agent.server import Frame, Game, Result
+from uranium.agent.sessionlog import DETAIL_KEY
 
 CMD_UNIT = 0
 ORDERS = (0, 1, 3, 4)
 ORD_HOLD, ORD_STOP = 3, 4
 RACE_TERRAN = 1
 FPS = 24
-OPS_WINDOW_END = 14_400
 RESULTS_KEEP = 4096
+COMBAT_KEYS = ("ops", "rush_combat")
 
 
 def act_msg(advance_frames: int, cmds: np.ndarray | None = None, pool: np.ndarray | None = None) -> bytes:
@@ -123,11 +124,18 @@ def map_hints(game: Game) -> tuple[list, list] | None:
     return None if m.pre is None else (m.pre.base_locs, m.pre.chokes)
 
 
-def map_pre(game: Game):
-    try:
-        return maps.for_session(game.info).pre
-    except Exception:
+def in_seconds(stats: dict | None) -> dict | None:
+    if stats is None:
         return None
+    out = {}
+    for k, v in stats.items():
+        if k == "rule_frames":
+            out["rules_s"] = {r: None if f is None else f / FPS for r, f in v.items()}
+        elif k.endswith("_frame"):
+            out[f"{k.removesuffix('_frame')}_s"] = None if v is None else v / FPS
+        else:
+            out[k] = v
+    return out
 
 
 class T0Policy:
@@ -136,7 +144,6 @@ class T0Policy:
         self.hints = hints
         self.ops = ops
         self.bots: dict[int, t0.T0Bot] = {}
-        self.trackers: dict = {}
         self.warned: set[str] = set()
 
     def start(self, game: Game) -> None:
@@ -152,18 +159,11 @@ class T0Policy:
             else:
                 base_locs, chokes = h
         self.bots[game.session] = t0.T0Bot(game.info, build, base_locs, chokes)
-        if self.ops and self_race(game.info) == RACE_TERRAN:
-            from uranium.measure.ops import OpsTracker
 
-            self.trackers[game.session] = OpsTracker.for_game(game.info, map_pre(game))
+    def wants_metrics(self, game: Game) -> bool:
+        return self.ops and self_race(game.info) == RACE_TERRAN
 
     def act(self, batch: list[Frame]) -> list[bytes]:
-        for f in batch:
-            tr = self.trackers.get(f.game.session)
-            if tr is not None and (tr.last is None or tr.last < tr.play_until(OPS_WINDOW_END)):
-                from uranium.measure.ops import obs_from_msg
-
-                tr.step(obs_from_msg(f.msg))
         return [self.bots[f.game.session].act(f.msg) for f in batch]
 
     def end(self, game: Game, result: Result) -> dict:
@@ -176,24 +176,13 @@ class T0Policy:
             out["react"] = r
         if tp is not None:
             out["tp"] = tp
-        tr = self.trackers.pop(game.session, None)
-        if tr is not None:
-            last = final_frame(result)
-            if last is not None and (tr.last is None or tr.last < tr.play_until(OPS_WINDOW_END)):
-                from uranium.measure.ops import obs_from_msg
-
-                tr.step(obs_from_msg(last))
-            out["scripted"] = tr.record()
+        m = result.metrics if result is not None else None
+        if m is not None:
+            out["scripted"] = {**{k: v for k, v in m.items() if k not in COMBAT_KEYS}, "react": in_seconds(r), **{k: m[k] for k in COMBAT_KEYS if k in m}}
+            if tp is not None:
+                out["scripted"]["tp"] = in_seconds(tp)
         bot.close()
         return out
-
-
-def final_frame(result: Result | None) -> bytes | None:
-    if result is None or result.end is None:
-        return None
-    _, _, a = proto.decode(result.end)
-    b = a["final_frame"].tobytes()
-    return b or None
 
 
 class Unrouted(RuntimeError):
@@ -264,12 +253,12 @@ class Router:
         with self.lock:
             return self.started.pop(game_id, 0) if pop else self.started.get(game_id, 0)
 
-    def finished(self, game_id: int, rec: dict) -> None:
+    def finished(self, game_id: int, rec: dict, lines: list[str] | None = None) -> None:
         with self.lock:
             routed = self.routed.get(game_id)
             if routed is not None:
                 rec["routed_ns"] = routed
-            self.ended.setdefault(game_id, []).append(rec)
+            self.ended.setdefault(game_id, []).append({**rec, DETAIL_KEY: lines} if lines else rec)
             self.ended.move_to_end(game_id)
             while len(self.ended) > RESULTS_KEEP:
                 self.ended.popitem(last=False)
@@ -311,6 +300,10 @@ class Router:
                     tr = getattr(self.policies[self.kind[f.game.session]], "trace", None)
                     lg.obs(f.msg, a, tr(f.game.session) if tr is not None else None)
         return out
+
+    def wants_metrics(self, game: Game) -> bool:
+        wants = getattr(self.policies[self.kind[game.session]], "wants_metrics", None)
+        return wants is not None and wants(game)
 
     def _open_log(self, game: Game, spec: PolicySpec) -> None:
         import json

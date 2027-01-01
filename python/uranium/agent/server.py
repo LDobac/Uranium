@@ -8,6 +8,8 @@ from typing import Callable, Protocol
 import numpy as np
 
 from uranium import cpp
+from uranium.agent import sessionlog
+from uranium.agent.recorder import Recorder
 from uranium.transport import TransportError
 
 EV_START, EV_FRAME, EV_END, EV_GONE = 1, 2, 3, 4
@@ -198,6 +200,7 @@ class Result:
     extra: dict = field(default_factory=dict)
     info: bytes | None = None
     enemy_race: str | None = None
+    metrics: dict | None = None
 
     def _map(self) -> dict:
         from uranium import maps, proto
@@ -229,6 +232,15 @@ class Result:
                 "error": self.error, "frame_digest": self.digest, "stats": stats, **self.extra}
 
 
+def final_frame(result: Result | None) -> bytes | None:
+    from uranium import proto
+
+    if result is None or result.end is None:
+        return None
+    _, _, a = proto.decode(result.end)
+    return a["final_frame"].tobytes() or None
+
+
 class Policy(Protocol):
     def start(self, game: Game) -> None: ...
 
@@ -253,6 +265,8 @@ class Serve:
     kicked: set = field(default_factory=set)
     hidden: dict = field(default_factory=dict)
     revealed: dict = field(default_factory=dict)
+    record: bool = True
+    recorder: Recorder = field(default_factory=Recorder)
 
     def _start(self, e) -> None:
         s = int(e["session"])
@@ -270,6 +284,10 @@ class Serve:
         except Exception as ex:
             self.failed[s] = (f"{type(ex).__name__}: {ex}", getattr(ex, "rejected", False))
             self.server.kick(s)
+            return
+        if self.record:
+            metrics = getattr(self.policy, "wants_metrics", None)
+            self.recorder.start(s, g.game_id, g.slot, me, info, metrics is not None and metrics(g))
 
     def _finish(self, e) -> Result:
         s, kind = int(e["session"]), int(e["kind"])
@@ -282,30 +300,36 @@ class Serve:
         self.hidden.pop(s, None)
         self.kicked.discard(s)
         failed = self.failed.pop(s, None)
+        log, lines = {}, []
         if g is not None and failed is None:
-            r.extra = self.policy.end(g, r) or {}
+            if self.record:
+                log, lines, r.metrics = self.recorder.finish(s, final_frame(r))
+            r.extra = {**(self.policy.end(g, r) or {}), **log}
         if failed is not None:
             r.extra = {"start_error": failed[0]}
             r.started = not failed[1]
         rec = r.record()
         keep = getattr(self.policy, "finished", None)
         if keep is not None:
-            keep(r.game_id, rec)
+            keep(r.game_id, rec, lines)
         if self.results is not None:
             with open(self.results, "a", encoding="utf-8") as fh:
                 fh.write(json.dumps(rec) + "\n")
+            sessionlog.append_details(self.results, lines)
         self.server.release(s)
         return r
 
     def step(self, timeout_ms: int = -1) -> list[Result]:
         events = self.server.poll(self.batch, self.min_frames, self.wait_ms, timeout_ms)
         ending = {int(e["session"]) for e in events if int(e["kind"]) in (EV_END, EV_GONE)}
-        frames = []
+        frames, late, acts = [], [], []
         for e in events:
             s, kind = int(e["session"]), int(e["kind"])
             if kind == EV_START:
                 self._start(e)
             elif kind == EV_FRAME:
+                if s in ending and s in self.games and s not in self.failed:
+                    late.append((s, self.server.msg(s, MSG_FRAME), None))
                 if s in ending or s in self.failed or s in self.kicked or s not in self.games:
                     continue
                 priv = self.server.msg(s, MSG_PRIV) if e["has_priv"] else None
@@ -330,7 +354,12 @@ class Serve:
                     self.server.reply(f.game.session, a)
                 except (AgentError, TransportError):
                     pass
+        if self.record and (frames or late):
+            self.recorder.frames([(f.game.session, f.msg, a) for f, a in zip(frames, acts)] + late)
         return [self._finish(e) for e in events if int(e["kind"]) in (EV_END, EV_GONE)]
+
+    def close(self) -> None:
+        self.recorder.close()
 
     def run(self, games: int | None = None, stop: Callable[[], bool] | None = None, idle_ms: int = 500) -> list[Result]:
         out = []

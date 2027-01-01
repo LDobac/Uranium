@@ -111,17 +111,17 @@ class Obs:
     supply_total: int = 0
 
 
+_UNIT_COLS = ("id", "owner", "type", "x", "y", "flags", "order", "order_target", "order_x", "order_y", "resources", "loaded_in", "build_queue")
+
+
 def obs_from_msg(raw: bytes) -> Obs:
     _, body, a = proto.decode(raw)
-    us = []
-    for u in a["units"]:
-        tgt, ld = int(u["order_target"]), int(u["loaded_in"])
-        ox, oy = int(u["order_x"]), int(u["order_y"])
-        us.append(Unit(int(u["id"]), int(u["owner"]), int(u["type"]), (int(u["x"]), int(u["y"])), int(u["flags"]), int(u["order"]),
-                       None if tgt == proto.ID_NONE else tgt, None if ox < 0 or oy < 0 else (ox, oy), int(u["resources"]),
-                       None if ld == proto.ID_NONE else ld, tuple(int(q) for q in u["build_queue"])))
+    u = a["units"]
+    us = [Unit(i, own, ty, (x, y), fl, o, None if tgt == proto.ID_NONE else tgt, None if ox < 0 or oy < 0 else (ox, oy), res,
+               None if ld == proto.ID_NONE else ld, tuple(q))
+          for i, own, ty, x, y, fl, o, tgt, ox, oy, res, ld, q in zip(*(u[k].tolist() for k in _UNIT_COLS))]
     ev = a["events"]
-    dead = [int(e["unit"]) for e in ev if int(e["kind"]) == EV_DESTROY]
+    dead = ev["unit"][ev["kind"] == EV_DESTROY].tolist()
     st = body["self_state"]
     return Obs(int(body["frame"]), us, dead, int(st["minerals"]), int(st["gas"]), int(st["supply_used"]), int(st["supply_total"]))
 
@@ -152,16 +152,19 @@ def _flag(ty: int, f: str) -> bool:
     return t is not None and f in t["flags"]
 
 
+@cache
 def is_mineral_type(ty: int) -> bool:
     t = _t(ty)
     return t is not None and t["name"].startswith("Resource_Mineral_Field")
 
 
+@cache
 def is_gas_type(ty: int) -> bool:
     t = _t(ty)
     return t is not None and t["name"] in GAS_TYPES
 
 
+@cache
 def is_army_type(ty: int) -> bool:
     t = _t(ty)
     if t is None:
@@ -169,6 +172,7 @@ def is_army_type(ty: int) -> bool:
     return not ("Worker" in t["flags"] or "Building" in t["flags"] or t["name"].startswith("Spell_") or t["name"] in NOT_ARMY)
 
 
+@cache
 def is_ground_army_type(ty: int) -> bool:
     return is_army_type(ty) and not _flag(ty, "Flyer")
 
@@ -261,6 +265,8 @@ class OpsTracker:
         self.blocked = False
         self.float_min = self.float_gas = 0
         self.rush: _Rush | None = None
+        self.line_key: tuple | None = None
+        self.line: set = set()
 
         def cost(producer: str, unit: str):
             u = _by_name()[unit]
@@ -305,6 +311,35 @@ class OpsTracker:
         self.fields[i].id = uid
         self.field_of[uid] = i
         return i
+
+    def _mline(self, bases: tuple, left: tuple) -> set:
+        key = (bases, left, len(self.fields))
+        if key == self.line_key:
+            return self.line
+
+        def tiles(ty: int, pos, out: set) -> None:
+            x0, y0, w, h = footprint(ty, pos)
+            out.update((x, y) for y in range(y0, y0 + h) for x in range(x0, x0 + w))
+
+        excluded: set = set()
+        for b in bases:
+            tiles(self.cc, b, excluded)
+        for fl in self.fields:
+            tiles(self.mineral, fl.pos, excluded)
+        mline: set = set()
+        for b in bases:
+            for i in left:
+                if not within(b, self.fields[i].pos, BASE_RADIUS):
+                    continue
+                a, c = (float(b[0]), float(b[1])), (float(self.fields[i].pos[0]), float(self.fields[i].pos[1]))
+                x0, x1 = math.floor((min(a[0], c[0]) - MLINE_WIDTH) / 32.0), math.floor((max(a[0], c[0]) + MLINE_WIDTH) / 32.0)
+                y0, y1 = math.floor((min(a[1], c[1]) - MLINE_WIDTH) / 32.0), math.floor((max(a[1], c[1]) + MLINE_WIDTH) / 32.0)
+                for y in range(y0, y1 + 1):
+                    for x in range(x0, x1 + 1):
+                        if (x, y) not in excluded and seg_dist((x * 32.0 + 16.0, y * 32.0 + 16.0), a, c) <= MLINE_WIDTH:
+                            mline.add((x, y))
+        self.line_key, self.line = key, mline
+        return mline
 
     def step(self, f: Obs) -> None:
         fr = f.frame
@@ -413,27 +448,7 @@ class OpsTracker:
             self.scvs_max = max(self.scvs_max, n_scv)
         oversat = sum(max(n - SAT_PER_FIELD * k, 0) for n, k in per_base)
 
-        def tiles(ty: int, pos, out: set) -> None:
-            x0, y0, w, h = footprint(ty, pos)
-            out.update((x, y) for y in range(y0, y0 + h) for x in range(x0, x0 + w))
-
-        excluded: set = set()
-        for b in bases:
-            tiles(b.type, b.pos, excluded)
-        for fl in self.fields:
-            tiles(self.mineral, fl.pos, excluded)
-        mline: set = set()
-        for b in bases:
-            for i in left:
-                if not within(b.pos, self.fields[i].pos, BASE_RADIUS):
-                    continue
-                a, c = (float(b.pos[0]), float(b.pos[1])), (float(self.fields[i].pos[0]), float(self.fields[i].pos[1]))
-                x0, x1 = math.floor((min(a[0], c[0]) - MLINE_WIDTH) / 32.0), math.floor((max(a[0], c[0]) + MLINE_WIDTH) / 32.0)
-                y0, y1 = math.floor((min(a[1], c[1]) - MLINE_WIDTH) / 32.0), math.floor((max(a[1], c[1]) + MLINE_WIDTH) / 32.0)
-                for y in range(y0, y1 + 1):
-                    for x in range(x0, x1 + 1):
-                        if (x, y) not in excluded and seg_dist((x * 32.0 + 16.0, y * 32.0 + 16.0), a, c) <= MLINE_WIDTH:
-                            mline.add((x, y))
+        mline = self._mline(tuple(b.pos for b in bases), tuple(left))
         in_line = 0
         if mline:
             for u in mine:

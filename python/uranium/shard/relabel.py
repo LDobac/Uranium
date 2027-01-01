@@ -382,7 +382,7 @@ def shadow_play(rep_file: Path, slot: int, enemy_slot: int, frames: int, work: P
         env.pop(k, None)
     with sv.Server() as server:
         addr = server.listen("127.0.0.1:0")
-        serve = sv.Serve(server, policy)
+        serve = sv.Serve(server, policy, record=False)
         env.update({
             "URANIUM_DATA_DIR": str(cfg.data_dir), "OPENBW_ENABLE_UI": "0", "BWAPI_CONFIG_AI__AI": str(cfg.bridge_lib),
             "BWAPI_CONFIG_AUTO_MENU__AUTO_MENU": "SINGLE_PLAYER", "BWAPI_CONFIG_AUTO_MENU__MAP": str(rep_file),

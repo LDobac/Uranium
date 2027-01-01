@@ -146,6 +146,7 @@ def settled_games(plan: Plan, out: Path, redo_lost: bool) -> set[int]:
 class Recorder:
     def __init__(self, path: Path):
         path.parent.mkdir(parents=True, exist_ok=True)
+        self.path = path
         tail = b""
         if path.exists() and path.stat().st_size:
             with open(path, "rb") as f:
@@ -542,10 +543,14 @@ def session_results(sh: Shared, agent, hid: int, gid: int, got: int) -> int:
         recs = None
     if sh.results is None or not getattr(agent, "remote", True) or not sh.owned():
         return 0
+    from uranium.agent import sessionlog
     from uranium.runner.agent import began
 
     for r in recs or []:
+        lines = r.pop(sessionlog.DETAIL_KEY, None)
         sh.results.write(r)
+        if lines:
+            sessionlog.append_details(sh.results.path, lines)
     missing = max(0, got - sum(map(began, recs or [])))
     if missing:
         log(f"[run] game {gid}: {missing} of {got} session results missing (020-R13)")
