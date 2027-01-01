@@ -74,6 +74,7 @@ class Rows(list):
     def __init__(self, rows=(), skipped=()):
         super().__init__(rows)
         self.skipped: list[dict] = list(skipped)
+        self.zeroed = False
 
 
 _WARNED: set[tuple[str, int, int, str]] = set()
@@ -82,7 +83,9 @@ _WARNED: set[tuple[str, int, int, str]] = set()
 def read_jsonl_dir(d: Path) -> Rows:
     out = Rows()
     for f in sorted(d.glob("*.jsonl")):
-        for i, line in enumerate(f.read_bytes().splitlines(), start=1):
+        data = f.read_bytes()
+        out.zeroed = out.zeroed or b"\x00" in data
+        for i, line in enumerate(data.splitlines(), start=1):
             for j, piece in enumerate(re.split(rb"\x00+", line)):
                 s = piece.strip(_BLANK)
                 if not s:
@@ -168,7 +171,7 @@ def opponent_crashes(ledger: list[dict]) -> set[int]:
 
 
 def broken_records(job: Path, results: list[dict]) -> bool:
-    return bool(getattr(results, "skipped", [])) or any((Path(job) / "results").glob("*.jsonl.corrupt*"))
+    return bool(getattr(results, "skipped", []) or getattr(results, "zeroed", False)) or any((Path(job) / "results").glob("*.jsonl.corrupt*"))
 
 
 def short_games(plan: dict, stage: int, ledger: list[dict], results: list[dict]) -> dict[int, bool]:
@@ -178,20 +181,22 @@ def short_games(plan: dict, stage: int, ledger: list[dict], results: list[dict])
             k = game_key(g["game_id"])
             if k not in last or g["game_id"] >= last[k]["game_id"]:
                 last[k] = g
-    seen: dict[int, int] = {}
-    ended: dict[int, int] = {}
+    rows: dict[int, list[dict]] = {}
     for r in results:
-        i = r["game_id"]
-        seen[i] = seen.get(i, 0) + 1
-        ended[i] = ended.get(i, 0) + (r.get("end_frame") is not None and not r.get("error"))
+        rows.setdefault(r["game_id"], []).append(r)
     out, n = {}, 0
     for m in plan["matchup"]:
         need = sum(m[p]["kind"] != "oss" for p in ("p0", "p1"))
         for _ in range(m["games"]):
             n += 1
             g = last.get(stage * STAGE_BASE + n)
-            if g is not None and g.get("outcome") == "Finished" and ended.get(g["game_id"], 0) < need:
-                out[stage * STAGE_BASE + n] = seen.get(g["game_id"], 0) < need
+            if g is None or g.get("outcome") != "Finished":
+                continue
+            got = rows.get(g["game_id"], [])
+            ended = [r for r in got if r.get("end_frame") is not None and not r.get("error")]
+            if len(ended) < need:
+                whole = len(ended) == len(got) and any(r.get("model") for r in ended)
+                out[stage * STAGE_BASE + n] = whole and not g.get("session_results_missing")
     return out
 
 

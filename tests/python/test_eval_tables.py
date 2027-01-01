@@ -201,6 +201,28 @@ def test_missing_record_with_a_kept_corrupt_original_is_kept_and_listed_050_r9(t
     assert (s["table"]["total"]["won"], s["table"]["total"]["n"]) == (2, 2)
 
 
+@pytest.mark.parametrize("rows, extra, kept", [
+    ([row(1, True)], {}, True),
+    ([row(1, True)], {"session_results_missing": 1}, False),
+    ([lost_row(1)], {}, False),
+    ([other(1)], {}, False),
+    ([], {}, False),
+])
+def test_only_a_game_with_a_whole_model_record_can_be_unclear_050_r9(tmp_path, rows, extra, kept):
+    job = make_job(tmp_path, "tvz_bc", rows, [{**finished(1)[0], **extra}])
+    with open(job / "results" / "h.jsonl", "ab") as f:
+        f.write(b"\0" * 64 + b"\n")
+    s = one_table(job, tmp_path, "tvz_bc")
+    assert (s["unclear_games"], s["void"]["session lost"]) == (([100001], []) if kept else ([], [100001]))
+    assert s["table"]["total"]["n"] == int(kept)
+
+
+def test_rush_table_counts_a_lost_session_as_invalid_050_r9(tmp_path):
+    t = one_table(make_job(tmp_path, "rush_check", [row(1, True), lost_row(2)], finished(1, 2)), tmp_path, "rush_check")
+    assert 100002 in t["void"]["session lost"]
+    assert sum(v["invalid"] for v in t["table"].values()) == len(t["invalid_games"])
+
+
 def test_winrate_table_tvz_050_r9(tmp_path):
     rows = [row(1, True), row(2, None), row(17, False), row(18, True)]
     job = make_job(tmp_path, "tvz_bc", [{**r, "model": {**r["model"], "zero_last_failed": True}} for r in rows])

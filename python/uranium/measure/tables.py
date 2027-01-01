@@ -17,7 +17,7 @@ INF = 10**9
 
 def rush_table(stage: int, plan: dict, rows: dict[int, dict], invalid: set[int], dumps: dict[int, Path]) -> dict:
     seeds = ec.plan_seeds(plan)
-    cond = {n: ec.start_condition(seeds[n - 1]) for n in rows}
+    cond = {n: ec.start_condition(s) for n, s in enumerate(seeds, start=1)}
     out = {}
     for c in ("early", "late"):
         g = [(n, r) for n, r in sorted(rows.items()) if cond[n] == c and stage * 100000 + n not in invalid]
@@ -40,7 +40,7 @@ def rush_table(stage: int, plan: dict, rows: dict[int, dict], invalid: set[int],
             "scv_4m_p50_known": ec.median([x["scv_4m"] for x in m if x.get("scv_4m") is not None]),
             "won": sum(1 for _, r in g if r.get("won") is True),
             "dumped": sum(1 for f in first if f is not None),
-            "invalid": sum(1 for n in rows if cond[n] == c and stage * 100000 + n in invalid),
+            "invalid": sum(1 for n, x in cond.items() if x == c and stage * 100000 + n in invalid),
         }
     return out
 
@@ -309,9 +309,9 @@ def game_keys(plan: dict) -> dict[tuple, int]:
 
 def void_games(job: Path, plan: dict, stage: int, ledger: list[dict], results: list[dict]) -> tuple[dict[str, list[int]], list[int]]:
     crash = {g for g in ec.opponent_crashes(ledger) if ec.stage_of(g) == stage}
-    short = {g: no_row for g, no_row in ec.short_games(plan, stage, ledger, results).items() if g not in crash}
+    short = {g: may_be_whole for g, may_be_whole in ec.short_games(plan, stage, ledger, results).items() if g not in crash}
     broken = ec.broken_records(job, results)
-    unclear = {g for g, no_row in short.items() if no_row and broken}
+    unclear = {g for g, may_be_whole in short.items() if may_be_whole and broken}
     return {"opponent crash": sorted(crash), "session lost": sorted(short.keys() - unclear)}, sorted(unclear)
 
 
