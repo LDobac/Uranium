@@ -1384,9 +1384,9 @@ def test_041_r40_over_the_limit_is_an_error_with_the_reasons(tmp_path, monkeypat
     monkeypatch.setattr(D, "storage", none)
     said = "session lost 2, replay missing 1, decision record missing 1"
     for first in (True, False):
-        assert D.main(["merge", "--round", "2", "--dir", str(rd)]) == (2 if first else 0)
+        assert D.main(["merge", "--round", "2", "--dir", str(rd)]) == 2
         out = capsys.readouterr()
-        assert ("4 of 6 games given up, at most 1 may be" in out.err and said in out.err) == first
+        assert "4 of 6 games given up, at most 1 may be" in out.err and said in out.err
         assert ("not finished yet: given up games still to be played once more: [2, 3, 4, 5]" in out.err) != first
         assert json.loads(out.out)["gave_up"] == [2, 3, 4, 5]
         md = (rd / "summary.md").read_text(encoding="utf-8")

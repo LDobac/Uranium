@@ -557,10 +557,10 @@ def part_redo(rnd: Round, k: int) -> dict[int, int]:
     return {g: redo[n] for g, n in enumerate(rnd.parts[k - 1], 1) if n in redo}
 
 
-def refuse_over_limit(r: dict) -> None:
+def refuse_over_limit(r: dict, always: bool = False) -> None:
     if r["to_redo"] and not r["redo_added"]:
         log(f"[dagger] round {r['round']} is not finished yet: given up games still to be played once more: {r['to_redo']} (041-R40)")
-    if r["redo_added"]:
+    if r["redo_added"] or (always and r["over_limit"]):
         raise RoundError(f"round {r['round']} is not DONE: {len(r['gave_up'])} of {r['games']} games given up, at most {r['give_up_limit']} may be "
                          f"({r['gave_up_by_reason']}); fix the cause and run `dagger-round play` again, it keeps the finished games and plays each given up "
                          "game once more (041-R40)")
@@ -1027,7 +1027,7 @@ def main(argv: list[str]) -> int:
         if a.cmd == "merge":
             result = merge(rd) if cfg is None else merge_round(cfg, load(rd))
             print(json.dumps(result))
-            refuse_over_limit(result)
+            refuse_over_limit(result, always=True)
             return 0
         if a.cmd == "status":
             print(status(rd, cfg))
