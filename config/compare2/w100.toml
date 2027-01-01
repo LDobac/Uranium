@@ -16,8 +16,9 @@ mem_grad_clip = 0.001
 belief_mix = 0.5
 
 [data]
+exclude = "datasets/replays/build/hashes/map_missing_exclude.txt"
 sources = ["community", "personal", "scr_ladder", "stardata", "botgen"]
-subset = "datasets/replays/build/hashes/compare2_bc_subset.txt"
+subset = "datasets/replays/build/hashes/compare2_bc_subset_x43.txt"
 
 [net.core]
 gru_norm = true

@@ -1,5 +1,6 @@
 import json
 import math
+import re
 import shutil
 import tomllib
 from pathlib import Path
@@ -31,6 +32,7 @@ def test_compare2_cell_configs_041_r37_k549():
     plan = c2.load_plan(CELLS)
     assert {c.name for c in plan.cells} == set(EXPECTED_CHANGES)
     assert plan.steps == 10_000_000 and plan.warmup_share == 0.05 and plan.lr == 3e-4
+    assert plan.exclude and all(c2.load_cell(ROOT / c.config)[1].exclude == plan.exclude for c in plan.cells)
     assert plan.human_sources() == ["community", "personal", "scr_ladder", "stardata"] and plan.teacher_sources == ["botgen"]
     out = c2.check_plan(plan, ROOT)
     assert {k: v["problems"] for k, v in out.items() if v["problems"]} == {}
@@ -53,6 +55,10 @@ def test_compare2_cells_train_like_stage1_032_r37_041_r2_r36():
         got = tomllib.loads((ROOT / c.config).read_text(encoding="utf-8"))
         assert got["net"] == want["net"], c.name
         assert got["train"] == want["train"], c.name
+
+
+def _listed(text, name):
+    return re.sub(r'(?m)^exclude = .*\n', f'exclude = "{name}"\n' if name else "", text)
 
 
 def _copy(tmp_path, edit=None):
@@ -304,15 +310,14 @@ def test_compare2_cells_share_one_exclude_list_041_r37(tmp_path):
 
     from uranium import train2
 
-    plan = _copy(tmp_path, ("mix_t40", "[data]", '[data]\nexclude = "gone.txt"'))
+    plan = _copy(tmp_path, ("mix_t40", c2.load_plan(CELLS).exclude, "gone.txt"))
     bad = {k: v["problems"] for k, v in c2.check_plan(plan, tmp_path).items() if v["problems"]}
     assert list(bad) == ["mix_t40"] and any("common.exclude" in p for p in bad["mix_t40"])
     p = tmp_path / c2.CELLS
-    p.write_text(p.read_text(encoding="utf-8").replace("[common]", '[common]\nexclude = "gone.txt"', 1), encoding="utf-8")
+    p.write_text(_listed(p.read_text(encoding="utf-8"), "gone.txt"), encoding="utf-8")
     for c in plan.cells:
         f = tmp_path / c.config
-        text = f.read_text(encoding="utf-8")
-        f.write_text(text if "exclude" in text else text.replace("[data]", '[data]\nexclude = "gone.txt"', 1), encoding="utf-8")
+        f.write_text(_listed(f.read_text(encoding="utf-8"), "gone.txt"), encoding="utf-8")
     plan = c2.load_plan(p)
     assert plan.exclude == "gone.txt" and not any(v["problems"] for v in c2.check_plan(plan, tmp_path).values())
     path = tmp_path / plan.by_name()["mix_t40"].config
@@ -431,7 +436,10 @@ def test_compare2_subset_main_kinds_041_r37_k550(tmp_path):
     n = items[0].steps(STEP_FRAMES)
     assert n > 0 and {"train", "val"} <= set(share.values())
 
-    def run(kind, out, steps=0, force=False, cells=CELLS):
+    every = tmp_path / "every.toml"
+    every.write_text(_listed(CELLS.read_text(encoding="utf-8"), None), encoding="utf-8")
+
+    def run(kind, out, steps=0, force=False, cells=every):
         a = SimpleNamespace(cells=cells, kind=kind, seed=3, out=Path(out), steps=steps, cfg_root=ROOT, data_root=root, shard_root=None,
                             folders=[str(folder)], step_frames=0, force=force)
         return c2.subset_main(a)
@@ -456,7 +464,7 @@ def test_compare2_subset_main_kinds_041_r37_k550(tmp_path):
     gone = [sorted(b)[0], sorted(m - teacher)[0], sorted(teacher)[0], sorted(v)[0]]
     sp.write_hash_list(root / "gone.txt", gone)
     cells = tmp_path / "cells.toml"
-    cells.write_text(CELLS.read_text(encoding="utf-8").replace("[common]", '[common]\nexclude = "gone.txt"', 1), encoding="utf-8")
+    cells.write_text(_listed(CELLS.read_text(encoding="utf-8"), "gone.txt"), encoding="utf-8")
     assert run("bc", "b2.txt", steps=n * 30, cells=cells) == 0 and run("mix", "m2.txt", cells=cells) == 0
     assert not (sp.read_hash_list(root / "b2.txt") | sp.read_hash_list(root / "m2.txt")) & set(gone)
     assert run("val", "v2.txt", steps=n * 3, cells=cells) == 0 and sp.read_hash_list(root / "v2.txt") == v
