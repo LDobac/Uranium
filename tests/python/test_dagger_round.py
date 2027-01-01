@@ -1383,10 +1383,12 @@ def test_041_r40_over_the_limit_is_an_error_with_the_reasons(tmp_path, monkeypat
 
     monkeypatch.setattr(D, "storage", none)
     said = "session lost 2, replay missing 1, decision record missing 1"
-    for _ in range(2):
-        assert D.main(["merge", "--round", "2", "--dir", str(rd)]) == 2
+    for first in (True, False):
+        assert D.main(["merge", "--round", "2", "--dir", str(rd)]) == (2 if first else 0)
         out = capsys.readouterr()
-        assert "4 of 6 games given up, at most 1 may be" in out.err and said in out.err and json.loads(out.out)["gave_up"] == [2, 3, 4, 5]
+        assert ("4 of 6 games given up, at most 1 may be" in out.err and said in out.err) == first
+        assert ("not finished yet: given up games still to be played once more: [2, 3, 4, 5]" in out.err) != first
+        assert json.loads(out.out)["gave_up"] == [2, 3, 4, 5]
         md = (rd / "summary.md").read_text(encoding="utf-8")
         assert "more than the limit of 1, not DONE" in md and said in md and not (rd / "DONE").exists()
         assert json.loads((rd / D.REDO).read_text(encoding="utf-8")) == {"2": 4, "3": 4, "4": 4, "5": 4}
@@ -1511,3 +1513,69 @@ def test_041_r40_tries_cut_by_a_dead_inference_server_do_not_count(tmp_path, mon
         assert D.merge(rd)["gave_up"] == [3] and jsonl(rd / "games.jsonl")[2]["gave_up"] == [LOST] * 4
     finally:
         srv.close()
+
+
+def test_041_r40_games_given_up_while_others_are_redone_join_the_list_once(tmp_path):
+    rnd = t0_round(tmp_path, 1)
+    rd, bad = rnd.dir, ["lost"] * 4
+
+    def merged(tries):
+        write_tries(rnd, tries)
+        r = D.merge(rd)
+        return r["redo_added"], r["over_limit"], r["to_redo"], D.redo_games(rd), r["done"]
+
+    assert merged({3: bad, 5: bad, 2: ["lost"] * 3, 4: ["lost"] * 3}) == (True, True, [3, 5], {3: 4, 5: 4}, False)
+    every = {2: 4, 3: 4, 4: 4, 5: 4}
+    assert merged({3: bad, 5: bad, 2: bad, 4: bad}) == (True, True, [2, 3, 4, 5], every, False)
+    assert merged({3: bad, 5: bad, 2: bad, 4: bad}) == (False, True, [2, 3, 4, 5], every, False)
+    again = {3: bad + ["ok"], 5: bad + ["lost"]}
+    assert merged({**again, 2: bad, 4: bad}) == (False, True, [2, 4], every, False)
+    assert merged({**again, 2: bad + ["ok"], 4: bad}) == (False, True, [4], every, False)
+    assert merged({**again, 2: bad + ["ok"], 4: bad + ["ok"]}) == (False, False, [], every, True)
+    assert D.given_up_games(rd) == {5: [LOST] * 5}
+
+
+@pytest.mark.cpp
+def test_041_r40_two_hosts_that_overlap_redo_every_given_up_game(tmp_path, monkeypatch, capsys):
+    rnd = t0_round(tmp_path)
+    rd, seeds_of = rnd.dir, rnd.plan.seed_of
+    assert {3, 5} <= set(rnd.parts[0]) and {4, 6} <= set(rnd.parts[1])
+    played: list = []
+    h, srv, addr = breaking_host(tmp_path, monkeypatch, breaking_game({(seeds_of(n), 1) for n in (3, 4, 5, 6)}, played))
+    a, b = cfg_of(tmp_path), cfg_of(tmp_path, "hB")
+    try:
+        for _ in range(3):
+            assert play(a, rnd, [1, 2], addr) == 1
+        with pytest.raises(D.RoundError, match="2 of 6 games given up"):
+            play(a, rnd, [1], addr)
+        assert D.redo_games(rd) == {3: 4, 5: 4}
+        with pytest.raises(D.RoundError, match="4 of 6 games given up"):
+            play(b, rnd, [2], addr)
+        assert D.redo_games(rd) == {3: 4, 4: 4, 5: 4, 6: 4}
+        h.run_game = breaking_game(set(), played)
+        n = len(played)
+        capsys.readouterr()
+        assert play(a, rnd, [1], addr) == 1 and not (rd / "DONE").exists()
+        assert "round 2 is not finished yet: given up games still to be played once more: [4, 6]" in "".join(capsys.readouterr())
+        assert play(b, rnd, [2], addr) == 0 and (rd / "DONE").exists()
+        assert sorted(s for s, _ in played[n:]) == sorted(seeds_of(x) for x in (3, 4, 5, 6))
+        assert {g["outcome"] for g in jsonl(rd / "games.jsonl")} == {"Finished"} and len(list((rd / "replays").iterdir())) == 6
+    finally:
+        srv.close()
+
+
+@pytest.mark.parametrize("text", ["{", "[1]", '{"3": null}', None])
+def test_041_r40_an_unreadable_redo_list_names_the_file_and_the_way_out(tmp_path, monkeypatch, text):
+    rnd = t0_round(tmp_path, 1)
+    rd = rnd.dir
+    write_tries(rnd, {3: ["lost"] * 4, 4: ["lost"] * 4})
+    (rd / D.REDO).write_text(text or "{}", encoding="utf-8")
+    with monkeypatch.context() as m:
+        if text is None:
+            drive_outage(m, D.REDO, 0)
+        with pytest.raises(D.RoundError, match="remove the file and run `dagger-round merge`") as e:
+            D.merge(rd)
+        assert str(rd / D.REDO) in str(e.value) and str(rd / D.REDO) in D.status(rd)
+    assert not (rd / "games.jsonl").exists() and not (rd / "DONE").exists()
+    (rd / D.REDO).unlink()
+    assert D.merge(rd)["redo_added"] and D.redo_games(rd) == {3: 4, 4: 4}

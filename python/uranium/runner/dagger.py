@@ -487,6 +487,8 @@ def merge(rd: Path, guard=None) -> dict:
     limit, redo = give_up_limit(plan.games()), {} if merged else redo_games(rd)
     owed = run.owed_games(gave, redo)
     over = not merged and len(gave) > limit
+    listed = {**{n: len(why) for n, why in gave.items()}, **(redo if owed else {})} if over else redo
+    owed = run.owed_games(gave, listed)
     dropped = {*lost.values(), *no_replay.values(), *no_record.values()}
     sessions = [s for s in sessions if s["game_id"] not in dropped]
     check_guard(guard)
@@ -513,20 +515,21 @@ def merge(rd: Path, guard=None) -> dict:
                         + ", ".join(f"g{n} (part {games[n]['part']}, {games[n]['hostd_id'] // run.ATTEMPT_STRIDE + 1} tries)" for n in sorted(out)))
     if gave:
         why = lambda n: ", ".join(f"{w} x{gave[n].count(w)}" for w in sorted(set(gave[n])))
-        then = f"more than the limit of {limit}, not DONE, the next play plays each once more" if over else \
+        then = f"more than the limit of {limit}, not DONE, {len(owed)} to be played once more" if over else \
             f"{len(owed)} still to be played once more, the limit is {limit}" if owed else "left out for good"
         tail.append(f"- given up after {run.LOST_REDOS} more tries ({then}, 041-R40): {len(gave)} games: "
                     + ", ".join(f"g{n} (part {games[n]['part']}, {why(n)})" for n in sorted(gave)) + f"; by last reason: {by_reason(gave)}")
     write_durable(rd / "summary.md", (md + "\n".join(tail + memory_table(rd)) + "\n").encode("utf-8"))
-    if over and not owed:
+    if listed != redo:
         check_guard(guard)
-        write_durable(rd / REDO, (json.dumps({str(n): len(gave[n]) for n in sorted(gave)}) + "\n").encode("utf-8"))
+        write_durable(rd / REDO, (json.dumps({str(n): listed[n] for n in sorted(listed)}) + "\n").encode("utf-8"))
     if done:
         check_guard(guard)
         write_durable(rd / "DONE", b"")
     return {"round": rnd.round, "games": plan.games(), "final": len(final), "missing": len(want) - len(final) - len(gave), "seeds_ok": seeds_ok,
             "parts_done": parts_done, "lost": sorted(lost), "no_replay": sorted(no_replay), "no_record": sorted(no_record), "gave_up": sorted(gave),
-            "give_up_limit": limit, "gave_up_by_reason": by_reason(gave), "over_limit": over, "done": done}
+            "give_up_limit": limit, "gave_up_by_reason": by_reason(gave), "over_limit": over, "redo_added": listed != redo,
+            "to_redo": sorted(owed), "done": done}
 
 
 def give_up_limit(games: int) -> int:
@@ -540,9 +543,13 @@ def by_reason(gave: dict[int, list[str]]) -> str:
 
 def redo_games(rd: Path) -> dict[int, int]:
     try:
-        return {int(n): c for n, c in json.loads((rd / REDO).read_text(encoding="utf-8")).items()}
+        return {int(n): int(c) for n, c in json.loads((rd / REDO).read_text(encoding="utf-8")).items()}
     except FileNotFoundError:
         return {}
+    except (OSError, ValueError, TypeError, AttributeError) as e:
+        raise RoundError(f"{rd / REDO}, the given up games to play once more, cannot be read ({type(e).__name__}: {e}): if the drive is away, run again once it is "
+                         "back; if the content is broken, remove the file and run `dagger-round merge`, which lists the given up games again when they are over "
+                         "the limit (within the limit they are left out without another try) (041-R40)") from e
 
 
 def part_redo(rnd: Round, k: int) -> dict[int, int]:
@@ -551,7 +558,9 @@ def part_redo(rnd: Round, k: int) -> dict[int, int]:
 
 
 def refuse_over_limit(r: dict) -> None:
-    if r["over_limit"]:
+    if r["to_redo"] and not r["redo_added"]:
+        log(f"[dagger] round {r['round']} is not finished yet: given up games still to be played once more: {r['to_redo']} (041-R40)")
+    if r["redo_added"]:
         raise RoundError(f"round {r['round']} is not DONE: {len(r['gave_up'])} of {r['games']} games given up, at most {r['give_up_limit']} may be "
                          f"({r['gave_up_by_reason']}); fix the cause and run `dagger-round play` again, it keeps the finished games and plays each given up "
                          "game once more (041-R40)")
@@ -898,7 +907,7 @@ def part_state(rnd: Round, k: int) -> str:
         merged = (rnd.dir / "DONE").exists()
         held = given_up_games(rnd.dir) if merged else {}
         redo = {} if merged else part_redo(rnd, k)
-    except OSError as e:
+    except (OSError, RoundError) as e:
         return f"records unreadable: {e}"
     if merged:
         gave = {g: held[n] for g, n in enumerate(nums, 1) if n in held}
