@@ -866,6 +866,16 @@ def main(argv: list[str] | None = None, guard=None) -> int:
     a.work.mkdir(parents=True, exist_ok=True)
     log = a.work / "build_log.jsonl"
     rows = [Row.parse(ln) for ln in a.manifest.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    records = None
+    if a.records is not None:
+        try:
+            records = decisions.Records(a.records)
+            gone = records.missing(game_number(r.rel) for r in rows)
+        except (OSError, KeyError, ValueError) as e:
+            p.error(f"{a.records}: {e}")
+        if gone:
+            p.error(f"{len(gone)} of {len(rows)} games have no decision record, first game {gone[0]}: a round is built with the records of all "
+                    f"its games or none (048-R6)")
     accounts = scanned = lists = None
     started, stamps = folder_stamps(a.out, a.work)
     if any(is_source(r.src, HUMAN_SOURCES) for r in rows) or any(s is not None for s in stamps.values()):
@@ -892,12 +902,6 @@ def main(argv: list[str] | None = None, guard=None) -> int:
             teachers = TeacherLabels(a.teacher)
         except (ShardError, OSError, KeyError) as e:
             p.error(str(e))
-    records = None
-    if a.records is not None:
-        try:
-            records = decisions.Records(a.records)
-        except (OSError, KeyError, ValueError) as e:
-            p.error(f"{a.records}: {e}")
     skip = {} if a.retry_skipped else logged_final(log)
     errors: list[dict] = []
     picked = [i for i in range(len(rows)) if i % parts == part][:a.limit]

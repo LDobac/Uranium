@@ -164,6 +164,9 @@ class Records:
         rows = [r for r in report.lines(self.folder / "results.jsonl") if isinstance(r.get("game_id"), int)]
         self.of = {(s["game_id"], int(s["player_index"])): s for s in run.last_attempt_sessions(rows) if KEY in s}
 
+    def missing(self, games) -> list[int]:
+        return sorted({g for g in games if (self.played.get(g), 0) not in self.of})
+
     def read(self, game: int, index: int = 0) -> bytes:
         hid = self.played.get(game)
         s = self.of.get((hid, index))

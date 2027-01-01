@@ -979,11 +979,10 @@ def test_048_r6_merge_copies_decision_records_under_round_numbers(tmp_path):
     blobs = {a: f"record {a}".encode() for a in (0, 1)}
     write_lines(p1 / "results.jsonl", [{"game_id": run.hostd_id(2, a), "slot": 0, "player_index": 0, "winner": 0, "end_frame": 900,
                                         decisions.KEY: decisions.info(b, 3)} for a, b in blobs.items()])
-    with pytest.raises(FileNotFoundError):
+    with pytest.raises(D.RoundError, match="part 1 game 2.*missing"):
         D.merge(rd)
     (p1 / "records").mkdir()
-    for a, b in blobs.items():
-        (p1 / "records" / decisions.file_name(2, a, 0)).write_bytes(b)
+    (p1 / "records" / decisions.file_name(2, 1, 0)).write_bytes(blobs[1])
     D.merge(rd)
-    assert sorted(p.name for p in (rd / "records").iterdir()) == ["g3-a1-p0.urd", "g3-p0.urd"]
+    assert [p.name for p in (rd / "records").iterdir()] == ["g3-a1-p0.urd"]
     assert decisions.Records(rd).read(3) == blobs[1]

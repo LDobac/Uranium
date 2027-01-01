@@ -8,7 +8,7 @@ import pytest
 
 from test_shard_feed import MOVE, STEPS, _write_game, teacher_blob, teacher_raws
 from test_shard_trainfeed import _chunk_obs, _feed_rows, _host, _opt, _reference
-from uranium import cpp, decisions, feat, label, proto
+from uranium import cpp, decisions, feat, label, proto, wmlabel
 from uranium import shard as sh
 from uranium.agent import control as ac
 from uranium.agent.policies import PolicySpec, Router
@@ -94,6 +94,34 @@ def test_record_is_the_model_action_and_bc_label_stays_048_r6_r7(tmp_path, teach
     assert any(rec[k][0] != plain[k][0] for k in rec)
 
 
+def test_world_model_actions_come_from_the_record_048_r6(tmp_path):
+    _write_game(tmp_path / "plain", 1)
+    _with_record(tmp_path / "rec", _rows(skip=(6, 7)))
+    moves = [s for s in range(STEPS) if s % 3 == 1 and s != 7]
+    with wmlabel.Context() as ctx:
+        def of(name):
+            r = sh.Reader(tmp_path / name)
+            g = wmlabel.game_from_shard(ctx, r, r.entries[0], self_state=True)
+            n = g.n_steps
+            return g.labels(), wmlabel.targets(ctx, [g], np.zeros(n, np.uint32), np.arange(n, dtype=np.uint32))
+
+        labels, rec = of("rec")
+        _, plain = of("plain")
+    n = len(labels)
+    assert labels.tobytes() == decisions.Record(_log(_rows(skip=(6, 7))).pack()).label_steps(n, 6).tobytes()
+    cell = {s: (20 + s) // 16 * 8 + 30 // 16 for s in moves if s < n}
+    assert rec["act_cell"].tolist() == [cell.get(t, wmlabel.COARSE_NONE) for t in range(n)]
+    for i, k in enumerate(wmlabel.SUMMARIES):
+        for t in range(n):
+            inside = [c for s, c in cell.items() if t <= s < t + k]
+            want = np.bincount(inside, minlength=wmlabel.COARSE)
+            assert rec["sum_cell"][t, i].tolist() == want.tolist()
+            assert rec["sum_count"][t, i].sum() == rec["sum_count"][t, i, MOVE] == len(inside)
+    acts = {"act_cell", "sum_count", "sum_cell"}
+    assert all(rec[k].tobytes() == plain[k].tobytes() for k in rec.keys() - acts)
+    assert all(rec[k].tobytes() != plain[k].tobytes() for k in acts)
+
+
 def test_record_step_length_must_match_048_r6(tmp_path):
     _with_record(tmp_path / "rec", _rows())
     with pytest.raises(Exception, match="step length"):
@@ -164,6 +192,53 @@ def test_record_reaches_the_runner_folder_048_r6(tmp_path):
         got.read(7)
 
 
+def test_unwritten_record_keeps_the_session_048_r6(tmp_path, monkeypatch):
+    blob = _log(_rows()).pack()
+    row = {"game_id": 7, "player_index": 0, decisions.KEY: decisions.info(blob, STEPS)}
+    monkeypatch.setattr(run, "KEEP_PAUSE_S", 0.0)
+    tries, real = [], run.write_durable
+
+    def write(path, data, fails):
+        tries.append(path)
+        if len(tries) <= fails:
+            raise OSError("drive gone")
+        real(path, data)
+
+    for name, rows, fails, kept in (("back", {**row, decisions.BLOB_KEY: blob}, 2, True), ("gone", {**row, decisions.BLOB_KEY: blob}, 99, False),
+                                    ("dropped", row, 0, False)):
+        tries.clear()
+        monkeypatch.setattr(run, "write_durable", lambda p, d, fails=fails: write(p, d, fails))
+        s = _shared(tmp_path / name, run.Recorder(tmp_path / name / "results.jsonl"))
+        assert run.session_results(s, types.SimpleNamespace(remote=True, results=lambda h, got: [dict(rows)]), 7, 7, 1) == 0
+        s.results.close()
+        got, = [json.loads(x) for x in (tmp_path / name / "results.jsonl").read_text().splitlines()]
+        assert (decisions.KEY in got) == kept == (tmp_path / name / "records" / "g7-p0.urd").exists()
+    assert not tries
+
+
+def test_peeking_at_results_leaves_the_record_out_048_r6():
+    router = Router({})
+    router.finished(7, {"game_id": 7}, None, b"12345")
+    ask = lambda pop: ac.handle(router, json.dumps({"op": "results", "game_id": 7, "pop": pop}).encode())["results"]
+    assert ask(False) == [{"game_id": 7}]
+    assert decisions.BLOB_KEY in ask(True)[0] and ask(True) == []
+
+
+def test_build_refuses_a_round_with_some_records_048_r6(tmp_path, monkeypatch, capsys):
+    from uranium.shard import build as B
+
+    monkeypatch.setattr(B.PlayConfig, "from_env", lambda: None)
+    (tmp_path / "games.jsonl").write_text("".join(json.dumps({"game_id": g, "hostd_id": g}) + "\n" for g in (1, 2)))
+    (tmp_path / "results.jsonl").write_text(json.dumps({"game_id": 1, "player_index": 0, decisions.KEY: {}}) + "\n")
+    r = decisions.Records(tmp_path)
+    assert r.missing([1]) == [] and r.missing([1, 2, 3]) == [2, 3]
+    lst = tmp_path / "list.tsv"
+    lst.write_text("".join(f"self\treplays/g{g}.rep\t{str(g) * 64}\t0\n" for g in (1, 2)))
+    with pytest.raises(SystemExit):
+        B.main(["--manifest", str(lst), "--root", str(tmp_path), "--out", str(tmp_path / "out"), "--work", str(tmp_path / "w"), "--records", str(tmp_path)])
+    assert "1 of 2 games have no decision record, first game 2" in capsys.readouterr().err and not (tmp_path / "out").exists()
+
+
 def test_untaken_records_are_bounded_048_r6(monkeypatch, capsys):
     from uranium.agent import policies
 
@@ -199,7 +274,7 @@ class Seen:
         return rc
 
 
-def _model_game(tmp_path, hcfg):
+def _model_game(tmp_path, hcfg, race):
     from test_agent_model import save_ckpt, tiny
     from uranium.agent import server as sv
     from uranium.agent.model import ModelPolicy
@@ -225,7 +300,7 @@ def _model_game(tmp_path, hcfg):
 
         th = threading.Thread(target=loop, daemon=True)
         th.start()
-        spec = GameSpec(1, "FightingSpirit", [PlayerSpec("Terran", "bridge", addr), PlayerSpec("Terran", "bridge", addr)], seed=7,
+        spec = GameSpec(1, "FightingSpirit", [PlayerSpec("Terran", "bridge", addr), PlayerSpec(race, "bridge", addr)], seed=7,
                         max_frames=MAX_FRAMES, save_replay=True, wall_timeout_s=600)
         try:
             r = hgame.run(hcfg, native(hcfg.port_base, 1), spec, lambda: False)
@@ -239,7 +314,8 @@ def _model_game(tmp_path, hcfg):
 
 
 @pytest.mark.host_env
-def test_live_model_inputs_equal_training_inputs_048_r6(tmp_path):
+@pytest.mark.parametrize("race", ["Terran", "Zerg", "Protoss"])
+def test_live_model_inputs_equal_training_inputs_048_r6(tmp_path, race):
     from uranium import env as uenv
     from uranium import maps
     from uranium import replay as rp
@@ -255,7 +331,7 @@ def test_live_model_inputs_equal_training_inputs_048_r6(tmp_path):
         pytest.skip(f"no game host environment: {e}")
     hcfg.work_dir = tmp_path / "hostd"
     hcfg.replay_dir = None
-    seen, rows, rep, info = _model_game(tmp_path, hcfg)
+    seen, rows, rep, info = _model_game(tmp_path, hcfg, race)
 
     rd = tmp_path / "round"
     (rd / "replays").mkdir(parents=True)
@@ -282,11 +358,13 @@ def test_live_model_inputs_equal_training_inputs_048_r6(tmp_path):
 
     rec_arg = ("--records", str(rd))
     assert build("old") == 0 and build("whole", *rec_arg) == 0
-    assert build("cut", *rec_arg, guard=lost_at_publish) == 3 and build("cut", *rec_arg) == 0
     old, whole, cut = (tmp_path / n / "pub" for n in ("old", "whole", "cut"))
     names = sorted(p.name for p in whole.iterdir())
-    assert sh.RECORD in names and names == sorted(p.name for p in cut.iterdir())
-    assert all((cut / n).read_bytes() == (whole / n).read_bytes() for n in names)
+    assert sh.RECORD in names
+    if race == "Terran":
+        assert build("cut", *rec_arg, guard=lost_at_publish) == 3 and build("cut", *rec_arg) == 0
+        assert names == sorted(p.name for p in cut.iterdir())
+        assert all((cut / n).read_bytes() == (whole / n).read_bytes() for n in names)
     assert sh.read_version(old) == 2 and sh.read_version(whole) == 3
     for n in (sh.GRID, sh.MID, sh.CMD, sh.EVENT):
         assert (old / n).read_bytes() == (whole / n).read_bytes()
