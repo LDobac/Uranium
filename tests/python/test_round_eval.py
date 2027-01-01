@@ -310,7 +310,9 @@ def test_020_r4_round_report_lists_quarantined_games_by_map_race_and_bot(env, ca
     assert lines.index(f"- {note}") < lines.index("## 비교 조건 (050-R9)")
     _write_jsonl(current / "games.jsonl", [{**g, **(crash if g["game_id"] in change else {})} for g in games])
     crashed, err = report("crashed.md", current)
-    assert "격리" not in crashed and crashed == md.replace(f"- {note}\n", "")
+    reasons = [next(x for x in t.splitlines() if x.startswith("- 무효 이유: ")) for t in (md, crashed)]
+    assert reasons == [f"- 무효 이유: 격리 {n}, 상대 접속 끊김 1, 상대 크래시 3", f"- 무효 이유: 상대 접속 끊김 1, 상대 크래시 {len(cell)}"]
+    assert "격리" not in crashed and crashed == md.replace(f"- {note}\n", "").replace(*reasons)
 
 
 def _cells(md, row):
