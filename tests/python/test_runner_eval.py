@@ -942,3 +942,28 @@ def test_020_r15_game_whose_record_was_cut_is_played_again_as_the_next_attempt(t
     for d in (whole, cut):
         J.status(d, True)
     assert [merged(cut, x) for x in "ab"] == [merged(whole, x) for x in "ab"]
+
+
+def test_020_r15_earlier_game_numbers_survive_a_restart_that_never_replays(tmp_path):
+    job = J.EvalJob.load(make_job(tmp_path, "127.0.0.1:1", (2,), ("",)))
+    (job.sub("inflight")).mkdir()
+    cut = J.hostd_id(0, 2, 1)
+    J.inflight_path(job, "h").write_text(json.dumps({"host": "h", "pid": 1, "time": 1, "games": [cut]}), encoding="utf-8")
+    for _ in range(3):
+        src = W.LedgerSource(job, "h", "x")
+        src.write_inflight()
+        f = json.loads(J.inflight_path(job, "h").read_text(encoding="utf-8"))
+        assert f["games"] == [] and f["earlier"] == [cut]
+    assert J.flights(job, "o", W.ContentObserver(), 600.0).busy == set()
+    src = W.LedgerSource(job, "h", "x")
+    src.write_inflight()
+    src.refresh(J.LedgerState(), J.Flights())
+    a, b = src.next(), src.next()
+    assert a.attempt == 0 and (J.key_of(b.spec.game_id), b.attempt) == ((0, 2), 2)
+    src.requeue(b)
+    src.done(a, "Stopped", W.RECORD_NOT_WRITTEN)
+    f = json.loads(J.inflight_path(job, "h").read_text(encoding="utf-8"))
+    assert f["games"] == [] and f["earlier"] == [J.hostd_id(0, 1, 0), cut]
+    src.refresh(J.LedgerState(attempts={(0, 1): 1, (0, 2): 3}), J.Flights())
+    src.write_inflight()
+    assert json.loads(J.inflight_path(job, "h").read_text(encoding="utf-8"))["earlier"] == []

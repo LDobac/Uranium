@@ -393,3 +393,4 @@ def test_missing_record_with_a_cut_line_kept_aside_is_kept_and_listed_050_r9(tmp
     settle_tail(job / "results" / "h.jsonl")
     s = one_table(job, tmp_path, "tvz_bc")
     assert s["unclear_games"] == [100001] and s["void"]["session lost"] == []
+    assert [(x["file"], x["line"]) for x in s["skipped_lines"]] == [("results/h.jsonl.torn", 1)]

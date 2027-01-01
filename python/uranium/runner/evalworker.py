@@ -15,8 +15,8 @@ from uranium.hostd import control
 from uranium.hostd.control import Message
 from uranium.runner import run as rn
 from uranium.runner.evaljob import (STAGE_BASE, EvalJob, Flights, JobError, LedgerState, bot_problems, clear_leaving, flights, hostd_id, is_failure,
-                                    key_of, ledger_state, mark_leaving, model_players, pending, read_leaving, read_records, recorded_bots,
-                                    retryable, status, write_inflight, inflight_path)
+                                    key_of, ledger_state, mark_leaving, model_players, pending, read_earlier, read_leaving, read_records,
+                                    recorded_bots, retryable, split_id, status, write_inflight, inflight_path)
 from uranium.runner.plan import PlanError, expand, job_bots, load_hosts
 from uranium.storage.config import StorageConfig, check_name, elog
 from uranium.storage.lock import Held, Lease, LockBusy, Lost, TakeOver, NO_TAKE_OVER, peek_lock
@@ -98,6 +98,8 @@ class LedgerSource:
         self.where: dict = {}
         self.finished: set = set()
         self.attempts: dict = {}
+        self.earlier: dict = {}
+        self.loaded = False
         self.failures: dict = {}
         self.busy_elsewhere: set = set()
         self.known = False
@@ -112,6 +114,7 @@ class LedgerSource:
             self.queue = deque(k for k in pending(self.job.keys(), st, busy) if self.ready is None or k[0] in self.ready)
             for k, a in list(st.attempts.items()) + list(fl.attempts.items()):
                 self.attempts[k] = max(self.attempts.get(k, 0), a)
+            self.earlier = {k: i for k, i in self.earlier.items() if split_id(i)[0] >= st.attempts.get(k, 0)}
             for k, n in st.failures.items():
                 self.failures[k] = max(self.failures.get(k, 0), n)
             self.busy_elsewhere = set(fl.busy)
@@ -139,10 +142,25 @@ class LedgerSource:
     def _complete(self) -> bool:
         return self.known and not self.paused and not self.queue and not self.mine and not self.busy_elsewhere
 
+    def _load_earlier(self) -> None:
+        if self.loaded:
+            return
+        found = read_earlier(self.job, self.host)
+        with self.lock:
+            self.loaded = True
+            for k, i in found.items():
+                self.earlier[k] = max(self.earlier.get(k, 0), i)
+                if k not in self.mine:
+                    self.attempts[k] = max(self.attempts.get(k, 0), split_id(i)[0] + 1)
+
     def write_inflight(self) -> None:
         with self.wlock:
             try:
-                write_inflight(self.job, self.host, self.in_flight())
+                self._load_earlier()
+                with self.lock:
+                    mine = sorted(self.mine.values())
+                    earlier = sorted(set(self.earlier.values()) - set(mine))
+                write_inflight(self.job, self.host, mine, earlier)
             except OSError as e:
                 elog(f"[eval] could not write the in-flight file ({e}); retrying")
 
@@ -215,7 +233,8 @@ class LedgerSource:
     def done(self, job, outcome: str, detail: str | None) -> None:
         k = key_of(job.spec.game_id)
         with self.lock:
-            self.mine.pop(k, None)
+            if k in self.mine:
+                self.earlier[k] = max(self.earlier.get(k, 0), self.mine.pop(k))
             self.where.pop(k, None)
             if not retryable(outcome, detail):
                 self.finished.add(k)

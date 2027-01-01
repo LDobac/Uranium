@@ -1,4 +1,5 @@
 import itertools
+import json
 import os
 import threading
 import time
@@ -9,7 +10,8 @@ import pytest
 from uranium import proto
 from uranium import transport as tr
 from uranium.agent import server as sv
-from uranium.agent.policies import RandomPolicy, act_msg
+from uranium.agent.policies import RandomPolicy, act_msg
+from uranium.fsutil import torn_file
 
 pytestmark = pytest.mark.cpp
 
@@ -573,3 +575,16 @@ def test_control_session_results_020_r11_020_r13(monkeypatch):
     for gid in (1, 2, 3):
         router.finished(gid, {"game_id": gid})
     assert router.results(1) == [] and router.results(3) == [{"game_id": 3}] and list(router.ended) == [2]
+
+
+def test_session_results_go_on_after_a_cut_line_020_r23(tmp_path):
+    p = tmp_path / "h.jsonl"
+    p.write_bytes(b'{"game_id":1}\n{"game_id":2,"wo')
+    with sv.Server() as s:
+        out = {}
+        t = threading.Thread(target=_bridge, args=(s.listen(_addr("tcp")), 7, 0, 3, out))
+        t.start()
+        sv.Serve(s, RandomPolicy(seed=3), results=str(p)).run(games=1)
+        t.join()
+    assert [json.loads(x)["game_id"] for x in p.read_bytes().splitlines()] == [1, 7]
+    assert torn_file(p).read_bytes() == b'{"game_id":2,"wo\n'

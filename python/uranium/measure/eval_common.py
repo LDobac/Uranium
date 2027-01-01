@@ -82,13 +82,17 @@ _WARNED: set[tuple[str, int, int, str]] = set()
 
 def read_jsonl_dir(d: Path) -> Rows:
     out = Rows()
-    for f in sorted(d.glob("*.jsonl")):
+    for f in sorted([*d.glob("*.jsonl"), *d.glob(f"*.jsonl{TORN}")]):
+        aside = f.name.endswith(TORN)
         data = f.read_bytes()
         out.zeroed = out.zeroed or b"\x00" in data
         for i, line in enumerate(data.splitlines(), start=1):
             for j, piece in enumerate(re.split(rb"\x00+", line)):
                 s = piece.strip(_BLANK)
                 if not s:
+                    continue
+                if aside:
+                    out.skipped.append({"file": f.name, "line": i, "error": "cut line moved aside"})
                     continue
                 try:
                     r = json.loads(s.decode("utf-8"))
@@ -177,9 +181,7 @@ def opponent_crashes(ledger: list[dict]) -> set[int]:
 
 
 def broken_records(job: Path, results: list[dict]) -> bool:
-    if getattr(results, "skipped", []) or getattr(results, "zeroed", False):
-        return True
-    return any(any((Path(job) / "results").glob(p)) for p in ("*.jsonl.corrupt*", f"*.jsonl{TORN}"))
+    return bool(getattr(results, "skipped", []) or getattr(results, "zeroed", False)) or any((Path(job) / "results").glob("*.jsonl.corrupt*"))
 
 
 def opponent_lost(record: dict) -> bool:

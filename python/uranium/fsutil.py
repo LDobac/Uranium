@@ -77,6 +77,7 @@ def settle_tail(path: Path) -> None:
                 t.write(tail + b"\n")
                 t.flush()
                 os.fsync(t.fileno())
+            fsync_dir(Path(path).parent)
             f.seek(cut)
             f.truncate()
         f.flush()

@@ -231,29 +231,39 @@ class Inflight:
     pid: int
     time: int
     games: tuple
+    earlier: tuple = ()
 
     def to_json(self) -> dict:
-        return {"host": self.host, "pid": self.pid, "time": self.time, "games": list(self.games)}
+        return {"host": self.host, "pid": self.pid, "time": self.time, "games": list(self.games), "earlier": list(self.earlier)}
 
     @classmethod
     def parse(cls, data: bytes) -> "Inflight":
         v = json.loads(data)
         if not isinstance(v, dict) or not isinstance(v.get("host"), str) or not isinstance(v.get("pid"), int) or not isinstance(v.get("time"), int):
             raise ValueError(f"bad in-flight file {v!r}")
-        g = v.get("games")
-        if not isinstance(g, list) or not all(isinstance(x, int) and not isinstance(x, bool) for x in g):
-            raise ValueError(f"bad in-flight games {g!r}")
-        return cls(v["host"], v["pid"], v["time"], tuple(g))
+        g, e = v.get("games"), v.get("earlier", [])
+        for ids in (g, e):
+            if not isinstance(ids, list) or not all(isinstance(x, int) and not isinstance(x, bool) for x in ids):
+                raise ValueError(f"bad in-flight games {ids!r}")
+        return cls(v["host"], v["pid"], v["time"], tuple(g), tuple(e))
 
 
 def inflight_path(job: EvalJob, host: str) -> Path:
     return job.sub("inflight") / f"{host}.json"
 
 
-def write_inflight(job: EvalJob, host: str, games: list[int]) -> None:
+def write_inflight(job: EvalJob, host: str, games: list[int], earlier: list[int] = ()) -> None:
     job.sub("inflight").mkdir(parents=True, exist_ok=True)
-    f = Inflight(host, os.getpid(), int(time.time()), tuple(sorted(games)))
+    f = Inflight(host, os.getpid(), int(time.time()), tuple(sorted(games)), tuple(sorted(earlier)))
     write_atomic(inflight_path(job, host), json.dumps(f.to_json(), indent=2).encode("utf-8"))
+
+
+def read_earlier(job: EvalJob, host: str) -> dict:
+    try:
+        f = Inflight.parse(inflight_path(job, host).read_bytes())
+    except (FileNotFoundError, ValueError):
+        return {}
+    return {key_of(i): i for i in sorted((*f.earlier, *f.games))}
 
 
 def read_inflight(job: EvalJob) -> list[Inflight]:
@@ -286,7 +296,7 @@ def flights(job: EvalJob, me: str, obs: ContentObserver, stale_after: float, now
     for file in read_inflight(job):
         if file.host == me and file.pid == os.getpid():
             continue
-        for i in file.games:
+        for i in (*file.games, *file.earlier):
             k = key_of(i)
             f.attempts[k] = max(f.attempts.get(k, 0), split_id(i)[0] + 1)
         if file.host != me and not isinstance(obs.watch(file.host, file, now, stale_after), Expired):
