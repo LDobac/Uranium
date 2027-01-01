@@ -904,7 +904,8 @@ def main(argv: list[str] | None = None) -> int:
     s = TrainSession(sc, a.run, big, cfg.checkpoint_every, cfg.checkpoint_minutes,
                      {"backend": a.backend, "precision": "bf16-mixed" if a.backend == "cuda" else "f32", "bins": tr.bins.source, "phase": tr.phase,
                       "cell": a.cell, "kernels": tr.kernels},
-                     take=TakeOver.force() if a.take_over else NO_TAKE_OVER, tag="train2")
+                     take=TakeOver.force() if a.take_over else NO_TAKE_OVER, tag="train2",
+                     start_check=train.start_check("train2", data, items, pre_of, dagger))
     tr.limit = total if total > 0 else None
     try:
         return s.train(tr)

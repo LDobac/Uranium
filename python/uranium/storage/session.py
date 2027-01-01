@@ -1,5 +1,6 @@
 import concurrent.futures as futures
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Protocol
 
@@ -10,6 +11,7 @@ from uranium.storage.lock import NO_TAKE_OVER, LockBusy, Lost, TakeOver, Unreach
 from uranium.storage.run import LockLost, Pushed, Run, ckpt_id, ckpt_name, ckpt_steps
 from uranium.storage.yields import clear_yield, read_yield, yield_by_other
 
+EXIT_REFUSED = 2
 EXIT_LOCK_BUSY = 75
 EXIT_YIELDED = 76
 STOP_NAME = "STOP"
@@ -37,7 +39,8 @@ def stop_path(cfg: StorageConfig, run_id: str) -> Path:
 
 class TrainSession:
     def __init__(self, cfg: StorageConfig, run_id: str, total_steps: int, checkpoint_every: int, checkpoint_minutes: float,
-                 start_line: dict, take: TakeOver = NO_TAKE_OVER, tag: str = "train", clock=time.monotonic, stop_file: Path | None = None):
+                 start_line: dict, take: TakeOver = NO_TAKE_OVER, tag: str = "train", clock=time.monotonic, stop_file: Path | None = None,
+                 start_check: Callable[[bool], str | None] | None = None):
         self.cfg = cfg
         self.run_id = run_id
         self.total = total_steps
@@ -48,6 +51,7 @@ class TrainSession:
         self.tag = tag
         self.clock = clock
         self.stop_file = Path(stop_file) if stop_file is not None else stop_path(cfg, run_id)
+        self.start_check = start_check
         self.run: Run | None = None
         self.sealed_at: int | None = None
         self.keeps: dict[int, str] = {}
@@ -213,6 +217,11 @@ class TrainSession:
             self.log("Ctrl+C during start: releasing the lock, nothing to save (042-R10)")
             self.run.release()
             return 0
+        why = self.start_check(res is None) if self.start_check is not None else None
+        if why is not None:
+            self.log(f"not started: {why}")
+            self.run.release()
+            return EXIT_REFUSED
         if res is not None:
             trainer.load(res.dir)
             if trainer.step != res.step:

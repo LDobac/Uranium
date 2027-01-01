@@ -1417,28 +1417,56 @@ def map_pre_of():
     return pre_of
 
 
-def check_precompute(items: list, pre_of) -> None:
+def missing_precompute(items: list, pre_of) -> tuple[str, list[str]] | None:
     from uranium import maps
 
+    if not items:
+        return None
     d = maps.maps_dir()
     if d is None:
-        raise ValueError(f"[data] exclude needs {maps.MAPS_DIR_KEY}: every remaining map must have its precompute (031)")
+        return f"{maps.MAPS_DIR_KEY} is not set: every map of the training games must have its precompute (031)", []
     bad: dict = {}
-    seen = set()
+    good = set()
+    games = set()
     for it in items:
         h = str(it.meta["map_hash"])
-        if h in seen:
-            continue
-        seen.add(h)
-        try:
-            why = None if pre_of(it.meta) is not None else "no readable precompute"
-        except Exception as e:
-            why = f"{type(e).__name__}: {e}"
-        if why:
-            bad[h] = f"{it.meta.get('map_title') or it.meta['game_info']['map_name']} ({h}: {why})"
-    if bad:
-        raise ValueError(f"{len(bad)} of {len(seen)} maps of the games left after [data] exclude have no map precompute in {d} (031): "
-                         + "; ".join(list(bad.values())[:SHOW_MAPS]) + (" ..." if len(bad) > SHOW_MAPS else ""))
+        if h not in good and h not in bad:
+            try:
+                why = None if pre_of(it.meta) is not None else "no readable precompute"
+            except Exception as e:
+                why = f"{type(e).__name__}: {e}"
+            if why:
+                bad[h] = f"{it.meta.get('map_title') or it.meta['game_info']['map_name']} ({h}: {why})"
+            else:
+                good.add(h)
+        if h in bad:
+            games.add(it.key[0])
+    if not bad:
+        return None
+    return f"{len(bad)} of {len(good) + len(bad)} maps of the training games ({len(games)} games) have no map precompute in {d} (031)", list(bad.values())
+
+
+def refusal(missing: tuple[str, list[str]]) -> str:
+    head, names = missing
+    return head + (": " + "; ".join(names[:SHOW_MAPS]) if names else "") + (" ..." if len(names) > SHOW_MAPS else "")
+
+
+def start_check(tag: str, c, items: list, pre_of, dagger: dict | None = None):
+    from uranium.storage.config import elog
+
+    left = [it for its in (items, *(dagger or {}).values()) for it in its]
+
+    def check(fresh: bool) -> str | None:
+        missing = None if c.exclude else missing_precompute(left, pre_of)
+        if missing is None:
+            return None
+        if fresh:
+            return refusal(missing) + "; list those games in [data] exclude or add the precompute"
+        head, names = missing
+        elog(f"[{tag}] WARNING: {head}; this run started without [data] exclude, so it goes on" + (": " + "; ".join(names) if names else ""))
+        return None
+
+    return check
 
 
 def exclude_games(tag: str, c, shared_root: Path, items: list, pre_of, dagger: dict | None = None) -> tuple[list, dict, str]:
@@ -1458,7 +1486,9 @@ def exclude_games(tag: str, c, shared_root: Path, items: list, pre_of, dagger: d
     left = [it for its in (kept, *rounds.values()) for it in its]
     games = len({k[0] for k in before} - {it.key[0] for it in left})
     elog(f"[{tag}] exclude {c.exclude}: {games} games ({len(before) - len(left)} views) left out, {len(units)} units listed")
-    check_precompute(left, pre_of)
+    missing = missing_precompute(left, pre_of)
+    if missing is not None:
+        raise ValueError(refusal(missing))
     return kept, rounds, subset_digest(units)
 
 
@@ -1656,7 +1686,7 @@ def main(argv: list[str] | None = None) -> int:
     big = total if total > 0 else 1 << 62
     s = TrainSession(sc, a.run, big, cfg.checkpoint_every, cfg.checkpoint_minutes,
                      {"backend": a.backend, "precision": "bf16-mixed" if a.backend == "cuda" else "f32", "bins": tr.bins.source, "kernels": tr.kernels},
-                     take=TakeOver.force() if a.take_over else NO_TAKE_OVER, tag="train")
+                     take=TakeOver.force() if a.take_over else NO_TAKE_OVER, tag="train", start_check=start_check("train", data, items, pre_of))
     try:
         return s.train(tr)
     finally:

@@ -12,7 +12,7 @@ from uranium.storage import share_io, stop, status
 from uranium.storage.config import StorageConfig
 from uranium.storage.lock import peek_lock
 from uranium.storage.run import Deferred, Run, ckpt_name
-from uranium.storage.session import EXIT_LOCK_BUSY, EXIT_YIELDED, TrainSession
+from uranium.storage.session import EXIT_LOCK_BUSY, EXIT_REFUSED, EXIT_YIELDED, TrainSession
 from uranium.storage.yields import request_yield
 
 SCRIPT = Path(__file__).with_name("storage_fake_train.py")
@@ -55,6 +55,24 @@ def test_session_runs_to_done_and_releases_061_r3_r13(tmp_path):
     assert (st["step"], st["digest"]) == (20, uninterrupted(20))
     ev = [(l["event"], l["step"]) for l in status.read_devices(c, "r")]
     assert ev == [("start", 0), ("checkpoint", 5), ("checkpoint", 10), ("checkpoint", 15), ("checkpoint", 20), ("stop", 20)]
+
+
+def test_start_check_sees_new_or_resumed_and_refusal_releases_031(tmp_path):
+    c = cfg(tmp_path, "pc-a")
+    seen = []
+
+    def run(total, why):
+        s = session(c, total)
+        s.start_check = lambda fresh: seen.append(fresh) or why
+        t = FakeTrainer()
+        return s.train(t), t.step
+
+    assert run(5, "no map") == (EXIT_REFUSED, 0) and peek_lock(c, "r") is None
+    assert run(5, None) == (0, 5)
+    assert run(10, "no map") == (EXIT_REFUSED, 0) and peek_lock(c, "r") is None
+    assert run(10, None) == (0, 10)
+    assert seen == [True, True, False, False]
+    assert final_state(c)["digest"] == uninterrupted(10)
 
 
 def test_resume_after_ctrl_c_is_the_same_run_061_ac1(tmp_path):

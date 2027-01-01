@@ -1916,9 +1916,18 @@ def test_train_main_fixed_exclude_list_041_r40_031(data, tmp_path, monkeypatch, 
         for file in (train.MODEL, train.OPTIM, train.LANES):
             assert (ckpt_dir(a, step) / file).read_bytes() == (ckpt_dir(b, step) / file).read_bytes()
 
-    assert cli("plain", 2) == 0 and cli("plain_cut", 1) == 0 and cli("plain_cut", 2) == 0
+    assert cli("plain", 2) == 2 and not ckpt_dir("plain", 2).exists() and not (tmp_path / "locks" / "plain.lock").exists()
+    err = capsys.readouterr().err
+    assert "not started: 1 of 2 maps of the training games (1 games)" in err and "Missing map" in err
+    with monkeypatch.context() as m:
+        m.setattr(train, "missing_precompute", lambda *_: None)
+        assert cli("plain", 2) == 0 and cli("plain_cut", 1) == 0
+    assert "Missing map" not in capsys.readouterr().err
+    assert cli("plain_cut", 2) == 0
+    err = capsys.readouterr().err
+    assert "WARNING: 1 of 2 maps of the training games (1 games)" in err and "so it goes on: Missing map" in err
     same("plain", "plain_cut", 2)
-    assert "exclude" not in state("plain", 2) and "left out" not in capsys.readouterr().err
+    assert "exclude" not in state("plain", 2) and "left out" not in err
     assert cli("gone", 2, "gone.txt") == 0 and cli("gone_cut", 1, "gone.txt") == 0
     assert "exclude gone.txt: 1 games (1 views) left out, 2 units listed" in capsys.readouterr().err
     for bad in ("", "other.txt"):
@@ -1941,10 +1950,11 @@ def test_train_main_fixed_exclude_list_041_r40_031(data, tmp_path, monkeypatch, 
     monkeypatch.setenv(maps.MAPS_DIR_KEY, "")
     with pytest.raises(ValueError, match=maps.MAPS_DIR_KEY):
         cli("left", 1, "gone.txt")
+    assert cli("left", 1) == 2 and maps.MAPS_DIR_KEY in capsys.readouterr().err and not (tmp_path / "checkpoints" / "left" / "ckpt-1").exists()
     assert not (tmp_path / "checkpoints" / "left").exists()
 
 
-def test_exclude_covers_dagger_games_and_names_failing_maps_041_r22_031(tmp_path, monkeypatch):
+def test_exclude_covers_dagger_games_and_names_failing_maps_041_r22_031(tmp_path, monkeypatch, capsys):
     from types import SimpleNamespace
 
     from uranium import maps, train
@@ -1970,6 +1980,13 @@ def test_exclude_covers_dagger_games_and_names_failing_maps_041_r22_031(tmp_path
     with pytest.raises(ValueError, match="map 2.*share gone"):
         train.exclude_games("t", c, tmp_path, items, pre_of, dagger)
     assert train.exclude_games("t", train.DataCfg(), tmp_path, items, None, dagger) == (items, dagger, "")
+    listed, plain = train.start_check("t", c, items, pre_of, dagger), train.start_check("t", train.DataCfg(), items, pre_of, dagger)
+    assert listed(True) is None and listed(False) is None
+    capsys.readouterr()
+    assert "1 of 2 maps of the training games (2 games)" in plain(True) and "map 2" in plain(True)
+    assert capsys.readouterr().err == "" and plain(False) is None
+    assert "(2 games)" in (err := capsys.readouterr().err) and "map 2" in err
+    assert train.start_check("t", train.DataCfg(), items, pre_of)(True) is None
 
 
 def test_manual_recompute_reuses_belief_draw_r5_k260_032_r19(data, monkeypatch):

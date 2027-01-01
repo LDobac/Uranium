@@ -506,7 +506,8 @@ def _run(a, mode: str) -> int:
     s = TrainSession(sc, a.run, total, cfg.checkpoint_every, cfg.checkpoint_minutes,
                      {"backend": a.backend, "precision": "bf16-mixed" if a.backend == "cuda" else "f32", "bins": tr.bins.source, "mode": mode,
                       "kernels": tr.kernels},
-                     take=TakeOver.force() if a.take_over else NO_TAKE_OVER, tag=STAGE)
+                     take=TakeOver.force() if a.take_over else NO_TAKE_OVER, tag=STAGE,
+                     start_check=train.start_check(tag, data, items, pre_of) if mode == "train" else None)
     try:
         return s.train(tr)
     finally:
