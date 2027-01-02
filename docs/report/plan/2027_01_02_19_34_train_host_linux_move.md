@@ -33,7 +33,7 @@
 | `big_index.jsonl` | 1 MiB 이상 파일마다 원래 경로 전부, sha256, 둔 곳. 공용 드라이브에 이미 같은 해시가 있으면 그 위치 |
 | `small/` | 1 MiB 미만 파일(tar.zst) |
 | `extra/` | worktree별 작업 폴더, 대화 기록·작업 기억, 시험 스크립트 |
-| `README.md`, `restore.py`, `VERIFY.txt` | 되돌리는 법, 스크립트, 검증 결과 |
+| `README.md`, `START_PROMPT.md`, `restore.py`, `VERIFY.txt` | 되돌리는 법, 새 환경에서 붙여 넣을 프롬프트, 스크립트, 검증 결과 |
 
 - 넣지 않음: `.env`, ssh 키와 설정, 로그인 정보(따로 옮김), 컴파일 캐시(`inductor`), `.venv`, `third_party/`(`tools/pins.txt`와 패치로 다시 받음).
 - `VERIFY.txt`가 `ALL OK`로 끝나기 전에는 원본을 지우지 않음.
