@@ -12,7 +12,7 @@
 - Checkpoint 2·Checkpoint 2 RL: [리포트](docs/report/release/2026_11_17_09_05_checkpoint2.md)
 - Checkpoint 3(모델 2 최종 t2)·Checkpoint 4(확대 B 끝): [리포트](docs/report/release/2026_11_27_21_37_checkpoint3_4.md)
 - SC:R 남은 과제: [m7_scr_bridge](docs/report/milestone/2026_10_23_00_16_m7_scr_bridge.md) 4절
-- 학습 호스트 Linux 이전: [인계](docs/report/plan/2027_01_02_19_40_train_host_linux_move.md)
+- 학습 호스트 Linux 이전: [인계](docs/report/plan/2027_01_02_19_34_train_host_linux_move.md)
 - JEPA 계획 설계: [jepa_planning](docs/report/plan/2026_11_11_14_56_jepa_planning.md)
 
 ## 고정 조건
