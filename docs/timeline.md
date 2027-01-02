@@ -1240,4 +1240,4 @@
 - 21:00 — 학습 호스트 백업 중 새로 복사한 240 GiB 5,315개의 sha256 대조, 깨진 것 0 ([인계](report/plan/2027_01_02_19_34_train_host_linux_move.md#백업))
 - 21:06 — 결과: 본 학습 저장본 여섯의 점수를 견줌. 76 update 사이에도 승패 손실이 0.12~0.17 오르내림. 47,092는 belief가 유난히 좋은 저장본, 47,576은 유난히 나쁘지 않음, 계속 나빠지는지는 가리지 못함 ([근거](report/experiment/2027_01_02_16_35_position_cause_tests.md#본-학습-저장본마다의-오르내림-01-02-2106))
 - 21:23 — 학습 호스트 백업 검증 끝(`VERIFY.txt` `ALL OK`): 공용 드라이브에 원래 있던 95.5 GiB까지 sha256 일치, 작은 파일 묶음 모두 열림. 작은 파일 복원 시험 통과 ([인계](report/plan/2027_01_02_19_34_train_host_linux_move.md#백업))
-- 21:30 — 정정: 학습 호스트의 새 배포판은 아직 확정 아님(Manjaro에서 Xubuntu 26.04 LTS로 바꾸는 쪽을 검토 중). 설치 때 확인해 적음 ([인계](report/plan/2027_01_02_19_34_train_host_linux_move.md))
+- 21:24 — 정정: 학습 호스트의 새 배포판은 아직 확정 아님(Manjaro에서 Xubuntu 26.04 LTS로 바꾸는 쪽을 검토 중). 설치 때 확인해 적음 ([인계](report/plan/2027_01_02_19_34_train_host_linux_move.md))
