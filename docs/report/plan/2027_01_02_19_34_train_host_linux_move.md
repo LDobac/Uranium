@@ -1,6 +1,6 @@
 # 학습 호스트 Linux 이전 인계
 
-사용자 결정(2027-01-02): 학습 호스트를 Linux(Manjaro)로 부팅해 학습. 같은 SSD를 나눠 Windows와 듀얼 부팅, 개발 파일은 Linux로 옮김. 이유: RAM·VRAM을 덜 쓰고 공식 PyTorch 커널 지원을 받기 위함.
+사용자 결정(2027-01-02): 학습 호스트를 Linux로 부팅해 학습(배포판은 설치 때 확정, Manjaro에서 Xubuntu 26.04 LTS로 바꾸는 쪽을 검토 중). 같은 SSD를 나눠 Windows와 듀얼 부팅, 개발 파일은 Linux로 옮김. 이유: RAM·VRAM을 덜 쓰고 공식 PyTorch 커널 지원을 받기 위함.
 
 ## 멈춘 지점
 | 일 | 상태 | 이어 갈 곳 |
@@ -35,7 +35,7 @@
 | `extra/` | worktree별 작업 폴더, 대화 기록·작업 기억, 시험 스크립트 |
 | `README.md`, `START_PROMPT.md`, `restore.py`, `VERIFY.txt` | 되돌리는 법, 새 환경에서 붙여 넣을 프롬프트, 스크립트, 검증 결과 |
 
-- 넣지 않음: `.env`, ssh 키와 설정, 로그인 정보(따로 옮김), 컴파일 캐시(`inductor`), `.venv`, `third_party/`(`tools/pins.txt`와 패치로 다시 받음).
+- `.env` 사본은 `extra/late/windows.env`. 넣지 않음: ssh 키와 설정, 로그인 정보(따로 옮김), 컴파일 캐시(`inductor`), `.venv`, `third_party/`(`tools/pins.txt`와 패치로 다시 받음).
 - `VERIFY.txt`가 `ALL OK`로 끝나기 전에는 원본을 지우지 않음.
 
 ### 먼저 되돌릴 것
